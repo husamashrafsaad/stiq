@@ -8,13 +8,15 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {sealDM} from '../dm/dm';
-import {GroupKind} from '../contracts';
+import {GroupKind, Kind} from '../contracts';
+import {buildComment, buildNoteComment, type EventRef} from '../feed/comments';
 import {
   ensureNotifLoaded,
   setNotificationProvider,
   setSessionFloor,
   type NavTarget,
 } from './notifications';
+import {DEFAULT_PREFS, savePrefs} from './prefs';
 import {deriveHeadlessNotifications} from './headlessNotify';
 
 interface Fired {
@@ -165,5 +167,114 @@ describe('deriveHeadlessNotifications — group/channel', () => {
       followedGroupIds: new Set(['group1']),
     });
     expect(fired).toHaveLength(0);
+  });
+});
+
+describe('deriveHeadlessNotifications — comments (both event shapes)', () => {
+  // Build a full signed-looking Event from an UnsignedEvent (buildComment/buildNoteComment never
+  // touch id/pubkey/sig — deriveHeadlessNotifications never verifies a signature either, it only
+  // reads kind/tags/pubkey/created_at) so these tests exercise the REAL tag shapes feed/comments.ts
+  // produces, not hand-rolled approximations of them.
+  const asEvent = (
+    unsigned: {kind: number; created_at: number; tags: string[][]; content: string},
+    authorPubkey: string,
+    id: string,
+  ): Event => ({...unsigned, id, pubkey: authorPubkey, sig: '0'.repeat(128)}) as Event;
+
+  afterEach(async () => {
+    // A couple of tests below flip prefs.postTypes to prove postType gating; always restore so it
+    // never bleeds into a later test (prefs.ts is a module-level singleton across this whole file).
+    await savePrefs(DEFAULT_PREFS);
+  });
+
+  it('fires notifyComment for a hybrid kind-1 stiq-comment reply to my post, with the empty-displayName privacy title', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const otherPub = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'a'.repeat(64), pubkey: myPubkey, kind: Kind.Post};
+    const unsigned = buildNoteComment('nice post!', root, root); // top-level: parent === root
+    const ev = asEvent(unsigned, otherPub, 'b'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+
+    expect(fired).toHaveLength(1);
+    expect(fired[0]).toEqual({
+      title: 'Someone replied', // never a resolved name — headless has no display-name phonebook
+      channelId: 'comment',
+      target: {kind: 'post', rootId: root.id},
+    });
+  });
+
+  it('fires notifyComment for a kind-1111 NIP-22 reply to my article', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const otherPub = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'c'.repeat(64), pubkey: myPubkey, kind: Kind.Article};
+    const unsigned = buildComment('great read', root, root);
+    const ev = asEvent(unsigned, otherPub, 'd'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+
+    expect(fired).toHaveLength(1);
+    expect(fired[0]).toEqual({
+      title: 'Someone replied',
+      channelId: 'comment',
+      target: {kind: 'post', rootId: root.id},
+    });
+  });
+
+  it('does not notify a self-reply (comment author === root author === me)', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'e'.repeat(64), pubkey: myPubkey, kind: Kind.Article};
+    const unsigned = buildComment('replying to myself', root, root);
+    const ev = asEvent(unsigned, myPubkey, 'f'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+    expect(fired).toHaveLength(0);
+  });
+
+  it('does not notify a hybrid reply to someone ELSE\'s post that never p-tags me', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const otherPub = getPublicKey(generateSecretKey());
+    const thirdParty = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'g'.repeat(64), pubkey: otherPub, kind: Kind.Post}; // NOT my post
+    const unsigned = buildNoteComment('cool', root, root);
+    const ev = asEvent(unsigned, thirdParty, 'h'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+    expect(fired).toHaveLength(0);
+  });
+
+  it('privacy invariant: never carries a resolved name even when hideNamesOnLockscreen is off', async () => {
+    setSessionFloor(nowSec() - 900);
+    await savePrefs({...DEFAULT_PREFS, hideNamesOnLockscreen: false});
+    const myPubkey = getPublicKey(generateSecretKey());
+    const otherPub = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'i'.repeat(64), pubkey: myPubkey, kind: Kind.Post};
+    const unsigned = buildNoteComment('hi', root, root);
+    const ev = asEvent(unsigned, otherPub, 'j'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+
+    expect(fired).toHaveLength(1);
+    // Even with names NOT hidden by pref, headless never resolves a profile (no phonebook in the
+    // background JS context) — notifyComment is always called with '', so the composer's own
+    // isNameHidden/anonymized-title fallback ("Someone replied") is what actually renders.
+    expect(fired[0]!.title).toBe('Someone replied');
+  });
+
+  it('gates a kind-1111 reply on the resolved article postType (prefs.postTypes.article=false suppresses it)', async () => {
+    setSessionFloor(nowSec() - 900);
+    await savePrefs({...DEFAULT_PREFS, postTypes: {...DEFAULT_PREFS.postTypes, article: false}});
+    const myPubkey = getPublicKey(generateSecretKey());
+    const otherPub = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'k'.repeat(64), pubkey: myPubkey, kind: Kind.Article};
+    const unsigned = buildComment('nice', root, root);
+    const ev = asEvent(unsigned, otherPub, 'l'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+    expect(fired).toHaveLength(0); // 'K' tag → resolved postType 'article' → gated off by prefs
   });
 });

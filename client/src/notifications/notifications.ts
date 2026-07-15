@@ -15,10 +15,12 @@
  * ever surfaced in a notification. Each composer builds a NavTarget describing where a tap on
  * the notification should route, independent of the (already anonymized) title text.
  *
- * Every composer is gated by isNotifAllowed() (see ./prefs) — the sole decision authority shared
- * with the live-derived notification list — in addition to the legacy per-source mute set below,
- * which remains a push-only pre-filter so existing ConversationView/ChannelDetail/GroupView mute
- * toggles keep working unchanged.
+ * Every composer is gated by isPushAllowed() (see ./prefs) — isNotifAllowed() (the same decision
+ * authority the live-derived notification list uses) ANDed with a second, push-only sub-model, so
+ * a category can list in the notification center while staying silent as an OS push (never the
+ * reverse) — in addition to the legacy per-source mute set below, which remains a push-only
+ * pre-filter so existing ConversationView/ChannelDetail/GroupView mute toggles keep working
+ * unchanged.
  *
  * Mute: any source ID can be silenced. Muted sources and per-source high-water marks are
  * persisted in AsyncStorage so they survive restarts.
@@ -28,7 +30,7 @@ import {
   ensurePrefsLoaded,
   getPrefs,
   isNameHidden,
-  isNotifAllowed,
+  isPushAllowed,
   type ChannelType,
   type NotifDescriptor,
   type PostType,
@@ -328,7 +330,7 @@ export async function notifyDm(
 
   const prefs = getPrefs();
   const descriptor: NotifDescriptor = {kind: 'dm', peer: peerPubkey};
-  if (!isNotifAllowed(prefs, descriptor)) return;
+  if (!isPushAllowed(prefs, descriptor)) return;
 
   _hwmMap.set(key, ts);
   await saveHwm();
@@ -363,7 +365,7 @@ export async function notifyChannel(
   // NIP-53 channel -> 'channel', NIP-29 group -> 'group' in the pref/descriptor vocabulary.
   const descChannelType: ChannelType = channelType === 'public' ? 'channel' : 'group';
   const descriptor: NotifDescriptor = {kind: 'channel', channelId, channelType: descChannelType};
-  if (!isNotifAllowed(prefs, descriptor)) return;
+  if (!isPushAllowed(prefs, descriptor)) return;
 
   _hwmMap.set(key, ts);
   await saveHwm();
@@ -397,7 +399,7 @@ export async function notifyComment(
 
   const prefs = getPrefs();
   const descriptor: NotifDescriptor = {kind: 'reply', postType};
-  if (!isNotifAllowed(prefs, descriptor)) return;
+  if (!isPushAllowed(prefs, descriptor)) return;
 
   _hwmMap.set(key, ts);
   await saveHwm();

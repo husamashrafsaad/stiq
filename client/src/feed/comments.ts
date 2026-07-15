@@ -146,3 +146,21 @@ export function commentRootId(event: Event): string | null {
   }
   return null;
 }
+
+/**
+ * The thread ROOT's author pubkey of a comment, across both kind-1111 and hybrid kind-1 forms.
+ * NIP-22 kind-1111 comments carry it in the uppercase 'P' tag. Hybrid kind-1 'stiq-comment' notes
+ * have no NIP-22 'P' tag at all — but `buildNoteComment` always pushes root.pubkey's 'p' tag BEFORE
+ * the optional parent.pubkey one, so the FIRST lowercase 'p' tag on a hybrid comment is always the
+ * root author, whether the comment is top-level or nested. Returns null for anything that isn't one
+ * of the two comment shapes Stiq produces, or when the relevant tag is missing/empty.
+ */
+export function commentRootAuthor(event: Event): string | null {
+  if (event.kind === Kind.Comment) {
+    return firstTagValue(event, 'P');
+  }
+  if (isStiqComment(event)) {
+    return firstTagValue(event, 'p');
+  }
+  return null;
+}

@@ -19,7 +19,7 @@ jest.mock('@react-native-async-storage/async-storage', () => ({
   },
 }));
 
-import {DEFAULT_PREFS, isNameHidden, isNotifAllowed, type NotificationPrefs} from './prefs';
+import {DEFAULT_PREFS, isNameHidden, isNotifAllowed, isPushAllowed, type NotificationPrefs} from './prefs';
 
 /** Build a full prefs object by overriding a few fields on top of DEFAULT_PREFS (deep enough for tests). */
 function prefs(overrides: Partial<{
@@ -31,6 +31,13 @@ function prefs(overrides: Partial<{
   postTypes: Partial<NotificationPrefs['postTypes']>;
   replies: boolean;
   hideNames: boolean;
+  push: Partial<{
+    enabled: boolean;
+    dms: boolean;
+    channels: boolean;
+    replies: boolean;
+    postTypes: Partial<NotificationPrefs['push']['postTypes']>;
+  }>;
 }> = {}): NotificationPrefs {
   return {
     dms: {
@@ -45,6 +52,13 @@ function prefs(overrides: Partial<{
     postTypes: {...DEFAULT_PREFS.postTypes, ...(overrides.postTypes ?? {})},
     replies: overrides.replies ?? DEFAULT_PREFS.replies,
     hideNamesOnLockscreen: overrides.hideNames ?? DEFAULT_PREFS.hideNamesOnLockscreen,
+    push: {
+      enabled: overrides.push?.enabled ?? DEFAULT_PREFS.push.enabled,
+      dms: overrides.push?.dms ?? DEFAULT_PREFS.push.dms,
+      channels: overrides.push?.channels ?? DEFAULT_PREFS.push.channels,
+      replies: overrides.push?.replies ?? DEFAULT_PREFS.push.replies,
+      postTypes: {...DEFAULT_PREFS.push.postTypes, ...(overrides.push?.postTypes ?? {})},
+    },
   };
 }
 
@@ -146,6 +160,79 @@ describe('isNotifAllowed', () => {
   });
 });
 
+describe('isPushAllowed (push ⊆ in-app: isNotifAllowed AND the push sub-model)', () => {
+  it('defaults preserve current behavior byte-for-byte: everything that is in-app-allowed also pushes', () => {
+    expect(isPushAllowed(prefs(), {kind: 'dm', peer: 'alice'})).toBe(true);
+    expect(isPushAllowed(prefs(), {kind: 'channel', channelId: 'ch1', channelType: 'channel'})).toBe(true);
+    expect(isPushAllowed(prefs(), {kind: 'reply'})).toBe(true);
+    expect(isPushAllowed(prefs(), {kind: 'post', postType: 'note'})).toBe(true);
+  });
+
+  it('push.enabled=false suppresses push for every category while isNotifAllowed stays true (in-app unaffected)', () => {
+    const p = prefs({push: {enabled: false}});
+    const d = {kind: 'dm', peer: 'alice'} as const;
+    expect(isNotifAllowed(p, d)).toBe(true);
+    expect(isPushAllowed(p, d)).toBe(false);
+  });
+
+  it('per-category push-off (dms) suppresses push only, in-app list is untouched', () => {
+    const p = prefs({push: {dms: false}});
+    const d = {kind: 'dm', peer: 'alice'} as const;
+    expect(isNotifAllowed(p, d)).toBe(true);
+    expect(isPushAllowed(p, d)).toBe(false);
+    // Unrelated category (channel) still pushes.
+    const chan = {kind: 'channel', channelId: 'ch1', channelType: 'channel'} as const;
+    expect(isPushAllowed(p, chan)).toBe(true);
+  });
+
+  it('per-category push-off (channels) suppresses channel push only', () => {
+    const p = prefs({push: {channels: false}});
+    expect(isPushAllowed(p, {kind: 'channel', channelId: 'ch1', channelType: 'channel'})).toBe(false);
+    expect(isPushAllowed(p, {kind: 'dm', peer: 'alice'})).toBe(true);
+  });
+
+  it('per-category push-off (replies) suppresses reply push only', () => {
+    const p = prefs({push: {replies: false}});
+    expect(isPushAllowed(p, {kind: 'reply'})).toBe(false);
+    expect(isPushAllowed(p, {kind: 'dm', peer: 'alice'})).toBe(true);
+  });
+
+  it('push.postTypes gates a channel/reply/post push carrying that postType', () => {
+    const p = prefs({push: {postTypes: {picture: false}}});
+    expect(
+      isPushAllowed(p, {kind: 'channel', channelId: 'ch1', channelType: 'channel', postType: 'picture'}),
+    ).toBe(false);
+    expect(isPushAllowed(p, {kind: 'reply', postType: 'picture'})).toBe(false);
+    expect(isPushAllowed(p, {kind: 'post', postType: 'picture'})).toBe(false);
+    // Unaffected postType still pushes.
+    expect(isPushAllowed(p, {kind: 'reply', postType: 'note'})).toBe(true);
+  });
+
+  it('in-app off ⇒ push off regardless of the push sub-model (⊆ relationship holds even with every push field on)', () => {
+    // dms master off in-app, but every push field explicitly true.
+    const p = prefs({dmsEnabled: false, push: {enabled: true, dms: true}});
+    expect(isNotifAllowed(p, {kind: 'dm', peer: 'alice'})).toBe(false);
+    expect(isPushAllowed(p, {kind: 'dm', peer: 'alice'})).toBe(false);
+
+    // A per-user "never" override blocks in-app -> blocks push too, even with push.dms on.
+    const p2 = prefs({dmOverrides: {bob: 'never'}, push: {dms: true}});
+    expect(isNotifAllowed(p2, {kind: 'dm', peer: 'bob'})).toBe(false);
+    expect(isPushAllowed(p2, {kind: 'dm', peer: 'bob'})).toBe(false);
+
+    // A postType switched off in-app blocks both, even with push.postTypes on for it.
+    const p3 = prefs({postTypes: {article: false}, push: {postTypes: {article: true}}});
+    expect(isNotifAllowed(p3, {kind: 'reply', postType: 'article'})).toBe(false);
+    expect(isPushAllowed(p3, {kind: 'reply', postType: 'article'})).toBe(false);
+  });
+
+  it('a per-user "always" override still requires the push gate on top', () => {
+    // In-app: "always" forces isNotifAllowed true even with dms master off. Push still needs push.dms.
+    const p = prefs({dmsEnabled: false, dmOverrides: {alice: 'always'}, push: {dms: false}});
+    expect(isNotifAllowed(p, {kind: 'dm', peer: 'alice'})).toBe(true);
+    expect(isPushAllowed(p, {kind: 'dm', peer: 'alice'})).toBe(false);
+  });
+});
+
 describe('isNameHidden', () => {
   it('follows hideNamesOnLockscreen for dm and reply', () => {
     expect(isNameHidden(prefs({hideNames: true}), 'dm')).toBe(true);
@@ -187,6 +274,58 @@ describe('getPrefs deep-merge over a partial persisted blob', () => {
     expect(merged.postTypes.note).toBe(true); // untouched key defaults safely
     expect(merged.replies).toBe(true);
     expect(merged.hideNamesOnLockscreen).toBe(false);
+    // The blob predates the push split entirely (no `push` key at all) -> defaults to all-on, so an
+    // upgrading install's push behavior is unchanged from before the split.
+    expect(merged.push).toEqual(mod.DEFAULT_PREFS.push);
+  });
+
+  it('a stale blob lacking the `push` key entirely merges to all-push-on (upgrade parity)', async () => {
+    // A realistic pre-push-split persisted blob: full old shape, no `push` field whatsoever.
+    mockStore[PREFS_KEY] = JSON.stringify({
+      dms: {enabled: true, overrides: {}},
+      channels: {enabled: true, perChannel: {}, byType: {channel: true, group: true, broadcast: true}},
+      postTypes: {note: true, article: true, picture: true, voice: true, poll: true},
+      replies: true,
+      hideNamesOnLockscreen: false,
+    });
+
+    const mod = require('./prefs');
+    await mod.ensurePrefsLoaded();
+    const merged = mod.getPrefs();
+
+    expect(merged.push).toEqual({
+      enabled: true,
+      dms: true,
+      channels: true,
+      replies: true,
+      postTypes: {note: true, article: true, picture: true, voice: true, poll: true},
+    });
+    // And isPushAllowed behaves exactly as isNotifAllowed would have pre-split, for every kind.
+    const {isNotifAllowed, isPushAllowed} = mod;
+    for (const d of [
+      {kind: 'dm', peer: 'alice'},
+      {kind: 'channel', channelId: 'ch1', channelType: 'channel'},
+      {kind: 'reply'},
+      {kind: 'post', postType: 'note'},
+    ] as const) {
+      expect(isPushAllowed(merged, d)).toBe(isNotifAllowed(merged, d));
+    }
+  });
+
+  it('a partial `push` blob (only some push fields ever saved) still defaults the rest to on', async () => {
+    mockStore[PREFS_KEY] = JSON.stringify({
+      push: {dms: false},
+    });
+
+    const mod = require('./prefs');
+    await mod.ensurePrefsLoaded();
+    const merged = mod.getPrefs();
+
+    expect(merged.push.dms).toBe(false);
+    expect(merged.push.enabled).toBe(true);
+    expect(merged.push.channels).toBe(true);
+    expect(merged.push.replies).toBe(true);
+    expect(merged.push.postTypes).toEqual(mod.DEFAULT_PREFS.push.postTypes);
   });
 
   it('loadPrefs/savePrefs round-trip through the mocked store and update the mirror', async () => {

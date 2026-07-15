@@ -135,7 +135,7 @@ import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
-import {buildChannelComment, buildPostComment, commentRootId, isStiqComment} from '../feed/comments';
+import {buildChannelComment, buildPostComment, commentParentId, commentRootAuthor, commentRootId, isStiqComment} from '../feed/comments';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
 import {DraftStore} from '../feed/drafts';
@@ -3516,26 +3516,37 @@ export class AppRuntime {
 
     const items: NotifItem[] = [];
 
-    // Replies to my posts. NIP-22 uppercase 'P' tag = root event's author pubkey (mirrors the
-    // gate in handleIncomingEvent's live notifyComment call). Honor the legacy all-comments mute the
-    // push path checks (allCommentsMuteId) so a muted source doesn't keep listing + lighting the bell.
+    // Replies to my posts — BOTH comment representations (NIP-22 conflict resolution, see
+    // feed/comments.ts): kind-1111 comments (any non-note root) and hybrid kind-1 'stiq-comment'
+    // notes (root is a plain post — the majority case). Mirrors thread.ts's buildThread union: query
+    // the Post bucket once and partition in a single pass instead of a separate .filter call.
+    // The root author pubkey mirrors the gate in handleIncomingEvent's live notifyComment call.
+    // Honor the legacy all-comments mute the push path checks (allCommentsMuteId) so a muted source
+    // doesn't keep listing + lighting the bell.
     const commentsMuted = isSourceMutedSync(allCommentsMuteId);
-    for (const ev of this.deps.store.query({kinds: [Kind.Comment]})) {
+    const kind1Posts = this.deps.store.query({kinds: [Kind.Post]});
+    const stiqComments: Event[] = [];
+    for (const ev of kind1Posts) {
+      if (isStiqComment(ev)) stiqComments.push(ev);
+    }
+    const replyEvents = [...this.deps.store.query({kinds: [Kind.Comment]}), ...stiqComments];
+    for (const ev of replyEvents) {
       if (commentsMuted) break;
-      const rootAuthorPubkey = ev.tags.find(t => t[0] === 'P')?.[1];
+      const rootAuthorPubkey = commentRootAuthor(ev);
       if (rootAuthorPubkey !== this.myPubkey) continue;
       if (ev.pubkey === this.myPubkey) continue; // my own reply to my own post — never notify me
 
-      const rootId = ev.tags.find(t => t[0] === 'E')?.[1];
+      const rootId = commentRootId(ev);
       if (!rootId) continue;
       const rootItem = this.feedItemFor(rootId);
       const postType = rootItem ? this.postTypeOfFeedItem(rootItem) : undefined;
       const desc: NotifDescriptor = {kind: 'reply', postType};
       if (!isNotifAllowed(prefs, desc)) continue;
       const name = this.displayNames.nameFor(ev.pubkey);
-      // NIP-22 lowercase 'e' = immediate parent. When that parent is my own comment, the reply
-      // targets my comment, not the post itself — phrase it per the design's copy table.
-      const parentId = ev.tags.find(t => t[0] === 'e')?.[1];
+      // Immediate parent, across both forms (commentParentId handles NIP-22 lowercase 'e' and the
+      // hybrid form's reply/root markers). When that parent is my own comment, the reply targets my
+      // comment, not the post itself — phrase it per the design's copy table.
+      const parentId = commentParentId(ev);
       const parent = parentId && parentId !== rootId ? this.deps.store.getById(parentId) : null;
       const action =
         parent && parent.pubkey === this.myPubkey ? 'replied to your comment on' : 'commented on your post';
@@ -6838,12 +6849,16 @@ export class AppRuntime {
       return;
     }
 
-    if (event.kind === Kind.Comment && this.myPubkey) {
-      // NIP-22 uppercase 'P' tag = root event's author pubkey. Exclude my own reply to my own post
-      // (event.pubkey === me) — a self-reply must never notify me.
-      const rootAuthorPubkey = event.tags.find(t => t[0] === 'P')?.[1];
+    // Both comment representations (NIP-22 conflict resolution, see feed/comments.ts): kind-1111
+    // comments (any non-note root) and hybrid kind-1 'stiq-comment' notes (root is a plain post —
+    // the majority case, since ordinary user posts are Kind.Post). Hybrid comments do NOT carry
+    // NIP-22 uppercase 'E'/'P' root tags — commentRootId()/commentRootAuthor() resolve the
+    // root id/author across both shapes instead of reading an 'E'/'P' tag directly.
+    if ((event.kind === Kind.Comment || (event.kind === Kind.Post && isStiqComment(event))) && this.myPubkey) {
+      // Exclude my own reply to my own post (event.pubkey === me) — a self-reply must never notify me.
+      const rootAuthorPubkey = commentRootAuthor(event);
       if (rootAuthorPubkey === this.myPubkey && event.pubkey !== this.myPubkey) {
-        const rootId = event.tags.find(t => t[0] === 'E')?.[1];
+        const rootId = commentRootId(event);
         if (rootId) {
           const rootItem = this.feedItemFor(rootId);
           const postType = rootItem ? this.postTypeOfFeedItem(rootItem) : undefined;

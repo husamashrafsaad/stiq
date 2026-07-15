@@ -5,6 +5,7 @@ import {
   isStiqComment,
   publishComment,
   commentParentId,
+  commentRootAuthor,
   commentRootId,
   refOf,
 } from './comments';
@@ -85,5 +86,39 @@ describe('comment event model', () => {
   it('returns null parent/root for a non-comment', () => {
     expect(commentParentId(post)).toBeNull();
     expect(commentRootId(post)).toBeNull();
+  });
+
+  describe('commentRootAuthor', () => {
+    it('reads the uppercase P tag for a kind-1111 comment', () => {
+      const comment: Event = {...post, id: 'c1', pubkey: 'commenter', kind: 1111,
+        tags: [['E', 'post1', '', 'author'], ['K', '1'], ['P', 'author']]};
+      expect(commentRootAuthor(comment)).toBe('author');
+    });
+
+    it('reads the FIRST lowercase p tag for a hybrid reply, not the parent p tag', () => {
+      // A reply to a comment: root author is 'author' (first 'p'), parent author is 'u1' (second 'p').
+      const reply = {...post, id: 'sc2', pubkey: 'u2', kind: 1,
+        tags: [
+          ['e', 'post1', '', 'root'],
+          ['e', 'sc1', '', 'reply'],
+          ['p', 'author'],
+          ['p', 'u1'],
+          ['t', 'stiq-comment'],
+        ]} as Event;
+      expect(commentRootAuthor(reply)).toBe('author');
+    });
+
+    it('returns null for a non-comment kind-1 note', () => {
+      expect(commentRootAuthor(post)).toBeNull();
+    });
+
+    it('returns null for an untagged comment', () => {
+      const untaggedNip22: Event = {...post, id: 'c2', pubkey: 'commenter', kind: 1111, tags: []};
+      expect(commentRootAuthor(untaggedNip22)).toBeNull();
+
+      const untaggedHybrid = {...post, id: 'sc3', pubkey: 'u3', kind: 1,
+        tags: [['t', 'stiq-comment']]} as Event;
+      expect(commentRootAuthor(untaggedHybrid)).toBeNull();
+    });
   });
 });
