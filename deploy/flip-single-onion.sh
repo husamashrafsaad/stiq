@@ -35,7 +35,12 @@ VERIFY_ONLY=0
 
 TOR_UNIT=tor@default
 systemctl cat tor@default.service >/dev/null 2>&1 || TOR_UNIT=tor
-TOR_CLIENT_INSTANCE=stiq-client
+# NO HYPHEN. Debian's tor-instance-create rejects any non-alphanumeric name outright
+# (`if echo "x$name" | grep -q '[^a-zA-Z0-9]' ... echo >&2 "Invalid name: $name."`), so the
+# obvious-looking `stiq-client` can never be created and this script died here on the first real
+# run — AFTER the flip had already restarted tor, leaving Safe-Browsing with no SOCKS. Do not
+# "tidy" the hyphen back in.
+TOR_CLIENT_INSTANCE=stiqclient
 TOR_USER="debian-tor"; id -u "$TOR_USER" >/dev/null 2>&1 || TOR_USER="tor"
 HS_DIR=/var/lib/tor/stiq-relay
 AUTH_PRIV=/opt/stiq/organizer/relay_auth/community_priv.pem

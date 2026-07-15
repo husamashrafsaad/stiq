@@ -317,7 +317,7 @@ sudo bash deploy/stiq-up.sh
 `RELAY_SINGLE_ONION` defaults to `1` — no extra flag needed for the flip itself. Watch the output
 for:
 - `single-onion mode: ENABLED (SocksPort 0, HiddenServiceNonAnonymousMode 1, HiddenServiceSingleHopMode 1).`
-- If Safe-Browsing is configured on this box, also watch for the `tor@stiq-client` provisioning
+- If Safe-Browsing is configured on this box, also watch for the `tor@stiqclient` provisioning
   line — confirm it says `Safe-Browsing SOCKS proxy ready` rather than a warning.
 - The final summary's "Single-onion mode" section.
 
@@ -393,7 +393,7 @@ honour it instead of silently re-flipping single-onion back on. Use `--single-on
 
 > #### ⚠️ If you roll back BY HAND, order matters — this is a live foot-gun
 > With `stiq-base.conf` removed, the main tor instance reverts to its compiled-in **`SocksPort
-> 9050`** default. If `tor@stiq-client` (the Safe-Browsing SOCKS instance, provisioned during the
+> 9050`** default. If `tor@stiqclient` (the Safe-Browsing SOCKS instance, provisioned during the
 > flip) is still running, **it still holds 9050** — so tor fails to bind with *Address already in
 > use*, and you are left with **every onion on this box down** (relay + dashboard + SSH-recovery).
 > Every naive retry fails identically at the same step.
@@ -401,7 +401,7 @@ honour it instead of silently re-flipping single-onion back on. Use `--single-on
 > The rule: **acquire-after-release (flipping ON) is safe; release-after-acquire (flipping OFF) is
 > not.** Free the port *first*:
 > ```sh
-> systemctl disable --now tor@stiq-client   # release 9050 BEFORE tor reclaims it
+> systemctl disable --now tor@stiqclient   # release 9050 BEFORE tor reclaims it
 > rm -f /etc/tor/torrc.d/stiq-base.conf
 > systemctl restart tor@default
 > ```
@@ -416,7 +416,7 @@ cat /var/lib/tor/stiq-relay/hostname     # UNCHANGED — same address as before 
 bash relay/deploy/tor_defense_check.sh   # expect SINGLE_ONION_MODE=off
 
 # The port actually came back, and on the RIGHT instance. Config saying `SocksPort 9050` proves
-# nothing if tor never restarted, and a 9050 held by tor@stiq-client is NOT the rollback working.
+# nothing if tor never restarted, and a 9050 held by tor@stiqclient is NOT the rollback working.
 ss -ltnp | grep :9050
 systemctl show -p MainPID --value tor@default   # the PID above should be THIS one
 systemctl is-active tor@default                 # must be `active`, not `failed`
@@ -427,15 +427,15 @@ writes to `hs_ed25519_secret_key`), membership/roster state lives in the relay's
 is untouched by tor config changes, and `authorized_clients/community.auth` is unaffected (it's
 managed by `RELAY_ONION_AUTH`, an entirely separate flag).
 
-If you provisioned the `tor@stiq-client` Safe-Browsing SOCKS instance during the flip:
-`stiq-up.sh --no-single-onion` already stops and disables `tor@stiq-client` automatically as part
+If you provisioned the `tor@stiqclient` Safe-Browsing SOCKS instance during the flip:
+`stiq-up.sh --no-single-onion` already stops and disables `tor@stiqclient` automatically as part
 of the same run (it's tied to single-onion's on/off state) — you'll see
-`stiq-client tor instance no longer needed — stopped.` in the output. It leaves the instance's
-files (`/etc/tor/instances/stiq-client`, `/var/lib/tor-instances/stiq-client`) in place, which is
+`stiqclient tor instance no longer needed — stopped.` in the output. It leaves the instance's
+files (`/etc/tor/instances/stiqclient`, `/var/lib/tor-instances/stiqclient`) in place, which is
 harmless (an isolated, HS-less client instance with no security surface of its own) — remove them
 by hand only if you want the disk fully clean:
 ```sh
-rm -rf /etc/tor/instances/stiq-client /var/lib/tor-instances/stiq-client
+rm -rf /etc/tor/instances/stiqclient /var/lib/tor-instances/stiqclient
 ```
 
 Finally, re-run the "what's dialing 9050" grep from the **Before you start** section and diff it

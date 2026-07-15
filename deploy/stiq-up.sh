@@ -185,7 +185,12 @@ SINGLE_ONION_CHOICE="${STIQ_STATE_DIR}/single_onion.choice"  # the effective sin
 # Name of the client-only tor instance that carries Safe-Browsing's SOCKS proxy under single-onion
 # mode. Defined HERE, not at its step-8c provisioning site, because step 8's restart must be able to
 # RELEASE 127.0.0.1:9050 from it before tor reclaims that port — see the ordering note in step 8.
-TOR_CLIENT_INSTANCE="stiq-client"
+# NO HYPHEN, and this is not cosmetic: Debian's tor-instance-create rejects any non-alphanumeric
+# name (`grep -q '[^a-zA-Z0-9]'` -> "Invalid name"), so the earlier `stiq-client` was uncreatable
+# and step 8c's `die` would have aborted EVERY run on a single-onion + Safe-Browsing box. The
+# ladder test never caught it because it stubs tor-instance-create — the same blind spot that hid
+# the verify-config-as-root bug. Do not "tidy" the hyphen back in.
+TOR_CLIENT_INSTANCE="stiqclient"
 RELAY_DATA_DIR="${RELAY_LIB}/data"      # relay badger DataDir (must match the config's data_dir)
 RELAY_BIN="/usr/local/bin/stiq-relay"
 WATCHER_BIN="${PREFIX}/pushwatcher"     # keyless push watcher binary (installed only when PUSH_WATCHER=1)
@@ -718,7 +723,7 @@ if [[ "$RELAY_SINGLE_ONION" == "1" ]]; then
 # SocksPort 0 is REQUIRED process-wide the instant any HiddenService on this instance goes
 # single-hop (tor refuses NonAnonymousMode/SingleHopMode otherwise) — this is also why Safe-Browsing
 # (relay/main.go's STIQ_TOR_SOCKS, default 127.0.0.1:9050) needs a SEPARATE, client-only tor
-# instance when both single-onion and Safe-Browsing are active; see step 8c / tor@stiq-client below.
+# instance when both single-onion and Safe-Browsing are active; see step 8c / tor@stiqclient below.
 #
 # Incompatible with the vanguards addon (STIQ_VANGUARDS=1): vanguards defends this same 3-hop path,
 # which single-hop mode removes entirely. See STIQ_VANGUARDS's comment near the top of this script.
@@ -993,12 +998,12 @@ tor_verify_config \
 # --- Release 127.0.0.1:9050 BEFORE the restart ---------------------------------------------------
 # Ordering rule: acquire-after-release (flipping single-onion ON) is safe; release-after-acquire
 # (flipping it OFF) is NOT. With single-onion off, stiq-base.conf is gone and this instance reverts
-# to tor's compiled-in `SocksPort 9050` default — but tor@stiq-client, provisioned by a PREVIOUS
+# to tor's compiled-in `SocksPort 9050` default — but tor@stiqclient, provisioned by a PREVIOUS
 # single-onion run (step 8c), still holds 9050. Tor then fails to bind ("Address already in use"),
 # the restart returns non-zero, and `set -e` aborts with every onion down — BEFORE step 8c's
 # teardown, which lives ~100 lines below this restart, ever runs to free the port. Self-
 # perpetuating: every retry dies at this same line; only a manual
-# `systemctl disable --now tor@stiq-client` unwedges it.
+# `systemctl disable --now tor@stiqclient` unwedges it.
 #
 # That trap sat on the DOCUMENTED rollback path (`--no-single-onion`) — i.e. it was armed on
 # exactly the boxes most likely to need the escape hatch — and the auto-degrade above would have
@@ -1103,7 +1108,7 @@ if [[ "$RELAY_SINGLE_ONION" == "1" && "$SAFE_BROWSING_CONFIGURED" == "1" ]]; the
     fi
   fi
   cat > "/etc/tor/instances/${TOR_CLIENT_INSTANCE}/torrc" <<TORCONF
-# stiq-client — client-only tor instance, managed by deploy/stiq-up.sh (Safe-Browsing + RELAY_SINGLE_ONION=1)
+# stiqclient — client-only tor instance, managed by deploy/stiq-up.sh (Safe-Browsing + RELAY_SINGLE_ONION=1)
 # SOLE purpose: give relay/main.go's STIQ_TOR_SOCKS (default 127.0.0.1:9050) a normal, anonymous
 # 3-hop SOCKS proxy for Safe-Browsing hash-prefix lookups over Tor. NO HiddenService blocks here —
 # this instance never fronts the community onion, never touches the onion key, and is fully
