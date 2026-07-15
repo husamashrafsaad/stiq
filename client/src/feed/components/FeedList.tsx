@@ -11,6 +11,29 @@ import type {SendStatus} from '../../nostr/outbox';
 import {DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
 import {PostCard} from './PostCard';
 
+/**
+ * React key for a feed row — NOT the event id, and that distinction is the whole point.
+ *
+ * When one of your own posts finishes signing, AppRuntime swaps the optimistic placeholder for the
+ * real signed event (signPendingWrite: discardPlaceholder → publishOptimistic). Those two carry
+ * DIFFERENT ids by construction — `local-<ts>-<rand>` versus the real 64-hex event hash — so keying
+ * on `id` changed the row's key mid-swap. React reads a changed key as "different row": it unmounts
+ * the cell and mounts a new one, and because this list has variable item heights and no
+ * getItemLayout, the replacement re-measures from zero. That is the post visibly vanishing and
+ * coming back after publishing.
+ *
+ * `sortAt` is the fix and it needs no new plumbing: it is the local publish-order key that
+ * _ownPostOrder already carries ACROSS the swap (AppRuntime.signPendingWrite transfers it onto the
+ * real event id), and recordOwnPostOrder makes it strictly monotonic, so it is unique per own post
+ * even within one millisecond. Same row, same key, no remount.
+ *
+ * Everyone else's posts have no sortAt and fall back to `id`, which is already stable for them.
+ * (_ownPostOrder is bounded to 512 entries; an evicted post loses sortAt and re-keys once — by then
+ * it is hundreds of posts up the list and nobody is looking at it.)
+ */
+export const feedItemKey = (item: FeedItem): string =>
+  item.sortAt !== undefined ? `own-${item.sortAt}` : item.id;
+
 export interface FeedListProps {
   items: FeedItem[];
   /** Organizer-defined labels for chip rendering + the moderator re-tag picker. */
@@ -180,7 +203,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       style={styles.list}
       contentContainerStyle={styles.content}
       data={items}
-      keyExtractor={item => item.id}
+      keyExtractor={feedItemKey}
       onScroll={onScroll}
       // M5: park deferred relay-driven emits for the duration of a drag/fling (AppRuntime.setScrolling)
       // so a sync burst can't yank the list mid-touch.

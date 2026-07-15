@@ -226,7 +226,10 @@ const s = StyleSheet.create({
     backgroundColor: colors.bg,
     borderRadius: radius.md,
     padding: space.sm,
-    marginTop: space.xs,
+    // marginVertical on the same scale as the other inline media (picture, image card): these render
+    // as bare siblings in RichText's segment list, so each element's own margin is the only spacing
+    // there is — top-only left the following text crowded against it.
+    marginVertical: space.sm,
   },
   playBtn: {
     width: 36,

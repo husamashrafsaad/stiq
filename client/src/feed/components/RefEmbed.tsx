@@ -215,7 +215,9 @@ const s = StyleSheet.create({
     paddingVertical: 11,
     paddingRight: 13,
     paddingLeft: 13,
-    marginTop: 12,
+    // Vertical, not top-only: an embed is a sibling in RichText's flat segment list, so without a
+    // bottom margin the text after it sat flush against the card's border.
+    marginVertical: 12,
   },
   embedPressed: {backgroundColor: colors.surfaceHover},
   top: {flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 6},

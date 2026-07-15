@@ -125,7 +125,8 @@ const s = StyleSheet.create({
   frame: {
     width: '100%',
     borderRadius: radius.sm,
-    marginTop: space.sm,
+    // Vertical, matching the other inline media — nothing else spaces these apart from the text.
+    marginVertical: space.sm,
     overflow: 'hidden',
     backgroundColor: colors.surfaceAlt,
     justifyContent: 'center',
