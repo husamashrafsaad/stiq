@@ -136,7 +136,7 @@ const (
 // blindContentKinds are the content kinds that, once a community is blind (BlindRequired), MUST
 // ride the blind token path — a throwaway signature plus an unspent per-post token — rather than a
 // bound npub. This is exactly the set the current client always blind-posts (client protocol.ts /
-// BlindSigner): notes, reactions, comments, articles, polls, and voice.
+// BlindSigner): notes, reactions, comments, articles, polls, voice, and media blobs (30351).
 //
 // It deliberately EXCLUDES the NIP-28/53 channel + live-chat kinds (42, 1311) and every NIP-29
 // group kind: those are signed by the bound npub ON PURPOSE and gated on role by GroupGuard, so
@@ -151,6 +151,16 @@ var blindContentKinds = map[int]struct{}{
 	1222:  {}, // voice message
 	1244:  {}, // voice comment
 	30023: {}, // NIP-23 long-form article
+	// 30351 (media blob): the base64 payload of ONE picture / voice clip, split out of a note's body
+	// so it is fetched by id ON TAP instead of riding the feed firehose (bug round 2026-07-15). It is
+	// on this path for the same reason its carrier note is — and NOT merely to be permitted: the blind
+	// path is what mints a blob its own throwaway key (a blind event is signed by its spent token's
+	// secret, and a token is spent once). That per-blob key is LOAD-BEARING: kind 30351 is in the
+	// addressable range (30000-39999) and a blob carries no `d` tag, so two blobs sharing a key would
+	// silently ReplaceEvent each other and a 2-picture post would lose a picture. Allow-listing 30351
+	// in config.DefaultAllowedKinds is NOT sufficient on its own — without this entry every blob is
+	// refused here with codeKindNotPermitted, and pictures stop posting entirely.
+	30351: {}, // media blob (picture / voice payload)
 }
 
 func isBlindContentKind(kind int) bool {
