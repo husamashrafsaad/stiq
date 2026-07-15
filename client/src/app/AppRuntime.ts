@@ -250,6 +250,7 @@ import {
   scopesFor,
   currentModLimits,
   currentCommunityConfig,
+  currentFeaturedSpaces,
   currentGovernance,
   currentStoragePolicy,
   currentSeededBridges,
@@ -262,6 +263,7 @@ import {
   type Limits,
   type Permissions,
 } from '../moderation/organizerConfig';
+import {resolveFeatured, type FeaturedRow} from '../channels/featured';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
@@ -634,6 +636,10 @@ export interface AppSnapshot {
      *  instead of `feed`, so an open thread rebuilds only on a real thread change (A2). Optional so a
      *  static fallback snapshot (App.tsx's pre-init default) needn't supply it; the runtime always does. */
     thread?: number;
+    /** Bumps on any organizer config write (kind-30078) — the scoped signal the Log tab's
+     *  announcement/guide/featured memos key on instead of `feed`, which never moves for a
+     *  config-only write. Optional for the same static-fallback reason as `thread`. */
+    config?: number;
   };
   /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
   notifUnreadCount: number;
@@ -1301,6 +1307,14 @@ export class AppRuntime {
    * truth, so the two can never drift apart.
    */
   private static readonly CHANNEL_VIEW_KINDS: readonly number[] = [Kind.LiveChat, Kind.AppData, Kind.Report];
+
+  /**
+   * Kinds the organizer's signed config docs arrive on (kind-30078, one addressable doc per `d`).
+   * The feed cache excludes AppData, so a config-only write never changes `feed`'s identity — a
+   * Log-tab memo keyed on `feed` would never see a freshly published announcement/guide. This is
+   * the scoped signal those memos key on instead (#6, same reasoning as CHANNEL_VIEW_KINDS).
+   */
+  private static readonly CONFIG_VIEW_KINDS: readonly number[] = [Kind.AppData];
 
   /**
    * Kinds a group view depends on (#6): the wire content kinds `subscribeGroup` requests off the
@@ -3207,6 +3221,24 @@ export class AppRuntime {
     return currentCommunityConfig(this.deps.store, this.organizerNpub());
   }
 
+  /**
+   * The organizer's curated featured-space rail for the Log tab, resolved against live metadata.
+   *
+   * Groups are looked up individually via groupStateOf rather than from the snapshot's `groups`
+   * list: that list holds only the groups this member has JOINED, but the organizer may feature a
+   * group the member hasn't joined yet — which is the whole point of featuring it. A ref with no
+   * cached metadata still yields a row (marked unreachable), never a silent drop.
+   */
+  getFeaturedSpaces(): FeaturedRow[] {
+    const featured = currentFeaturedSpaces(this.deps.store, this.organizerNpub());
+    if (!featured || featured.length === 0) return [];
+    const groups = featured
+      .filter(f => f.type === 'group')
+      .map(f => groupStateOf(this.deps.store, f.ref))
+      .filter((g): g is GroupState => !!g);
+    return resolveFeatured(featured, this.listChannels(), groups);
+  }
+
   /** Governance knobs (newcomer window + channel-create rule). */
   getGovernance(): Governance | undefined {
     return currentGovernance(this.deps.store, this.organizerNpub());
@@ -3310,6 +3342,7 @@ export class AppRuntime {
         groups: this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0,
         identity: this._identityVersion,
         thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
+        config: this.storeVersionOf(AppRuntime.CONFIG_VIEW_KINDS) ?? 0,
       },
       notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
       syncing: this.relaySyncing(),
@@ -3363,6 +3396,7 @@ export class AppRuntime {
         groups: this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0,
         identity: this._identityVersion,
         thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
+        config: this.storeVersionOf(AppRuntime.CONFIG_VIEW_KINDS) ?? 0,
       },
       // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
       // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.

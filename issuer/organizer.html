@@ -85,6 +85,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('modlimits')">Mod Limits</button>
   <button onclick="switchTab('gov')">Governance</button>
   <button onclick="switchTab('community-cfg')">Community</button>
+  <button onclick="switchTab('featured')">Featured</button>
   <button onclick="switchTab('ranking')">Rising</button>
   <button onclick="switchTab('storage')">Storage</button>
   <button onclick="switchTab('guide')">Guide</button>
@@ -569,7 +570,7 @@ input.lim:focus{border-color:var(--acc)}
 <!-- COMMUNITY (config) -->
 <section id="tab-community-cfg">
   <h2>Community</h2>
-  <p class="sub">Your community's identity and posting settings. Name, description, and icon show in the app shell; the accent tints the UI; the announcement banner appears atop the feed. Publishing signs a kind-30078 stiq:community event your members receive live.</p>
+  <p class="sub">Your community's identity and posting settings. Name, description, and icon show in the app shell; the accent tints the UI; the announcement banner appears at the top of the <strong>Log</strong> tab. Publishing signs a kind-30078 stiq:community event your members receive live.</p>
   <label style="margin-top:0">Name</label>
   <input type="text" id="cc-nm" placeholder="My community" style="width:100%;height:36px;padding:0 11px;font-size:13px">
   <label>Description</label>
@@ -600,7 +601,7 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div class="divider"></div>
   <label style="margin-top:0">Announcement banner</label>
-  <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">A short notice pinned atop the feed. Leave blank for none.</span>
+  <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">A short notice pinned to the top of the <strong>Log</strong> tab. Leave blank for none.</span>
   <textarea id="cc-ann-t" rows="2" placeholder="e.g. Welcome! Read the guide before posting." style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
   <label>Banner expires (Unix seconds, 0 = never)</label>
   <input type="text" id="cc-ann-u" value="0" style="width:140px;height:34px;padding:0 11px;font-size:13px">
@@ -609,6 +610,20 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="community-err" class="err" style="display:none"></div>
   <div id="community-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- FEATURED SPACES -->
+<section id="tab-featured">
+  <h2>Featured</h2>
+  <p class="sub">Spaces you want members to find first, shown as a rail at the top of the <strong>Log</strong> tab — under the announcement banner, above the standing rules. <strong>The order here is the order members see</strong>; use ↑/↓ to rank and ✕ to remove. Publishing signs a kind-30078 stiq:featured event your members receive live.</p>
+  <p class="sub"><strong>You choose the spaces, not their names.</strong> Each row shows the name that space's own owner set, so a rename follows automatically. The <em>Label</em> is yours — a short chip beside the name ("Start here", "Read only"). The <em>Fallback name</em> is only ever used if a member's app can't see the space's own name.</p>
+  <div id="featured-rows" style="margin-top:14px"></div>
+  <div class="row">
+    <button class="btn secondary" onclick="addFeatured()">+ Add space</button>
+    <button class="btn" id="pub-featured-btn" onclick="publishFeatured()">⇪ Save &amp; publish featured</button>
+  </div>
+  <div id="featured-err" class="err" style="display:none"></div>
+  <div id="featured-pub" class="ok" style="display:none"></div>
 </section>
 
 <!-- GUIDE -->

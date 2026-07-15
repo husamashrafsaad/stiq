@@ -34,6 +34,7 @@ import {
   UNATTRIBUTED_REPORT_TYPE,
 } from '../../moderation/modlog';
 import {decodeNameHeader} from '../../profile/displayName';
+import type {FeaturedRow as FeaturedSpaceRow} from '../../channels/featured';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientDot} from '../../ui/GradientDot';
 import {colors} from '../../ui/theme';
@@ -74,6 +75,10 @@ export interface GuideAndLogProps {
   guideUpdatedAt?: number;
   /** Organizer announcement banner (kind-30078 stiq:community); shown atop the Log tab. */
   announcementText?: string;
+  /** Organizer-curated space rail (kind-30078 stiq:featured), in the organizer's own order. */
+  featuredSpaces?: readonly FeaturedSpaceRow[];
+  /** Open a featured space. Absent = the rail renders but is inert. */
+  onOpenFeatured?: (ref: string, type: 'channel' | 'group') => void;
   /** Full moderator-action log, newest first. */
   entries?: ModLogEntry[];
   /** Resolve a peer's display name + gradient identity for rendering. */
@@ -292,6 +297,50 @@ function statusColors(status: StatusKind): {fg: string; bg: string} {
 }
 
 // ── Organizer standing-rules card ────────────────────────────────────────────
+
+/**
+ * The organizer's curated space rail. Horizontal so the organizer's ORDER reads left-to-right and
+ * a long rail costs no vertical room above the log.
+ *
+ * A row shows the space's own name (its owner's), the organizer's optional label chip, and a glyph
+ * for the space type. An unreachable row — a featured group whose metadata this member can't see,
+ * because NIP-29 groups are off-firehose — is dimmed and inert rather than hidden: the organizer
+ * chose to feature it, so it stays visible, but tapping a space we can't open would dead-end.
+ */
+function FeaturedRail({
+  spaces,
+  onOpen,
+}: {
+  spaces: readonly FeaturedSpaceRow[];
+  onOpen?: (ref: string, type: 'channel' | 'group') => void;
+}): React.JSX.Element {
+  return (
+    <View style={s.featuredWrap}>
+      <Text style={s.featuredHeading}>FEATURED</Text>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={s.featuredRow}
+      >
+        {spaces.map(sp => (
+          <Pressable
+            key={sp.ref}
+            style={[s.featuredCard, !sp.reachable && s.featuredCardUnreachable]}
+            disabled={!sp.reachable}
+            onPress={() => onOpen?.(sp.ref, sp.kind === 'channel' || sp.kind === 'open' ? 'channel' : 'group')}
+            accessibilityLabel={`Open ${sp.name}`}
+          >
+            <Text style={s.featuredGlyph}>{sp.glyph}</Text>
+            <Text style={s.featuredName} numberOfLines={1}>
+              {sp.name}
+            </Text>
+            {!!sp.label && <Text style={s.featuredLabel}>{sp.label}</Text>}
+          </Pressable>
+        ))}
+      </ScrollView>
+    </View>
+  );
+}
 
 function GuideCard({
   guideText,
@@ -692,6 +741,8 @@ export function GuideAndLog({
   guideTitle = 'Community standing rules',
   guideUpdatedAt,
   announcementText,
+  featuredSpaces = [],
+  onOpenFeatured,
   entries = [],
   getProfile,
   onOpenPost,
@@ -798,6 +849,10 @@ export function GuideAndLog({
         <View style={s.announcement}>
           <Text style={s.announcementText}>📣 {announcementText}</Text>
         </View>
+      )}
+      {/* organizer-curated spaces — ordered by the organizer, below the notice */}
+      {featuredSpaces.length > 0 && (
+        <FeaturedRail spaces={featuredSpaces} onOpen={onOpenFeatured} />
       )}
       {/* organizer standing rules */}
       {!!guideText && (
@@ -948,16 +1003,55 @@ const s = StyleSheet.create({
   modToolsBadgeText: {color: '#ffffff', fontSize: 12, fontWeight: '700'},
   modToolsChevron: {fontSize: 20, color: colors.textMuted, marginLeft: 4},
 
-  // organizer announcement banner
+  // organizer announcement banner. Insets match modToolsCard/guideWrap (14) — the list's
+  // contentContainer has no horizontal padding of its own, so a card without a margin here
+  // renders full-bleed against both screen edges.
   announcement: {
     backgroundColor: 'rgba(79,142,236,0.12)',
     borderColor: 'rgba(79,142,236,0.35)',
     borderWidth: 1,
     borderRadius: 10,
     padding: 12,
-    marginBottom: 12,
+    marginHorizontal: 14,
+    marginTop: 14,
   },
   announcementText: {color: '#9ecbff', fontSize: 14, fontWeight: '600'},
+
+  // organizer-curated featured spaces rail
+  featuredWrap: {paddingTop: 14},
+  featuredHeading: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+    color: colors.textMuted,
+    marginBottom: 9,
+    paddingHorizontal: 14,
+  },
+  featuredRow: {paddingHorizontal: 14, gap: 9},
+  featuredCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+  },
+  featuredCardUnreachable: {opacity: 0.55},
+  featuredGlyph: {fontSize: 16},
+  featuredName: {fontSize: 14, fontWeight: '600', color: colors.textPrimary, maxWidth: 150},
+  featuredLabel: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: colors.accent,
+    backgroundColor: colors.surfaceAlt,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    overflow: 'hidden',
+  },
 
   // organizer card
   guideWrap: {paddingHorizontal: 14, paddingTop: 14, paddingBottom: 4},

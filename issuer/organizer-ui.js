@@ -3,7 +3,7 @@ var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
 var mirrors = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'ranking', 'storage', 'guide', 'safebrowsing', 'relays'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'featured', 'ranking', 'storage', 'guide', 'safebrowsing', 'relays'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -24,6 +24,7 @@ function switchTab(name) {
   if (name === 'modlimits') loadModLimits();
   if (name === 'gov') loadGov();
   if (name === 'community-cfg') loadCommunity();
+  if (name === 'featured') loadFeatured();
   if (name === 'ranking') loadRanking();
   if (name === 'storage') loadStorage();
   if (name === 'guide') loadGuide();
@@ -758,6 +759,113 @@ async function loadLabels() {
 
 function publishLabels() {
   return publishConfig('/api/labels', { labels: labelDefs }, 'pub-labels-btn', 'labels-pub', 'labels-err');
+}
+
+// ── Featured spaces ─────────────────────────────────────────────────────────────
+// The organizer's ordered rail atop the Log tab. Rows reuse the same ↑/↓/✕ reorder-and-remove
+// shape as labels/reasons — the array order IS the published order.
+//
+// Every value rendered here (a space name, a ref) is MEMBER-controlled: a channel's name comes from
+// whoever created it. So rows are built with createElement + textContent/value only — never innerHTML
+// and never an inline onclick with an interpolated value, which is exactly how a crafted channel name
+// would become stored DOM XSS in this dashboard (see the removeMod note above).
+var featuredDefs = [];
+
+var FEATURED_TYPE_OPTS = [['channel', '📢 Channel'], ['group', '👥 Group']];
+
+function featuredRow(arr, i, rerender) {
+  var d = arr[i];
+  var row = document.createElement('div');
+  row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px';
+
+  var type = document.createElement('select');
+  type.title = 'Space type — a channel is addressed by its 30311 coordinate, a group by its id';
+  type.style.cssText = 'height:38px;padding:0 8px;font-size:12px;border:1px solid var(--bdr);border-radius:8px;background:var(--surf);color:var(--tx);cursor:pointer';
+  for (var k = 0; k < FEATURED_TYPE_OPTS.length; k++) {
+    var o = document.createElement('option');
+    o.value = FEATURED_TYPE_OPTS[k][0];
+    o.textContent = FEATURED_TYPE_OPTS[k][1];
+    if ((d.t || 'channel') === FEATURED_TYPE_OPTS[k][0]) o.selected = true;
+    type.appendChild(o);
+  }
+  type.onchange = function () { d.t = type.value; rerender(); };
+
+  var ref = document.createElement('input');
+  ref.type = 'text'; ref.value = d.a || '';
+  ref.placeholder = d.t === 'group' ? 'group id' : '30311:<owner-pubkey>:<d>';
+  ref.title = 'The space reference members’ apps resolve';
+  ref.style.cssText = 'flex:1;min-width:150px;height:38px;padding:0 11px;font-size:12px;font-family:ui-monospace,monospace';
+  ref.oninput = function () { d.a = ref.value.trim(); };
+
+  var name = document.createElement('input');
+  name.type = 'text'; name.value = d.n || '';
+  name.placeholder = 'Fallback name';
+  name.title = 'Shown ONLY if a member’s app cannot see this space’s own name (private/unjoined groups). '
+    + 'Otherwise the owner’s live name always wins.';
+  name.style.cssText = 'width:130px;height:38px;padding:0 11px;font-size:13px';
+  name.oninput = function () { d.n = name.value; };
+
+  var label = document.createElement('input');
+  label.type = 'text'; label.value = d.l || '';
+  label.placeholder = 'Label';
+  label.maxLength = 24;
+  label.title = 'Your chip beside the name, e.g. “Start here”. Yours to control — unlike the name.';
+  label.style.cssText = 'width:110px;height:38px;padding:0 11px;font-size:13px';
+  label.oninput = function () { d.l = label.value; };
+
+  var up = mkSmallBtn('↑', function () { if (i > 0) { var t = arr[i-1]; arr[i-1] = arr[i]; arr[i] = t; rerender(); } });
+  var down = mkSmallBtn('↓', function () { if (i < arr.length-1) { var t = arr[i+1]; arr[i+1] = arr[i]; arr[i] = t; rerender(); } });
+  var del = mkSmallBtn('✕', function () { arr.splice(i, 1); rerender(); });
+  del.style.color = '#e0867a';
+
+  row.appendChild(type); row.appendChild(ref); row.appendChild(name); row.appendChild(label);
+  row.appendChild(up); row.appendChild(down); row.appendChild(del);
+
+  // A featured GROUP is the one combination that can leak: a group's name/existence is normally
+  // visible only to its members, and this rail is published to everyone. Warn on the row itself
+  // rather than blocking — the organizer may well be featuring a deliberately public group.
+  if (d.t === 'group') {
+    var warn = document.createElement('div');
+    warn.textContent = '⚠ Groups are members-only by default. Featuring one publishes its name '
+      + 'to every member, and non-members will see it greyed out until they join.';
+    warn.style.cssText = 'font-size:11px;color:#d9a441;margin:-4px 0 10px 2px;line-height:1.5';
+    var wrap = document.createElement('div');
+    wrap.appendChild(row); wrap.appendChild(warn);
+    return wrap;
+  }
+  return row;
+}
+
+function renderFeaturedRows() {
+  var box = document.getElementById('featured-rows');
+  box.innerHTML = '';
+  if (featuredDefs.length === 0) {
+    box.innerHTML = '<span style="color:var(--mu);font-size:13px">No featured spaces — the rail is hidden in the app.</span>';
+    return;
+  }
+  for (var i = 0; i < featuredDefs.length; i++) box.appendChild(featuredRow(featuredDefs, i, renderFeaturedRows));
+}
+
+function addFeatured() {
+  if (featuredDefs.length >= 12) return;
+  featuredDefs.push({a: '', t: 'channel', l: '', n: ''});
+  renderFeaturedRows();
+}
+
+async function loadFeatured() {
+  var r = await fetch('/api/featured');
+  var d = await r.json();
+  featuredDefs = (d.items || []).map(function (it) {
+    return {a: it.a || '', t: it.t || 'channel', l: it.l || '', n: it.n || ''};
+  });
+  renderFeaturedRows();
+}
+
+function publishFeatured() {
+  // Drop blank rows the organizer added but never filled in, so an empty row can't silently
+  // become a dead entry in the published rail.
+  var items = featuredDefs.filter(function (d) { return d.a; });
+  return publishConfig('/api/featured', {items: items}, 'pub-featured-btn', 'featured-pub', 'featured-err');
 }
 
 // Per-post-type rules

@@ -42,7 +42,7 @@ export interface AppShellProps {
   onRetryTor?: () => void;
   feed: Feed;
   /** Scoped invalidation counters (bug #6) — see MainScreenProps.storeVersions / AppSnapshot.storeVersions. */
-  storeVersions?: {channels: number; groups: number; identity: number};
+  storeVersions?: {channels: number; groups: number; identity: number; thread?: number; config?: number};
   inbox: Conversation[];
   channels: Channel[];
   /** Hex pubkey of the enrolled user (null before enrollment). */
@@ -155,6 +155,7 @@ export interface AppShellProps {
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
   onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
   onGetAnnouncement?: () => {text: string; until?: number} | null;
+  onGetFeatured?: () => readonly import('../channels/featured').FeaturedRow[];
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
@@ -417,6 +418,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetPinnedHistory={props.onGetPinnedHistory}
           onGetGuide={props.onGetGuide}
           onGetAnnouncement={props.onGetAnnouncement}
+          onGetFeatured={props.onGetFeatured}
           onGetModLog={props.onGetModLog}
           onGetLogPost={props.onGetLogPost}
           onGetPostItem={props.onGetPostItem}

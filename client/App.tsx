@@ -232,7 +232,7 @@ const INITIAL: AppSnapshot = {
   bookmarkedPostIds: [],
   lockedPostIds: [],
   pinnedPostIds: [],
-  storeVersions: {channels: 0, groups: 0, identity: 0},
+  storeVersions: {channels: 0, groups: 0, identity: 0, thread: 0, config: 0},
   syncing: false,
 };
 
@@ -3329,6 +3329,7 @@ function App(): React.JSX.Element {
         if (ann.until && ann.until <= Math.floor(Date.now() / 1000)) return null;
         return ann;
       }}
+      onGetFeatured={() => runtimeRef.current?.getFeaturedSpaces() ?? []}
       onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
       onGetLogPost={targetId => runtimeRef.current?.getLogPost(targetId) ?? {item: null, thread: []}}
       onGetPostItem={id => runtimeRef.current?.feedItemFor(id) ?? null}
