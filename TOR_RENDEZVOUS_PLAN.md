@@ -4,12 +4,18 @@
 Written to survive compaction: everything needed to resume is in this file. Companion docs:
 `TOR_HARDENING_HANDOFF.md` (the W1–W4 hardening pass), `deploy/RUNBOOK_SINGLE_ONION.md`.
 
-> **W1–W4 are CODE-COMPLETE and committed (`131ae91`, `e8d5a6b`) but NOT device-verified.**
-> tsc clean · jest 244/2533 · eslint 0 errors · Kotlin compiles · arm64 APK built
-> (`app-arm64-v8a-debug.apk`, md5 `2b97158741a6d3352c8cd574d357a5ae`) — but the phone dropped off
-> USB before it could be installed, so **nothing below §2 has run on hardware.** See §9 for exactly
-> what to do when the device is back; **W1's acceptance is still the gate on trusting W3/W4.**
-> W5–W7 are NOT started.
+> # ⚠️ SOLVED — 2026-07-15, @`dee9b54`. §1's diagnosis is OBSOLETE. Read §0.5 first.
+>
+> **The bug was never rendezvous.** W1's `ExtendedErrors` paid for itself on its first device run:
+> every cold-start dial returned **`0xF4 MISSING client authorization`**. Tor had **no key**, because
+> the app started it **before `runtime.init()` hydrated the credential**. Everything §1 attributes to
+> "an onion that just needed a moment" was a daemon with no auth key, and `0xF4` is fatal — no retry,
+> rotation or backoff can fix a key that isn't there.
+>
+> **Fixed by gating the cold cascade on hydration.** Device-verified: **cold start → relay connected
+> in 17.1s, first dial, zero failures** (was 4m16s). Feed renders, app usable.
+> W1–W4 committed (`131ae91`, `e8d5a6b`) + the real fix (`dee9b54`). W5–W7 **not started, and W5/W6
+> are now likely unnecessary** — see §0.5.
 
 ---
 
@@ -30,7 +36,60 @@ onion-rendezvous failures in 16.4 seconds tear down a perfectly healthy transpor
 
 ---
 
-## 1. The bug, with the evidence
+## 0.5 THE ACTUAL BUG (2026-07-15, @`dee9b54`) — supersedes §1's diagnosis
+
+Tor reads client auth **only at startup**, from the `ClientOnionAuthDir` named in its torrc. That
+line is written only when `manager.connect()` can resolve a credential — and `resolveOnionAuth()`
+reads `getActiveOnionAuth()`, an **in-memory** value that exists only after `runtime.init()` hydrates
+the active community (`AppRuntime.ts:2360` → `setActiveOnionAuth`). **App.tsx called `runCascade()`
+before `attemptInit()`**, so the daemon booted with no key at all.
+
+Device proof — the same cold start, 44 seconds apart:
+
+| Start | torrc size | `ClientOnionAuthDir` count | Result |
+|---|---|---|---|
+| `startTor(direct)` 18:27:10 | 504 B | **0** | 4 × `0xF4 MISSING client authorization` |
+| `startTor(obfs4)` 18:27:54 (after escalation) | 3498 B | **1** | auth present |
+
+**The app only ever worked BY ACCIDENT.** Four failures tripped the transport escalation, which
+*restarts Tor* — and by then the credential had hydrated, so the new torrc carried it. **The ladder
+walk to obfs4/snowflake was never about censorship; it was an expensive way to restart the daemon.**
+That is the whole "4m16s to usable when direct Tor was up in 4.3s". Snowflake's first dial succeeding
+(§1's "proof the onion is fine") was really just "the third torrc finally had the key".
+
+**Fix:** `startColdCascade()` — start Tor only once `init()` has hydrated. Timeout path still starts
+Tor, so a hung `init()` degrades to old behaviour instead of never connecting. Un-enrolled first
+launch unaffected (no community ⇒ no credential to wait for; onboarding drives its own restart).
+
+**Verified on device** (installed md5 `11450a94c67957e20affbc0462fb6ecd`):
+```
+18:34:18.154  startTor() transport=direct
+18:34:21.480  stiq-socket-1 connect start
+18:34:29.726  stiq-socket-1 websocket open      <-- FIRST TRY
+```
+Process start 18:34:12.588 → **usable 17.1s** (was 4m16s). `0xF4`=0 · escalations=0 · `stopTor`=0 ·
+NEWNYM=0 · Metro spam=0. Feed renders with real posts.
+
+### What this means for the rest of the plan
+- **W3/W4 keep their value but lose their premise.** There was no rendezvous problem to tune. They
+  remain correct on their own terms (a 16s count-only fuse must not condemn a healthy transport) and
+  are committed — but **without `dee9b54` they would have made cold start WORSE**, because the time
+  gate delays the accidental restart that was the only thing making the app work. A fix that depends
+  on a bug to look good is a warning worth remembering.
+- **W5 (race dials) / W6 (HSFETCH pre-warm) are probably now unnecessary.** Both exist to beat a
+  descriptor/rendezvous lottery that isn't there — the first dial now succeeds. **Do not build them
+  on the old rationale.** Re-measure first; only pursue if real failures show up post-fix.
+- **W7 (single onion) is unaffected** — still user-run only.
+- **A lesson worth keeping:** every layer above the transport was blamed (watchdog, backoff, NEWNYM,
+  ladder) for what one opaque `rep=1` was hiding. The cheapest item on the list — make the error
+  legible — was the one that solved it.
+
+---
+
+## 1. The bug, with the evidence — ⚠️ SUPERSEDED BY §0.5, kept for the record
+**The conclusion below is WRONG.** The failures were `0xF4 MISSING client authorization`, not a slow
+descriptor. Retained because the timeline and the mechanism table are still accurate observations,
+and because it documents how a plausible story survived several passes.
 
 Cold start, 16:00 run, installed APK md5 `ed2df11e8560f3146326761d30d6b94f`. Logcat, `StiqSocket`
 and `StiqTor` interleaved (this is the single most useful command in this whole doc):
@@ -320,9 +379,15 @@ cd android && export JAVA_HOME="C:/Program Files/Android/Android Studio/jbr"
 grep -E "DEV_SUPPORT|DEBUG" app/build/generated/source/buildConfig/debug/com/stiq/client/BuildConfig.java
 ```
 
-## 9. NEXT SESSION — do this first, when the phone is back
+## 9. ~~NEXT SESSION~~ — DONE 2026-07-15; kept for the repro commands
 
-W1–W4 are committed but have **never run on hardware**. The APK is already built and waiting.
+**This section did its job: it was run, and `0xF4` overturned the diagnosis (§0.5).** The "STOP" case
+it predicted is exactly what happened. Commands below still work for re-verification; the APK to use
+is now md5 `11450a94c67957e20affbc0462fb6ecd`, not the one named below.
+
+**Remaining, unverified:** the W2 dial floor and W4 time gate have never actually *fired* on device —
+the cold start now succeeds first try, so no failure path was exercised. To exercise them you'd need
+to induce failure (e.g. point at a dead onion). Not urgent; they're unit-tested and inert on success.
 
 ```sh
 adb devices -l                       # expect SM-S918B; it dropped off USB mid-run on 2026-07-15
