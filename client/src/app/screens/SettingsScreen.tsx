@@ -37,6 +37,8 @@ import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
 import {RelaysSheet} from './RelaysSheet';
 import type {RelaysSnapshot} from '../../communities/communityStore';
 import {SyncDebugScreen} from './SyncDebugScreen';
+import {ReliabilitySheet} from './ReliabilitySheet';
+import {classifyOem, getDeviceVendorInfo, isIgnoringBatteryOptimizations} from '../../power/reliability';
 
 export interface SettingsScreenProps {
   visible: boolean;
@@ -196,6 +198,10 @@ export function SettingsScreen({
   const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
   // Relays sheet (opened from the RELAYS row); the sheet reads its own snapshot when it opens.
   const [relaysSheetOpen, setRelaysSheetOpen] = useState(false);
+  // Reliability sheet (battery-optimization exemption + OEM guidance, W3). The row's status pill is
+  // seeded here on open; the sheet itself re-checks independently once it's visible.
+  const [reliabilitySheetOpen, setReliabilitySheetOpen] = useState(false);
+  const [reliabilityExempt, setReliabilityExempt] = useState<boolean | null>(null);
   // Dev-only sync diagnostics sub-screen (never rendered in a member build — see __DEV__ gate below).
   const [syncDebugOpen, setSyncDebugOpen] = useState(false);
   const [connectionPrefs, setConnectionPrefs] = useState<TorConnectionPrefs>(DEFAULT_TOR_PREFS);
@@ -236,6 +242,19 @@ export function SettingsScreen({
   useEffect(() => {
     if (!visible) return;
     setConnectionPrefs(cbs.current.onGetConnectionPrefs?.() ?? DEFAULT_TOR_PREFS);
+  }, [visible]);
+
+  // Seed the reliability status pill (battery-optimization exemption + OEM tier) each time the
+  // Settings modal opens. The sheet itself re-checks live on its own open/focus — this is only for
+  // the row's "OK" / "Action needed" summary.
+  useEffect(() => {
+    if (!visible) return;
+    void Promise.all([isIgnoringBatteryOptimizations(), getDeviceVendorInfo()]).then(
+      ([exempt, vendor]) => {
+        const aggressive = classifyOem(vendor.manufacturer, vendor.brand) === 'aggressive';
+        setReliabilityExempt(exempt && !aggressive);
+      },
+    );
   }, [visible]);
 
   // Load communities (for name lookup) + identity slots (the rows) whenever the modal opens.
@@ -627,6 +646,41 @@ export function SettingsScreen({
                   </Pressable>
                 );
               })()}
+              {/* RELIABILITY: battery-optimization exemption + OEM background-kill guidance (W3) —
+                  keeping Tor alive while Stiq is backgrounded. Reads device state directly via
+                  power/reliability.ts (no App.tsx callback needed); lives in the same CONNECTION
+                  section gate as the rest of this block for a consistent section boundary. */}
+              <Pressable
+                style={[s.row, {backgroundColor: c.surfaceAlt}]}
+                onPress={() => setReliabilitySheetOpen(true)}
+                android_ripple={{color: '#ffffff10'}}>
+                <View style={s.rowBody}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>Reliability</Text>
+                  <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                    Keep Tor connected in the background
+                  </Text>
+                </View>
+                <View
+                  style={[
+                    s.reliabilityPill,
+                    {
+                      backgroundColor:
+                        reliabilityExempt === null ? c.surface : reliabilityExempt ? c.successBg : c.warningBg,
+                    },
+                  ]}>
+                  <Text
+                    style={[
+                      s.reliabilityPillText,
+                      {
+                        color:
+                          reliabilityExempt === null ? c.textMuted : reliabilityExempt ? c.success : c.warning,
+                      },
+                    ]}>
+                    {reliabilityExempt === null ? '…' : reliabilityExempt ? 'OK' : 'Action needed'}
+                  </Text>
+                </View>
+                <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+              </Pressable>
             </>
           )}
 
@@ -844,6 +898,13 @@ export function SettingsScreen({
           }}
         />
       )}
+
+      {/* Reliability sheet — battery-optimization exemption + OEM guidance (W3), inline over Settings */}
+      <ReliabilitySheet
+        visible={reliabilitySheetOpen}
+        onClose={() => setReliabilitySheetOpen(false)}
+        c={c}
+      />
 
       {/* Relays manager — inline sheet over the Settings modal (add / mute community relays) */}
       {onGetRelaySnapshot !== undefined && (
@@ -1330,6 +1391,12 @@ const s = StyleSheet.create({
   rowValue: {fontSize: typeScale.caption, maxWidth: 120},
   rowChevron: {fontSize: 20},
   activeBadge: {fontSize: typeScale.caption, fontWeight: weight.semibold},
+  reliabilityPill: {
+    borderRadius: radius.pill,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+  },
+  reliabilityPillText: {fontSize: typeScale.caption, fontWeight: weight.semibold},
   browserGlyph: {fontSize: 18},
 
   // Segmented control (Theme row)

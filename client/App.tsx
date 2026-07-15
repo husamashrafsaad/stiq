@@ -132,12 +132,22 @@ import {
 import {getNetworkClass} from './src/tor/nativeBackend';
 // Native dormancy transitions (T4): SIGNAL DORMANT/ACTIVE instead of a force-kill on background.
 import {torDormant, torActive} from './src/tor/dormancy';
+// Battery-optimization exemption nudge (Tor stability+speed, contract C3 — the single App.tsx call
+// site for W3's reliability module; the detailed OEM guidance sheet lives in Settings → Reliability).
+import {
+  maybePromptReliability,
+  isIgnoringBatteryOptimizations,
+  requestIgnoreBatteryOptimizations,
+  setReliabilityPromptDismissed,
+} from './src/power/reliability';
 import {workManager} from './src/background/syncTask';
 import {
   setForegroundOwnsTor,
   backgroundSyncOwnsTorNow,
   requestBackgroundSyncAbort,
   waitForBackgroundSyncRelease,
+  runYieldingToBackgroundSync,
+  setDormantDaemon,
 } from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
@@ -613,6 +623,13 @@ function App(): React.JSX.Element {
     // flag is off (enter() is only reached from the TOR_DORMANCY AppState branch), so the guards
     // that reference it below are inert and the legacy behaviour is byte-identical.
     let dormant = false;
+
+    // A default-network switch (Wi-Fi↔cellular) arrived WHILE dormant (T4). We deliberately stay
+    // dormant on such an event (no relay churn in the background); this remembers it so the next
+    // exit() (foreground return) forces exactly ONE relay-WS bounce onto the new network, then clears
+    // it. Never set when TOR_DORMANCY is off (the network-change listener only latches it while
+    // `dormant`, which stays false), so the legacy network-change path is unchanged.
+    let networkChangedWhileDormant = false;
 
     // Whether the user's selected preset implies a censored/bridged network. On such a network the
     // bridge-list fetch must be domain-fronted only (audit #50): a non-fronted moat/GitHub hop would
@@ -1164,6 +1181,19 @@ function App(): React.JSX.Element {
       }
     };
 
+    // Force-kill teardown of the daemon: the legacy background lifecycle AND the TOR_DORMANCY
+    // fallback (enter() calls this when the daemon can't be idled dormant). Marks intent BEFORE
+    // disconnecting so an in-flight cascade bails instead of immediately reconnecting, cancels any
+    // pending auto-retry, and clears the adoptable-dormant-daemon handle so a WorkManager sync can't
+    // adopt a daemon we're tearing down. The onChange('disconnected') handler closes the relay. This
+    // is the ONE lifecycle disconnect() call site — both teardown paths route through here.
+    const teardownTor = (): void => {
+      desiredConnected = false;
+      clearRetry();
+      setDormantDaemon(null);
+      void manager.disconnect();
+    };
+
     // Run the connect cascade under the single-flight guard. No-op if a cascade is already
     // running or we no longer want a connection (backgrounded). This is the ONLY entry point
     // for (re)connecting, so the triggers below can never overlap.
@@ -1240,8 +1270,12 @@ function App(): React.JSX.Element {
         // [T4-METRIC] resume-to-usable timing. A still-live defensive resume cancels it below.
         t4MetricRef.current = {start: Date.now(), path: 'resume', pending: true};
         if (TOR_DORMANCY) {
-          // T4: wake the dormant daemon (SIGNAL ACTIVE) and re-open the relay. exit() also recovers
-          // the OS-killed-daemon case by falling through to runCascade() when Tor isn't 'connected'.
+          // T4: exit() signals the daemon ACTIVE (before any liveness check) and re-opens the relay
+          // it closed on the way into dormancy. It also (a) recovers the OS-killed-daemon case by
+          // falling through to the full cold cascade when Tor isn't live, (b) coordinates with an
+          // in-flight background sync via the same abort/wait handshake the legacy path uses so the
+          // two never race the shared cache, and (c) forces one relay bounce if the network changed
+          // while we were dormant.
           torDormancyRef.current?.exit();
         } else {
           // ── Legacy resume (byte-identical to pre-T4) ──
@@ -1304,10 +1338,20 @@ function App(): React.JSX.Element {
         // so the background sync's observable relay/onion activity doesn't fall on a fixed cadence.
         // Flag OFF → scheduleSync(15, SYNC_FLEX_MINUTES) = scheduleSync(15, 5), byte-identical to today.
         workManager.scheduleSync(TIMING_JITTER ? randomizedSyncPeriodMinutes() : 15, SYNC_FLEX_MINUTES);
+        // TS-5: consecutive 'background' transitions without an intervening 'active' (e.g. Android
+        // firing background→inactive→background) must not leak the previous grace timer — an
+        // uncleared one fires later against whatever state has since changed underneath it. Clear
+        // before reassigning in both branches below.
+        if (backgroundGraceTimer !== undefined) {
+          clearTimeout(backgroundGraceTimer);
+          backgroundGraceTimer = undefined;
+        }
         if (TOR_DORMANCY) {
           // T4: after the grace period, idle Tor DORMANT (daemon kept alive, relay closed, reconnect
           // paused) instead of force-killing it. desiredConnected stays TRUE throughout dormancy —
           // the `dormant` guards, not a desiredConnected flip, are what stop the cascade churning.
+          // enter() itself falls back to teardownTor() when the daemon isn't live or the native
+          // DORMANT signal can't be delivered, so a daemon we can't idle is never left half-alive.
           backgroundGraceTimer = setTimeout(() => {
             backgroundGraceTimer = undefined;
             torDormancyRef.current?.enter();
@@ -1318,11 +1362,7 @@ function App(): React.JSX.Element {
           // The onChange listener in setup() sees the state change and closes the relay.
           backgroundGraceTimer = setTimeout(() => {
             backgroundGraceTimer = undefined;
-            // Mark intent BEFORE disconnecting so any in-flight cascade bails instead of
-            // immediately reconnecting, and cancel any pending auto-retry.
-            desiredConnected = false;
-            clearRetry();
-            void manager.disconnect();
+            teardownTor();
           }, 30_000);
         }
       }
@@ -1596,10 +1636,30 @@ function App(): React.JSX.Element {
       // just getState() === 'connected', which can stale-report true for up to ~10s into a blocking
       // native disconnect), so a spurious nudge is harmless.
       const netChangeSub = DeviceEventEmitter.addListener('StiqTorNetworkChange', () => {
-        // `!dormant` (T4): don't wake the relay on a network change while we are deliberately idle in
-        // the background — resume drives the reconnect. Always true (no-op) when TOR_DORMANCY is off.
-        if (manager.isLive() && !dormant) {
-          forceRelayReconnectRef.current?.(activeRelayUrl);
+        // T4: while dormant, DON'T wake the relay — stay idle and just remember that the network
+        // changed, so the next exit() (foreground return) forces exactly one relay bounce onto the
+        // new network. `dormant` is always false when TOR_DORMANCY is off, so this latch never fires
+        // and the legacy live-bounce path below is byte-identical.
+        if (dormant) {
+          networkChangedWhileDormant = true;
+          return;
+        }
+        if (manager.isLive()) {
+          // TS-4: this fires from a native event and can land at any moment, including while a
+          // WorkManager background sync is mid-flight on the shared daemon (e.g. it grabbed
+          // ownership just before a foreground resume settled `dormant` back to false). Bouncing the
+          // relay straight through forceRelayReconnectRef here would race that in-flight background
+          // attempt on the one shared native Tor daemon — so run it through the same yield-and-wait
+          // coordination as the dormancy resume path above instead of calling it unconditionally.
+          // isStillValid re-checks isLive() too since it can go stale across the (bounded) wait.
+          runYieldingToBackgroundSync(
+            () => {
+              if (manager.isLive()) {
+                forceRelayReconnectRef.current?.(activeRelayUrl);
+              }
+            },
+            {isStillValid: () => !dormant},
+          );
         }
       });
       cleanups.push(() => netChangeSub.remove());
@@ -2291,18 +2351,33 @@ function App(): React.JSX.Element {
         }
       };
 
-      // ── Dormancy enter/exit (T4, ship-dark behind TOR_DORMANCY) ─────────────────────────────────
+      // ── Dormancy enter/exit (T4, TOR_DORMANCY on by default) ────────────────────────────────────
       // enter(): idle the daemon DORMANT and close the relay so nothing churns over it — but keep the
       // daemon ALIVE (no manager.disconnect(), no stopService). suppressReconnect blocks the relay
       // socket's own onRelayDown auto-retry the way a community switch does, so the close() below
-      // can't schedule a reconnect while we mean to stay dormant. exit(): wake it ACTIVE and bring
-      // the relay back — startRelay() directly when the daemon rode through dormancy still
-      // 'connected' (onChange won't fire, so we trigger it), else fall through to the full cold
-      // cascade (covers the OS having killed the daemon while we were backgrounded). Assigned to
-      // torDormancyRef so the outer AppState handler can reach these setup()-scoped closures.
-      const enter = (): void => {
+      // can't schedule a reconnect while we mean to stay dormant. It publishes the live daemon via
+      // setDormantDaemon() so a WorkManager sync can ADOPT it instead of cold-starting a second one.
+      // FALLBACK: when there's no live daemon to idle, or no native module to signal through, it
+      // routes to teardownTor() instead. A live daemon whose best-effort DORMANT signal may not have
+      // landed is deliberately KEPT WARM (not torn down) — a genuine death is caught by the
+      // control-socket monitor / the isLive() check on resume, not by pre-emptively killing it.
+      // The actual dormancy-enter transition — split out so the ownership guard below can defer it
+      // (via runYieldingToBackgroundSync) without duplicating the body.
+      const doEnter = (): void => {
+        // No live daemon to keep dormant → force-kill teardown (the WorkManager wake reconnects).
+        if (!manager.isLive()) {
+          teardownTor();
+          return;
+        }
+        // torDormant() returns false only when the native module/method is absent (non-Android / an
+        // older build) — i.e. there's no way to idle this daemon, so teardown. It reports dispatch,
+        // not delivery: a present-but-unlanded signal still returns true and we keep the warm daemon.
+        if (!torDormant()) {
+          teardownTor();
+          return;
+        }
         dormant = true;
-        torDormant(); // native SIGNAL DORMANT — daemon + control socket stay alive, circuits idle
+        setDormantDaemon(manager); // let a background sync adopt this live-but-dormant daemon
         runtime.setRelaySyncing(false); // relay is closing — never park on the widened throttle
         suppressReconnect = true;
         try { relay?.close(); } catch { /* ignore */ }
@@ -2311,15 +2386,59 @@ function App(): React.JSX.Element {
         activeSocket = null;
         clearProactiveTimer();
       };
+
+      // TS-3: enter() fires ~30s after backgrounding (the grace timer above), by which point a
+      // WorkManager background sync can already be mid-flight on the SAME shared daemon (it woke
+      // during that grace window). Signalling DORMANT + closing the relay out from under it would
+      // stomp a live background sync exactly like a foreground resume racing it would — so run
+      // through the same yield-and-wait coordination as resumeFromDormant()/exit() below instead of
+      // calling doEnter() unconditionally. `isStillValid` re-checks AppState after the (bounded) wait
+      // because the app may have resumed to the foreground — running exit() — while this was
+      // pending; doEnter() must not re-enter dormancy on top of that.
+      const enter = (): void => {
+        runYieldingToBackgroundSync(doEnter, {
+          isStillValid: () => AppState.currentState === 'background',
+        });
+      };
+
+      // Bring the foreground relay/circuit back after dormancy, coordinating with any in-flight
+      // background sync exactly as the legacy resume path does so the two never write the shared
+      // cache file at once (the sync adopts the SAME daemon, but a second relay socket on the same
+      // per-account DB is still the contention the abort/wait handshake prevents). `bounce` forces
+      // one relay reconnect for a network change we ignored while dormant.
+      const resumeFromDormant = (bounce: boolean): void => {
+        const doResume = (): void => {
+          if (manager.isLive()) {
+            // Daemon rode through dormancy alive: bring the relay back (enter() closed it). A network
+            // change forces the reconnect path (fresh circuit); an already-open relay is only bounced.
+            if (relay === null) {
+              if (bounce) forceRelayReconnectRef.current?.(activeRelayUrl);
+              else startRelay();
+            } else if (bounce) {
+              forceRelayReconnectRef.current?.(activeRelayUrl);
+            }
+          } else {
+            // Daemon died while backgrounded (OEM kill): full cold reconnect cascade.
+            void runCascade();
+          }
+        };
+        // A WorkManager sync currently owning the shared daemon gets asked to abort at its next
+        // checkpoint and we wait (bounded) for it to release before driving the relay ourselves.
+        // isStillValid guards the case where dormancy was re-entered while we were waiting — abandon
+        // this resume rather than fight the fresh enter().
+        runYieldingToBackgroundSync(doResume, {isStillValid: () => !dormant});
+      };
+
+      // exit(): wake the daemon ACTIVE (BEFORE any liveness check), drop the adoptable handle so the
+      // background sync stops trying to adopt it, then resume the relay via resumeFromDormant().
       const exit = (): void => {
         dormant = false;
+        setDormantDaemon(null); // foreground is reclaiming Tor — no longer adoptable by a sync
         torActive(); // native SIGNAL ACTIVE
         suppressReconnect = false;
-        if (manager.getState() === 'connected' && relay === null) {
-          startRelay();
-        } else {
-          void runCascade();
-        }
+        const bounce = networkChangedWhileDormant;
+        networkChangedWhileDormant = false;
+        resumeFromDormant(bounce);
       };
       torDormancyRef.current = {enter, exit};
 
@@ -2408,6 +2527,7 @@ function App(): React.JSX.Element {
       // foreground-service notification simply appears once/if it's granted — so kick it off in
       // parallel and press on. (The disposed check still catches an unmount during the awaits above.)
       void requestNotificationPermission();
+
       if (disposed) {
         return;
       }
@@ -2509,6 +2629,30 @@ function App(): React.JSX.Element {
             }
             setInitTimedOut(false);
             setHydrated(true);
+
+            // One-time reliability nudge (Tor stability+speed, contract C3): on devices whose OS/OEM
+            // is prone to freezing or killing the backgrounded Tor daemon, fire the
+            // battery-optimization exemption request once — same fire-and-forget, non-blocking shape
+            // as the notification prompt above. Gated on the REAL post-init enrolled state (X3):
+            // firing this at mount time (before runtime.init() has read the keystore) meant it could
+            // ask an un-enrolled user — who hasn't joined a community yet — for battery permissions
+            // with zero context, stacked right behind the notification-permission dialog. Reusing
+            // runtime.getSnapshot().enrolled here (the same signal AppScreen/enrolledRef read
+            // elsewhere) instead of a new signal means the nudge now only ever fires once a community
+            // is actually active. maybePromptReliability() still gates on OEM aggressiveness + prior
+            // dismissal (dismissal persists across cold launches — that part already worked and is
+            // untouched); we skip the system dialog when the exemption is already granted (an
+            // aggressive-but-exempt device still gets its OEM-specific step list via the
+            // Settings → Reliability pill, not a redundant dialog), and record the dismissal only
+            // after actually asking so a later-revoked exemption re-nudges.
+            if (runtime.getSnapshot().enrolled) {
+              void (async () => {
+                if (!(await maybePromptReliability())) return;
+                if (await isIgnoringBatteryOptimizations()) return;
+                requestIgnoreBatteryOptimizations();
+                void setReliabilityPromptDismissed(true);
+              })();
+            }
           });
       };
       retryInitRef.current = attemptInit;

@@ -17,7 +17,7 @@ import {fileURLToPath, pathToFileURL} from 'url';
 import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes, createHash} from 'crypto';
 import QRCode from 'qrcode';
-import {startMailbox} from './mailbox.mjs';
+import {startMailbox, isOnionRelayUrl} from './mailbox.mjs';
 import {issueInviteCredential} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
@@ -104,27 +104,55 @@ let mailboxPolicy = loadMailboxPolicy();
 // from /var/lib/tor/stiq-relay/hostname). Resolve it dynamically so the SAME dashboard code runs
 // for every community without editing this file:
 //   1. STIQ_RELAY_ONION env (set by the systemd unit the installer writes), else
-//   2. relay_onion.txt next to this file (written by the installer), else
-//   3. the legacy hardcoded onion (back-compat for the original community).
+//   2. relay_onion.txt next to this file (written by the installer).
+// No hardcoded fallback: a wrong-but-plausible onion (e.g. a stale/other community's address baked
+// into this file) is worse than a clear failure — it would silently point enrollment/publish at the
+// wrong relay instead of failing loud. Throws when neither source is present; callers that need the
+// onion (community-code display, mirrors, /api/community-code) surface that as a clear 5xx/error
+// rather than limping along on a wrong address.
 // Accepts a bare "<hash>.onion" or a full "ws://<hash>.onion" and normalizes to a ws:// URL.
 function resolveRelayOnion() {
-  const FALLBACK = 'ws://3uuljqeievngydytuwjxviz4wjf3pjajqpxjv722pnjtbym5jq7iayyd.onion';
   let raw = (process.env.STIQ_RELAY_ONION || '').trim();
   if (!raw) {
     try {
       const f = readFileSync(join(__dirname, 'relay_onion.txt'), 'utf8').trim();
       if (f) raw = f;
-    } catch { /* no file — fall through to the legacy constant */ }
+    } catch { /* no file */ }
   }
-  if (!raw) raw = FALLBACK;
+  if (!raw) {
+    throw new Error(
+      'no relay onion configured: set STIQ_RELAY_ONION or write relay_onion.txt next to organizer-server.mjs ' +
+      '(deploy/stiq-up.sh writes both automatically — this box likely needs a re-run, or is missing them entirely).'
+    );
+  }
   if (!/^wss?:\/\//.test(raw)) raw = 'ws://' + raw;        // bare hostname → ws:// URL
   return raw.replace(/\/+$/, '');                          // trim any trailing slash
 }
 const RELAY_ONION  = resolveRelayOnion();
-// Where organizer config (roster + limits + tag policy) is published. Defaults to the onion; set
-// RELAY_WS to a directly-reachable ws (e.g. ws://127.0.0.1:3334 when co-located, or an SSH tunnel)
-// so the dashboard host — which has no Tor — can reach the relay.
-const RELAY_WS     = process.env.RELAY_WS || RELAY_ONION;
+
+// Where organizer config (roster + limits + tag policy) is published, and where the mailbox listens
+// for enrollment/draw requests. Same precedence contract as resolveRelayOnion, plus a middle "file"
+// rung of its own (relay_ws.txt, same directory/convention as relay_onion.txt) so a directly-reachable
+// ws (e.g. an SSH tunnel, or a co-located relay's loopback port) can be pinned on disk without an env
+// var surviving every invocation — mirrors how relay_onion.txt lets a manual `node organizer-server.mjs`
+// run outside systemd still pick up the installer-resolved value:
+//   1. RELAY_WS env (set by the systemd unit for the co-located case: ws://127.0.0.1:3334), else
+//   2. relay_ws.txt next to this file, else
+//   3. the relay's own onion (RELAY_ONION, already resolved above — routed over Tor).
+// No hardcoded onion fallback here either: if this silently fell back to a wrong RELAY_ONION-shaped
+// default the organizer would look "up" (dashboard loads, keys load) while every publish/mailbox
+// call quietly targets the wrong relay — exactly the post-flip failure mode this finding exists to
+// close (F2/org-1/X6: the organizer sits outside every automated defense check).
+function resolveRelayWs() {
+  const env = (process.env.RELAY_WS || '').trim();
+  if (env) return env;
+  try {
+    const f = readFileSync(join(__dirname, 'relay_ws.txt'), 'utf8').trim();
+    if (f) return f;
+  } catch { /* no file — fall through to the onion */ }
+  return RELAY_ONION;
+}
+const RELAY_WS     = resolveRelayWs();
 // The co-located relay's config file — where its SECRETS live, incl. the Safe Browsing API key.
 // Both services run as the same 'stiq' user, so the dashboard rewrites it in place and the relay
 // hot-reloads it. This is a SECRET: it is written to the local config only, NEVER published to Nostr.
@@ -1199,6 +1227,76 @@ button{background:#e8f54e;color:#000;font-weight:700;border:none;cursor:pointer}
 <button>Sign in</button><div class=err id=e></div></form>
 <script>async function go(ev){ev.preventDefault();var r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:document.getElementById('p').value})});if(r.ok){location.href='/'}else{document.getElementById('e').textContent='Wrong password.'}}</script>`;
 
+// ── Health (org-4 / F2 / org-1 / X6) ─────────────────────────────────────────
+// The organizer sits on the SAME box as the relay but is entirely OUTSIDE every automated defense
+// check — relay/deploy/tor_defense_check.sh only ever probes the relay process, so post-flip it can
+// report all-green while enrollment + token draws are silently dead here (a stale/missing
+// relay_onion.txt, a RELAY_WS pointed at the wrong place, an unreachable relay). The client has no
+// way to self-heal its wallet state in the background, so a member just watches posts fail with
+// nothing to explain why. This reports the minimum an operator or an automated check needs to tell
+// "the process is up" apart from "the organizer can actually talk to the relay".
+//
+// checkRelayReachable does a real WS-open-then-close PROBE — not a publish (must be cheap enough to
+// poll every few seconds without spamming a config event at the relay each time). It mirrors
+// mailbox.mjs's own connect() transport choice (isOnionRelayUrl, imported above, decides Tor SOCKS
+// vs. a direct socket — same STIQ_TOR_SOCKS default) and, like mailbox.mjs, dynamic-imports 'ws' +
+// 'socks-proxy-agent' behind a try/catch so a missing/broken node_modules degrades to "unreachable"
+// rather than crashing the request.
+const HEALTH_RELAY_TIMEOUT_MS = 5000;
+async function checkRelayReachable(relayUrl) {
+  if (!relayUrl) return false;
+  let WS, SocksProxyAgent;
+  try {
+    ({default: WS} = await import('ws'));
+    ({SocksProxyAgent} = await import('socks-proxy-agent'));
+  } catch {
+    return false; // deps not installed — report unreachable rather than throwing
+  }
+  const wsOpts = isOnionRelayUrl(relayUrl)
+    ? {agent: new SocksProxyAgent(process.env.STIQ_TOR_SOCKS || 'socks5h://127.0.0.1:9050')}
+    : {};
+  return new Promise(resolveProbe => {
+    let settled = false;
+    let socket;
+    const timer = setTimeout(() => finish(false), HEALTH_RELAY_TIMEOUT_MS);
+    function finish(ok) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { socket?.terminate?.(); } catch { /* best-effort teardown, never fail the probe on it */ }
+      resolveProbe(ok);
+    }
+    try {
+      socket = new WS(relayUrl, wsOpts);
+    } catch {
+      return finish(false);
+    }
+    socket.once('open', () => finish(true));
+    socket.once('error', () => finish(false));
+  });
+}
+
+/**
+ * GET /health body. Never throws: resolveRelayOnion() now THROWS when no onion is configured (no
+ * more silent hardcoded-legacy fallback — see resolveRelayOnion above), so it's re-checked fresh
+ * here (RELAY_ONION/RELAY_WS are otherwise frozen at the value resolved once at startup) and wrapped
+ * so an unconfigured onion is a reported UNHEALTHY field, never a 500.
+ */
+async function buildHealth() {
+  let relayOnionConfigured = true;
+  try { resolveRelayOnion(); } catch { relayOnionConfigured = false; }
+  const relayReachable = await checkRelayReachable(RELAY_WS);
+  const keysLoaded = Boolean(issuerPubKeyB64) && Boolean(organizer?.npub) && Boolean(privateKey);
+  return {
+    ok: relayReachable && relayOnionConfigured && keysLoaded,
+    relayReachable,
+    relayWs: RELAY_WS,
+    relayOnionConfigured,
+    keysLoaded,
+    checkedAt: new Date().toISOString(),
+  };
+}
+
 // ── Server ────────────────────────────────────────────────────────────────────
 
 const server = createServer(async (req, res) => {
@@ -1271,6 +1369,18 @@ const server = createServer(async (req, res) => {
   }
   if (req.method === 'GET' && url.pathname === '/jsqr.js') {
     return serveFile(res, join(__dirname, 'node_modules/jsqr/dist/jsQR.js'), 'text/javascript');
+  }
+
+  // Health check (org-4): reachability + config diagnostics for automated monitoring (deliberately
+  // named /health, not /api/health — mirrors the relay's own loopback /health convention in
+  // relay/main.go). Same isAuthed gate as every other route above — local-only deployments (no
+  // STIQ_ORG_PASSWORD, the common co-located case) already skip auth entirely, exactly like the
+  // relay's own /health does via its loopback-only bind; only an exposed dashboard (onion +
+  // STIQ_REQUIRE_PASSWORD) needs a session to read it. 503 when unhealthy so a plain
+  // `curl -f`/`curl --fail` style check fails loudly too, not just the JSON body's `ok` field.
+  if (req.method === 'GET' && url.pathname === '/health') {
+    const health = await buildHealth();
+    return json(res, health, health.ok ? 200 : 503);
   }
 
   // API

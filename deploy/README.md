@@ -76,6 +76,28 @@ ssh -L 7799:127.0.0.1:7799 root@<your-server>
 # then open http://localhost:7799 in your browser
 ```
 
+## Single-onion mode (faster rendezvous, default on)
+
+By default (`RELAY_SINGLE_ONION=1`), every onion this box hosts (relay, dashboard, and the
+optional SSH-recovery onion) runs Tor's official **single onion service** mode — the server drops
+its own 3-hop path to the rendezvous point down to one hop, trimming a full circuit build off
+first-connect. **Clients are unaffected**: this is still a normal v3 `.onion`, reached the normal
+(3-hop, anonymous) way — only the *server's* own circuit anonymity toward the rendezvous point is
+traded away, which is fine here since this box's location/operator (rented hosting, SSH access, a
+billing trail) was never actually hidden. The `.onion` address itself never changes.
+
+- **Turn it off:** `sudo bash deploy/stiq-up.sh --no-single-onion` (or `RELAY_SINGLE_ONION=0`) —
+  standard, fully-anonymous-both-ways hidden service instead. Zero data loss, same `.onion`.
+- Incompatible with the optional `vanguards` addon (`STIQ_VANGUARDS=1`) — see that flag's own
+  comment in `stiq-up.sh` — and changes how Safe-Browsing's outbound Tor SOCKS use is served (a
+  second, client-only tor instance is provisioned automatically when needed — see
+  `relay/deploy/README.md`).
+- **Before flipping this on an EXISTING community that relies on `RELAY_ONION_AUTH` client
+  authorization, read and run `deploy/RUNBOOK_SINGLE_ONION.md` on the box first.** This combination
+  has no test coverage anywhere in this repo; the runbook has a throwaway-onion compatibility gate
+  to run before trusting it in production. Client-auth is non-negotiable and wins if the two ever
+  conflict.
+
 ## Security model: co-location is the point
 
 The relay and the dashboard share one host **by design**, and that design is the
@@ -143,12 +165,15 @@ Environment variables understood by the installer (all optional):
 | `STIQ_ENROLL_POW` | `12` | Enrollment PoW; **must stay 12** to match shipped clients |
 | `STIQ_POW_DIFFICULTY` | `20` | NIP-13 difficulty for DMs |
 | `STIQ_DASH_PORT` | `7799` | Dashboard loopback port |
+| `RELAY_SINGLE_ONION` | `1` | `1` = whole-instance single-onion (faster rendezvous); `0` (or `--no-single-onion`) = standard hidden service |
+| `SAFE_BROWSING_TOR` | `0` | Force-provision the client-only `tor@stiq-client` SOCKS instance even when `safe_browsing_api_key` isn't visible in `config.json` |
 
 ## Files
 
 | File | Purpose |
 |---|---|
 | [`stiq-up.sh`](stiq-up.sh) | The one-command installer (relay + organizer, co-located). |
+| [`RUNBOOK_SINGLE_ONION.md`](RUNBOOK_SINGLE_ONION.md) | Verify/flip/rollback procedure for single-onion mode, incl. the client-auth compatibility gate. |
 
 Component-level deployment detail (Tor hardening, firewall, the relay's own checklist)
 lives in [`../relay/deploy/`](../relay/deploy/); the organizer's manual layout notes are

@@ -37,6 +37,15 @@ import java.io.OutputStreamWriter
 import java.util.concurrent.atomic.AtomicLong
 
 /**
+ * Reattach fast-path master switch (W2 change 1). When true, startTor() reattaches to a still-alive,
+ * config-compatible :tor daemon (rebind + re-arm monitor + repoint PTs) instead of always tearing it
+ * down and re-running tor_run_main. Flip to false for a single-line rollback to the previous
+ * always-full-restart behavior. Any fingerprint mismatch or failed reattach step falls through to the
+ * unchanged full-restart path regardless of this flag.
+ */
+private const val TOR_REATTACH = true
+
+/**
  * StiqTorModule — bundled Tor daemon + obfs4/Snowflake via IPtProxy 5.x (PLAN.md Step 4).
  *
  * TorService runs in its OWN process (android:process=":tor" in AndroidManifest.xml) so that a
@@ -65,7 +74,34 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     // ── State ──────────────────────────────────────────────────────────────────────────────
 
-    private var ptController: Controller? = null
+    companion object {
+        /**
+         * The IPtProxy pluggable-transport Controller — PROCESS-scoped, deliberately NOT an instance
+         * field. IPtProxy/gomobile permits exactly ONE Controller per process (constructing a second
+         * throws "trackGoRef called with Java refnum N"). As an instance field this lived only as long
+         * as the module instance, but the Controller it pointed at lives as long as the PROCESS: an RN
+         * module reload (dev reload, a re-created ReactContext) therefore stranded the still-registered
+         * Controller inside gomobile while the new instance's field read null — so the new instance
+         * tried to construct a second one and threw, permanently. No PT → no Tor for the rest of the
+         * process's life, unrecoverable without a cold start. Hoisted here so every instance in this
+         * process shares (and finds) the one Controller that actually exists.
+         *
+         * @Volatile: created/read on the lifecycle executor, also read from the JS/native-modules
+         * thread (startTor/stopTor's pre-stop blocks).
+         */
+        @Volatile private var ptController: Controller? = null
+
+        /**
+         * The module instance IPtProxy transport-error callbacks are routed to. Required by the hoist
+         * above: the Controller now outlives any single StiqTorModule, but the OnTransportEvents
+         * closure it was constructed with belongs forever to whichever instance created it — after a
+         * reload that instance's ReactApplicationContext is torn down, so emitting through it reaches
+         * nothing (and can throw on the Go callback thread). Every startPt() re-points this at the live
+         * instance, so a PT error always reaches the current one and the stale instance is released.
+         */
+        @Volatile private var ptEventTarget: StiqTorModule? = null
+    }
+
     private var startPromise: Promise? = null
     private var startPromiseGeneration = 0L
     // Every start/stop gets a generation. A control-monitor thread may outlive stopService()
@@ -73,6 +109,14 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     // cascade attempt.
     private val lifecycleGeneration = AtomicLong(0)
     private val controlMonitorGeneration = AtomicLong(0)
+    // The current control-socket monitor's live LocalSocket. A superseding monitor closes this to
+    // retire the prior generation's reader thread. Normally the old daemon is killed first (teardown
+    // → EOF → the parked readLine() returns null → the thread exits), but the reattach fast-path
+    // (tryReattach) arms a NEW monitor WITHOUT killing the still-alive daemon, so the old thread would
+    // otherwise stay blocked in readLine() forever (a live daemon never sends EOF). Closing its socket
+    // forces that read to throw so the (now non-current) thread falls out. @Volatile: set by the
+    // monitor thread after auth, read+closed by whichever thread arms the next monitor.
+    @Volatile private var controlMonitorSocket: LocalSocket? = null
     private val fixedSocksPort = 9050
     private var lastSocksPort = fixedSocksPort
     // Tor's HTTPTunnelPort (an HTTP CONNECT proxy) — used to route an opt-in full-page WebView
@@ -83,6 +127,10 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     // null (and therefore omitted) until the monitor reads it, so older/edge builds still emit a
     // valid connected event. See src/tor/torVersion.ts for the JS-side >=0.4.8 guard.
     @Volatile private var lastTorVersion: String? = null
+    // The config fingerprint (transport + dormancy + bridges + onion-auth hosts) of the start
+    // currently in flight. Written to disk on a SUCCESSFUL connect (persistConfigFingerprint from
+    // completeStart) so the NEXT startTor() can gate its reattach fast-path on config compatibility.
+    @Volatile private var pendingConfigFingerprint: String? = null
     private var receiverRegistered = false
     // Default-network monitor: nudges the JS layer to reconnect promptly when the device switches
     // networks (Wi-Fi↔cellular, roaming). Best-effort — absent on any failure (e.g. missing
@@ -103,12 +151,72 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
 
     // ── Service connection (bind/unbind TorService; status via control socket) ─────────────
 
+    // The single main-thread Handler every activeServiceConnection access is serialized onto (see
+    // below). One instance rather than a fresh Handler(Looper.getMainLooper()) per post — same looper,
+    // same ordering, but it gives the confinement rule one named owner.
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     // The binding used for the CURRENTLY active bind, so stopTor() can unbindService() with the
     // exact same ServiceConnection instance it was bound with (required by the API). Recreated per
     // generation (see makeServiceConnection) so a late onServiceDisconnected callback can tell
     // whether it belongs to the bind we just tore down (expected) or the one currently live
     // (a genuine crash).
+    //
+    // THREAD CONFINEMENT: every read AND write of this field happens on the main thread (mainHandler),
+    // and the only writers are the bind sites in startTor()/tryReattach() and
+    // unbindActiveConnectionOnMain(). @Volatile alone never made this safe: the field is not read and
+    // written atomically but in read-then-clear-then-unbind SEQUENCES, so stopTor() (native-modules
+    // thread) and forceKillWedgedTorProcess() (lifecycle executor) could interleave with a
+    // main-thread bind — two threads unbinding the SAME connection (IllegalArgumentException, or a
+    // silently double-released binding), or a stopTor() clearing the field a nanosecond before a bind
+    // stored a NEW connection into it, leaking that binding permanently and leaving stopTor() unable to
+    // ever unbind it (BIND_AUTO_CREATE keeps the daemon alive → the next start's teardown barrier
+    // wedges). Confining the whole sequence to one thread makes the sequences atomic with respect to
+    // each other. @Volatile is kept only so a non-main reader (none today) can't see a torn value.
     @Volatile private var activeServiceConnection: ServiceConnection? = null
+
+    /**
+     * Read + forget the active binding, then unbind it. MUST be called on the main thread: this is the
+     * only place activeServiceConnection is cleared, and the field is main-thread confined (see above).
+     * Forgetting it before unbinding is what lets a late onServiceDisconnected for this generation be
+     * recognized as the expected teardown rather than a crash (see makeServiceConnection). A no-op when
+     * nothing is bound (a fresh module instance after a reload); never throws.
+     */
+    private fun unbindActiveConnectionOnMain() {
+        val c = activeServiceConnection
+        activeServiceConnection = null
+        if (c != null) {
+            try { reactContext.unbindService(c) } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Run `block` on the main thread and BLOCK the calling thread until it has run, or until
+     * `timeoutMs` elapses. Only for the lifecycle-executor paths that must OBSERVE a main-thread
+     * mutation (an unbind) before they take their next step. Runs inline when already on the main
+     * thread, so ordering for main-thread callers is unchanged.
+     *
+     * Deadlock-free by inspection: the main thread never blocks on the lifecycle executor — every
+     * lifecycleExecutor.execute() is fire-and-forget — so the wait can only ever be on ordinary main
+     * queue latency. The timeout is a belt-and-braces bound: on expiry the caller simply proceeds with
+     * the same (racy) behavior it had before this confinement existed, never hanging.
+     */
+    private fun runOnMainBlocking(timeoutMs: Long, block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+            return
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val posted = mainHandler.post {
+            try { block() } finally { latch.countDown() }
+        }
+        // The looper is dead/quitting — the post will never run, so waiting on it would burn the full
+        // timeout for nothing.
+        if (!posted) return
+        try {
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {}
+    }
 
     /**
      * A fresh ServiceConnection bound to one lifecycle `generation`. onServiceDisconnected fires
@@ -218,15 +326,17 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             // process stay dead. Its onServiceDisconnected is generation-guarded, so unbinding a
             // superseded connection is safe; forgetting it also prevents the later
             // activeServiceConnection reassignment from permanently leaking this reference.
-            val c = activeServiceConnection
-            activeServiceConnection = null
-            if (c != null) {
-                try { reactContext.unbindService(c) } catch (_: Exception) {}
+            //
+            // This runs on the lifecycle executor, so hop to the main thread (activeServiceConnection
+            // is confined there) and BLOCK until it has actually run: killProcess() below must not
+            // overtake the unbind, or we get exactly the resurrect loop described above. stopService
+            // rides in the same block to preserve the unbind→stop order.
+            runOnMainBlocking(2_000L) {
+                unbindActiveConnectionOnMain()
+                try {
+                    reactContext.stopService(Intent(reactContext, StiqTorService::class.java))
+                } catch (_: Exception) {}
             }
-
-            try {
-                reactContext.stopService(Intent(reactContext, TorService::class.java))
-            } catch (_: Exception) {}
 
             val am = reactContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             val procs: MutableList<ActivityManager.RunningAppProcessInfo>? = am?.runningAppProcesses
@@ -257,6 +367,11 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     private fun startControlSocketMonitor(torDataDir: File, generation: Long) {
         if (lifecycleGeneration.get() != generation) return
         controlMonitorGeneration.set(generation)
+        // Retire any prior-generation monitor still parked in readLine() (see field doc): closing its
+        // socket unblocks that thread so it exits instead of leaking. No-op when the previous monitor
+        // already exited on its own (socket closed → this close is swallowed).
+        controlMonitorSocket?.let { old -> try { old.close() } catch (_: Exception) {} }
+        controlMonitorSocket = null
 
         Thread {
             val socketFile = File(torDataDir, "ControlSocket")
@@ -321,6 +436,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
             }
 
             if (localSock == null || !isMonitorCurrent(generation)) {
+                // Superseded AFTER a successful connect+auth (localSock non-null): nothing below will
+                // ever publish this socket to controlMonitorSocket or read from it, so without this
+                // close the authenticated LocalSocket — and its fd, and tor's matching control
+                // connection — leaks for the life of the process, once per superseded start. A no-op
+                // when we got here on the deadline path (localSock still null).
+                try { localSock?.close() } catch (_: Exception) {}
                 if (isMonitorCurrent(generation)) {
                     android.util.Log.e("StiqTor", "monitor: could not connect/auth to ControlSocket within deadline")
                     failStart(generation, "Tor control connection unavailable")
@@ -329,6 +450,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 return@Thread
             }
             android.util.Log.i("StiqTor", "monitor: authenticated")
+            // Publish this generation's socket so a later superseding monitor (notably a reattach that
+            // doesn't kill the daemon) can close it to unblock the readLine() park loop below.
+            controlMonitorSocket = localSock
 
             try {
 
@@ -420,6 +544,9 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 }
             }
 
+            // Drop the shared reference if it still points at our (now-closed) socket, so we don't
+            // hold a dead socket object until the next monitor supersedes it.
+            if (controlMonitorSocket === localSock) controlMonitorSocket = null
             controlMonitorGeneration.compareAndSet(generation, 0)
         }.start()
     }
@@ -455,7 +582,43 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 // TorService reads its torrc from getDir("TorService", MODE_PRIVATE)/torrc.
                 val torServiceDir = reactContext.getDir("TorService", Context.MODE_PRIVATE)
                 val torDataDir = File(torServiceDir, "data").also { it.mkdirs() }
-                val ptStateDir = File(reactContext.cacheDir, "pt").also { it.mkdirs() }
+                // PT state now lives under the PERSISTENT TorService dir (change 6) so it survives an
+                // OS cache wipe — cacheDir can be cleared at any time, which used to drop the PT's
+                // state (obfs4 cert cache, snowflake broker state) mid-session.
+                val ptStateDir = File(torServiceDir, "pt").also { it.mkdirs() }
+                val bridgeLines = config.getArray("bridgeLines")
+                val dormancy = config.hasKey("dormancy") && config.getBoolean("dormancy")
+
+                // Config fingerprint for the reattach compatibility gate (change 1). Uniquely
+                // identifies a compatible RUNNING daemon: transport + dormancy + bridge set +
+                // onion-auth host set — all baked into torrc at boot (or read only at boot, for
+                // ClientOnionAuthDir), so a change to any of them requires a real restart. Persisted
+                // on each successful connect (completeStart → persistConfigFingerprint).
+                val configFingerprint = computeConfigFingerprint(transport, dormancy, bridgeLines, config)
+                pendingConfigFingerprint = configFingerprint
+
+                // ── Reattach fast-path (TOR_REATTACH, single-line rollback) ──────────────────────
+                // A prior :tor daemon is still alive (JS module reload, or foreground return with the
+                // daemon surviving in the background). If the requested config MATCHES the running
+                // daemon's persisted fingerprint, skip the wait-for-exit / force-kill / full
+                // tor_run_main restart entirely: rebind the service, re-arm the control monitor, wake
+                // it (SIGNAL ACTIVE) and repoint its PTs. A fingerprint mismatch, OR any failing
+                // reattach step (tryReattach returns false), falls through to the UNCHANGED
+                // full-restart path below.
+                if (TOR_REATTACH && lifecycleGeneration.get() == generation && isTorControlAlive(torDataDir)) {
+                    val persisted = try {
+                        val f = File(torServiceDir, "config_fingerprint")
+                        if (f.exists()) f.readText() else null
+                    } catch (_: Exception) { null }
+                    if (persisted != null && persisted == configFingerprint) {
+                        if (tryReattach(generation, transport, torServiceDir, torDataDir, ptStateDir)) {
+                            return@execute
+                        }
+                        android.util.Log.w("StiqTor", "startTor: reattach failed; falling through to full restart (gen=$generation)")
+                    } else {
+                        android.util.Log.i("StiqTor", "startTor: reattach skipped (fingerprint mismatch/absent); full restart (gen=$generation)")
+                    }
+                }
 
                 // Teardown barrier (prevents the hs_circuitmap abort on reconnect/transport switch):
                 // a preceding stopTor() unbinds + stopService() but tor_run_main() exits
@@ -524,7 +687,6 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                     else "startPt ok port=$ptPort; binding TorService",
                 )
 
-                val bridgeLines = config.getArray("bridgeLines")
                 if (transport != "direct" && (bridgeLines == null || bridgeLines.size() == 0)) {
                     throw IllegalArgumentException("bridgeLines is required for $transport")
                 }
@@ -564,11 +726,10 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 }
                 val onionAuthDir: String? = if (wroteAnyOnionAuth) onionAuthDirBase.absolutePath else primaryAuthWritten
 
-                // Flag-gated (TOR_DORMANCY, ship-dark): when the JS layer passes dormancy=true the
-                // torrc idles circuits (SIGNAL DORMANT lifecycle) instead of force-killing the
-                // daemon. Absent/false → the existing force-kill liveness lines are emitted
+                // dormancy (hoisted above for the fingerprint): flag-gated (TOR_DORMANCY, ship-dark).
+                // When true the torrc idles circuits (SIGNAL DORMANT lifecycle) instead of force-
+                // killing the daemon; absent/false → the existing force-kill liveness lines emitted
                 // byte-for-byte (see buildTorrc's else branch).
-                val dormancy = config.hasKey("dormancy") && config.getBoolean("dormancy")
                 val torrc = buildTorrc(transport, ptPort, torDataDir.absolutePath, bridgeLines, onionAuthDir, dormancy)
                 if (!writeTorrcIfCurrent(generation, File(torServiceDir, "torrc"), torrc)) {
                     return@execute
@@ -578,35 +739,20 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
                 // file to appear, so the ordering doesn't matter).
                 startControlSocketMonitor(torDataDir, generation)
 
-                val intent = Intent(reactContext, TorService::class.java)
+                val intent = Intent(reactContext, StiqTorService::class.java)
                     .putExtra("org.torproject.android.intent.extra.PACKAGE_NAME", reactContext.packageName)
                     .putExtra("org.torproject.android.intent.extra.SERVICE_PACKAGE_NAME", reactContext.packageName)
 
-                Handler(Looper.getMainLooper()).post {
+                mainHandler.post {
                     if (lifecycleGeneration.get() != generation) return@post
                     // Register the global broadcast receiver as a fast path.
-                    if (!receiverRegistered) {
-                        try {
-                            @Suppress("UnspecifiedRegisterReceiverFlag")
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                reactContext.registerReceiver(
-                                    globalStatusReceiver,
-                                    IntentFilter(TorService.ACTION_STATUS),
-                                    Context.RECEIVER_NOT_EXPORTED
-                                )
-                            } else {
-                                reactContext.registerReceiver(
-                                    globalStatusReceiver,
-                                    IntentFilter(TorService.ACTION_STATUS)
-                                )
-                            }
-                            receiverRegistered = true
-                        } catch (_: Exception) {}
-                    }
-
-                    // Android 12+ blocks startService() when app is briefly in background.
-                    // Swallow the exception; bindService(BIND_AUTO_CREATE) starts TorService anyway.
-                    try { reactContext.startService(intent) } catch (_: Exception) {}
+                    registerStatusReceiver()
+                    // startForegroundService (API 26+, change 2) so a BACKGROUND-initiated start (the
+                    // WorkManager/push wake path) is allowed; StiqTorService.onCreate then promotes to
+                    // foreground within the OS deadline with a neutral IMPORTANCE_MIN notification. A
+                    // background-start refusal is swallowed — bindService(BIND_AUTO_CREATE) starts the
+                    // service anyway (as a plain bound service, exactly as before).
+                    startTorServiceForegroundGuarded(intent)
 
                     try {
                         val connection = makeServiceConnection(generation)
@@ -643,12 +789,17 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         // ServiceConnection instance we bound with and forget it, so a later onServiceDisconnected
         // for THIS generation is recognized as the expected teardown (see makeServiceConnection),
         // not reported as a crash.
-        val conn = activeServiceConnection
-        activeServiceConnection = null
-        if (conn != null) {
-            try { reactContext.unbindService(conn) } catch (_: Exception) {}
+        //
+        // Hopped to the main thread because @ReactMethod bodies run on the native-modules thread and
+        // activeServiceConnection is main-thread confined — this unbind would otherwise race
+        // startTor()/tryReattach()'s main-thread bind. Non-blocking: nothing below depends on the
+        // unbind having already happened (the executor poll below allows the daemon a full 10 s to
+        // exit, orders of magnitude more than a main-queue hop), so the JS caller is not made to wait
+        // on main-thread latency.
+        mainHandler.post {
+            unbindActiveConnectionOnMain()
+            try { reactContext.stopService(Intent(reactContext, StiqTorService::class.java)) } catch (_: Exception) {}
         }
-        try { reactContext.stopService(Intent(reactContext, TorService::class.java)) } catch (_: Exception) {}
         // Stop the transports but KEEP the Controller instance — it is a process singleton
         // (only one allowed per process) and must survive for the next startTor().
         try {
@@ -805,6 +956,46 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     }
 
     /**
+     * Open a short-lived control connection and apply a single `SETCONF <assignment>`. Used by the
+     * reattach fast-path to repoint a live daemon at a freshly-started pluggable-transport SOCKS port
+     * (the PT listener lives in THIS main process; after a module/process reload it is gone even
+     * though the :tor daemon survives, so the daemon's ClientTransportPlugin must be re-pointed at the
+     * new port). Returns true ONLY on a 250 reply. Returns false on any failure — a missing socket, an
+     * auth failure, a non-250 reply (e.g. a Tor version that treats ClientTransportPlugin as
+     * immutable), or any exception — so the caller can fall through to a full restart. Never throws.
+     */
+    private fun sendControlSetConf(assignment: String): Boolean {
+        return try {
+            val torDataDir = File(reactContext.getDir("TorService", Context.MODE_PRIVATE), "data")
+            val socketFile = File(torDataDir, "ControlSocket")
+            val cookieFile = File(torDataDir, "control_auth_cookie")
+            if (!socketFile.exists()) return false
+            val sock = LocalSocket()
+            sock.connect(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+            val out = PrintWriter(OutputStreamWriter(sock.outputStream, Charsets.US_ASCII))
+            val inBuf = BufferedReader(InputStreamReader(sock.inputStream, Charsets.US_ASCII))
+            fun cmd(line: String): String {
+                out.print("$line\r\n"); out.flush()
+                return inBuf.readLine() ?: ""
+            }
+            var auth = cmd("AUTHENTICATE \"\"")
+            if (!auth.startsWith("250") && cookieFile.exists()) {
+                val hex = cookieFile.readBytes().joinToString("") { "%02x".format(it) }
+                auth = cmd("AUTHENTICATE $hex")
+            }
+            var ok = false
+            if (auth.startsWith("250")) {
+                ok = cmd("SETCONF $assignment").startsWith("250")
+            }
+            try { out.print("QUIT\r\n"); out.flush() } catch (_: Exception) {}
+            try { sock.close() } catch (_: Exception) {}
+            ok
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * Ask Tor for fresh circuits (SIGNAL NEWNYM). Onion rendezvous circuits on a throttling
      * network are a lottery — many time out, a few work. When the relay socket can't reach the
      * onion the JS layer calls this between retries so each attempt rides a NEW circuit instead
@@ -905,6 +1096,14 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
     private fun completeStart(generation: Long, socksPort: Int) {
         if (!hasPendingStart(generation)) return
         emitConnected(socksPort)
+        // Record the config the now-connected daemon actually booted with, so a later startTor() can
+        // decide whether the still-running daemon is reattach-compatible (change 1). Written only on
+        // a real connect — a failed start leaves the file reflecting the last daemon that worked.
+        persistConfigFingerprint()
+        // Alongside it, record WHICH PID that daemon's dead-man's switch is watching, so a later
+        // process can tell "this daemon is mine" from "this daemon is counting down to its own death"
+        // — the two are indistinguishable from the outside. See persistOwnerPid.
+        persistOwnerPid()
         startPromise?.resolve(null)
         startPromise = null
         startPromiseGeneration = 0
@@ -932,18 +1131,287 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         resolveStart(generation)
     }
 
+    // ── Reattach fast-path helpers (change 1) ────────────────────────────────────────────────
+
+    /**
+     * Register the global TorService status broadcast receiver (fast path). Idempotent — a no-op if
+     * already registered. Extracted so both the full-restart bind and the reattach rebind share it.
+     */
+    private fun registerStatusReceiver() {
+        if (receiverRegistered) return
+        try {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                reactContext.registerReceiver(
+                    globalStatusReceiver,
+                    IntentFilter(TorService.ACTION_STATUS),
+                    Context.RECEIVER_NOT_EXPORTED,
+                )
+            } else {
+                reactContext.registerReceiver(globalStatusReceiver, IntentFilter(TorService.ACTION_STATUS))
+            }
+            receiverRegistered = true
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Start StiqTorService as a foreground service (API 26+) / plain service (older). A
+     * background-start refusal (Android 12+ ForegroundServiceStartNotAllowedException) is swallowed —
+     * the accompanying bindService(BIND_AUTO_CREATE) still starts it as a plain bound service, exactly
+     * as the code did before change 2. StiqTorService promotes itself to foreground in onCreate, which
+     * both satisfies the startForegroundService deadline and lets the daemon survive backgrounding.
+     */
+    private fun startTorServiceForegroundGuarded(intent: Intent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                reactContext.startForegroundService(intent)
+            } else {
+                reactContext.startService(intent)
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun stopPtsQuietly() {
+        try {
+            ptController?.stop(IPtProxy.Obfs4)
+            ptController?.stop(IPtProxy.Snowflake)
+            ptController?.stop(IPtProxy.Webtunnel)
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * A stable string that uniquely identifies a daemon a later startTor() may reattach to WITHOUT a
+     * full restart. Includes exactly the inputs baked into torrc at boot (or read only at boot): the
+     * transport, the dormancy flag (changes DormantClientTimeout / padding), the ordered bridge set,
+     * and the onion-auth host set (ClientOnionAuthDir is read only at boot / on HUP, so a changed
+     * credential set means the running daemon can't resolve a needed onion). Any difference ⇒ the
+     * running daemon is incompatible ⇒ full restart.
+     */
+    private fun computeConfigFingerprint(
+        transport: String,
+        dormancy: Boolean,
+        bridgeLines: ReadableArray?,
+        config: ReadableMap,
+    ): String = buildString {
+        append("t=").append(transport).append('\n')
+        append("d=").append(dormancy).append('\n')
+        if (bridgeLines != null) {
+            for (i in 0 until bridgeLines.size()) {
+                append("b=").append(bridgeLines.getString(i)).append('\n')
+            }
+        }
+        config.getMap("onionAuth")?.getString("onionHost")?.let { append("o=").append(it).append('\n') }
+        config.getArray("onionAuthExtra")?.let { extra ->
+            for (i in 0 until extra.size()) {
+                extra.getMap(i)?.getString("onionHost")?.let { append("oe=").append(it).append('\n') }
+            }
+        }
+    }
+
+    private fun persistConfigFingerprint() {
+        val fp = pendingConfigFingerprint ?: return
+        try {
+            File(reactContext.getDir("TorService", Context.MODE_PRIVATE), "config_fingerprint").writeText(fp)
+        } catch (_: Exception) {}
+    }
+
+    /**
+     * Record the pid the CONNECTED daemon's `__OwningControllerProcess` dead-man's switch is currently
+     * watching. Same file-in-the-TorService-dir mechanism, and the same "only on a real connect"
+     * semantics, as persistConfigFingerprint above — deliberately, because it must survive exactly what
+     * that must survive: the death of this process. A pid only means something to another process, and
+     * the reader is the NEXT process's startTor(); an in-memory field or anything scoped to this
+     * process is definitionally unreadable by the only caller that needs it.
+     *
+     * Writing at connect time (rather than at torrc-write time) is what makes the value trustworthy in
+     * the direction that matters. The dangerous reading is a stale myPid: it would make the next
+     * reattach skip the adoption below and hand JS a 'connected' over a daemon whose owner is a corpse.
+     * That cannot happen here — a process only ever writes its OWN pid, and at the instant it does, the
+     * live daemon is genuinely owned by it on every path that reaches completeStart: a full restart
+     * booted from a torrc this process wrote with this pid, and a reattach only got here after the
+     * SETCONF below was accepted. The opposite staleness (file names a pid that is NOT the owner, e.g.
+     * a SETCONF that succeeded but whose start never completed) is self-correcting: the next reattach
+     * simply re-issues an idempotent SETCONF.
+     *
+     * Ungated by TOR_REATTACH, matching persistConfigFingerprint (the fingerprint file is likewise
+     * consumed only by the reattach path). With the flag false this file is written and never read —
+     * inert. Flipping the flag back on later is safe: an absent/stale pid reads as "not mine", which
+     * takes the adopt path rather than the skip path.
+     */
+    private fun persistOwnerPid() {
+        try {
+            File(reactContext.getDir("TorService", Context.MODE_PRIVATE), "owner_pid")
+                .writeText(android.os.Process.myPid().toString())
+        } catch (_: Exception) {}
+    }
+
+    /** The persisted owner pid, or null when absent/unreadable/malformed (⇒ treated as "not mine"). */
+    private fun readPersistedOwnerPid(torServiceDir: File): Int? = try {
+        val f = File(torServiceDir, "owner_pid")
+        if (f.exists()) f.readText().trim().toIntOrNull() else null
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * Step 0 of the reattach fast-path: re-point the live daemon's `__OwningControllerProcess`
+     * dead-man's switch at THIS process, and — as a side effect that the direct path depends on —
+     * synchronously PROBE that the daemon's control socket really answers commands.
+     *
+     * WHY THIS EXISTS. buildTorrc bakes `__OwningControllerProcess <main pid>` into the torrc, and tor's
+     * process monitor polls that pid roughly every 15 seconds and exits when it disappears. That is a
+     * hard cap on the daemon's lifetime: main process lifetime + ~15 s, no matter what the :tor
+     * foreground service or stopWithTask=false do. Reattach does NOT cause the self-kill — the daemon
+     * is already doomed the moment the main process dies. What reattach does without this step is adopt
+     * a corpse-in-waiting and report 'connected' over it, which is precisely why this cannot be fixed
+     * on the detection side: at that instant the liveness check genuinely passes and the daemon
+     * genuinely is bootstrapped. Only re-arming the switch at the live pid removes the cap.
+     *
+     * NOT TAKEOWNERSHIP. That would re-impose the same cap for the same reason with nothing gained, and
+     * worse: it ties the daemon's life to the CONTROL CONNECTION, and every control connection in this
+     * file is short-lived (open → auth → command → QUIT → close). Tor would exit the moment the socket
+     * closed, killing the daemon instantly rather than in 15 s.
+     *
+     * UNVERIFIED PREMISE — treated as such. That tor 0.4.8.22 accepts SETCONF for this option is
+     * reasoned from the control-spec, not observed on-device. So a non-250 is NOT an error: it is an
+     * ordinary reattach miss. Returning false drops the caller through to the unchanged full-restart
+     * path, which boots a fresh daemon from a torrc naming this process — correct, merely slower. The
+     * feature degrades to exactly today's behavior if the premise is wrong.
+     *
+     * Returns true when the daemon is already ours (nothing to do) or the SETCONF is accepted; false on
+     * any other reply, a dead/unresponsive control socket, or any exception. Never throws.
+     */
+    private fun adoptOwningControllerProcess(torServiceDir: File): Boolean {
+        val myPid = android.os.Process.myPid()
+        val ownerPid = readPersistedOwnerPid(torServiceDir)
+        // The dominant path: same process, so the switch already names a live pid — this daemon is one
+        // we booted and never stopped owning (a JS module reload, or a reconnect within one process).
+        // Nothing to adopt, nothing to probe, no control connection opened: behavior is identical to
+        // before this step existed.
+        if (ownerPid == myPid) return true
+
+        // Different (or unknown) owner ⇒ this daemon is watching a pid that is almost certainly already
+        // dead — the previous process's. Re-arm the switch before anyone reports success over it.
+        val adopted = sendControlSetConf("__OwningControllerProcess=$myPid")
+        if (!adopted) {
+            android.util.Log.w(
+                "StiqTor",
+                "reattach: SETCONF __OwningControllerProcess=$myPid not accepted (persisted owner=$ownerPid); treating as a reattach miss → full restart",
+            )
+            return false
+        }
+        android.util.Log.i("StiqTor", "reattach: adopted daemon (owner pid $ownerPid → $myPid)")
+        return true
+    }
+
+    /**
+     * Reattach to a still-alive, config-compatible :tor daemon instead of the full wait-for-exit /
+     * force-kill / tor_run_main restart (change 1). Steps, in order (all throwing steps BEFORE the
+     * monitor is armed, so a failure never leaves a duplicate monitor for this generation):
+     *   0. adopt the daemon's __OwningControllerProcess dead-man's switch if it still names a previous
+     *      process — otherwise the daemon we are about to report 'connected' over self-terminates
+     *      within ~15 s of that pid's death (see adoptOwningControllerProcess). Its checked SETCONF
+     *      reply is also the reattach's only SYNCHRONOUS probe that the control socket answers
+     *      commands at all — isTorControlAlive() proves only that something accepts a connection, and
+     *      the direct path below has no other checked reply (SIGNAL ACTIVE's is discarded), so a
+     *      half-dead daemon would otherwise be discovered only by the control monitor's 45 s deadline.
+     *   1. (transports only) restart the PT via the process-singleton Controller and repoint the live
+     *      daemon at the new PT SOCKS port via SETCONF ClientTransportPlugin — the PT listener lives
+     *      in THIS process and is gone after a reload even though the daemon survives. In 'direct'
+     *      mode there is no ClientTransportPlugin, so this is skipped.
+     *   2. SIGNAL ACTIVE — wake the daemon if it went dormant while backgrounded.
+     *   3. rebind the service (+ re-register the status receiver, re-issue startForegroundService).
+     *   4. re-arm the control-socket monitor LAST: against an already-bootstrapped daemon it reads
+     *      status/bootstrap-phase = 100 and fires completeStart → the standard 'connected' event
+     *      (contract C2 — no new event kinds).
+     * Returns true on success (caller returns; the monitor drives 'connected'); false on ANY failure
+     * or a superseded generation, having stopped any PT it started, so the caller falls through to the
+     * unchanged full-restart path. Never throws.
+     */
+    private fun tryReattach(
+        generation: Long,
+        transport: String,
+        torServiceDir: File,
+        torDataDir: File,
+        ptStateDir: File,
+    ): Boolean {
+        return try {
+            if (lifecycleGeneration.get() != generation) return false
+            android.util.Log.i("StiqTor", "startTor: reattaching to live daemon (transport=$transport, gen=$generation)")
+
+            // 0. Adopt the dead-man's switch + probe the control socket. Deliberately FIRST: it is the
+            // cheapest step, it opens no PT, and a miss here must cost nothing to unwind. Returning
+            // false (never throwing, never failStart) is an ordinary reattach miss → full restart.
+            if (!adoptOwningControllerProcess(torServiceDir)) return false
+
+            // 1. Repoint pluggable transports (skip in direct mode — no ClientTransportPlugin).
+            if (transport != "direct") {
+                val ptPort = startPt(transport, ptStateDir.absolutePath)
+                if (lifecycleGeneration.get() != generation) { stopPtsQuietly(); return false }
+                val repointed = sendControlSetConf("ClientTransportPlugin=\"$transport socks5 127.0.0.1:$ptPort\"")
+                if (!repointed) {
+                    throw IllegalStateException("SETCONF ClientTransportPlugin failed (daemon may treat it as immutable)")
+                }
+                android.util.Log.i("StiqTor", "reattach: repointed $transport PT → 127.0.0.1:$ptPort")
+            }
+
+            // 2. Wake from any dormant state so it rebuilds circuits promptly.
+            sendControlSignal("ACTIVE")
+
+            // 3. Rebind the service on the main thread.
+            val intent = Intent(reactContext, StiqTorService::class.java)
+                .putExtra("org.torproject.android.intent.extra.PACKAGE_NAME", reactContext.packageName)
+                .putExtra("org.torproject.android.intent.extra.SERVICE_PACKAGE_NAME", reactContext.packageName)
+            mainHandler.post {
+                if (lifecycleGeneration.get() != generation) return@post
+                registerStatusReceiver()
+                startTorServiceForegroundGuarded(intent)
+                try {
+                    // Drop any stale prior binding first (safe: a started + foreground service is not
+                    // destroyed by an unbind; its onServiceDisconnected is generation-guarded). A no-op
+                    // on a fresh module instance after a reload — nothing to unbind.
+                    unbindActiveConnectionOnMain()
+                    val connection = makeServiceConnection(generation)
+                    activeServiceConnection = connection
+                    reactContext.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+                } catch (e: Exception) {
+                    failStart(generation, "service rebind failed: ${e.message}")
+                }
+            }
+
+            // 4. Re-arm the control monitor LAST — it emits 'connected' when it reads bootstrap 100.
+            startControlSocketMonitor(torDataDir, generation)
+            true
+        } catch (e: Throwable) {
+            android.util.Log.w("StiqTor", "startTor: reattach step failed; will full-restart", e)
+            stopPtsQuietly()
+            false
+        }
+    }
+
     private fun startPt(transport: String, stateDir: String): Int {
+        // Route PT error callbacks at THIS instance before the Controller can fire any. The Controller
+        // is process-scoped (see the companion object) and so is the closure below — it belongs
+        // forever to whichever instance first constructed it, which after a module reload is a dead
+        // one. This re-point is what keeps errors flowing to the live instance.
+        ptEventTarget = this
         // Reuse the single process-wide Controller. IPtProxy/gomobile only permits one
         // Controller per process — constructing a second throws "trackGoRef called with Java
         // refnum N", which previously made every reconnect after the first fail (no PT → no
-        // Tor). Created lazily on first use, kept for the process lifetime.
+        // Tor). Created lazily on first use, kept for the PROCESS lifetime (not this instance's).
         val ctrl = ptController ?: Controller(
             stateDir,
             false, false, "ERR",
             object : OnTransportEvents {
                 override fun connected(name: String?) {}
                 override fun error(name: String?, error: java.lang.Exception?) {
-                    emitError("IPtProxy error ($name): ${error?.message}")
+                    // Via the companion, never the captured outer instance: this fires on a
+                    // gomobile-owned thread, and emit() through a torn-down ReactApplicationContext
+                    // throws. Guarded for the same reason — an exception thrown back into Go here has
+                    // no sensible handler.
+                    try {
+                        ptEventTarget?.emitError("IPtProxy error ($name): ${error?.message}")
+                    } catch (_: Exception) {}
                 }
                 override fun stopped(name: String?, error: java.lang.Exception?) {}
             }
@@ -1067,7 +1535,12 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         if (dormancy) {
             appendLine("ConnectionPadding auto")            // let Tor drop padding as it idles toward dormant
             appendLine("ReducedConnectionPadding 1")        // favor battery over liveness when backgrounded
-            appendLine("DormantClientTimeout 600")          // go dormant after 10 min without real activity
+            // C1: explicit-signal-only dormancy. 86400 (24h) is effectively "never auto-dormant" — the
+            // app drives dormancy explicitly via SIGNAL DORMANT (background) / SIGNAL ACTIVE
+            // (foreground). A short auto-timeout would let a foreground-idle session (the feed WS held
+            // open but quiet) go dormant under Tor and stall the socket; the held-open relay socket is
+            // also counted as activity by DormantTimeoutDisabledByIdleStreams below.
+            appendLine("DormantClientTimeout 86400")        // explicit SIGNAL DORMANT only; never auto-dormant
         } else {
             appendLine("ConnectionPadding 1")               // keep the TLS connection + NAT mapping warm
             appendLine("ReducedConnectionPadding 0")        // favor liveness over battery on an active session
@@ -1081,6 +1554,13 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         // in the main process, so Process.myPid() IS the controller. Tor polls this pid every ~15s
         // and self-terminates if it disappears — so an orphaned :tor left behind by an unclean main
         // process death cannot linger and wedge the next launch's teardown barrier.
+        //
+        // The flip side, and it is a big one: this also HARD-CAPS the daemon's lifetime at this
+        // process's lifetime + ~15s, whatever the :tor foreground service or stopWithTask=false say. A
+        // daemon that outlives its owning process is not a survivor, it is a corpse-in-waiting. That is
+        // why the switch is re-armed at the new pid on reattach (adoptOwningControllerProcess) rather
+        // than left pointing at a dead process, and why completeStart persists the pid it names
+        // (persistOwnerPid) — from the outside, "mine" and "counting down" look identical.
         appendLine("__OwningControllerProcess ${android.os.Process.myPid()}")
         appendLine("Log notice stderr")
         appendLine("SafeLogging 1")

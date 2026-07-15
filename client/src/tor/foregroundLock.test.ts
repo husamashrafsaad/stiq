@@ -28,7 +28,11 @@ import {
   shouldBackgroundSyncAbort,
   clearBackgroundSyncAbort,
   waitForBackgroundSyncRelease,
+  runYieldingToBackgroundSync,
+  setDormantDaemon,
+  adoptableDormantDaemon,
 } from './foregroundLock';
+import type {TorManager} from './TorManager';
 
 describe('foregroundLock', () => {
   beforeEach(() => {
@@ -133,5 +137,126 @@ describe('background sync ownership (background → foreground direction)', () =
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe('runYieldingToBackgroundSync (TS-3/TS-4/TS-5 regression lock)', () => {
+  // The three App.tsx call sites this guards — dormancy enter(), the StiqTorNetworkChange live
+  // path, and resumeFromDormant()/exit() — all reduce to the same shape: run an action now unless a
+  // background sync currently owns the shared Tor daemon, in which case ask it to abort and wait
+  // (bounded) before running the action, re-validating right before it actually runs.
+  afterEach(() => {
+    setBackgroundSyncOwnsTor(false);
+    clearBackgroundSyncAbort();
+  });
+
+  it('runs the action immediately when nothing owns the background sync', () => {
+    const action = jest.fn();
+    runYieldingToBackgroundSync(action);
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(shouldBackgroundSyncAbort()).toBe(false);
+  });
+
+  it('skips the action on the immediate path when isStillValid returns false', () => {
+    const action = jest.fn();
+    runYieldingToBackgroundSync(action, {isStillValid: () => false});
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('requests an abort and defers the action until the background sync releases ownership', async () => {
+    setBackgroundSyncOwnsTor(true);
+    const action = jest.fn();
+    runYieldingToBackgroundSync(action);
+    // Synchronous return — the caller (a fire-and-forget App.tsx handler) never awaits this.
+    expect(action).not.toHaveBeenCalled();
+    expect(shouldBackgroundSyncAbort()).toBe(true);
+
+    setBackgroundSyncOwnsTor(false);
+    // Let the pending waitForBackgroundSyncRelease promise chain settle.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it('does NOT run the action if isStillValid goes false while waiting for release (stale-guard)', async () => {
+    // This is exactly the enter()-vs-exit() race: the app resumed to the foreground (exit() already
+    // ran) while enter() was still waiting on a background sync it asked to abort. Re-running the
+    // deferred action at that point would stomp the resume that already happened.
+    setBackgroundSyncOwnsTor(true);
+    let stillBackgrounded = true;
+    const action = jest.fn();
+    runYieldingToBackgroundSync(action, {isStillValid: () => stillBackgrounded});
+
+    stillBackgrounded = false; // simulate exit() winning the race before release
+    setBackgroundSyncOwnsTor(false);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('falls back to running the action after the bounded timeout if release never comes', async () => {
+    jest.useFakeTimers();
+    try {
+      setBackgroundSyncOwnsTor(true);
+      const action = jest.fn();
+      runYieldingToBackgroundSync(action, {timeoutMs: 1_000});
+      expect(action).not.toHaveBeenCalled();
+
+      jest.advanceTimersByTime(1_000);
+      // Flush the microtask queue so the post-await continuation (which calls action()) runs.
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(action).toHaveBeenCalledTimes(1);
+      // The stale background-sync ownership itself is untouched — only the wait gave up.
+      expect(backgroundSyncOwnsTorNow()).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('defaults the wait to 10s when no timeoutMs is given', async () => {
+    jest.useFakeTimers();
+    try {
+      setBackgroundSyncOwnsTor(true);
+      const action = jest.fn();
+      runYieldingToBackgroundSync(action);
+
+      jest.advanceTimersByTime(9_999);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(action).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(action).toHaveBeenCalledTimes(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+
+describe('dormant-daemon adoption (T4, foreground → background-sync)', () => {
+  // A stand-in for the live-but-dormant TorManager the foreground publishes. Only its identity
+  // matters here — adoptableDormantDaemon() hands back exactly what setDormantDaemon() stored.
+  const fakeDaemon = {} as TorManager;
+
+  afterEach(() => {
+    setDormantDaemon(null); // leave the module at its "nothing to adopt" default for later files
+  });
+
+  it('has nothing to adopt by default (cold headless context / dormancy off)', () => {
+    expect(adoptableDormantDaemon()).toBeNull();
+  });
+
+  it('hands a background sync the exact daemon the foreground published for adoption', () => {
+    setDormantDaemon(fakeDaemon);
+    expect(adoptableDormantDaemon()).toBe(fakeDaemon);
+  });
+
+  it('clears the adoptable handle when the foreground reclaims Tor (exit) or force-kills it', () => {
+    setDormantDaemon(fakeDaemon);
+    expect(adoptableDormantDaemon()).toBe(fakeDaemon);
+    setDormantDaemon(null);
+    expect(adoptableDormantDaemon()).toBeNull();
   });
 });

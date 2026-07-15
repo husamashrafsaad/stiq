@@ -220,6 +220,32 @@ async function revokeInvite(code) {
   loadInvites();
 }
 
+// ── Health (org-4) ────────────────────────────────────────────────────────────
+// Pill in the header surfaces GET /health so an operator sees "organizer can actually reach the
+// relay" at a glance, without opening a terminal — this dashboard is otherwise the only place a
+// human ever looks post-flip. Reuses the .badge box styling + the .live/.expired text-color
+// classes already defined for the Invites table (green/red), not new CSS.
+async function loadHealth() {
+  var pill = document.getElementById('health-pill');
+  try {
+    var r = await fetch('/health');
+    var d = await r.json();
+    pill.className = 'badge ' + (d.ok ? 'live' : 'expired');
+    pill.textContent = d.ok ? 'relay ok' : ('relay ' + (d.relayReachable ? 'unhealthy' : 'unreachable'));
+    pill.title = 'GET /health — relayWs=' + (d.relayWs || '?')
+      + ' reachable=' + d.relayReachable
+      + ' onionConfigured=' + d.relayOnionConfigured
+      + ' keysLoaded=' + d.keysLoaded
+      + ' (checked ' + d.checkedAt + ')';
+  } catch (e) {
+    // A network/parse failure here means the dashboard itself can't be reached to ask — distinct
+    // from a 503 {ok:false} body, which DID reach the server and got a real diagnostic.
+    pill.className = 'badge expired';
+    pill.textContent = 'health check failed';
+    pill.title = e.message;
+  }
+}
+
 // ── Community code ────────────────────────────────────────────────────────────
 
 async function loadCommunityCode() {
@@ -1113,6 +1139,8 @@ function copyText(t) { navigator.clipboard.writeText(t); }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
 
+loadHealth();
+setInterval(loadHealth, 30000); // periodic refresh so a relay that drops mid-session is noticed
 loadCommunityCode();
 loadInvites();
 loadLimits();

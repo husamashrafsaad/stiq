@@ -32,6 +32,7 @@ class MainApplication : Application(), ReactApplication {
               add(StiqSchnorrPackage())
               add(StiqAudioPackage())
               add(StiqBiometricPackage())
+              add(StiqPowerPackage())
               add(NoCabPackage())
             }
 

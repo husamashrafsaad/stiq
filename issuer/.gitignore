@@ -6,6 +6,7 @@
 issuer_private.pem
 issuer_public.pem
 relay_onion.txt
+relay_ws.txt
 dashboard_auth/
 tag_policy.json
 guide.json

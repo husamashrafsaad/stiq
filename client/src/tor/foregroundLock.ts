@@ -37,6 +37,7 @@
  * shared daemon between the two drivers — it does not attempt to defeat those OS-level limits.
  */
 import {AppState, type AppStateStatus} from 'react-native';
+import type {TorManager} from './TorManager';
 
 /** Whether App.tsx's Tor-owning effect is currently mounted (set at its mount, cleared at unmount). */
 let foregroundEffectMounted = false;
@@ -106,6 +107,35 @@ export function clearBackgroundSyncAbort(): void {
   backgroundAbortRequested = false;
 }
 
+// ── Dormant-daemon adoption (foreground → background-sync direction, T4) ─────────────────────────
+
+/**
+ * The single in-process Tor daemon the FOREGROUND left signalled DORMANT but ALIVE on backgrounding
+ * (App.tsx enter(): SIGNAL DORMANT + close the relay, but NO disconnect — so the daemon, its control
+ * socket, and its SOCKS proxy all stay up). While this is non-null, a WorkManager sync that wakes in
+ * the SAME still-alive JS process can ADOPT this daemon — SIGNAL ACTIVE, drain over it, SIGNAL DORMANT
+ * again — instead of cold-starting a SECOND daemon and racing the first on tor's in-process re-init.
+ *
+ * Null whenever there is nothing to adopt: the foreground is active (it clears this on resume via
+ * exit()), the daemon was force-killed (teardown fallback clears it), or the OS killed the whole app
+ * and WorkManager spun up a FRESH headless JS context (this module reloads at its null default, so the
+ * sync correctly cold-starts its own daemon). Because the DORMANT daemon is never `disconnect()`ed,
+ * its TorManager keeps reporting `connected`/`isLive()` and a live SOCKS proxy, so the adopting sync
+ * can open a relay socket straight over it (requireTorTransport succeeds) with no reconnect.
+ */
+let dormantDaemon: TorManager | null = null;
+
+/** The foreground publishes the live-but-dormant daemon here (enter()), and clears it (null) the
+ *  instant it reclaims Tor on resume or force-kills it in the teardown fallback. */
+export function setDormantDaemon(manager: TorManager | null): void {
+  dormantDaemon = manager;
+}
+
+/** The daemon a WorkManager sync may adopt this run, or null to cold-start its own. See above. */
+export function adoptableDormantDaemon(): TorManager | null {
+  return dormantDaemon;
+}
+
 /**
  * Resolves once the background sync releases Tor ownership, or `timeoutMs` elapses — whichever
  * comes first. Resolves immediately if nothing currently owns it. Used by the foreground-resume
@@ -129,4 +159,44 @@ export function waitForBackgroundSyncRelease(timeoutMs: number): Promise<void> {
     releaseListeners.add(onRelease);
     const timer = setTimeout(finish, timeoutMs);
   });
+}
+
+// ── Foreground-side race guard (TS-3/TS-4/TS-5 regression lock) ────────────────────────────────────
+
+/**
+ * Runs `action` immediately if nothing currently owns the shared Tor daemon. If the background sync
+ * currently owns it, asks it to abort at its next checkpoint (`requestBackgroundSyncAbort`) and waits
+ * (bounded by `timeoutMs`, default 10s — the same bound App.tsx's other callers use) for it to
+ * release ownership before running `action` — so a foreground caller (dormancy `enter()`, the
+ * `StiqTorNetworkChange` live path, dormancy `exit()`/resume) never starts a second, concurrent Tor
+ * operation on top of an in-flight background one and stomps it.
+ *
+ * `isStillValid`, if given, is re-checked right before `action` runs (both on the immediate path and
+ * after the wait): if it returns false, `action` is skipped. This matters for the awaited path
+ * specifically — by the time the wait resolves, the situation that motivated the call may no longer
+ * hold (e.g. the app already resumed to the foreground through a different path while this was
+ * pending), and re-running `action` against stale state would itself be a race.
+ *
+ * This is the single coordination primitive behind the three foreground call sites that must yield to
+ * a live background sync rather than racing it; see App.tsx's dormancy `enter()`, the network-change
+ * handler, and `resumeFromDormant()`.
+ */
+export function runYieldingToBackgroundSync(
+  action: () => void,
+  opts?: {timeoutMs?: number; isStillValid?: () => boolean},
+): void {
+  const isStillValid = opts?.isStillValid ?? (() => true);
+  if (!backgroundSyncOwnsTorNow()) {
+    if (isStillValid()) {
+      action();
+    }
+    return;
+  }
+  requestBackgroundSyncAbort();
+  void (async () => {
+    await waitForBackgroundSyncRelease(opts?.timeoutMs ?? 10_000);
+    if (isStillValid()) {
+      action();
+    }
+  })();
 }

@@ -24,26 +24,52 @@ interface StiqTorDormancy {
   setActive?: () => void;
 }
 
-/** Put the running Tor daemon into its low-power dormant state (SIGNAL DORMANT). No-op when the
- *  native module or method is absent; never throws. */
+/**
+ * Put the running Tor daemon into its low-power dormant state (SIGNAL DORMANT). Never throws.
+ * Returns `true` when the signal was DISPATCHED to the native module (method present), `false` only
+ * when the module/method is absent (non-Android build / jest / an older native build).
+ *
+ * Note the return value reports *dispatch*, not *delivery*: the native `setDormant` is deliberately
+ * fire-and-forget over the control socket (guarded, resolves regardless), so a live daemon that never
+ * consumes the signal simply stays warm (not idled) — a benign outcome that is preferable to throwing
+ * away a bootstrapped daemon over a transient control-socket hiccup. The caller (App.tsx `enter()`)
+ * uses a `false` return as its cue to fall back to a force-kill teardown for the case that actually
+ * warrants it — no native module to signal through; the *no live daemon* case is handled by its own
+ * `manager.isLive()` pre-check. A genuine daemon death is detected independently by the always-attached
+ * control-socket monitor and the `isLive()` check on the resume path, not by this return value.
+ */
 export function torDormant(
   native: StiqTorDormancy | undefined = (NativeModules as {StiqTor?: StiqTorDormancy}).StiqTor,
-): void {
+): boolean {
   try {
-    native?.setDormant?.();
+    if (native?.setDormant) {
+      native.setDormant();
+      return true;
+    }
+    return false;
   } catch {
-    // native module absent (non-Android build) or the call failed — ignore
+    // native module absent (non-Android build) or the call failed — treat as not-signalled
+    return false;
   }
 }
 
-/** Wake the running Tor daemon back to an active session (SIGNAL ACTIVE). No-op when the native
- *  module or method is absent; never throws. */
+/**
+ * Wake the running Tor daemon back to an active session (SIGNAL ACTIVE). Never throws. Returns
+ * `true` when the signal was dispatched to the native module (method present); `false` only when the
+ * module/method is absent. Dispatch-not-delivery, same best-effort semantics as {@link torDormant}
+ * (exit()'s real resume correctness comes from the subsequent `isLive()` check, not this return).
+ */
 export function torActive(
   native: StiqTorDormancy | undefined = (NativeModules as {StiqTor?: StiqTorDormancy}).StiqTor,
-): void {
+): boolean {
   try {
-    native?.setActive?.();
+    if (native?.setActive) {
+      native.setActive();
+      return true;
+    }
+    return false;
   } catch {
-    // native module absent (non-Android build) or the call failed — ignore
+    // native module absent (non-Android build) or the call failed — treat as not-signalled
+    return false;
   }
 }

@@ -20,8 +20,10 @@ logging. The relay process itself binds loopback only and knows nothing about To
 
 | File | Purpose |
 |---|---|
-| `torrc` | Tor v3 hidden-service config; zero logging; intro-point DoS defense. |
+| `torrc` | Tor v3 hidden-service config reference (merged view of all the torrc.d drop-ins `stiq-up.sh` actually writes — see "Single-onion mode" below); zero logging; intro-point DoS defense. |
 | `stiq-relay.service` | Hardened systemd unit; runs unprivileged; discards all output. |
+| `stiq-vanguards.service` | Optional layer-3 guard addon (`STIQ_VANGUARDS=1`); skipped under single-onion mode. |
+| `tor_defense_check.sh` | Standing health check: PoW/intro-DoS, single-onion mode, all HS descriptors. |
 | `firewall-nftables.sh` | Drops all inbound except loopback + established. |
 
 ## Deploy procedure (Debian/Ubuntu target)
@@ -83,6 +85,37 @@ criterion.
   onion. Revisit during onboarding (Step 6); it adds an out-of-band key per user.
 - Never commit `config.json`, `/var/lib/tor/stiq-relay/hs_ed25519_secret_key`, or the
   `hostname` file. They are git-ignored.
+
+## Single-onion mode (`RELAY_SINGLE_ONION`, default 1)
+
+`deploy/stiq-up.sh` runs every hidden service on this box (relay + dashboard + the optional
+SSH-recovery onion) in Tor's official **single onion service** mode by default:
+`HiddenServiceNonAnonymousMode 1` + `HiddenServiceSingleHopMode 1` + `SocksPort 0`, written as a
+dedicated drop-in, `/etc/tor/torrc.d/stiq-base.conf`. This drops the SERVER's own 3-hop path to its
+rendezvous point down to one hop — trimming a full circuit build off first-connect, a meaningful
+slice of onion connect latency/jitter. **It does not change how clients reach the service** —
+from a client's perspective this is a completely normal v3 `.onion`, resolved and connected the
+completely normal (3-hop, anonymous) way. It only removes the server's own circuit anonymity toward
+the rendezvous point, which is acceptable here because this box's location/operator was never
+actually hidden (rented hosting, SSH access, a billing trail) — only members' connections are meant
+to stay anonymous.
+
+- **Disable it:** `sudo bash deploy/stiq-up.sh --no-single-onion` (or `RELAY_SINGLE_ONION=0`).
+  Removes `stiq-base.conf` and reloads tor. The `.onion` address is unaffected either way — this
+  never touches `hs_ed25519_secret_key`.
+- **Incompatible with the `vanguards` addon** (`STIQ_VANGUARDS=1`): vanguards defends the very
+  3-hop rendezvous path single-onion mode removes, so `stiq-up.sh` skips installing it (or stops an
+  existing copy) whenever single-onion is on. Use `--no-single-onion` to run vanguards.
+- **Breaks Safe-Browsing's own outbound SOCKS use** (`STIQ_TOR_SOCKS`, `relay/main.go`) unless a
+  second, client-only tor instance is provisioned — `stiq-up.sh` does this automatically whenever
+  Safe-Browsing looks configured (`safe_browsing_api_key` present in `config.json`, or
+  `SAFE_BROWSING_TOR=1`). See `deploy/RUNBOOK_SINGLE_ONION.md` and the `stiq-base.conf` comment in
+  `torrc` for the full mechanics.
+- **Client-auth × single-onion has NO test coverage in this repo.** `RELAY_ONION_AUTH=1` (the
+  default) and `RELAY_SINGLE_ONION=1` (the default) have never been jointly verified against a live
+  Tor daemon here. Before relying on both together in production, run the compatibility gate in
+  **`deploy/RUNBOOK_SINGLE_ONION.md`** on the box — client authorization wins if the two ever
+  conflict; single-onion is the one that gets rolled back.
 
 ## In-app signed APK updates — F-Droid repo over the relay onion (T9)
 
