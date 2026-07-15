@@ -135,7 +135,7 @@ import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
-import {buildChannelComment, buildPostComment, commentParentId, commentRootAuthor, commentRootId, isStiqComment} from '../feed/comments';
+import {buildChannelComment, buildPostComment, commentParentAuthor, commentParentId, commentRootAuthor, commentRootId, isStiqComment} from '../feed/comments';
 import {buildSubscriptionList, subscribedChannelIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
 import {DraftStore} from '../feed/drafts';
@@ -3520,7 +3520,10 @@ export class AppRuntime {
     // feed/comments.ts): kind-1111 comments (any non-note root) and hybrid kind-1 'stiq-comment'
     // notes (root is a plain post — the majority case). Mirrors thread.ts's buildThread union: query
     // the Post bucket once and partition in a single pass instead of a separate .filter call.
-    // The root author pubkey mirrors the gate in handleIncomingEvent's live notifyComment call.
+    // The "is this for me" gate mirrors handleIncomingEvent's live notifyComment call: notify when I
+    // authored the thread ROOT (someone replied to my post) OR the immediate PARENT (someone replied
+    // to MY comment, even inside someone else's thread). A single event is visited once in this loop,
+    // so root===me && parent===me (a reply to my comment on my own post) still yields exactly one row.
     // Honor the legacy all-comments mute the push path checks (allCommentsMuteId) so a muted source
     // doesn't keep listing + lighting the bell.
     const commentsMuted = isSourceMutedSync(allCommentsMuteId);
@@ -3533,8 +3536,9 @@ export class AppRuntime {
     for (const ev of replyEvents) {
       if (commentsMuted) break;
       const rootAuthorPubkey = commentRootAuthor(ev);
-      if (rootAuthorPubkey !== this.myPubkey) continue;
-      if (ev.pubkey === this.myPubkey) continue; // my own reply to my own post — never notify me
+      const parentAuthorPubkey = commentParentAuthor(ev);
+      if (rootAuthorPubkey !== this.myPubkey && parentAuthorPubkey !== this.myPubkey) continue;
+      if (ev.pubkey === this.myPubkey) continue; // my own reply to my own comment/post — never notify me
 
       const rootId = commentRootId(ev);
       if (!rootId) continue;
@@ -6854,10 +6858,15 @@ export class AppRuntime {
     // the majority case, since ordinary user posts are Kind.Post). Hybrid comments do NOT carry
     // NIP-22 uppercase 'E'/'P' root tags — commentRootId()/commentRootAuthor() resolve the
     // root id/author across both shapes instead of reading an 'E'/'P' tag directly.
+    // Notify when I authored the thread ROOT (reply to my post) OR the immediate PARENT (reply to my
+    // comment, even inside someone else's thread) — mirrors deriveNotifications' widened gate. A
+    // single `if` fires at most once per event, so root===me && parent===me still notifies exactly once.
     if ((event.kind === Kind.Comment || (event.kind === Kind.Post && isStiqComment(event))) && this.myPubkey) {
-      // Exclude my own reply to my own post (event.pubkey === me) — a self-reply must never notify me.
+      // Exclude my own reply to my own post/comment (event.pubkey === me) — a self-reply must never notify me.
       const rootAuthorPubkey = commentRootAuthor(event);
-      if (rootAuthorPubkey === this.myPubkey && event.pubkey !== this.myPubkey) {
+      const parentAuthorPubkey = commentParentAuthor(event);
+      const isForMe = rootAuthorPubkey === this.myPubkey || parentAuthorPubkey === this.myPubkey;
+      if (isForMe && event.pubkey !== this.myPubkey) {
         const rootId = commentRootId(event);
         if (rootId) {
           const rootItem = this.feedItemFor(rootId);

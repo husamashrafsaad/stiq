@@ -1,13 +1,16 @@
 import {generateSecretKey, getPublicKey, verifyEvent, type Event} from 'nostr-tools/pure';
 import {
   buildComment,
+  buildNoteComment,
   buildPostComment,
   isStiqComment,
   publishComment,
+  commentParentAuthor,
   commentParentId,
   commentRootAuthor,
   commentRootId,
   refOf,
+  type EventRef,
 } from './comments';
 import {KeyStore, InMemorySecureStorage} from '../keys/keystore';
 
@@ -119,6 +122,66 @@ describe('comment event model', () => {
       const untaggedHybrid = {...post, id: 'sc3', pubkey: 'u3', kind: 1,
         tags: [['t', 'stiq-comment']]} as Event;
       expect(commentRootAuthor(untaggedHybrid)).toBeNull();
+    });
+  });
+
+  describe('commentParentAuthor', () => {
+    it('reads the lowercase p tag for a kind-1111 comment', () => {
+      const comment: Event = {...post, id: 'c1', pubkey: 'commenter', kind: 1111,
+        tags: [['E', 'post1', '', 'author'], ['P', 'author'], ['e', 'c0', '', 'prev'], ['p', 'prev-author']]};
+      expect(commentParentAuthor(comment)).toBe('prev-author');
+    });
+
+    it('reads the SECOND lowercase p tag for a nested hybrid reply (root and parent differ)', () => {
+      const reply = {...post, id: 'sc2', pubkey: 'u2', kind: 1,
+        tags: [
+          ['e', 'post1', '', 'root'],
+          ['e', 'sc1', '', 'reply'],
+          ['p', 'author'], // root author
+          ['p', 'u1'],     // parent (the comment) author
+          ['t', 'stiq-comment'],
+        ]} as Event;
+      expect(commentParentAuthor(reply)).toBe('u1');
+      expect(commentRootAuthor(reply)).toBe('author'); // sanity: root/parent authors genuinely differ
+    });
+
+    it('top-level hybrid reply (parent === root, real buildNoteComment shape): only one p tag, parent author = root author', () => {
+      // Exercises the ACTUAL builder, not a hand-rolled tag list, to pin the finding that
+      // buildNoteComment omits the second 'p' tag whenever parent.pubkey === root.pubkey — which
+      // includes every genuine top-level comment (parent is literally the root).
+      const root: EventRef = {id: 'post1', pubkey: 'author', kind: 1};
+      const unsigned = buildNoteComment('hi', root, root);
+      const pTags = unsigned.tags.filter(t => t[0] === 'p');
+      expect(pTags).toHaveLength(1); // confirms the single-p-tag finding
+      const ev: Event = {...unsigned, id: 'sc-top', pubkey: 'commenter', sig: 's'};
+      expect(commentParentAuthor(ev)).toBe('author'); // parent IS root here, so this is correct
+      expect(commentParentAuthor(ev)).toBe(commentRootAuthor(ev));
+    });
+
+    it('nested hybrid reply where the parent comment is authored by the root author: also collapses to one p tag', () => {
+      // buildNoteComment keys the second 'p' push on pubkey equality, not id equality — so a NESTED
+      // reply (parent.id !== root.id) whose parent happens to be authored by the root author ALSO
+      // only emits one 'p' tag. commentParentAuthor must still resolve it correctly from that one tag.
+      const root: EventRef = {id: 'post1', pubkey: 'author', kind: 1};
+      const parentComment: EventRef = {id: 'sc1', pubkey: 'author', kind: 1}; // same author as root
+      const unsigned = buildNoteComment('nested', root, parentComment);
+      const pTags = unsigned.tags.filter(t => t[0] === 'p');
+      expect(pTags).toHaveLength(1); // still collapses — id differs but pubkey doesn't
+      const ev: Event = {...unsigned, id: 'sc-nested', pubkey: 'commenter', sig: 's'};
+      expect(commentParentAuthor(ev)).toBe('author');
+    });
+
+    it('returns null for a non-comment kind-1 note', () => {
+      expect(commentParentAuthor(post)).toBeNull();
+    });
+
+    it('returns null for an untagged comment', () => {
+      const untaggedNip22: Event = {...post, id: 'c2', pubkey: 'commenter', kind: 1111, tags: []};
+      expect(commentParentAuthor(untaggedNip22)).toBeNull();
+
+      const untaggedHybrid = {...post, id: 'sc3', pubkey: 'u3', kind: 1,
+        tags: [['t', 'stiq-comment']]} as Event;
+      expect(commentParentAuthor(untaggedHybrid)).toBeNull();
     });
   });
 });

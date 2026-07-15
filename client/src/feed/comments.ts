@@ -164,3 +164,42 @@ export function commentRootAuthor(event: Event): string | null {
   }
   return null;
 }
+
+/**
+ * The immediate PARENT's author pubkey of a comment, across both kind-1111 and hybrid kind-1 forms.
+ * NIP-22 kind-1111 comments carry it in the lowercase 'p' tag. Hybrid kind-1 'stiq-comment' notes have
+ * no NIP-22 lowercase-'p' semantics — reasoning from `buildNoteComment` above: it always pushes
+ * root.pubkey's 'p' tag FIRST, then pushes a SECOND 'p' tag for parent.pubkey only when
+ * `parent.pubkey !== root.pubkey`. So a hybrid comment's 'p' tags mean:
+ *   - two 'p' tags  → the SECOND one is the parent author (root and parent are different people).
+ *   - one 'p' tag   → the parent author IS the root author — either because this is a genuine
+ *     top-level comment (parent === root, so trivially same author), or because it's a nested reply
+ *     whose parent happens to be authored by the same person as the root (buildNoteComment collapses
+ *     that case to a single tag too, since it keys the second push on pubkey equality, not id
+ *     equality). Either way the single tag correctly IS the parent author, so we return it rather
+ *     than treating "only one tag" as "unknown".
+ *
+ * ORDERING-ASSUMPTION CAVEAT (read before reusing this for anything security-sensitive): the hybrid
+ * branch relies on `buildNoteComment`'s tag EMISSION ORDER, which is a Stiq-only convention — NIP-10
+ * does not define which 'p' tag is "the parent" for a plain kind-1 note. `isStiqComment()` only checks
+ * for the `['t','stiq-comment']` marker, so a comment from a different (or future) client that reuses
+ * this marker without replicating the exact push order would be misattributed here. It is NOT a
+ * cross-client-robust discriminator, only a same-client one. A sturdier alternative — resolving
+ * `commentParentId()`'s target event from the local store and reading its `.pubkey` directly — exists
+ * for the in-app path, but headless push derivation (headlessNotify.ts) has no event store at all, so
+ * any caller shared between both paths would still need to fall back to this same tag-order heuristic
+ * there; that split isn't worth the extra code path for what is, in practice, an own-client format.
+ * Returns null for anything that isn't one of the two comment shapes Stiq produces, or when no 'p' tag
+ * is present at all.
+ */
+export function commentParentAuthor(event: Event): string | null {
+  if (event.kind === Kind.Comment) {
+    return firstTagValue(event, 'p');
+  }
+  if (isStiqComment(event)) {
+    const pTags = event.tags.filter(t => t[0] === 'p' && t[1]).map(t => t[1]);
+    if (pTags.length === 0) return null;
+    return (pTags.length >= 2 ? pTags[1] : pTags[0]) ?? null;
+  }
+  return null;
+}

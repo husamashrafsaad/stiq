@@ -61,7 +61,7 @@
 import {notifyChannel, notifyComment, notifyDm} from './notifications';
 import {openDM} from '../dm/dm';
 import {Kind, GroupKind, KIND_VOICE_MESSAGE} from '../contracts';
-import {isStiqComment, commentRootAuthor, commentRootId} from '../feed/comments';
+import {isStiqComment, commentParentAuthor, commentRootAuthor, commentRootId} from '../feed/comments';
 import type {PostType} from './prefs';
 import type {Event} from '../nostr/events';
 
@@ -118,10 +118,14 @@ export interface HeadlessNotifyDeps {
  *       'public', ev.created_at). The channel name isn't resolvable headless, so the h-tag id doubles
  *       as the display name (the composer renders "#<id> — new post").
  *   (c) each comment (kind-1111 NIP-22, or the hybrid kind-1 'stiq-comment') whose thread ROOT author
- *       is `myPubkey` (commentRootAuthor — read straight off the comment's own tags, see its doc) and
- *       whose own author is NOT me (never notify a self-reply) → notifyComment(rootId, '', postType,
- *       ev.created_at). A comment whose root author can't be established (neither shape matched, or the
- *       relevant tag is missing/malformed) is SKIPPED rather than guessed at.
+ *       OR immediate PARENT author is `myPubkey` (commentRootAuthor / commentParentAuthor — read
+ *       straight off the comment's own tags, see their docs in feed/comments.ts; a reply to MY comment
+ *       inside someone else's thread notifies too, not just a reply to my own post) and whose own
+ *       author is NOT me (never notify a self-reply) → notifyComment(rootId, '', postType,
+ *       ev.created_at). A single `if` below fires at most once per event, so a reply to my comment on
+ *       my own post (root===me AND parent===me) still yields exactly one notifyComment call — never
+ *       two. A comment whose root AND parent author can't be established (neither shape matched, or
+ *       the relevant tags are missing/malformed) is SKIPPED rather than guessed at.
  *
  * The composers own all suppression (HWM, session floor, isNotifAllowed, mute); this only picks which
  * events to offer them. Never throws — a bad event is skipped so the sync task always completes.
@@ -150,7 +154,10 @@ export async function deriveHeadlessNotifications(deps: HeadlessNotifyDeps): Pro
     if (ev.kind === Kind.Comment || isStiqComment(ev)) {
       if (!myPubkey || ev.pubkey === myPubkey) continue; // no active identity, or a self-reply
       const rootAuthor = commentRootAuthor(ev);
-      if (rootAuthor !== myPubkey) continue; // not a reply to MY post, or root author unresolvable
+      const parentAuthor = commentParentAuthor(ev);
+      // Reply to my post OR reply to my comment (even inside someone else's thread). Root===me AND
+      // parent===me (a reply to my own comment on my own post) still only reaches this single call.
+      if (rootAuthor !== myPubkey && parentAuthor !== myPubkey) continue;
       const rootId = commentRootId(ev);
       if (!rootId) continue;
       await notifyComment(rootId, '', rootPostTypeOf(ev), ev.created_at);

@@ -192,3 +192,222 @@ describe('AppRuntime — reply notifications across both comment representations
     runtime.dispose();
   });
 });
+
+/**
+ * Widened "is this for me" gate (P1.3): a reply to MY COMMENT — even inside someone ELSE's thread —
+ * must notify too, not just a reply to my own thread ROOT. Covers both comment representations, the
+ * in-app list AND the foreground push trigger, plus the critical no-double-notify case where I am
+ * BOTH the root author and the parent author (someone replies to my comment on my OWN post).
+ */
+describe('AppRuntime — reply-to-my-comment notifications (root author OR parent author === me)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('hybrid: a reply to my comment on SOMEONE ELSE\'s post notifies, with "replied to your comment on" copy', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const me = runtime.getPubkey()!;
+
+    const theirPost = finalizeEvent(
+      {kind: Kind.Post, created_at: 100, tags: [], content: 'their post'},
+      generateSecretKey(),
+    );
+    store.save(theirPost);
+    const rootRef: EventRef = {id: theirPost.id, pubkey: theirPost.pubkey, kind: Kind.Post};
+
+    const myComment = await signAsMe(runtime, buildPostComment('my take', rootRef, rootRef));
+    store.save(myComment);
+    const parentRef: EventRef = {id: myComment.id, pubkey: me, kind: myComment.kind};
+
+    const theirReply = finalizeEvent(buildPostComment('nice take!', rootRef, parentRef), generateSecretKey());
+    store.save(theirReply);
+
+    const items = runtime.deriveNotifications();
+    const row = items.find(i => i.id === theirReply.id);
+    expect(row).toBeDefined();
+    expect(row?.kind).toBe('reply');
+    expect(row?.target).toEqual({kind: 'post', rootId: theirPost.id});
+    expect(row?.action).toBe('replied to your comment on');
+    runtime.dispose();
+  });
+
+  it('kind-1111: a reply to my comment on someone else\'s ARTICLE notifies', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const me = runtime.getPubkey()!;
+
+    const theirArticle = finalizeEvent(
+      {kind: Kind.Article, created_at: 100, tags: [['d', 'x']], content: 'their article'},
+      generateSecretKey(),
+    );
+    store.save(theirArticle);
+    const rootRef: EventRef = {id: theirArticle.id, pubkey: theirArticle.pubkey, kind: Kind.Article};
+
+    const myComment = await signAsMe(runtime, buildPostComment('my take', rootRef, rootRef));
+    store.save(myComment);
+    const parentRef: EventRef = {id: myComment.id, pubkey: me, kind: myComment.kind};
+
+    const theirReply = finalizeEvent(buildPostComment('interesting!', rootRef, parentRef), generateSecretKey());
+    store.save(theirReply);
+
+    const items = runtime.deriveNotifications();
+    const row = items.find(i => i.id === theirReply.id);
+    expect(row).toBeDefined();
+    expect(row?.action).toBe('replied to your comment on');
+    runtime.dispose();
+  });
+
+  it('foreground push trigger fires notifyComment for a reply to my comment on someone else\'s post', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const me = runtime.getPubkey()!;
+    const spy = jest.spyOn(notificationsModule, 'notifyComment').mockResolvedValue(undefined);
+
+    const theirPost = finalizeEvent(
+      {kind: Kind.Post, created_at: 100, tags: [], content: 'their post'},
+      generateSecretKey(),
+    );
+    store.save(theirPost);
+    const rootRef: EventRef = {id: theirPost.id, pubkey: theirPost.pubkey, kind: Kind.Post};
+
+    const myComment = await signAsMe(runtime, buildPostComment('my take', rootRef, rootRef));
+    store.save(myComment);
+    const parentRef: EventRef = {id: myComment.id, pubkey: me, kind: myComment.kind};
+
+    const unsigned = {...buildPostComment('nice take!', rootRef, parentRef), created_at: 200};
+    const theirReply = finalizeEvent(unsigned, generateSecretKey());
+    store.save(theirReply);
+    runtime.handleIncomingEvent(theirReply);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(spy).toHaveBeenCalledWith(theirPost.id, expect.any(String), 'note', 200);
+    spy.mockRestore();
+    runtime.dispose();
+  });
+
+  it('a reply to my comment on MY OWN post (root===me AND parent===me) produces EXACTLY ONE row, not two', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const me = runtime.getPubkey()!;
+
+    const myPost = finalizeEvent(
+      {kind: Kind.Post, created_at: 100, tags: [], content: 'my post'},
+      generateSecretKey(),
+    );
+    store.save(myPost);
+    const rootRef: EventRef = {id: myPost.id, pubkey: me, kind: Kind.Post};
+
+    const myComment = await signAsMe(runtime, buildPostComment('my own follow-up', rootRef, rootRef));
+    store.save(myComment);
+    const parentRef: EventRef = {id: myComment.id, pubkey: me, kind: myComment.kind};
+
+    const theirReply = finalizeEvent(buildPostComment('replying to your comment', rootRef, parentRef), generateSecretKey());
+    store.save(theirReply);
+
+    const items = runtime.deriveNotifications();
+    const matches = items.filter(i => i.id === theirReply.id);
+    expect(matches).toHaveLength(1); // not two rows for root-match + parent-match
+    runtime.dispose();
+  });
+
+  it('foreground push trigger fires notifyComment EXACTLY ONCE for a reply to my comment on my own post', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const me = runtime.getPubkey()!;
+    const spy = jest.spyOn(notificationsModule, 'notifyComment').mockResolvedValue(undefined);
+
+    const myPost = finalizeEvent(
+      {kind: Kind.Post, created_at: 100, tags: [], content: 'my post'},
+      generateSecretKey(),
+    );
+    store.save(myPost);
+    const rootRef: EventRef = {id: myPost.id, pubkey: me, kind: Kind.Post};
+
+    const myComment = await signAsMe(runtime, buildPostComment('my own follow-up', rootRef, rootRef));
+    store.save(myComment);
+    const parentRef: EventRef = {id: myComment.id, pubkey: me, kind: myComment.kind};
+
+    const unsigned = {...buildPostComment('replying to your comment', rootRef, parentRef), created_at: 200};
+    const theirReply = finalizeEvent(unsigned, generateSecretKey());
+    store.save(theirReply);
+    runtime.handleIncomingEvent(theirReply);
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+    runtime.dispose();
+  });
+
+  it('I reply to my own comment (on someone else\'s post) — never notifies (self-reply, even as parent author)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const me = runtime.getPubkey()!;
+
+    const theirPost = finalizeEvent(
+      {kind: Kind.Post, created_at: 100, tags: [], content: 'their post'},
+      generateSecretKey(),
+    );
+    store.save(theirPost);
+    const rootRef: EventRef = {id: theirPost.id, pubkey: theirPost.pubkey, kind: Kind.Post};
+
+    const myComment = await signAsMe(runtime, buildPostComment('my take', rootRef, rootRef));
+    store.save(myComment);
+    const parentRef: EventRef = {id: myComment.id, pubkey: me, kind: myComment.kind};
+
+    const myOwnFollowup = await signAsMe(runtime, buildPostComment('adding to my own comment', rootRef, parentRef));
+    store.save(myOwnFollowup);
+
+    const items = runtime.deriveNotifications();
+    expect(items.some(i => i.id === myOwnFollowup.id)).toBe(false);
+    runtime.dispose();
+  });
+
+  it('a reply to someone ELSE\'s comment on someone ELSE\'s post, not involving me, never notifies', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    await runtime.getPubkey(); // ensure identity loaded; not used directly below
+
+    const postAuthorSk = generateSecretKey();
+    const theirPost = finalizeEvent({kind: Kind.Post, created_at: 100, tags: [], content: 'their post'}, postAuthorSk);
+    store.save(theirPost);
+    const rootRef: EventRef = {id: theirPost.id, pubkey: theirPost.pubkey, kind: Kind.Post};
+
+    const commentAuthorSk = generateSecretKey();
+    const someonesComment = finalizeEvent(buildPostComment('their take', rootRef, rootRef), commentAuthorSk);
+    store.save(someonesComment);
+    const parentRef: EventRef = {id: someonesComment.id, pubkey: someonesComment.pubkey, kind: someonesComment.kind};
+
+    const thirdPartyReply = finalizeEvent(buildPostComment('agreed', rootRef, parentRef), generateSecretKey());
+    store.save(thirdPartyReply);
+
+    const items = runtime.deriveNotifications();
+    expect(items.some(i => i.id === thirdPartyReply.id)).toBe(false);
+    runtime.dispose();
+  });
+
+  it('the `replies` pref set to false suppresses a reply-to-my-comment row too', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    const me = runtime.getPubkey()!;
+
+    const theirPost = finalizeEvent(
+      {kind: Kind.Post, created_at: 100, tags: [], content: 'their post'},
+      generateSecretKey(),
+    );
+    store.save(theirPost);
+    const rootRef: EventRef = {id: theirPost.id, pubkey: theirPost.pubkey, kind: Kind.Post};
+
+    const myComment = await signAsMe(runtime, buildPostComment('my take', rootRef, rootRef));
+    store.save(myComment);
+    const parentRef: EventRef = {id: myComment.id, pubkey: me, kind: myComment.kind};
+
+    const theirReply = finalizeEvent(buildPostComment('nice take!', rootRef, parentRef), generateSecretKey());
+    store.save(theirReply);
+
+    // Sanity: with replies ON (default), it shows.
+    expect(runtime.deriveNotifications().some(i => i.id === theirReply.id)).toBe(true);
+
+    await runtime.setNotificationPrefs({...runtime.getNotificationPrefs(), replies: false});
+    expect(runtime.deriveNotifications().some(i => i.id === theirReply.id)).toBe(false);
+    runtime.dispose();
+  });
+});

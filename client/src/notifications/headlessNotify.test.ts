@@ -278,3 +278,118 @@ describe('deriveHeadlessNotifications — comments (both event shapes)', () => {
     expect(fired).toHaveLength(0); // 'K' tag → resolved postType 'article' → gated off by prefs
   });
 });
+
+/**
+ * Widened "is this for me" gate (P1.3), headless path: a reply to MY COMMENT — even inside someone
+ * ELSE's thread — must notify, not just a reply to my own thread ROOT. Mirrors the in-app coverage in
+ * AppRuntime.commentNotifications.test.ts, but exercised through the real headless composer + prefs
+ * gate (not a spy), since that's the only way to observe `replies: false` actually suppressing delivery
+ * here (notifyComment itself, not deriveHeadlessNotifications, owns the isPushAllowed check).
+ */
+describe('deriveHeadlessNotifications — comments: reply-to-my-comment (root OR parent author === me)', () => {
+  const asEvent = (
+    unsigned: {kind: number; created_at: number; tags: string[][]; content: string},
+    authorPubkey: string,
+    id: string,
+  ): Event => ({...unsigned, id, pubkey: authorPubkey, sig: '0'.repeat(128)}) as Event;
+
+  afterEach(async () => {
+    await savePrefs(DEFAULT_PREFS);
+  });
+
+  it('hybrid: fires notifyComment for a reply to my comment on SOMEONE ELSE\'s post', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const postAuthor = getPublicKey(generateSecretKey());
+    const replier = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'm'.repeat(64), pubkey: postAuthor, kind: Kind.Post}; // NOT my post
+    const myComment: EventRef = {id: 'n'.repeat(64), pubkey: myPubkey, kind: Kind.Post}; // MY comment on it
+
+    const unsigned = buildNoteComment('replying to you', root, myComment);
+    const ev = asEvent(unsigned, replier, 'o'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+
+    expect(fired).toHaveLength(1);
+    expect(fired[0]).toEqual({
+      title: 'Someone replied',
+      channelId: 'comment',
+      target: {kind: 'post', rootId: root.id}, // still routes to the thread root, not the comment
+    });
+  });
+
+  it('kind-1111: fires notifyComment for a reply to my comment on someone else\'s article', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const articleAuthor = getPublicKey(generateSecretKey());
+    const replier = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'p'.repeat(64), pubkey: articleAuthor, kind: Kind.Article};
+    const myComment: EventRef = {id: 'q'.repeat(64), pubkey: myPubkey, kind: Kind.Comment};
+
+    const unsigned = buildComment('agreed', root, myComment);
+    const ev = asEvent(unsigned, replier, 'r'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+    expect(fired).toHaveLength(1);
+  });
+
+  it('fires EXACTLY ONCE (not twice) for a reply to my comment on MY OWN post (root===me AND parent===me)', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const replier = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 's'.repeat(64), pubkey: myPubkey, kind: Kind.Post}; // my own post
+    const myComment: EventRef = {id: 't'.repeat(64), pubkey: myPubkey, kind: Kind.Post}; // my own comment on it
+
+    const unsigned = buildNoteComment('replying to your comment', root, myComment);
+    const ev = asEvent(unsigned, replier, 'u'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+    expect(fired).toHaveLength(1); // one event in ⇒ at most one notifyComment call, never two
+  });
+
+  it('does not notify when I reply to my own comment (self-reply, even though I am the parent author)', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const postAuthor = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'v'.repeat(64), pubkey: postAuthor, kind: Kind.Post};
+    const myComment: EventRef = {id: 'w'.repeat(64), pubkey: myPubkey, kind: Kind.Post};
+
+    const unsigned = buildNoteComment('adding to my own comment', root, myComment);
+    const ev = asEvent(unsigned, myPubkey, 'x'.repeat(64)); // authored by ME
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+    expect(fired).toHaveLength(0);
+  });
+
+  it('does not notify for a reply to someone ELSE\'s comment on someone ELSE\'s post, not involving me', async () => {
+    setSessionFloor(nowSec() - 900);
+    const myPubkey = getPublicKey(generateSecretKey());
+    const postAuthor = getPublicKey(generateSecretKey());
+    const commentAuthor = getPublicKey(generateSecretKey());
+    const thirdParty = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: 'y'.repeat(64), pubkey: postAuthor, kind: Kind.Post};
+    const someonesComment: EventRef = {id: 'z'.repeat(64), pubkey: commentAuthor, kind: Kind.Post};
+
+    const unsigned = buildNoteComment('agreed', root, someonesComment);
+    const ev = asEvent(unsigned, thirdParty, '1'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+    expect(fired).toHaveLength(0);
+  });
+
+  it('the `replies` pref set to false suppresses a reply-to-my-comment push too', async () => {
+    setSessionFloor(nowSec() - 900);
+    await savePrefs({...DEFAULT_PREFS, replies: false});
+    const myPubkey = getPublicKey(generateSecretKey());
+    const postAuthor = getPublicKey(generateSecretKey());
+    const replier = getPublicKey(generateSecretKey());
+    const root: EventRef = {id: '2'.repeat(64), pubkey: postAuthor, kind: Kind.Post};
+    const myComment: EventRef = {id: '3'.repeat(64), pubkey: myPubkey, kind: Kind.Post};
+
+    const unsigned = buildNoteComment('replying to you', root, myComment);
+    const ev = asEvent(unsigned, replier, '4'.repeat(64));
+
+    await deriveHeadlessNotifications({events: [ev], mySk: null, myPubkey, followedGroupIds: new Set()});
+    expect(fired).toHaveLength(0); // notifyComment's own isPushAllowed check suppresses it
+  });
+});
