@@ -116,7 +116,7 @@ export interface MainScreenProps {
    * channel/group-only writes (LiveChat/LiveActivity/GroupChat are excluded from the feed cache), so
    * memos that read channel/group/identity data key on these instead. See AppSnapshot.storeVersions.
    */
-  storeVersions?: {channels: number; groups: number; identity: number; thread?: number};
+  storeVersions?: {channels: number; groups: number; identity: number; thread?: number; config?: number};
   inbox: Conversation[];
   channels: Channel[];
   currentUserPubkey: string | null;
@@ -210,6 +210,8 @@ export interface MainScreenProps {
   onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
   /** Organizer announcement banner for the Log tab (kind-30078 stiq:community). */
   onGetAnnouncement?: () => {text: string; until?: number} | null;
+  /** Organizer-curated featured spaces for the Log tab (kind-30078 stiq:featured). */
+  onGetFeatured?: () => readonly import('../../channels/featured').FeaturedRow[];
   onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../../feed/feed').FeedItem | null; thread: CommentNode[]};
@@ -422,7 +424,7 @@ export function MainScreen({
   torBootstrap,
   torPhase,
   feed,
-  storeVersions = {channels: 0, groups: 0, identity: 0, thread: 0},
+  storeVersions = {channels: 0, groups: 0, identity: 0, thread: 0, config: 0},
   inbox,
   channels,
   currentUserPubkey,
@@ -476,6 +478,7 @@ export function MainScreen({
   onGetPinnedHistory,
   onGetGuide,
   onGetAnnouncement,
+  onGetFeatured,
   onGetModLog,
   onGetLogPost,
   onGetPostItem,
@@ -1217,9 +1220,24 @@ export function MainScreen({
     () => (openPost && onGetPinnedHistory ? onGetPinnedHistory(openPost.id, openPost.authorPubkey) : null),
     [openPost, feed],
   );
-  const guide = useMemo(() => (tab === 'log' ? onGetGuide?.() ?? null : null), [tab, feed]);
+  // Guide + announcement come from organizer-signed docs (kind-30023 / kind-30078), NOT from the
+  // feed cache — a config-only write never moves `feed`, so keying these on it left a freshly
+  // published banner invisible until some unrelated post happened to rebuild the feed. Key on the
+  // scoped config signal instead (#6, same fix as channelMsgs/openGroup*).
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const announcement = useMemo(() => (tab === 'log' ? onGetAnnouncement?.() ?? null : null), [tab, feed]);
+  const guide = useMemo(() => (tab === 'log' ? onGetGuide?.() ?? null : null), [tab, storeVersions.config]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const announcement = useMemo(
+    () => (tab === 'log' ? onGetAnnouncement?.() ?? null : null),
+    [tab, storeVersions.config],
+  );
+  // Featured spaces resolve the organizer's list against live channel/group metadata, so they move
+  // on a config write (the list itself) OR on a channels/groups write (an owner renaming a space).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const featuredSpaces = useMemo(
+    () => (tab === 'log' ? onGetFeatured?.() ?? [] : []),
+    [tab, storeVersions.config, storeVersions.channels, storeVersions.groups],
+  );
   // Mod log is a full store scan — compute only while the Log tab is open, once per snapshot.
   const modLog = useMemo(() => (tab === 'log' ? onGetModLog?.() ?? [] : []), [tab, feed]);
   // Moderator console data (member-report queue + active bans). Also store scans, so compute only
@@ -1389,6 +1407,17 @@ export function MainScreen({
         guideTitle={guide?.title}
         guideUpdatedAt={guide?.updatedAt}
         announcementText={announcement?.text}
+        featuredSpaces={featuredSpaces}
+        onOpenFeatured={(ref, type) => {
+          cancelSearch();
+          if (type === 'channel') {
+            markSourceSeen(chSeenId(ref), onGetChannelMessages(ref));
+            setChannelDetailOpen(false);
+            setOpenChannelId(ref);
+          } else {
+            setOpenGroupId(ref);
+          }
+        }}
         entries={modLog}
         getProfile={onGetProfile}
         onOpenLogPost={info => setLogPostInfo(info)}
@@ -1397,7 +1426,10 @@ export function MainScreen({
         pendingReportCount={pendingReports.length}
       />
     );
-  }, [tab, isModerator, guide, modLog, pendingReports.length]);
+    // `announcement`/`featuredSpaces` are load-bearing deps, not decoration: both come from
+    // organizer config docs that move independently of the feed, so omitting them left a freshly
+    // published banner computed-but-never-rendered until some unrelated log change rebuilt this.
+  }, [tab, isModerator, guide, announcement, featuredSpaces, modLog, pendingReports.length]);
   /* eslint-enable react-hooks/exhaustive-deps */
 
   // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,

@@ -7,11 +7,17 @@ import {
   currentLimits,
   currentStoragePolicy,
   currentSeededBridges,
+  currentCommunityConfig,
+  currentFeaturedSpaces,
   toRetentionPolicy,
   ORGANIZER_D_MODERATORS,
   ORGANIZER_D_LIMITS,
   ORGANIZER_D_STORAGE,
   ORGANIZER_D_BRIDGES,
+  ORGANIZER_D_COMMUNITY,
+  ORGANIZER_D_FEATURED,
+  MAX_FEATURED_SPACES,
+  MAX_FEATURED_LABEL,
 } from './organizerConfig';
 import {REACTION_RETENTION, TIMELINE_RETENTION} from '../nostr/sqliteStore';
 
@@ -242,5 +248,130 @@ describe('organizerConfig — seeded bridges (T14 stiq:bridges)', () => {
     expect(currentSeededBridges(store, ORGANIZER_NPUB)).toBeUndefined();
     store.save(appData(ORGANIZER_HEX, ORGANIZER_D_BRIDGES, [], JSON.stringify({b: [SNOWFLAKE]}), 3));
     expect(currentSeededBridges(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+});
+
+describe('organizerConfig — community (announcement banner)', () => {
+  // The exact wire `sanitizeCommunity` emits (issuer/organizer-server.mjs) for a banner the
+  // organizer typed into the dashboard and left un-expiring. If this drifts, the banner dies
+  // silently: the client renders nothing and the dashboard still reports "published".
+  const SERVER_WIRE = JSON.stringify({
+    nm: 'Test community',
+    desc: 'A tagline.',
+    icn: '🌿',
+    acc: '#8a8f98',
+    dv: 'list',
+    ew: 0,
+    ae: true,
+    ad: true,
+    ann: {t: 'Welcome! Read the guide before posting.', u: 0},
+  });
+
+  it('parses the announcement out of the organizer server wire', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_COMMUNITY, [], SERVER_WIRE));
+    expect(currentCommunityConfig(store, ORGANIZER_NPUB)?.announcement).toEqual({
+      text: 'Welcome! Read the guide before posting.',
+      until: 0,
+    });
+  });
+
+  it('omits the announcement when the organizer left the banner blank', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_COMMUNITY, [], JSON.stringify({nm: 'X', ann: {t: '', u: 0}})));
+    expect(currentCommunityConfig(store, ORGANIZER_NPUB)?.announcement).toBeUndefined();
+  });
+
+  it('ignores a stiq:community doc signed by a non-organizer', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(MOD_A, ORGANIZER_D_COMMUNITY, [], SERVER_WIRE));
+    expect(currentCommunityConfig(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+});
+
+describe('organizerConfig — featured spaces', () => {
+  const COORD = `30311:${'d'.repeat(64)}:general`;
+  const wire = (items: unknown[]): string => JSON.stringify({v: 1, items});
+
+  it('returns undefined with no organizer and with nothing published', () => {
+    const store = new InMemoryEventStore();
+    expect(currentFeaturedSpaces(store, undefined)).toBeUndefined();
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('parses refs, types and labels in the organizer\'s order', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], wire([
+      {a: COORD, t: 'channel', l: 'Start here'},
+      {a: 'g1', t: 'group', n: 'Team'},
+    ])));
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toEqual([
+      {ref: COORD, type: 'channel', label: 'Start here', name: undefined},
+      {ref: 'g1', type: 'group', label: undefined, name: 'Team'},
+    ]);
+  });
+
+  it('distinguishes "cleared the rail" (empty) from "never published" (undefined)', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], wire([])));
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toEqual([]);
+  });
+
+  it('drops entries that could never be routed, and de-dupes repeated refs', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], wire([
+      {a: COORD, t: 'channel'},
+      {a: COORD, t: 'channel'}, // duplicate
+      {a: 'g1', t: 'wat'}, // unknown type
+      {a: '', t: 'group'}, // empty ref
+      {t: 'group'}, // missing ref
+      null,
+    ])));
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toEqual([
+      {ref: COORD, type: 'channel', label: undefined, name: undefined},
+    ]);
+  });
+
+  it('caps the rail and truncates an over-long label', () => {
+    const store = new InMemoryEventStore();
+    const many = Array.from({length: 20}, (_, i) => ({a: `g${i}`, t: 'group', l: 'x'.repeat(80)}));
+    const rows = currentFeaturedSpaces(store, ORGANIZER_NPUB) ?? [];
+    expect(rows).toHaveLength(0);
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], wire(many)));
+    const capped = currentFeaturedSpaces(store, ORGANIZER_NPUB)!;
+    expect(capped).toHaveLength(MAX_FEATURED_SPACES);
+    expect(capped[0]!.label).toHaveLength(MAX_FEATURED_LABEL);
+  });
+
+  it('returns undefined for malformed JSON or a non-array items', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], 'not json', 1));
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toBeUndefined();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], JSON.stringify({items: 'nope'}), 2));
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('parses the organizer server wire verbatim, blank label/name included', () => {
+    // Byte-for-byte what issuer/organizer-server.mjs sanitizeFeatured() emits — it always writes
+    // `l` and `n`, using '' for "unset". If this drifts, the dashboard reports a successful publish
+    // while the rail renders wrong (or not at all), with nothing to point at.
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], JSON.stringify({
+      v: 1,
+      items: [
+        {a: COORD, t: 'channel', l: 'Start here', n: ''},
+        {a: 'g1', t: 'group', l: '', n: 'Team'},
+      ],
+    })));
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toEqual([
+      {ref: COORD, type: 'channel', label: 'Start here', name: undefined},
+      {ref: 'g1', type: 'group', label: undefined, name: 'Team'},
+    ]);
+  });
+
+  it('ignores a stiq:featured doc signed by a non-organizer', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(MOD_A, ORGANIZER_D_FEATURED, [], wire([{a: COORD, t: 'channel'}])));
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toBeUndefined();
   });
 });

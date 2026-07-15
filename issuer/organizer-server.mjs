@@ -222,6 +222,7 @@ const PERMISSIONS_PATH = join(__dirname, 'permissions.json');
 const MOD_LIMITS_PATH  = join(__dirname, 'mod_limits.json');
 const GOV_PATH         = join(__dirname, 'gov.json');
 const COMMUNITY_CFG_PATH = join(__dirname, 'community.json');
+const FEATURED_PATH      = join(__dirname, 'featured.json');
 const RANKING_PATH       = join(__dirname, 'ranking.json');
 const STORAGE_PATH       = join(__dirname, 'storage.json');
 const BRIDGES_PATH       = join(__dirname, 'bridges.json');
@@ -697,6 +698,44 @@ function loadCommunity() {
   catch { return JSON.parse(JSON.stringify(DEFAULT_COMMUNITY)); }
 }
 function saveCommunity(c) { writeJsonAtomic(COMMUNITY_CFG_PATH, c); }
+
+// ── Featured spaces (kind-30078 stiq:featured) ───────────────────────────────────
+// The organizer's ORDERED rail atop the Log tab. Wire {v:1, items:[{a,t,l,n}]} — `a` = the space ref
+// (a `30311:<owner>:<d>` coordinate for a channel, a group id for a group), `t` = 'channel'|'group',
+// `l` = the organizer's label chip, `n` = a name snapshot used ONLY as the client's fallback when the
+// space's own metadata is unreachable (NIP-29 groups are off-firehose). The client re-validates and
+// re-caps all of this (moderation/organizerConfig.ts currentFeaturedSpaces) — these caps MUST match
+// MAX_FEATURED_SPACES / MAX_FEATURED_LABEL there, or the dashboard would silently publish rows the
+// app drops on the floor.
+const MAX_FEATURED = 12;
+const MAX_FEATURED_LABEL = 24;
+const FEATURED_TYPES = ['channel', 'group'];
+
+function sanitizeFeatured(body) {
+  const src = Array.isArray(body?.items) ? body.items : [];
+  const seen = new Set();
+  const items = [];
+  for (const it of src) {
+    if (!it || typeof it !== 'object') continue;
+    const a = typeof it.a === 'string' ? it.a.trim() : '';
+    if (!a || seen.has(a)) continue;
+    if (!FEATURED_TYPES.includes(it.t)) continue;
+    seen.add(a);
+    items.push({
+      a,
+      t: it.t,
+      l: (typeof it.l === 'string' ? it.l : '').slice(0, MAX_FEATURED_LABEL),
+      n: (typeof it.n === 'string' ? it.n : '').slice(0, 80),
+    });
+    if (items.length >= MAX_FEATURED) break;
+  }
+  return {v: 1, items};
+}
+function loadFeatured() {
+  try { return existsSync(FEATURED_PATH) ? JSON.parse(readFileSync(FEATURED_PATH, 'utf8')) : {v: 1, items: []}; }
+  catch { return {v: 1, items: []}; }
+}
+function saveFeatured(f) { writeJsonAtomic(FEATURED_PATH, f); }
 
 // ── Rising ranking (kind-30078 stiq:ranking) — tunes the feed's velocity sort ────
 // Compact wire {hl: half-life hours, sw: score weight}; matches the client's parseRanking.
@@ -1976,6 +2015,20 @@ const server = createServer(async (req, res) => {
       const event = signConfig('stiq:community', [], JSON.stringify(cfg));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, community: cfg, event});
+    } catch (e) { return fail(res, e); }
+  }
+
+  // Featured spaces: GET current rail, POST to save + sign + publish kind-30078 stiq:featured.
+  if (req.method === 'GET' && url.pathname === '/api/featured') {
+    return json(res, loadFeatured());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/featured') {
+    try {
+      const featured = sanitizeFeatured(JSON.parse(await readBody(req)));
+      saveFeatured(featured);
+      const event = signConfig('stiq:featured', [], JSON.stringify(featured));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, featured, event});
     } catch (e) { return fail(res, e); }
   }
 

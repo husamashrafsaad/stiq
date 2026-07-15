@@ -436,3 +436,79 @@ export function currentCommunityConfig(
     announcement: annText ? {text: annText, until: num((annRaw as Record<string, unknown>).u)} : undefined,
   };
 }
+
+// ── Featured spaces (d="stiq:featured") ──────────────────────────────────────
+
+export const ORGANIZER_D_FEATURED = 'stiq:featured';
+
+/** Hard cap on how many spaces the organizer may feature — the rail is a shortcut, not a directory. */
+export const MAX_FEATURED_SPACES = 12;
+/** Hard cap on the organizer's label text (a chip, not a sentence). */
+export const MAX_FEATURED_LABEL = 24;
+
+/**
+ * One organizer-curated entry in the Log tab's featured rail.
+ *
+ * `ref` identifies the space and `type` says how to read it, because the two space families are
+ * addressed differently and are NOT interchangeable:
+ *   - channel: a NIP-53 addressable coordinate `30311:<owner>:<d>` (channels.ts `Channel.id`).
+ *   - group:   a NIP-29 group id (the `h` tag / `GroupState.id`).
+ *
+ * `name` is a FALLBACK only. The rail renders the owner's live, self-published name whenever the
+ * space's own metadata is cached — the organizer curates WHICH spaces appear and what label rides
+ * along, never what a space calls itself. The fallback exists because NIP-29 groups are off-firehose:
+ * a non-member has no 39000 for a featured group and would otherwise render a nameless row.
+ */
+export interface FeaturedSpace {
+  ref: string;
+  type: 'channel' | 'group';
+  /** Organizer-controlled chip shown beside the name ("Start here", "Read only"). Empty = none. */
+  label?: string;
+  /** Organizer's snapshot of the name at curation time — used ONLY when live metadata is absent. */
+  name?: string;
+}
+
+/**
+ * The organizer's ordered featured-space list. ORDER IS THE ORGANIZER'S — it is the wire order,
+ * never re-sorted here, because the whole point of the feature is that the organizer ranks them.
+ *
+ * Returns undefined when no organizer is configured or nothing has been published; an empty array
+ * is a real, meaningful value (the organizer cleared the rail) and is preserved as such.
+ */
+export function currentFeaturedSpaces(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): readonly FeaturedSpace[] | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_FEATURED);
+  if (!ev) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(ev.content);
+  } catch {
+    return undefined;
+  }
+  const items = (raw as {items?: unknown})?.items;
+  if (!Array.isArray(items)) return undefined;
+  const seen = new Set<string>();
+  const out: FeaturedSpace[] = [];
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    const {a, t, l, n} = it as Record<string, unknown>;
+    // A ref must be a non-empty string and the type must be one we can actually open — an entry we
+    // can't route is dropped rather than rendered as a dead row.
+    if (typeof a !== 'string' || !a) continue;
+    if (t !== 'channel' && t !== 'group') continue;
+    if (seen.has(a)) continue;
+    seen.add(a);
+    out.push({
+      ref: a,
+      type: t,
+      label: typeof l === 'string' && l ? l.slice(0, MAX_FEATURED_LABEL) : undefined,
+      name: typeof n === 'string' && n ? n : undefined,
+    });
+    if (out.length >= MAX_FEATURED_SPACES) break;
+  }
+  return out;
+}
