@@ -37,6 +37,7 @@ import {getActiveOnionAuthExtra, preserveDisplacedActivePrimary} from './src/tor
 import type {ConnectionState} from './src/connection';
 import {AppShell} from './src/app';
 import {StiqAlertHost} from './src/ui/StiqAlert';
+import {Toast} from './src/ui/Toast';
 import {SplashScreen} from './src/app/screens/SplashScreen';
 import {colors, radius, space, type as typeScale, weight} from './src/ui/theme';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
@@ -215,6 +216,7 @@ const INITIAL: AppSnapshot = {
   sendStatus: new Map(),
   sendReasons: new Map(),
   sendQueuedOffline: new Set(),
+  postsDelivered: 0,
   tagPolicy: DEFAULT_TAG_POLICY,
   labels: DEFAULT_LABELS,
   postRules: DEFAULT_POST_RULES,
@@ -3037,11 +3039,13 @@ function App(): React.JSX.Element {
         // handler returns, so the user stared at a spinner for the entire draw even though their post
         // was ALREADY durable in the feed behind it. The placeholder is durable by the time this call
         // returns (see above), so the composer can stop waiting right here (this handler returns
-        // `undefined`, resolved immediately); the feed's own durable sendStatus ('sending' ring →
-        // 'failed'+Retry, see AppRuntime.ts signPendingWrite) shows the TRUE outcome once the draw
-        // settles. A background failure (final token exhaustion / offline) can no longer reject
-        // anyone's `await`, so postFailureAlert surfaces the SAME one-shot Alert here instead — the
-        // user still gets told, just not by blocking the compose flow on it.
+        // `undefined`, resolved immediately). The outcome is then reported by the surfaces that
+        // outlive the composer and actually know it: the feed's durable sendStatus ('sending' ring →
+        // 'failed'+Retry, see AppRuntime.ts signPendingWrite), and the root <Toast/> below once the
+        // relay confirms the post (snapshot.postsDelivered). A background failure (final token
+        // exhaustion / offline) can no longer reject anyone's `await`, so postFailureAlert surfaces
+        // the SAME one-shot Alert here instead — the user still gets told, just not by blocking the
+        // compose flow on it.
         runtimeRef.current?.post(content, tags, title, label, contentWarning)?.catch(postFailureAlert);
       }}
       onPromoteChannelPost={(message, content, tags, title, label, contentWarning) => {
@@ -3334,6 +3338,20 @@ function App(): React.JSX.Element {
         a screen's Modal (which is why "Open link" did nothing from channels/sheets). Any component
         opens links via openSafeLink(); this renders the one SafeWebView. */}
     <SafeLinkHost />
+    {/* The one "your post landed" confirmation, and the counterpart to postFailureAlert above: a
+        failure interrupts with an Alert, a success just says so and gets out of the way.
+
+        It lives HERE, at the root, and not in the composer — which is the whole reason it can be
+        honest. The composer closes on the publish tap and never waits for the write (waiting through
+        the Tor blind draw was the "publish tap hangs for seconds" bug), so it has no outcome to
+        report and says nothing. The outcome arrives seconds later, by which time the composer is
+        gone and the user may have scrolled past their own card or walked into a channel — so the
+        confirmation has to float above whatever they are looking at now.
+
+        `postsDelivered` only moves when the relay has actually taken a post (AppRuntime.
+        confirmDelivery), so this cannot fire for a post that failed, was rejected, or is still in
+        flight — the failure mode that got the ORIGINAL "✓ Posted" overlay deleted. */}
+    <Toast text="✓ Posted" nonce={snapshot.postsDelivered} />
     {/* The single themed alert surface: every Alert.alert(...) routes here (installStiqAlert),
         rendered last so a dialog floats above every screen, sheet and the private browser. */}
     <StiqAlertHost />

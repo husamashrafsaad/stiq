@@ -10,10 +10,14 @@
  *    report — so a success recap would announce "live in the community feed" for posts that go on to
  *    FAIL, immediately before App.tsx's "Couldn't post right now" Alert contradicts it.
  *
- * So: publishing closes the composer as soon as the write is UNDER WAY and says nothing. The feed's
- * durable send indicator ('sending' ring → 'failed' + Retry) is the honest feedback and reflects the
- * true outcome. These tests pin that contract — no success claim, no spinner, always closes — plus
- * the two cases where closing would be wrong or impossible:
+ * So: publishing closes the composer as soon as the write is UNDER WAY and says nothing. The honest
+ * feedback comes from the surfaces that outlive this screen and therefore know the real answer — the
+ * feed's durable send indicator ('sending' ring → 'failed' + Retry), and App.tsx's root "✓ Posted"
+ * Toast once the relay has actually taken the post (AppSnapshot.postsDelivered; pinned in
+ * src/app/postConfirmation.test.ts and src/ui/Toast.test.tsx). That confirmation is deliberately NOT
+ * reachable from here: a screen that doesn't wait for the outcome must not be the one announcing it.
+ * These tests pin the composer's half of that contract — no success claim, no spinner, always closes
+ * — plus the two cases where closing would be wrong or impossible:
  *  - REFUSED before the write started (onSubmit rejects — App.tsx's synchronous rate-limit gate):
  *    nothing was published, so the composer keeps its text AND draft and re-arms Publish.
  *  - a contract-violating onSubmit that never settles: PUBLISH_CEILING_MS closes anyway, so the

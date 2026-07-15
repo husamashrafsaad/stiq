@@ -576,6 +576,19 @@ export interface AppSnapshot {
    * show "Queued — connecting…" instead of "Sending…" (M7).
    */
   sendQueuedOffline: ReadonlySet<string>;
+  /**
+   * Monotonic count of the user's own FEED POSTS the relay has CONFIRMED taking, this runtime
+   * instance. Increments in exactly one place — AppRuntime.confirmDelivery, on a genuine landing —
+   * and never for a 'failed'/'rejected'/still-in-flight write, never on a timer, never for any other
+   * kind of write (see AppRuntime.announceOnConfirm for why posts and nothing else).
+   *
+   * It exists so the UI can say "Posted" honestly. The composer cannot: it closes on the publish tap
+   * and deliberately does not wait for the write (waiting was the "publish tap hangs for seconds"
+   * bug), so the outcome arrives seconds later with the composer long gone. A CHANGE in this number
+   * is the only thing that fires App.tsx's Toast — which is why it must be a count of landings and
+   * nothing else.
+   */
+  postsDelivered: number;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy: TagPolicy;
   /** Organizer-defined post labels (drives composer + feed chips). */
@@ -795,6 +808,27 @@ export class AppRuntime {
    *  local resend timer and onRelayConnected's reconnect flush both re-publishing the same
    *  still-unsent event concurrently (see deliver()). */
   private readonly inFlightDeliveries = new Set<string>();
+  /**
+   * Event ids of the user's own FEED POSTS that are in flight and, IF THEY LAND, warrant an explicit
+   * "Posted" confirmation. Registered by signPendingWrite the moment a post's real event is
+   * published; consumed exactly once, by confirmDelivery. Registering is inert on its own — an id
+   * sitting here announces nothing; only a real confirmation acts on it.
+   *
+   * Only feed POSTS are registered, and that line is deliberate rather than incidental. A post is the
+   * one write whose composing surface is DESTROYED by publishing: ComposerScreen closes on the tap
+   * and never learns the outcome, and the resulting card can be scrolled or navigated away from long
+   * before the Tor blind draw settles. Every other write leaves the user looking at the thing they
+   * wrote with its own SendProgress attached — a comment in its thread, a broadcast on its
+   * BroadcastCard, a DM in its conversation — so a floating confirmation would only repeat, over the
+   * top of the user's own screen, what the card beside their thumb already says.
+   *
+   * Media BLOBS are never registered either, and must not be: a post's blobs land BEFORE the post
+   * does (deliver()'s dependsOn gate), so announcing a blob would announce a post that has not been
+   * sent yet — the precise "claims an outcome it doesn't have" failure this surface exists to avoid.
+   */
+  private readonly announceOnConfirm = new Set<string>();
+  /** Backing counter for AppSnapshot.postsDelivered. confirmDelivery is its ONLY writer. */
+  private _postsDelivered = 0;
   /**
    * Send status for the OPTIMISTIC compose PLACEHOLDER a post/comment/vote renders BEFORE the
    * (possibly seconds-long, Tor-bound) blind draw+sign resolves — keyed by the placeholder's temp
@@ -2889,10 +2923,23 @@ export class AppRuntime {
     this.emit();
   }
 
-  /** Mark an event fully delivered (5/5), then remove it so the ring fills and disappears. */
+  /**
+   * Mark an event fully delivered (5/5), then remove it so the ring fills and disappears. Reached
+   * from exactly two places, both of which mean the relay HAS the event: deliver()'s `accepted` OK
+   * branch, and markEchoed() (the relay handed the event back to us). A 'failed' or 'rejected' write
+   * never arrives here — which is what makes this the right, and only, place to count a landing.
+   */
   private async confirmDelivery(eventId: string): Promise<void> {
     this.clearResendTimer(eventId); // delivered — no need to wait for the pending resend to no-op
     await this.outbox.markConfirmed(eventId);
+    // The ONLY writer of postsDelivered, i.e. the only origin of a "Posted" confirmation anywhere in
+    // the app. Gated on the outbox ACTUALLY recording this id as confirmed rather than merely on
+    // reaching this line: markConfirmed is a silent no-op for an id the outbox no longer holds, which
+    // is exactly what a community/account switch mid-delivery produces (reload() drops the queue).
+    // Announcing there would tell the user a post landed in a community they have already left.
+    if (this.outbox.statuses().get(eventId) === 'confirmed' && this.announceOnConfirm.delete(eventId)) {
+      this._postsDelivered++;
+    }
     this.emit();
     const timer = setTimeout(() => {
       this.confirmTimers.delete(timer);
@@ -2939,6 +2986,11 @@ export class AppRuntime {
   /** Cancel a still-unsent (e.g. failed) write: stop retrying it and drop the local copy. */
   async cancelSend(eventId: string): Promise<void> {
     this.clearResendTimer(eventId); // stop any pending local backoff resend for the cancelled send
+    // Give up the pending "Posted" confirmation too: the user has said they don't want this post, so
+    // a late in-flight ack must not congratulate them on it. (confirmDelivery's outbox guard already
+    // covers the removal below; this makes the intent explicit and keeps the set from accumulating
+    // ids that can never be consumed.)
+    this.announceOnConfirm.delete(eventId);
     if (this.awaitingSign.has(eventId)) {
       // A compose PLACEHOLDER (never signed / never in the outbox): drop it + its recovery-queue entry.
       this.discardPlaceholder(eventId);
@@ -3240,6 +3292,7 @@ export class AppRuntime {
       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
       sendReasons: this.outbox.reasons(),
       sendQueuedOffline: this.outbox.queuedOfflineIds(),
+      postsDelivered: this._postsDelivered,
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
@@ -3289,6 +3342,7 @@ export class AppRuntime {
       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
       sendReasons: this.outbox.reasons(),
       sendQueuedOffline: this.outbox.queuedOfflineIds(),
+      postsDelivered: this._postsDelivered,
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
@@ -7695,6 +7749,17 @@ export class AppRuntime {
       for (const blob of mediaBlobs) {
         await this.publishOptimistic(blob);
       }
+      // Mark this post as worth confirming out loud if it lands (see announceOnConfirm). The blob
+      // loop above deliberately registers NOTHING — a blob is not the post, and it lands first.
+      //
+      // Registered BEFORE publishing rather than after — deliberately, though not observably.
+      // publishOptimistic fires deliver() off unawaited and confirmDelivery only announces ids it
+      // already knows, so a confirmation arriving before this line would be dropped in silence. That
+      // cannot happen today: deliver() yields twice (applySendJitter, then the publish itself) before
+      // it can confirm, so this function always resumes first — a mutant swapping these two lines
+      // passes the whole suite. But that is an accident of the call graph, not a contract anything
+      // defends, and it would change silently. Registering first costs nothing and doesn't rely on it.
+      if ((intent.type ?? 'post') === 'post') this.announceOnConfirm.add(event.id);
       // Every blob is now IN the outbox, which is what makes deliver()'s "an id the outbox no longer
       // knows was delivered and swept" rule sound for this post's dependencies.
       await this.publishOptimistic(event, intent.blobIds);

@@ -449,6 +449,42 @@ describe('publish-side blob split — delivery is ordered blob → post', () => 
     ctx.runtime.dispose();
   });
 
+  it('"Posted" waits for the POST, not for its blob — a landed blob confirms nothing', async () => {
+    // The blob lands FIRST, always and by design (the ordering gate above). So "the blob is at the
+    // relay" is the one moment during a picture post's life that looks most like success and isn't:
+    // the post itself has not been sent yet, and may still be rejected. postsDelivered — the sole
+    // trigger of the "✓ Posted" toast — must not move until the POST lands. Counting the blob would
+    // congratulate the user on a picture post nobody can see.
+    const ctx = newRuntime();
+    await enrolled(ctx);
+    ctx.setVerdict(e =>
+      e.kind === KIND_MEDIA_BLOB
+        ? {accepted: true, message: 'ok'} // the blob is safely at the relay…
+        : {accepted: false, message: 'blocked: rejected'}, // …and the post is refused
+    );
+
+    await ctx.runtime.post(`doomed picture ${picToken()}`);
+    await flush();
+
+    expect(blobs(ctx.published)).toHaveLength(1); // the blob really did land
+    expect(ctx.runtime.getSnapshot().sendStatus.get(storedNoteId(ctx.store))).toBe('rejected');
+    expect(ctx.runtime.getSnapshot().postsDelivered).toBe(0); // and nothing was claimed
+    ctx.runtime.dispose();
+  });
+
+  it('a picture post that fully lands confirms exactly ONCE — the post, not post + blob', async () => {
+    const ctx = newRuntime();
+    await enrolled(ctx);
+    await ctx.runtime.post(`good picture ${picToken()}`);
+    await flush();
+
+    expect(blobs(ctx.published)).toHaveLength(1);
+    expect(notes(ctx.published)).toHaveLength(1);
+    // Two events landed for one post; the user made one post, so they get one confirmation.
+    expect(ctx.runtime.getSnapshot().postsDelivered).toBe(1);
+    ctx.runtime.dispose();
+  });
+
   it('a post with NO blobs is never gated — it goes straight out', async () => {
     const ctx = await enrolled(newRuntime());
     await ctx.runtime.post('no media here');

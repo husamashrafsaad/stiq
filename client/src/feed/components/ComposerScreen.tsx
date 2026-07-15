@@ -125,7 +125,9 @@ const SLIDE_MS = 260;
  *
  * On ceiling we CLOSE, which is the correct fallback rather than a guess: the post is already
  * rendered durably in the feed, and its send indicator ('sending' → 'failed' + Retry) reports the
- * true outcome. Closing can never show a false "Posted" — there is no success claim left to show.
+ * true outcome. Closing still cannot show a false "Posted": the app's only success confirmation is
+ * App.tsx's Toast, which fires off a relay-confirmed delivery (AppSnapshot.postsDelivered) and is
+ * unreachable from this screen — there is no success claim here for a ceiling to trip.
  */
 const PUBLISH_CEILING_MS = 2_000;
 
@@ -500,18 +502,24 @@ export function ComposerScreen({
   // ── publish ─────────────────────────────────────────────────────────────────
   /**
    * Hand the finished body to onSubmit and CLOSE. There is deliberately no "Posting…" spinner and no
-   * "Posted ✓" recap.
+   * "Posted ✓" recap HERE — the confirmation exists, but it cannot live in this screen.
    *
    * The composer does not wait for the write to land: the wiring behind onSubmit renders the post
    * durably into the feed — with its 'sending' ring — before its first await, then draws+signs a
    * blind token over Tor, which can take many seconds. Waiting on that is what made the publish tap
    * hang for seconds while the post already sat in the feed behind the overlay. And a composer that
    * has stopped waiting has no honest way to report an outcome: a success card shown on a write
-   * still in flight would claim "live in the community feed" for posts that go on to FAIL. So it
-   * claims nothing. The feed's own durable send indicator ('sending' → 'failed' + Retry) is the
-   * feedback, and unlike a recap it reflects the TRUE outcome; a failure additionally raises
-   * App.tsx's one-shot Alert (postFailureAlert). Closing instantly is also what the tap should feel
-   * like.
+   * still in flight would claim "live in the community feed" for posts that go on to FAIL. So this
+   * screen claims nothing and gets out of the way. Closing instantly is also what the tap should
+   * feel like.
+   *
+   * The user is still TOLD, by the two surfaces that outlive this screen and therefore know the real
+   * answer: the feed's durable send indicator ('sending' ring → 'failed' + Retry), and — once the
+   * relay has actually taken the post, seconds later — App.tsx's root-level "✓ Posted" Toast, driven
+   * off AppSnapshot.postsDelivered. A failure additionally raises App.tsx's one-shot Alert
+   * (postFailureAlert). Note what stayed true: nothing in the publish path may re-introduce a
+   * foreground wait to fetch that outcome, and no confirmation may be spoken by anything that
+   * doesn't have it.
    *
    * The one verdict we DO wait for is a REFUSAL — onSubmit rejects when the write never started
    * (App.tsx's synchronous rate-limit gate, which has already alerted). Nothing was published, so we
@@ -938,7 +946,8 @@ export function ComposerScreen({
 
         {/* No publish overlay: publishing closes this screen immediately and the feed's durable send
             indicator reports the real outcome. A "Posting…" spinner would only re-block the tap, and
-            a "Posted ✓" recap would be a claim we can't back up — see doPublish. */}
+            a "Posted ✓" recap HERE would be a claim we can't back up — this screen never learns the
+            outcome. The confirmation is App.tsx's Toast, which does. See doPublish. */}
 
         {/* ── Inline voice recorder — the sent clip embeds as an atomic chip in the body. ── */}
         {allowVoice && (
