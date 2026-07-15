@@ -41,7 +41,9 @@ import {
   setBackgroundSyncOwnsTor,
   clearBackgroundSyncAbort,
   shouldBackgroundSyncAbort,
+  adoptableDormantDaemon,
 } from '../tor/foregroundLock';
+import {torActive, torDormant} from '../tor/dormancy';
 import type {Event} from 'nostr-tools/pure';
 import {syncStartupJitterMs} from './syncSchedule';
 import {loadJoinedGroups} from '../channels/groupMembership';
@@ -176,7 +178,14 @@ export async function runBackgroundSync(): Promise<void> {
   // notify). loadJoinedGroups is AsyncStorage-backed and never throws; empty set when un-hydrated.
   const followedGroupIds = new Set(await loadJoinedGroups(activeSlotId));
 
-  const manager = createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60_000});
+  // T4: if the foreground left the single in-process daemon signalled DORMANT but ALIVE (same JS
+  // process still up — see foregroundLock.ts), ADOPT it: run this sync over the existing daemon and
+  // re-idle it at the end, instead of cold-starting a SECOND daemon and racing tor's in-process
+  // re-init. Null when the app was OS-killed (fresh headless context) or dormancy is off, in which
+  // case we cold-start our own daemon exactly as before.
+  const adopted = adoptableDormantDaemon();
+  const manager =
+    adopted ?? createTorManager({transport: 'webtunnel', bootstrapTimeoutMs: 5 * 60_000});
 
   // Boxed so the finally block can close the relay even though it's assigned inside a closure.
   const relayRef: {current: RelayClient | null} = {current: null};
@@ -186,62 +195,80 @@ export async function runBackgroundSync(): Promise<void> {
   // the drain, over already-in-memory data so it never adds network work under the 85s wall.
   const collected: Event[] = [];
 
-  // Whether THIS task actually brought Tor up. The finally must only stop a daemon this task
-  // started — never a daemon the foreground (or anything else) owns — or it would tear down a live
-  // connection and crash tor's in-process restart. (Belt-and-suspenders with the foregroundOwnsTor
-  // guard above.)
+  // Whether THIS task actually cold-started its OWN daemon. The finally must only stop a daemon this
+  // task started — never one the foreground (or anything else) owns — or it would tear down a live
+  // connection and crash tor's in-process restart. Always false on the adopt path (we never start a
+  // daemon there). (Belt-and-suspenders with the foregroundOwnsTor guard above.)
   let connected = false;
+
+  // Adopting the foreground's dormant daemon (T4): wake it (SIGNAL ACTIVE) so its idle circuits come
+  // back before we open the relay socket over it. It is re-idled (or left ACTIVE for a resumed
+  // foreground) in the finally — never disconnected, since the daemon belongs to the foreground.
+  if (adopted) {
+    torActive();
+  }
 
   try {
     // ── Connect Tor ───────────────────────────────────────────────────────────────
-    const cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
-
-    if (cached && remaining() > WARM_TIMEOUT_MS && ownershipOk()) {
-      const state = await manager.connect({
-        transport: cached.transport,
-        bridgeLines: cached.bridgeLines,
-        bootstrapTimeoutMs: Math.min(WARM_TIMEOUT_MS, remaining()),
-      });
-      if (state === 'connected') {
-        connected = true;
-      } else {
-        if (secureStorage) { await clearCachedBridges(secureStorage); }
-        await manager.disconnect();
+    if (adopted) {
+      // Adopt path: the daemon is already `connected` with a live SOCKS proxy (enter() signalled it
+      // DORMANT but never disconnected it), so requireTorTransport succeeds and we drain straight
+      // over it below — no cold cascade. Re-check ownership/liveness first: the foreground may have
+      // resumed (and asked us to abort) during the awaits above, and an OEM-killed daemon would no
+      // longer be live even though its adopted TorManager still references it.
+      if (!ownershipOk() || !manager.isLive() || remaining() < 5_000) {
+        return;
       }
-    }
+    } else {
+      const cached = secureStorage ? await loadCachedBridges(secureStorage) : null;
 
-    if (!connected && remaining() > 10_000) {
-      // Cold cascade (abbreviated — skip GitHub fallback to stay under the wall). On a censored/
-      // bridged preset, fetch the bridge list through the domain-fronted hop only so this task never
-      // reveals Tor-bootstrap intent from the real IP to a non-fronted destination (audit #50). The
-      // headless JS context starts with default prefs, so load the persisted choice first.
-      if (secureStorage) {
-        await new TorSettingsStore(secureStorage).load();
-      }
-      const prefs = getTorConnectionPrefs();
-      const frontedOnly =
-        prefs.mode === 'bridges' ||
-        prefs.mode === 'reach' ||
-        (prefs.mode === 'custom' &&
-          (prefs.preferredTransport ?? inferCustomTransport(prefs)) !== 'direct');
-      const webtunnel = await fetchFreshBridges('webtunnel', {frontedOnly});
-      if (webtunnel.length > 0 && ownershipOk()) {
+      if (cached && remaining() > WARM_TIMEOUT_MS && ownershipOk()) {
         const state = await manager.connect({
-          transport: 'webtunnel',
-          bridgeLines: webtunnel,
-          bootstrapTimeoutMs: remaining() - 5_000,
+          transport: cached.transport,
+          bridgeLines: cached.bridgeLines,
+          bootstrapTimeoutMs: Math.min(WARM_TIMEOUT_MS, remaining()),
         });
         if (state === 'connected') {
           connected = true;
-          if (secureStorage) { await saveCachedBridges(secureStorage, 'webtunnel', webtunnel); }
         } else {
+          if (secureStorage) { await clearCachedBridges(secureStorage); }
           await manager.disconnect();
         }
       }
-    }
 
-    if (!connected || remaining() < 5_000) {
-      return;
+      if (!connected && remaining() > 10_000) {
+        // Cold cascade (abbreviated — skip GitHub fallback to stay under the wall). On a censored/
+        // bridged preset, fetch the bridge list through the domain-fronted hop only so this task never
+        // reveals Tor-bootstrap intent from the real IP to a non-fronted destination (audit #50). The
+        // headless JS context starts with default prefs, so load the persisted choice first.
+        if (secureStorage) {
+          await new TorSettingsStore(secureStorage).load();
+        }
+        const prefs = getTorConnectionPrefs();
+        const frontedOnly =
+          prefs.mode === 'bridges' ||
+          prefs.mode === 'reach' ||
+          (prefs.mode === 'custom' &&
+            (prefs.preferredTransport ?? inferCustomTransport(prefs)) !== 'direct');
+        const webtunnel = await fetchFreshBridges('webtunnel', {frontedOnly});
+        if (webtunnel.length > 0 && ownershipOk()) {
+          const state = await manager.connect({
+            transport: 'webtunnel',
+            bridgeLines: webtunnel,
+            bootstrapTimeoutMs: remaining() - 5_000,
+          });
+          if (state === 'connected') {
+            connected = true;
+            if (secureStorage) { await saveCachedBridges(secureStorage, 'webtunnel', webtunnel); }
+          } else {
+            await manager.disconnect();
+          }
+        }
+      }
+
+      if (!connected || remaining() < 5_000) {
+        return;
+      }
     }
 
     // ── Headless notify backend (T1) ──────────────────────────────────────────────
@@ -306,13 +333,22 @@ export async function runBackgroundSync(): Promise<void> {
     mySk?.fill(0);
     // Release the native SQLite handle so the task leaves no open DB file behind.
     (store as Partial<SqliteEventStore>).close?.();
-    // Only stop Tor if this task started it — otherwise we'd stopTor() on a daemon owned elsewhere.
-    if (connected) {
+    if (adopted) {
+      // Adopt path (T4): re-idle the daemon we woke (SIGNAL DORMANT) — UNLESS the foreground reclaimed
+      // it mid-sync (the app resumed): then leave it ACTIVE for the foreground, which has already
+      // signalled ACTIVE and is bringing its own relay back up. NEVER disconnect — the daemon is the
+      // foreground's, so tearing it down here would crash tor's in-process restart under it.
+      if (!foregroundOwnsTorNow()) {
+        torDormant();
+      }
+    } else if (connected) {
+      // Only stop Tor if this task cold-started it — otherwise we'd stopTor() on a daemon owned
+      // elsewhere.
       await manager.disconnect();
     }
-    // Release ownership LAST (after the daemon this task started is actually torn down), so a
-    // foreground resume that was waiting on waitForBackgroundSyncRelease() doesn't start its own
-    // cascade while our disconnect() is still mid-flight.
+    // Release ownership LAST (after the daemon this task started is actually torn down, or the adopted
+    // daemon re-idled), so a foreground resume that was waiting on waitForBackgroundSyncRelease()
+    // doesn't start its own cascade while our disconnect()/re-dormant is still mid-flight.
     setBackgroundSyncOwnsTor(false);
   }
 }

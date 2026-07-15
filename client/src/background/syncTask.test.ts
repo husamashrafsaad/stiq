@@ -35,6 +35,11 @@ const mockState: {
   // Lets a test simulate the foreground resuming (and requesting an abort) DURING the task's first
   // await, i.e. after the entry-point guard already passed but before the pre-connect re-check.
   simulateAbortDuringLoad: boolean;
+  // T4 dormant-daemon adoption: the live-but-dormant daemon the foreground published (or null to
+  // cold-start), plus counters for the SIGNAL ACTIVE / SIGNAL DORMANT calls the adopt path makes.
+  adoptedDaemon: {isLive: jest.Mock; disconnect: jest.Mock} | null;
+  torActiveCalls: number;
+  torDormantCalls: number;
 } = {
   storageMap: new Map(),
   relayClose: jest.fn(),
@@ -45,6 +50,9 @@ const mockState: {
   backgroundOwnsTorCalls: [],
   abortRequested: false,
   simulateAbortDuringLoad: false,
+  adoptedDaemon: null,
+  torActiveCalls: 0,
+  torDormantCalls: 0,
 };
 
 const storage = {
@@ -74,6 +82,20 @@ jest.mock('../tor/foregroundLock', () => ({
     mockState.abortRequested = false;
   },
   shouldBackgroundSyncAbort: () => mockState.abortRequested,
+  // T4: the daemon (if any) the foreground left dormant-but-alive for this run to adopt.
+  adoptableDormantDaemon: () => mockState.adoptedDaemon,
+}));
+// T4 dormancy signals (SIGNAL ACTIVE/DORMANT). Counters let the adopt-path tests assert the daemon
+// is woken before the drain and re-idled (never disconnected) after.
+jest.mock('../tor/dormancy', () => ({
+  torActive: () => {
+    mockState.torActiveCalls += 1;
+    return true;
+  },
+  torDormant: () => {
+    mockState.torDormantCalls += 1;
+    return true;
+  },
 }));
 jest.mock('../tor', () => ({
   createTorManager: () => ({
@@ -153,6 +175,9 @@ beforeEach(() => {
   mockState.backgroundOwnsTorCalls = [];
   mockState.abortRequested = false;
   mockState.simulateAbortDuringLoad = false;
+  mockState.adoptedDaemon = null;
+  mockState.torActiveCalls = 0;
+  mockState.torDormantCalls = 0;
 });
 
 async function enroll(relayUrl: string): Promise<string> {
@@ -267,6 +292,62 @@ describe('runBackgroundSync', () => {
       expect(mockState.torConnect).not.toHaveBeenCalled();
       // Ownership is still released properly even though we never actually connected.
       expect(mockState.backgroundOwnsTorCalls).toEqual([true, false]);
+    });
+  });
+
+  describe('dormant-daemon adoption (T4)', () => {
+    // A live-but-dormant daemon the foreground published: still `connected` (isLive() true) because
+    // enter() never disconnected it. createTorRelaySocket is mocked, so the drain never actually
+    // touches this object beyond the isLive() re-check.
+    const makeAdopted = () => ({isLive: jest.fn(() => true), disconnect: jest.fn()});
+
+    it('adopts the dormant daemon instead of cold-starting a second one (ACTIVE → drain → DORMANT)', async () => {
+      const adopted = makeAdopted();
+      mockState.adoptedDaemon = adopted;
+      await enroll(RELAY_URL);
+      await runAndSync();
+
+      // Woke the adopted daemon before draining, and re-idled it after — the SIGNAL ACTIVE/DORMANT pair.
+      expect(mockState.torActiveCalls).toBe(1);
+      expect(mockState.torDormantCalls).toBe(1);
+      // Never cold-started a SECOND daemon (no createTorManager().connect()) …
+      expect(mockState.torConnect).not.toHaveBeenCalled();
+      // … and never disconnected the adopted one — it belongs to the foreground.
+      expect(adopted.disconnect).not.toHaveBeenCalled();
+      // It still ran the real sync: opened the per-account store and marked/released ownership.
+      expect(createEncryptedEventStore).toHaveBeenCalledTimes(1);
+      expect(mockState.backgroundOwnsTorCalls).toEqual([true, false]);
+    });
+
+    it('leaves the adopted daemon ACTIVE (no re-DORMANT) when the foreground resumes mid-sync', async () => {
+      const adopted = makeAdopted();
+      mockState.adoptedDaemon = adopted;
+      // false at the entry guard + the pre-drain ownership check, then true by the finally — i.e. the
+      // app returned to the foreground while the drain was in flight, reclaiming the daemon.
+      mockForegroundOwnsTorNow
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce(false)
+        .mockReturnValue(true);
+      await enroll(RELAY_URL);
+      await runAndSync();
+
+      expect(mockState.torActiveCalls).toBe(1); // still woke it to run the sync
+      // The foreground now owns Tor, so the daemon must be LEFT ACTIVE for it — never re-idled …
+      expect(mockState.torDormantCalls).toBe(0);
+      // … and never disconnected.
+      expect(adopted.disconnect).not.toHaveBeenCalled();
+      expect(mockState.backgroundOwnsTorCalls).toEqual([true, false]);
+    });
+
+    it('cold-starts its own daemon (unchanged) when there is nothing to adopt', async () => {
+      mockState.adoptedDaemon = null; // e.g. OS-killed app → fresh headless context, or dormancy off
+      await enroll(RELAY_URL);
+      await runAndSync();
+
+      // Cold path: builds + connects its own daemon, and never issues a dormancy signal.
+      expect(mockState.torConnect).toHaveBeenCalled();
+      expect(mockState.torActiveCalls).toBe(0);
+      expect(mockState.torDormantCalls).toBe(0);
     });
   });
 });

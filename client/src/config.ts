@@ -78,9 +78,13 @@ export const GUIDED_AUTO_LADDER = false as boolean;
 
 /**
  * T4 — Tor mobile dormancy: signal the embedded daemon DORMANT on background / ACTIVE on resume
- * instead of the binary run/force-kill lifecycle. OFF = current force-kill preserved.
+ * instead of the binary run/force-kill lifecycle. ON (default): backgrounding idles the live daemon
+ * dormant (kept alive) after the grace period, foreground return signals it ACTIVE, and a WorkManager
+ * sync adopts the dormant daemon instead of cold-starting a second one. Force-kill teardown remains
+ * as the fallback when the daemon can't be idled (not live, or the native DORMANT signal fails).
+ * This flag is the one-line ROLLBACK SWITCH: flip to false to restore the legacy force-kill lifecycle.
  */
-export const TOR_DORMANCY = false as boolean;
+export const TOR_DORMANCY = true as boolean;
 
 /**
  * T4-S4 measurement gate: when ON, App.tsx emits one `[T4-METRIC] usable dt=… path=<cold|resume>

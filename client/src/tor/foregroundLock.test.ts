@@ -28,7 +28,10 @@ import {
   shouldBackgroundSyncAbort,
   clearBackgroundSyncAbort,
   waitForBackgroundSyncRelease,
+  setDormantDaemon,
+  adoptableDormantDaemon,
 } from './foregroundLock';
+import type {TorManager} from './TorManager';
 
 describe('foregroundLock', () => {
   beforeEach(() => {
@@ -133,5 +136,31 @@ describe('background sync ownership (background → foreground direction)', () =
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+describe('dormant-daemon adoption (T4, foreground → background-sync)', () => {
+  // A stand-in for the live-but-dormant TorManager the foreground publishes. Only its identity
+  // matters here — adoptableDormantDaemon() hands back exactly what setDormantDaemon() stored.
+  const fakeDaemon = {} as TorManager;
+
+  afterEach(() => {
+    setDormantDaemon(null); // leave the module at its "nothing to adopt" default for later files
+  });
+
+  it('has nothing to adopt by default (cold headless context / dormancy off)', () => {
+    expect(adoptableDormantDaemon()).toBeNull();
+  });
+
+  it('hands a background sync the exact daemon the foreground published for adoption', () => {
+    setDormantDaemon(fakeDaemon);
+    expect(adoptableDormantDaemon()).toBe(fakeDaemon);
+  });
+
+  it('clears the adoptable handle when the foreground reclaims Tor (exit) or force-kills it', () => {
+    setDormantDaemon(fakeDaemon);
+    expect(adoptableDormantDaemon()).toBe(fakeDaemon);
+    setDormantDaemon(null);
+    expect(adoptableDormantDaemon()).toBeNull();
   });
 });

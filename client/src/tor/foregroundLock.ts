@@ -37,6 +37,7 @@
  * shared daemon between the two drivers — it does not attempt to defeat those OS-level limits.
  */
 import {AppState, type AppStateStatus} from 'react-native';
+import type {TorManager} from './TorManager';
 
 /** Whether App.tsx's Tor-owning effect is currently mounted (set at its mount, cleared at unmount). */
 let foregroundEffectMounted = false;
@@ -104,6 +105,35 @@ export function shouldBackgroundSyncAbort(): boolean {
 /** The background sync clears any stale abort request at the start of a fresh run. */
 export function clearBackgroundSyncAbort(): void {
   backgroundAbortRequested = false;
+}
+
+// ── Dormant-daemon adoption (foreground → background-sync direction, T4) ─────────────────────────
+
+/**
+ * The single in-process Tor daemon the FOREGROUND left signalled DORMANT but ALIVE on backgrounding
+ * (App.tsx enter(): SIGNAL DORMANT + close the relay, but NO disconnect — so the daemon, its control
+ * socket, and its SOCKS proxy all stay up). While this is non-null, a WorkManager sync that wakes in
+ * the SAME still-alive JS process can ADOPT this daemon — SIGNAL ACTIVE, drain over it, SIGNAL DORMANT
+ * again — instead of cold-starting a SECOND daemon and racing the first on tor's in-process re-init.
+ *
+ * Null whenever there is nothing to adopt: the foreground is active (it clears this on resume via
+ * exit()), the daemon was force-killed (teardown fallback clears it), or the OS killed the whole app
+ * and WorkManager spun up a FRESH headless JS context (this module reloads at its null default, so the
+ * sync correctly cold-starts its own daemon). Because the DORMANT daemon is never `disconnect()`ed,
+ * its TorManager keeps reporting `connected`/`isLive()` and a live SOCKS proxy, so the adopting sync
+ * can open a relay socket straight over it (requireTorTransport succeeds) with no reconnect.
+ */
+let dormantDaemon: TorManager | null = null;
+
+/** The foreground publishes the live-but-dormant daemon here (enter()), and clears it (null) the
+ *  instant it reclaims Tor on resume or force-kills it in the teardown fallback. */
+export function setDormantDaemon(manager: TorManager | null): void {
+  dormantDaemon = manager;
+}
+
+/** The daemon a WorkManager sync may adopt this run, or null to cold-start its own. See above. */
+export function adoptableDormantDaemon(): TorManager | null {
+  return dormantDaemon;
 }
 
 /**
