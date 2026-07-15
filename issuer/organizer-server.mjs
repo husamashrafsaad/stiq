@@ -12,6 +12,7 @@
  */
 
 import {createServer} from 'http';
+import {connect as netConnect} from 'net';
 import {readFileSync, writeFileSync, renameSync, existsSync, chmodSync, accessSync, constants as FS} from 'fs';
 import {fileURLToPath, pathToFileURL} from 'url';
 import {dirname, join} from 'path';
@@ -166,6 +167,45 @@ function writeRelayConfig(cfg) {
 }
 function relayConfigWritable() {
   try { accessSync(RELAY_CONFIG_PATH, FS.W_OK); return true; } catch { return false; }
+}
+
+// ── Safe-Browsing Tor SOCKS reachability (F5) ────────────────────────────────
+// The dashboard can flip safe_browsing_api_key on and the relay hot-reloads config.json within
+// ~10s, so the toggle LOOKS live immediately. But relay/main.go's Safe-Browsing proxy dials OUT
+// over Tor via STIQ_TOR_SOCKS (bare "host:port", default "127.0.0.1:9050" — same env + default
+// relay/main.go itself reads, see main.go:113-119), and under RELAY_SINGLE_ONION=1 (the default;
+// see deploy/torrc + deploy/RUNBOOK_SINGLE_ONION.md) the MAIN tor instance runs `SocksPort 0` — that
+// dependency is only satisfied by a SEPARATE `tor@stiq-client` instance, which deploy/stiq-up.sh
+// provisions ONLY when it's re-run over SSH. Nothing in this UI ever surfaces that gap, so an
+// organizer with no SSH habit (the whole point of this dashboard) sees "Active" while every
+// hash-prefix lookup silently 503s closed.
+// resolveSocksHostPort mirrors relay/main.go's own parsing exactly (bare host:port, no scheme) so
+// this probes the SAME address the relay would dial — deliberately NOT the socks5h:// URL shape
+// checkRelayReachable's SocksProxyAgent below expects, which is a different consumer.
+function resolveSocksHostPort() {
+  const raw = (process.env.STIQ_TOR_SOCKS || '').trim() || '127.0.0.1:9050';
+  const m = /^(.+):(\d+)$/.exec(raw);
+  return m ? {host: m[1], port: Number(m[2])} : {host: '127.0.0.1', port: 9050};
+}
+// A plain TCP connect-then-close — NOT a SOCKS handshake and NOT a real Safe-Browsing lookup, just
+// "is anything listening here". That's the entire question F5 needs answered, and it's cheap enough
+// to run on every GET /api/safe-browsing without spamming Tor or Google.
+const SAFE_BROWSING_SOCKS_TIMEOUT_MS = 1500;
+function checkSocksReachable() {
+  const {host, port} = resolveSocksHostPort();
+  return new Promise(resolve => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      try { sock.destroy(); } catch { /* best-effort teardown, never fail the probe on it */ }
+      resolve(ok);
+    };
+    const sock = netConnect({host, port, timeout: SAFE_BROWSING_SOCKS_TIMEOUT_MS});
+    sock.once('connect', () => finish(true));
+    sock.once('timeout', () => finish(false));
+    sock.once('error', () => finish(false));
+  });
 }
 const PEM_PATH     = join(__dirname, 'issuer_private.pem');
 const PUB_PATH     = join(__dirname, 'issuer_public.b64');
@@ -1850,12 +1890,21 @@ const server = createServer(async (req, res) => {
   if (req.method === 'GET' && url.pathname === '/api/safe-browsing') {
     const cfg = readRelayConfig();
     const key = cfg && typeof cfg.safe_browsing_api_key === 'string' ? cfg.safe_browsing_api_key : '';
+    const configured = key.length > 0;
+    const {host: socksHost, port: socksPort} = resolveSocksHostPort();
+    // Only probe when the feature is actually ON (F5): a warning that fires when Safe-Browsing is
+    // off is noise nobody acts on, and a disabled feature never needs tor@stiq-client at all. null
+    // (not checked) is distinct from false (checked, unreachable) so the UI never confuses "off"
+    // with "on but broken".
+    const socksReachable = configured ? await checkSocksReachable() : null;
     return json(res, {
-      configured: key.length > 0,
+      configured,
       hint: key ? `${key.slice(0, 4)}…${key.slice(-4)}` : '',
       relayConfig: RELAY_CONFIG_PATH,
       readable: cfg !== null,
       writable: relayConfigWritable(),
+      socksAddr: `${socksHost}:${socksPort}`,
+      socksReachable,
     });
   }
   if (req.method === 'POST' && url.pathname === '/api/safe-browsing') {
