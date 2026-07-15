@@ -1,8 +1,11 @@
 import {
   relayBackoffMs,
   shouldRotateCircuit,
+  isTransportCondemned,
   RELAY_BACKOFF_BASE_MS,
   RELAY_BACKOFF_MAX_MS,
+  RELAY_NEWNYM_EVERY,
+  ESCALATE_MIN_SETTLED_MS,
 } from './reconnectBackoff';
 
 describe('relayBackoffMs', () => {
@@ -93,15 +96,75 @@ describe('relayBackoffMs', () => {
 });
 
 describe('shouldRotateCircuit (NEWNYM every Nth failure)', () => {
-  it('rotates on the 1st failure then every other one, not on every failure', () => {
-    // streak is incremented before the check, so: 1 yes, 2 no, 3 yes, 4 no, …
-    expect([1, 2, 3, 4, 5, 6].map(shouldRotateCircuit)).toEqual([
-      true,
+  it('does NOT rotate on the early failures — NEWNYM drops the descriptor cache', () => {
+    // The regression this locks: rotating at streak 1 threw away the hidden-service descriptor the
+    // next dial needed, making each retry slower instead of fresher.
+    expect(shouldRotateCircuit(1)).toBe(false);
+    expect(shouldRotateCircuit(2)).toBe(false);
+  });
+
+  it('rotates from the 3rd failure, then every other one', () => {
+    // streak is incremented before the check, so: 1 no, 2 no, 3 yes, 4 no, 5 yes, …
+    expect([1, 2, 3, 4, 5, 6, 7].map(shouldRotateCircuit)).toEqual([
+      false,
       false,
       true,
       false,
       true,
       false,
+      true,
     ]);
+  });
+
+  it('never rotates twice in a row, so tor never rate-limits a rotation we counted on', () => {
+    const rotations = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].filter(shouldRotateCircuit);
+    let previous: number | undefined;
+    for (const streak of rotations) {
+      if (previous !== undefined) {
+        expect(streak - previous).toBeGreaterThanOrEqual(RELAY_NEWNYM_EVERY);
+      }
+      previous = streak;
+    }
+  });
+});
+
+describe('isTransportCondemned (blame the transport for onion failures?)', () => {
+  const settled = {streak: 4, transportSettledMs: ESCALATE_MIN_SETTLED_MS, torConnected: true};
+
+  it('condemns a transport that has failed repeatedly over a real window', () => {
+    expect(isTransportCondemned(settled)).toBe(true);
+  });
+
+  it('THE DEVICE REGRESSION: does not condemn a transport over a fast burst of failures', () => {
+    // Verbatim from the logcat this fix exists for: direct Tor bootstrapped in 4.26s, then four
+    // rendezvous failures landed within 16.4s and tore it down, walking the ladder to snowflake —
+    // 4m16s to usable. The streak alone said "escalate"; the elapsed window is what says "wait".
+    expect(isTransportCondemned({streak: 4, transportSettledMs: 16_400, torConnected: true})).toBe(
+      false,
+    );
+  });
+
+  it('requires BOTH the streak and the window — neither alone condemns', () => {
+    expect(isTransportCondemned({...settled, streak: 3})).toBe(false);
+    expect(isTransportCondemned({...settled, transportSettledMs: ESCALATE_MIN_SETTLED_MS - 1})).toBe(
+      false,
+    );
+  });
+
+  it('never condemns the transport when Tor itself has dropped', () => {
+    // Relay failures are fully explained by Tor being down; the reconnect cascade owns that case,
+    // and escalating here would blame the transport for someone else's outage.
+    expect(isTransportCondemned({...settled, torConnected: false})).toBe(false);
+    expect(
+      isTransportCondemned({streak: 99, transportSettledMs: 600_000, torConnected: false}),
+    ).toBe(false);
+  });
+
+  it('still condemns a genuinely rendezvous-throttled network, just not in 16 seconds', () => {
+    // The escalation mechanism is not being defanged: a network that allows Tor but throttles onion
+    // rendezvous must still fall back to a more evasive transport. It just has to prove it first.
+    expect(
+      isTransportCondemned({streak: 8, transportSettledMs: 300_000, torConnected: true}),
+    ).toBe(true);
   });
 });

@@ -102,7 +102,9 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
                 promise.resolve(null)
                 readLoop(input, socketId, connection)
             } catch (e: Exception) {
-                android.util.Log.e(logTag, "$socketId connect failed", e)
+                // Reason inline, not just in the throwable dump: the field-diagnosis grep matches one
+                // line per socket, and the SOCKS cause (see SocksReply) is the whole point of it.
+                android.util.Log.e(logTag, "$socketId connect failed: ${e.message}", e)
                 if (connections.remove(socketId, connection)) {
                     emit(socketId, "error", e.message ?: "connect failed")
                 }
@@ -237,7 +239,7 @@ class StiqSocketModule(private val reactContext: ReactApplicationContext) :
 
         val reply = readFully(input, 4)
         if (reply[1].toInt() != 0x00) {
-            throw Exception("SOCKS connect failed rep=${reply[1].toInt()}")
+            throw Exception(SocksReply.failure(reply[1]))
         }
         when (reply[3].toInt()) {
             0x01 -> readFully(input, 6)

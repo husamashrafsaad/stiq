@@ -1483,7 +1483,15 @@ class StiqTorModule(private val reactContext: ReactApplicationContext) :
         // default today, but a future torrc edit (or a Tor default change) could silently collapse
         // every session onto one shared identity circuit — so we state it here rather than rely on
         // an implicit default.
-        appendLine("SOCKSPort auto IsolateSOCKSAuth")
+        // ExtendedErrors turns the opaque SOCKS5 "general failure" (0x01) that every onion dial
+        // failure collapses into a specific 0xF0-0xF7 onion cause: descriptor-not-found vs
+        // rendezvous-failed vs wrong-client-auth. Those demand OPPOSITE responses — the first two are
+        // transient and worth retrying, wrong-auth is fatal and retrying it forever is pointless — and
+        // without this flag the client cannot tell them apart. Decoded by SocksReply. Tor proposal
+        // 304, supported since 0.4.3; bundled tor is 0.4.8.22. Diagnostics only: it changes no
+        // success path, and a SOCKS client that ignores the extended code just sees a failure as
+        // before.
+        appendLine("SOCKSPort auto IsolateSOCKSAuth ExtendedErrors")
         // SafeSocks (A5/A7 hardening): reject SOCKS4 and locally-pre-resolved-IP SOCKS5 requests on
         // this port. Defense-in-depth, not a behavior change today: every dial through this app
         // (StiqSocketModule, the relay WebSocket) targets an onion HOSTNAME over SOCKS5 with

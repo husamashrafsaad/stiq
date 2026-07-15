@@ -38,7 +38,11 @@ class MainApplication : Application(), ReactApplication {
 
         override fun getJSMainModuleName(): String = "index"
 
-        override fun getUseDeveloperSupport(): Boolean = BuildConfig.DEBUG
+        // NOT BuildConfig.DEBUG: our debug APK embeds the JS bundle (bundleInDebug=true) and is the
+        // build we field-test on real phones, where there is no Metro dev server — leaving dev
+        // support on made the dev client retry localhost:8081 every 2s for the life of the process.
+        // DEV_SUPPORT defaults to !bundleInDebug, so running Metro still gets the dev menu/HMR.
+        override fun getUseDeveloperSupport(): Boolean = BuildConfig.DEV_SUPPORT
 
         override val isNewArchEnabled: Boolean = BuildConfig.IS_NEW_ARCHITECTURE_ENABLED
         override val isHermesEnabled: Boolean = BuildConfig.IS_HERMES_ENABLED

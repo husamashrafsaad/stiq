@@ -53,7 +53,11 @@ import type {RelayClientOptions} from './src/nostr/RelayClient';
 import {createEventVerifier} from './src/nostr/nativeVerify';
 import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
-import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
+import {
+  relayBackoffMs,
+  shouldRotateCircuit,
+  isTransportCondemned,
+} from './src/nostr/reconnectBackoff';
 import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, FIREHOSE_FEED_KINDS, groupChatSince, channelChatSince} from './src/nostr/subscriptionPlan';
 import {loadWatermark, saveWatermark, setWatermarkRuntime, getWatermarkRuntime} from './src/nostr/syncWatermark';
 import {recordSyncStat} from './src/nostr/syncStats';
@@ -270,6 +274,11 @@ const recoveryStyles = StyleSheet.create({
 
 function App(): React.JSX.Element {
   const [connection, setConnection] = useState<ConnectionState>('disconnected');
+  // Whether the relay has synced at least once this process. Set on the first relay onSynced, which
+  // is a STRICTLY stronger signal than Tor 'connected': it means an onion rendezvous completed and
+  // the feed drained, i.e. we are past the fragile window rather than merely holding a circuit.
+  // Only consumer today is the reliability nudge, which must not steal focus mid-rendezvous.
+  const [relayEverSynced, setRelayEverSynced] = useState(false);
   // Live Tor bootstrap progress (real percent + Tor's own summary), surfaced so the onboarding
   // connect step shows the actual circuit coming up instead of a faked timer. Null when not
   // bootstrapping (disconnected / offline / pre-start).
@@ -449,6 +458,45 @@ function App(): React.JSX.Element {
     enrolledRef.current = snapshot.enrolled;
   }, [snapshot.enrolled]);
 
+  // One-time reliability nudge (Tor stability+speed, contract C3): on devices whose OS/OEM is prone
+  // to freezing or killing the backgrounded Tor daemon, fire the battery-optimization exemption
+  // request once.
+  //
+  // Driven off the enrolled false→true TRANSITION, not a one-shot read of the post-init snapshot
+  // (the original X3 call site, in runtime.init().finally()). That read happens before a first-time
+  // user has joined anything, so someone who enrolled DURING this session — precisely when the
+  // background daemon starts mattering — was never nudged and had to relaunch the app before the
+  // prompt could ever appear. The transition covers both cases from one call site: an
+  // already-enrolled cold start flips false→true at hydration (what X3 caught), and a fresh
+  // enrollment flips it when onboarding completes (what X3 missed).
+  //
+  // The ref keeps it once-per-process. maybePromptReliability() still owns the policy (OEM
+  // aggressiveness + prior dismissal, which persists across launches); we skip the system dialog
+  // when the exemption is already granted, since an aggressive-but-exempt device gets its
+  // OEM-specific step list from the Settings → Reliability pill rather than a redundant dialog; and
+  // dismissal is recorded only after actually asking, so a later-revoked exemption re-nudges.
+  //
+  // ALSO GATED ON relayEverSynced, and that is not cosmetic. Enrolled-only, this fired ~6s into a
+  // cold start — mid onion-rendezvous — and the system dialog stole focus, which bounces AppState
+  // through background→'active' and drives the whole dormancy-resume path (SIGNAL ACTIVE + an
+  // immediate relay dial) straight into the connection it was trying to establish. On device that
+  // burned one of the four failures that trigger transport escalation. A nudge about background
+  // reliability has no reason to race the foreground connection: wait until the relay has actually
+  // synced, which proves a rendezvous completed and the fragile window is over.
+  const reliabilityNudgedRef = useRef(false);
+  useEffect(() => {
+    if (!snapshot.enrolled || !relayEverSynced || reliabilityNudgedRef.current) {
+      return;
+    }
+    reliabilityNudgedRef.current = true;
+    void (async () => {
+      if (!(await maybePromptReliability())) return;
+      if (await isIgnoringBatteryOptimizations()) return;
+      requestIgnoreBatteryOptimizations();
+      void setReliabilityPromptDismissed(true);
+    })();
+  }, [snapshot.enrolled, relayEverSynced]);
+
   useEffect(() => {
     let disposed = false;
     const cleanups: Array<() => void> = [];
@@ -612,6 +660,10 @@ function App(): React.JSX.Element {
     // session so we never flap back to a path that already proved dead for the onion.
     let bridgeStartTier = -1;
     let activeTier = -1;
+    // Wall-clock of when the CURRENT transport reached 'connected' (0 = not connected). Read only by
+    // the escalation gate, to distinguish "this transport has been failing the onion for a while"
+    // from "we got a fast burst of failures seconds after connecting".
+    let transportConnectedAt = 0;
     /** Ladder index of a transport (-1 for direct, which sits above the ladder). */
     const tierOf = (transport: TransportType): number =>
       transport === 'direct' ? -1 : BRIDGE_LADDER.indexOf(transport);
@@ -1735,6 +1787,15 @@ function App(): React.JSX.Element {
       // just getState() === 'connected', which can stale-report true for up to ~10s into a blocking
       // native disconnect), so a spurious nudge is harmless.
       const netChangeSub = DeviceEventEmitter.addListener('StiqTorNetworkChange', () => {
+        // DE-ESCALATE: bridgeStartTier is otherwise a one-way ratchet for the whole session — once a
+        // transport is condemned, every later cascade skips it until the app is relaunched. But the
+        // thing it recorded is "direct doesn't work ON THIS NETWORK", and the network just changed,
+        // so that verdict no longer describes reality: a user who walked from a censored café onto
+        // home WiFi stayed pinned to snowflake for the rest of the session. Clearing it only affects
+        // the NEXT cascade (this handler bounces the relay, it doesn't rebuild the transport), so a
+        // working connection is never disturbed — and if direct really is still blocked, the cascade
+        // re-condemns it at the cost of one probe.
+        bridgeStartTier = -1;
         // T4: while dormant, DON'T wake the relay — stay idle and just remember that the network
         // changed, so the next exit() (foreground return) forces exactly one relay bounce onto the
         // new network. `dormant` is always false when TOR_DORMANCY is off, so this latch never fires
@@ -2100,6 +2161,35 @@ function App(): React.JSX.Element {
       // escalate DOWN the transport ladder to a more-evasive transport that can get usable
       // onion circuits where the current one can't on this network.
       let relayFailureStreak = 0;
+      // Wall-clock floor for the next relay dial, and the single pending deferred retry.
+      //
+      // The backoff at the bottom of onRelayDown only governs the retry IT schedules. Every other
+      // caller of startRelay() dialled immediately, so anything that re-runs the resume path —
+      // pulling the notification shade, a dialog stealing focus, an app switch — injected an
+      // un-backed-off onion dial straight into an active failure streak, no matter how many times
+      // in a row. That both hammers the onion and accelerates transport escalation, since each
+      // wasted dial increments the streak toward the escalation threshold.
+      //
+      // The floor is stored as a DEADLINE rather than recomputed per check because relayBackoffMs()
+      // is jittered: recomputing would compare against a different value each time and could defer a
+      // dial repeatedly. Late/duplicate callers now coalesce onto one pending retry.
+      let nextRelayAttemptAt = 0;
+      let relayRetryTimer: ReturnType<typeof setTimeout> | undefined;
+      const scheduleRelay = (delayMs: number): void => {
+        if (relayRetryTimer !== undefined) {
+          return; // a retry is already pending — never stack them
+        }
+        relayRetryTimer = setTimeout(() => {
+          relayRetryTimer = undefined;
+          startRelay();
+        }, delayMs);
+      };
+      cleanups.push(() => {
+        if (relayRetryTimer !== undefined) {
+          clearTimeout(relayRetryTimer);
+          relayRetryTimer = undefined;
+        }
+      });
       // How long a relay WS may stay open without delivering a single frame before we treat it as
       // a dead onion circuit. Generous (90s): an onion rendezvous over a throttled bridge can take
       // well over a minute to carry its first frame, and giving up too early just churns circuits
@@ -2108,6 +2198,18 @@ function App(): React.JSX.Element {
       const startRelay = (): void => {
         if (relay !== null || !manager.isLive()) {
           return;
+        }
+        // Honour the backoff floor, but ONLY while a failure streak is live. Every path that resets
+        // the streak to 0 (a successful sync via markRelayAlive, a community switch, a transport
+        // escalation) therefore keeps its immediate first dial with no extra bookkeeping — the floor
+        // exists to stop repeat dialling into a failing onion, not to slow down a fresh start.
+        // Defer rather than drop: the caller wanted a connection and must still get one.
+        if (relayFailureStreak > 0) {
+          const waitMs = nextRelayAttemptAt - Date.now();
+          if (waitMs > 0) {
+            scheduleRelay(waitMs);
+            return;
+          }
         }
         // No community joined yet (un-enrolled app): there is no relay to talk to. The onboarding
         // credential exchange uses its own socket against the join code's relay, so the feed relay
@@ -2162,12 +2264,22 @@ function App(): React.JSX.Element {
             // the ladder to the next, more-evasive transport (direct → webtunnel → obfs4 →
             // snowflake) and reconnect there. At the bottom (snowflake) we stop escalating and
             // keep rotating circuits, since there is nothing slower-but-more-reachable to try.
+            //
+            // The "is this transport to blame" verdict is isTransportCondemned() — a pure policy in
+            // reconnectBackoff.ts, where the failure-count and elapsed-window thresholds live and are
+            // unit-tested (a bare count fuse is what tore down a healthy transport in 16s). What stays
+            // here is the ladder question it can't answer: whether there's anywhere worse-but-more-
+            // evasive left to go, and whether we've already been there this session.
             const nextTier = Math.max(0, activeTier + 1);
             if (
-              relayFailureStreak >= 4 &&
+              isTransportCondemned({
+                streak: relayFailureStreak,
+                transportSettledMs:
+                  transportConnectedAt === 0 ? 0 : Date.now() - transportConnectedAt,
+                torConnected: manager.getState() === 'connected',
+              }) &&
               nextTier < BRIDGE_LADDER.length &&
-              nextTier > bridgeStartTier &&
-              manager.getState() === 'connected'
+              nextTier > bridgeStartTier
             ) {
               bridgeStartTier = nextTier;
               relayFailureStreak = 0;
@@ -2183,7 +2295,11 @@ function App(): React.JSX.Element {
             // Capped exponential backoff (5s→60s) keyed on the failure streak, so a persistent
             // outage stops hammering the relay/circuits and settles into an infrequent poll. A
             // successful connect resets the streak (markRelayAlive), restoring a fast first retry.
-            setTimeout(startRelay, relayBackoffMs(relayFailureStreak));
+            // Publish the deadline before scheduling so an unrelated caller (a resume, a focus
+            // bounce) that races this retry defers to the same instant instead of dialling early.
+            const backoffMs = relayBackoffMs(relayFailureStreak);
+            nextRelayAttemptAt = Date.now() + backoffMs;
+            scheduleRelay(backoffMs);
           };
 
           // A WS that opens but never carries a single frame must count as a failure, or we'd
@@ -2411,6 +2527,7 @@ function App(): React.JSX.Element {
           };
           relay.onSynced(() => {
             markRelayAlive();
+            setRelayEverSynced(true); // gates the reliability nudge; no-op re-render after the first
             runtime.setRelaySyncing(false); // backlog drained — restore the normal emit throttle
             // T4-S4: emit cold/resume-to-usable timing on the FIRST onSynced after each (re)connect.
             // Gated on the T4_METRIC config flag (committed default OFF) rather than __DEV__ — the
@@ -2550,9 +2667,19 @@ function App(): React.JSX.Element {
       // exit(): wake the daemon ACTIVE (BEFORE any liveness check), drop the adoptable handle so the
       // background sync stops trying to adopt it, then resume the relay via resumeFromDormant().
       const exit = (): void => {
+        // Only signal ACTIVE if we actually signalled DORMANT. AppState fires 'active' for every
+        // focus return — a dialog, the notification shade, an app switch — and most of those never
+        // entered dormancy (enter() runs after the background grace period). Signalling a daemon
+        // that was never dormant is a pointless control-port round trip that muddies the logs at the
+        // exact moment we are trying to read them. The rest of the resume still runs unconditionally:
+        // it is also what recovers an OS-killed daemon, which can happen in ANY background window,
+        // dormant or not.
+        const wasDormant = dormant;
         dormant = false;
         setDormantDaemon(null); // foreground is reclaiming Tor — no longer adoptable by a sync
-        torActive(); // native SIGNAL ACTIVE
+        if (wasDormant) {
+          torActive(); // native SIGNAL ACTIVE
+        }
         suppressReconnect = false;
         const bounce = networkChangedWhileDormant;
         networkChangedWhileDormant = false;
@@ -2583,6 +2710,15 @@ function App(): React.JSX.Element {
         // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
         if (state === 'connected' && relay === null) {
           startRelay();
+        }
+        // Stamp when THIS transport became usable, so the escalation gate can require a real
+        // window of failure rather than a burst of fast ones (see transportSettledMs below).
+        if (state === 'connected') {
+          if (transportConnectedAt === 0) {
+            transportConnectedAt = Date.now();
+          }
+        } else {
+          transportConnectedAt = 0;
         }
 
         // Clear the bootstrap bar when there's no live attempt to report on, so the connect
@@ -2690,7 +2826,8 @@ function App(): React.JSX.Element {
         });
       }
 
-      void runCascade();
+      // Tor's cold start is deliberately GATED ON HYDRATION — see startColdCascade below. It used to
+      // fire here, before runtime.init(), and that was the single biggest cold-start bug in the app.
       // init() sets the real enrolled state (keystore read) and emits before it resolves; flip
       // `hydrated` once it settles so the splash hands off straight to the correct screen. A failed
       // init still flips `hydrated` (so the UI leaves the splash), and the failure is recorded in the
@@ -2714,6 +2851,35 @@ function App(): React.JSX.Element {
       // promise) — so if this Retry's runtime.init() call lands while the original is still pending,
       // both attempts settle off the SAME underlying run, and only the current one's handler below
       // acts on it.
+      // Start the cold Tor cascade exactly once, and NOT before runtime.init() has hydrated.
+      //
+      // THE BUG THIS FIXES (device-proven 2026-07-15, logcat + torrc): Tor reads client auth only at
+      // startup, from the ClientOnionAuthDir named in its torrc. That line is written only when
+      // manager.connect() can resolve a credential — and resolveOnionAuth() reads getActiveOnionAuth(),
+      // an IN-MEMORY value that only exists after init() hydrates the active community
+      // (AppRuntime → setActiveOnionAuth). Starting the cascade before init() therefore wrote a torrc
+      // with NO ClientOnionAuthDir at all, so the daemon had no key for the members-only onion and
+      // every dial failed `0xF4 MISSING client authorization` — a fatal error no retry can fix.
+      //
+      // The app only ever recovered by ACCIDENT: four failures tripped the transport escalation, which
+      // restarts Tor — and by then the credential had hydrated, so the new torrc carried it. The ladder
+      // walk to obfs4/snowflake was never about censorship; it was an expensive way to restart the
+      // daemon. That is the whole "4m16s to usable when direct Tor was up in 4.3s".
+      //
+      // Waiting costs the init() duration (a keystore read + SQLCipher open, ~sub-second) and buys a
+      // first dial that can actually succeed. The timeout path still starts Tor, so a hung init()
+      // degrades to today's behaviour instead of never connecting. Un-enrolled first launch is
+      // unaffected: no community means no credential to wait for, and onboarding drives its own
+      // restart once a join code supplies one (see isOnionAuthActive above).
+      let coldCascadeStarted = false;
+      const startColdCascade = (): void => {
+        if (coldCascadeStarted || disposed) {
+          return;
+        }
+        coldCascadeStarted = true;
+        void runCascade();
+      };
+
       const attemptInit = (): void => {
         const attempt = ++initAttempt;
         // Captured locally (not just the shared `currentInitTimer`) so THIS attempt's finally handler
@@ -2723,6 +2889,10 @@ function App(): React.JSX.Element {
           if (!isCurrentInitAttempt(attempt, initAttempt, disposed)) return;
           setInitTimedOut(true);
           setHydrated(true);
+          // init() is stuck, so the onion-auth credential may never arrive. Start Tor anyway rather
+          // than wait forever: without a credential this is exactly today's behaviour, and the
+          // recovery screen still needs a network path for a Retry to get anywhere.
+          startColdCascade();
         }, INIT_TIMEOUT_MS);
         currentInitTimer = myTimer;
 
@@ -2735,6 +2905,10 @@ function App(): React.JSX.Element {
             // The runtime is genuinely ready now — replay any deep link that arrived while it
             // wasn't (bug 2; see deliverDeepLink above).
             initComplete = true;
+            // Hydration done ⇒ getActiveOnionAuth() now returns the active community's reach
+            // credential, so the daemon's very first torrc carries its ClientOnionAuthDir. This is
+            // the call that must not happen any earlier (see startColdCascade).
+            startColdCascade();
             if (pendingDeepLink) {
               const url = pendingDeepLink;
               pendingDeepLink = null;
@@ -2747,30 +2921,10 @@ function App(): React.JSX.Element {
             }
             setInitTimedOut(false);
             setHydrated(true);
-
-            // One-time reliability nudge (Tor stability+speed, contract C3): on devices whose OS/OEM
-            // is prone to freezing or killing the backgrounded Tor daemon, fire the
-            // battery-optimization exemption request once — same fire-and-forget, non-blocking shape
-            // as the notification prompt above. Gated on the REAL post-init enrolled state (X3):
-            // firing this at mount time (before runtime.init() has read the keystore) meant it could
-            // ask an un-enrolled user — who hasn't joined a community yet — for battery permissions
-            // with zero context, stacked right behind the notification-permission dialog. Reusing
-            // runtime.getSnapshot().enrolled here (the same signal AppScreen/enrolledRef read
-            // elsewhere) instead of a new signal means the nudge now only ever fires once a community
-            // is actually active. maybePromptReliability() still gates on OEM aggressiveness + prior
-            // dismissal (dismissal persists across cold launches — that part already worked and is
-            // untouched); we skip the system dialog when the exemption is already granted (an
-            // aggressive-but-exempt device still gets its OEM-specific step list via the
-            // Settings → Reliability pill, not a redundant dialog), and record the dismissal only
-            // after actually asking so a later-revoked exemption re-nudges.
-            if (runtime.getSnapshot().enrolled) {
-              void (async () => {
-                if (!(await maybePromptReliability())) return;
-                if (await isIgnoringBatteryOptimizations()) return;
-                requestIgnoreBatteryOptimizations();
-                void setReliabilityPromptDismissed(true);
-              })();
-            }
+            // The reliability nudge (contract C3) used to fire here, gated on
+            // runtime.getSnapshot().enrolled. It now lives in an effect on the enrolled transition
+            // (see reliabilityNudgedRef above) so that enrolling during THIS session nudges too,
+            // instead of only on a later launch.
           });
       };
       retryInitRef.current = attemptInit;

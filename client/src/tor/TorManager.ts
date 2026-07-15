@@ -110,6 +110,16 @@ export class TorManager {
   // mirrors (P2 §1.7). Always [configuredOnionAuth].filter(Boolean) when no extras are supplied,
   // so single-mirror behaviour (the only path exercised today) is unchanged byte-for-byte.
   private configuredOnionAuthSet: NonNullable<TorStartConfig['onionAuth']>[] = [];
+  // Whether a daemon this manager started may still be running, i.e. whether stop() has anything
+  // to do. Every backend.stop() costs real time — the native module serializes lifecycle work on a
+  // single executor and a stop can block ~10s — so stopping an already-stopped daemon is not a
+  // free no-op, it delays the next start by that much.
+  //
+  // Initialised TRUE deliberately: at construction we do not know whether a daemon from a previous
+  // process (a dormant one we may later reattach to, or one orphaned by a crash) is still alive, so
+  // the FIRST stop() must always reach the backend and act as the safety hammer. Only once we have
+  // observed a stop of our own do we start skipping.
+  private backendMaybeRunning = true;
 
   constructor(
     private readonly backend: TorBackend,
@@ -230,7 +240,7 @@ export class TorManager {
     // state, which both corrupted the reconnect logic and showed a false "connected".)
     const gen = this.supersede('disconnected');
     if (hadInFlightAttempt) {
-      await this.backend.stop().catch(() => undefined);
+      await this.stopBackendIfRunning();
     }
     const merged: TorManagerOptions = {...this.options};
     if (overrides?.transport) {
@@ -295,7 +305,7 @@ export class TorManager {
           }
           this.socks = null;
           this.setState('offline');
-          void this.backend.stop().catch(() => undefined);
+          void this.stopBackendIfRunning();
           settle('offline');
         }, budget);
       };
@@ -347,6 +357,10 @@ export class TorManager {
       armTimeout();
 
       this.setState('starting-tor');
+      // From here on a daemon may exist, so the next stop() must reach the backend. Set BEFORE the
+      // start call: if start() throws we still want the teardown to run, since a partially started
+      // daemon is exactly the case that needs stopping.
+      this.backendMaybeRunning = true;
       this.backend.start(config).catch(() => {
         if (!isCurrent()) {
           return;
@@ -358,6 +372,27 @@ export class TorManager {
     });
   }
 
+  /**
+   * Stop the backend, but only when a daemon we started might actually be up. Collapses the
+   * redundant teardown the connect cascade used to emit: a direct-Tor timeout already stops the
+   * backend from inside connect()'s timeout handler, then App.tsx's cascade calls disconnect()
+   * right after it, then walks to a bridge tier that has no bridges to dial and disconnect()s
+   * again — three serialized native stopTor() calls, two of them against a daemon that was already
+   * down, before the next transport could even start.
+   *
+   * Deliberately NOT `async`: it returns the backend's promise directly so that awaiting this is
+   * microtask-for-microtask identical to awaiting `backend.stop()` inline, as every call site used
+   * to. An async wrapper adds a hop, which is enough to let a caller's next synchronous step land
+   * before the awaiting attempt has re-subscribed to the backend.
+   */
+  private stopBackendIfRunning(): Promise<void> {
+    if (!this.backendMaybeRunning) {
+      return Promise.resolve();
+    }
+    this.backendMaybeRunning = false;
+    return this.backend.stop().catch(() => undefined);
+  }
+
   async disconnect(): Promise<void> {
     // Supersede invalidates any in-flight connect (releasing its promise and silencing its
     // events) so a deliberate disconnect can't be undone by an attempt that was mid-flight.
@@ -365,7 +400,7 @@ export class TorManager {
     this.socks = null;
     // Drop the captured version too, so a stale value can't linger across reconnects.
     this.torVersion = null;
-    await this.backend.stop().catch(() => undefined);
+    await this.stopBackendIfRunning();
     this.setState('disconnected');
   }
 

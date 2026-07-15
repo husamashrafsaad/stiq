@@ -1,5 +1,16 @@
 # Tor Stability/Speed — Hardening Handoff (2026-07-15)
 
+> ### ⚠️ SUPERSEDED IN PART — read `TOR_RENDEZVOUS_PLAN.md` first
+> Device testing on 2026-07-15 (after this doc was written) corrected two things in it:
+> 1. **`TOR_DORMANCY` and `TOR_REATTACH` do NOT ship dark.** Both are `true` in the tree
+>    (`client/src/config.ts:87`, `StiqTorModule.kt:46`). The "Ships dark" claims below are wrong;
+>    both complex lifecycles are LIVE on the field-test build.
+> 2. **The onboarding roughness is NOT a 60s bootstrap-watchdog problem.** Direct Tor bootstraps in
+>    **4.26s**; the app tears it down after 4 onion-rendezvous failures in 16.4s. Do not "fix" the
+>    watchdog — see `TOR_RENDEZVOUS_PLAN.md` §0-§1 for the logcat proof and the ordered work plan.
+>
+> Everything else here (the installer ladder, the compat gate, the flip runbook, the traps) stands.
+
 **Read this first if you're picking the workstream up cold.** Self-contained: state, what's blocked,
 how to device-test, and the traps that cost real time.
 
