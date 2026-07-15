@@ -1,9 +1,35 @@
 # Runbook: flipping the production relay to single-onion mode
 
-**Audience:** the operator, running this BY HAND over SSH on the production box
-(`root@43.98.175.213`, `id_stiq` key). Nothing in this document was executed by the agent that
-wrote it — there is no SSH access from that environment, and none was attempted. Everything below
-is a procedure for a human to run and read the output of.
+**Audience:** the operator, running this BY HAND over SSH on the box
+(`root@43.98.175.213`, `id_stiq` key).
+
+> ### ⚠️ STATUS: the Part (a) compat gate HAS NOW BEEN RUN — and it PASSED (2026-07-15)
+>
+> Executed on `43.98.175.213` against **tor 0.4.9.11**, in a fully isolated throwaway instance
+> (its own `DataDirectory`/`HiddenServiceDir`/torrc — `/etc/tor/torrc.d`, `tor@default`, and
+> `/var/lib/tor/stiq-relay` were never touched, verified untouched afterwards). Results:
+>
+> | Check | Result |
+> |---|---|
+> | `tor --verify-config`: single-onion + `authorized_clients/` together | **PASS** — "Configuration was valid" |
+> | Keyless client reaching the single-onion service | **CORRECTLY BLOCKED** — `Fail to decrypt descriptor for requested onion address. It is likely requiring client authorization.` |
+> | Key-holding client (`ClientOnionAuthDir`) reaching it | **PASS** — `RENDEZVOUS2` received, **HTTP 200**, request logged at the backend |
+> | Rollback: same `HiddenServiceDir` relaunched with the mode REMOVED | **PASS** — no refusal, **`.onion` address unchanged** |
+>
+> **Conclusion: client authorization and single-onion mode are compatible on this box's tor.** The
+> repo's central untested assumption is now tested. Two caveats that keep this honest:
+> 1. This proves the **mechanism** in isolation. It does **not** prove the real relay onion's real
+>    `community.auth` + real v4-code-embedded key still work — that's Part (b.3), still to do.
+> 2. The result is bound to **tor 0.4.9.11 on this box**. Re-run the gate on a different box or a
+>    different tor version. The procedure below is kept for exactly that.
+>
+> Worth knowing: `tor --verify-config` emits *"If the HiddenServiceNonAnonymousMode option is
+> changed, Tor will refuse to launch hidden services from the same directories"*. Read literally,
+> that would make rollback impossible without losing the `.onion`. **Empirically it does not bite
+> on 0.4.9.11** — the flip-back was tested end-to-end and the address survived. That warning is
+> why the rollback test is in this gate; do not drop it.
+
+Everything below is a procedure to run and read the output of.
 
 **What this changes:** `deploy/stiq-up.sh` now defaults to `RELAY_SINGLE_ONION=1` — Tor's official
 "single onion service" mode (`HiddenServiceNonAnonymousMode 1` + `HiddenServiceSingleHopMode 1` +
@@ -52,7 +78,13 @@ without a join code); single-onion is the one that gets rolled back, never the o
   ```sh
   ss -ltnp | grep :9050                       # what's currently LISTENING on the socks port
   lsof -i :9050 2>/dev/null                    # anything currently connected through it
-  grep -rl 'STIQ_TOR_SOCKS\|127.0.0.1:9050\|socks5h://127.0.0.1:9050' /etc/systemd/system/ /opt/stiq 2>/dev/null
+  # Search BOTH trees: the organizer is commonly deployed to /opt/stiq-organizer, and grepping only
+  # /opt/stiq would silently miss it — the organizer is on this box but outside every automated
+  # check, so a 9050 consumer there is exactly the one you'd otherwise discover from user reports.
+  # No `2>/dev/null`: a permission error here must be SEEN, not swallowed — a silent failure looks
+  # identical to "nothing found", which is the wrong conclusion to draw from this command.
+  grep -rl 'STIQ_TOR_SOCKS\|127.0.0.1:9050\|socks5h://127.0.0.1:9050' \
+    /etc/systemd/system/ /opt/stiq /opt/stiq-organizer
   systemctl status stiq-relay --no-pager | grep -i env    # is SAFE_BROWSING_API_KEY set here?
   cat /etc/stiq-relay/config.json | python3 -c "import json,sys; print(bool(json.load(sys.stdin).get('safe_browsing_api_key')))"
   ```
@@ -87,9 +119,18 @@ printf 'descriptor:x25519:%s\n' "$PUB_B32" > /var/lib/tor/gate-test/authorized_c
 chown debian-tor:debian-tor /var/lib/tor/gate-test/authorized_clients/gate.auth
 chmod 600 /var/lib/tor/gate-test/authorized_clients/gate.auth
 
-# A trivial loopback listener to front (netcat, so success/failure is unambiguous).
-nohup nc -lk -p 18080 127.0.0.1 >/tmp/gate-test-nc.log 2>&1 &
-echo $! > /tmp/gate-test-nc.pid
+# A trivial loopback listener to front. Use python3's http.server, NOT `nc -lk`: it speaks real
+# HTTP, so a success is an unambiguous `200` instead of "some bytes appeared in a log", and it
+# survives more than one connection.
+setsid nohup python3 -m http.server 18080 --bind 127.0.0.1 >/tmp/gate-test-http.log 2>&1 </dev/null &
+echo $! > /tmp/gate-test-http.pid
+
+# VERIFY IT IS ACTUALLY LISTENING before going any further. This is not a formality — when this
+# run was first performed, the backend silently died with EADDRINUSE, and every client then failed
+# with a SOCKS error that looks EXACTLY like an onion/auth failure. That misreads a PASSING tor as
+# a FAILING one, i.e. it fails the gate for the wrong reason and would abort a perfectly good flip.
+ss -ltn | grep 127.0.0.1:18080 || { echo "backend NOT up — fix this before trusting any result below"; }
+curl -s -o /dev/null -w '%{http_code}\n' -m 5 http://127.0.0.1:18080/   # expect: 200
 
 cat > /etc/tor/torrc.d/zzz-gate-test.conf <<'EOF'
 # THROWAWAY — compatibility gate only. Remove after Part (a), before Part (b).
@@ -160,6 +201,24 @@ From a **separate** machine (or Tor Browser on your own laptop — do not test f
 - Either check behaves unexpectedly (keyless client connects anyway, or the key-holding client
   is ALSO refused) → **STOP. Do not flip the real relay.** This is exactly the ambiguous-safety
   case the gate exists to catch; treat it the same as an outright `--verify-config` failure above.
+
+> **Before you conclude "the key-holding client is refused" — run the control.** That verdict aborts
+> the flip, so it needs to survive one cheap check: re-run the *same* client against the *same* HS
+> with single-onion **off** (drop the two mode lines, same `HiddenServiceDir`, same auth key).
+> - Still refused with the mode off ⇒ your **rig** is broken (dead backend, bad key derivation,
+>   wrong `.auth_private` format), not tor. Fix the rig and re-run.
+> - Works with the mode off but not on ⇒ **that is a real incompatibility.** Abort the flip.
+>
+> Read tor's own log rather than curl's exit code — curl reports SOCKS errors as a generic proxy
+> failure, so a dead backend and a refused descriptor look identical from the outside. The client
+> log at `Log info` is unambiguous: `Fail to decrypt descriptor …` = auth genuinely blocked it,
+> whereas `Got RENDEZVOUS2 cell` / `rend joined circ` = **auth succeeded** and any failure after
+> that point is your backend, not tor. When this gate was first run, that exact distinction was
+> the difference between a false "incompatible" and the real answer (compatible).
+
+**Recorded result for this box (2026-07-15, tor 0.4.9.11): PASSED** — keyless blocked with
+`Fail to decrypt descriptor`, key-holding client got `HTTP 200` through the single-onion service.
+See the STATUS box at the top.
 
 ### a.4 — Tear down the throwaway service (always do this, pass or fail)
 
@@ -273,19 +332,46 @@ effect, re-run `tor_defense_check.sh`).
 ## Part (c) — rollback
 
 Single-onion mode is a pure drop-in — rollback never touches the onion key, membership state, or
-any other config.
+any other config. The flip-back was tested end-to-end during the compat gate: the `.onion` address
+survives it (see the STATUS box at the top).
 
+**Preferred — let the installer do it:**
 ```sh
 sudo bash deploy/stiq-up.sh --no-single-onion
-# equivalent to, if you need to do it by hand:
-#   rm -f /etc/tor/torrc.d/stiq-base.conf
-#   systemctl reload tor@default   # or restart if reload doesn't seem to take
 ```
+This is now the safe path, and it is **remembered**: the choice is recorded in
+`/var/lib/stiq/single_onion.choice`, so later routine re-runs (plain `sudo bash deploy/stiq-up.sh`)
+honour it instead of silently re-flipping single-onion back on. Use `--single-onion` to opt back in.
+
+> #### ⚠️ If you roll back BY HAND, order matters — this is a live foot-gun
+> With `stiq-base.conf` removed, the main tor instance reverts to its compiled-in **`SocksPort
+> 9050`** default. If `tor@stiq-client` (the Safe-Browsing SOCKS instance, provisioned during the
+> flip) is still running, **it still holds 9050** — so tor fails to bind with *Address already in
+> use*, and you are left with **every onion on this box down** (relay + dashboard + SSH-recovery).
+> Every naive retry fails identically at the same step.
+>
+> The rule: **acquire-after-release (flipping ON) is safe; release-after-acquire (flipping OFF) is
+> not.** Free the port *first*:
+> ```sh
+> systemctl disable --now tor@stiq-client   # release 9050 BEFORE tor reclaims it
+> rm -f /etc/tor/torrc.d/stiq-base.conf
+> systemctl restart tor@default
+> ```
+> Use **`restart`, not `reload`** — a reload does not reliably un-apply `SocksPort` /
+> `HiddenServiceSingleHopMode`, so you can end up believing you rolled back while tor is still in
+> single-hop mode. `stiq-up.sh` performs this release-then-restart in the correct order for you;
+> the hand path is the one where you have to remember it.
 
 Verify:
 ```sh
 cat /var/lib/tor/stiq-relay/hostname     # UNCHANGED — same address as before the whole exercise
 bash relay/deploy/tor_defense_check.sh   # expect SINGLE_ONION_MODE=off
+
+# The port actually came back, and on the RIGHT instance. Config saying `SocksPort 9050` proves
+# nothing if tor never restarted, and a 9050 held by tor@stiq-client is NOT the rollback working.
+ss -ltnp | grep :9050
+systemctl show -p MainPID --value tor@default   # the PID above should be THIS one
+systemctl is-active tor@default                 # must be `active`, not `failed`
 ```
 
 Zero data loss: the onion secret key was never touched by any of this (single-onion mode never

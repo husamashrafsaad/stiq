@@ -86,6 +86,13 @@ RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-1}"
 #   RELAY_ONION_AUTH client-auth has NOT been verified in this repo to be compatible — read and run
 #   deploy/RUNBOOK_SINGLE_ONION.md's compat gate on the box BEFORE relying on this default in
 #   production; client-auth wins if the two are ever found to conflict.
+#
+#   Capture EXPLICIT intent before defaulting: `${VAR+1}` is set iff the caller exported the var at
+#   all, which is the only way to tell "unset" apart from "deliberately 0". Using `${VAR:-}` here
+#   instead would read an explicit RELAY_SINGLE_ONION=0 as "unset" and let the remembered choice
+#   override it — silently inverting the persistence below. --no-single-onion/--single-onion set
+#   this too (see the CLI block). Resolution against the remembered choice happens after validation.
+SINGLE_ONION_EXPLICIT="${RELAY_SINGLE_ONION+1}"
 RELAY_SINGLE_ONION="${RELAY_SINGLE_ONION:-1}"
 
 # Force-provision a separate, client-only tor instance for Safe-Browsing's own outbound SOCKS use
@@ -173,6 +180,12 @@ AUTH_DIR="${ORG_DIR}/dashboard_auth"    # client-auth private key + password + a
 RELAY_AUTH_DIR="${ORG_DIR}/relay_auth"  # shared community onion-auth private key (0600), always minted
 RELAY_ETC="/etc/stiq-relay"
 RELAY_LIB="/var/lib/stiq-relay"
+STIQ_STATE_DIR="/var/lib/stiq"          # installer's own durable state (NOT relay data — see RELAY_LIB)
+SINGLE_ONION_CHOICE="${STIQ_STATE_DIR}/single_onion.choice"  # the effective single-onion mode tor last actually ran with
+# Name of the client-only tor instance that carries Safe-Browsing's SOCKS proxy under single-onion
+# mode. Defined HERE, not at its step-8c provisioning site, because step 8's restart must be able to
+# RELEASE 127.0.0.1:9050 from it before tor reclaims that port — see the ordering note in step 8.
+TOR_CLIENT_INSTANCE="stiq-client"
 RELAY_DATA_DIR="${RELAY_LIB}/data"      # relay badger DataDir (must match the config's data_dir)
 RELAY_BIN="/usr/local/bin/stiq-relay"
 WATCHER_BIN="${PREFIX}/pushwatcher"     # keyless push watcher binary (installed only when PUSH_WATCHER=1)
@@ -205,7 +218,9 @@ while [[ $# -gt 0 ]]; do
     --restore=*)
       RESTORE_ARCHIVE="${1#--restore=}"; shift ;;
     --no-single-onion)
-      RELAY_SINGLE_ONION=0; shift ;;
+      RELAY_SINGLE_ONION=0; SINGLE_ONION_EXPLICIT=1; shift ;;
+    --single-onion)
+      RELAY_SINGLE_ONION=1; SINGLE_ONION_EXPLICIT=1; shift ;;
     --export-onion-key)
       [[ $# -ge 2 ]] || die "--export-onion-key requires an output path: --export-onion-key <out>"
       EXPORT_ONION_KEY_OUT="$2"; shift 2 ;;
@@ -227,6 +242,8 @@ stiq-up.sh — stand up (or restore) a self-hosted STIQ community.
   sudo STIQ_VANGUARDS=1 bash deploy/stiq-up.sh --no-single-onion
                                                      # deploy the vanguards addon (needs single-onion OFF)
   sudo bash deploy/stiq-up.sh --no-single-onion      # standard, fully-anonymous-both-ways onion(s)
+                                                     # REMEMBERED: later re-runs keep this mode
+  sudo bash deploy/stiq-up.sh --single-onion         # opt single-onion back on (clears the above)
   sudo SAFE_BROWSING_TOR=1 bash deploy/stiq-up.sh    # force the Safe-Browsing client-only tor instance
   sudo bash deploy/stiq-up.sh --export-onion-key onion-key.stiqokey
                                                      # (B4) back up ONLY the .onion identity, encrypted
@@ -339,6 +356,38 @@ case "$RELAY_SINGLE_ONION" in
   0|1) ;;
   *) die "RELAY_SINGLE_ONION must be 0 or 1 (got '${RELAY_SINGLE_ONION}')." ;;
 esac
+
+# --- Remember the single-onion choice across re-runs ---------------------------------------------
+# RELAY_SINGLE_ONION defaults to 1, and nothing read on-disk state — so a deliberate
+# `--no-single-onion` lived exactly ONE invocation. The next routine re-run (plain
+# `sudo bash deploy/stiq-up.sh`, which deploy/README frames as unconditionally safe to repeat)
+# silently re-flipped single-onion back ON, and on a box deliberately running vanguards it also
+# silently tore them down (step 12b) without so much as a warn.
+#
+# Why this flag and not the others: no installer flag is persisted (RELAY_ONION_AUTH,
+# DASHBOARD_ONION, PUSH_WATCHER, STIQ_TOKEN_DOMAIN_SEP, STIQ_VANGUARDS are all per-invocation) —
+# what's persisted is key material. But this is the only default-ON flag whose OFF state the repo
+# itself advertises as a ROLLBACK LEVER (RUNBOOK_SINGLE_ONION.md Part (c)). The others fail safe;
+# a silent re-default here un-does a documented recovery action. And the REASON for the opt-out —
+# this box's tor rejects the mode, or this box runs vanguards — is a property of the BOX, not of
+# the invocation, so the box is where it belongs.
+#
+# Precedence: explicit intent this run (env var or CLI flag) > remembered choice > default.
+# Resolved BEFORE the summary below so the banner never claims a mode we aren't about to apply.
+if [[ -z "$SINGLE_ONION_EXPLICIT" && -f "$SINGLE_ONION_CHOICE" ]]; then
+  # No pipeline here on purpose: under `set -o pipefail`, a `tr … | head -c 1` would SIGPIPE tr,
+  # make the whole substitution non-zero, and `set -e` would kill the installer over a state file.
+  REMEMBERED_SINGLE_ONION="$(head -c 1 "$SINGLE_ONION_CHOICE" 2>/dev/null || true)"
+  case "$REMEMBERED_SINGLE_ONION" in
+    0|1)
+      if [[ "$REMEMBERED_SINGLE_ONION" != "$RELAY_SINGLE_ONION" ]]; then
+        say "  single-onion: honouring the remembered choice from a previous run (RELAY_SINGLE_ONION=${REMEMBERED_SINGLE_ONION}, recorded in ${SINGLE_ONION_CHOICE}). Pass --single-onion or --no-single-onion to override."
+      fi
+      RELAY_SINGLE_ONION="$REMEMBERED_SINGLE_ONION" ;;
+    *)
+      warn "${SINGLE_ONION_CHOICE} is unreadable/corrupt — ignoring it and using RELAY_SINGLE_ONION=${RELAY_SINGLE_ONION}." ;;
+  esac
+fi
 case "$SAFE_BROWSING_TOR" in
   0|1) ;;
   *) die "SAFE_BROWSING_TOR must be 0 or 1 (got '${SAFE_BROWSING_TOR}')." ;;
@@ -675,7 +724,9 @@ if [[ "$RELAY_SINGLE_ONION" == "1" ]]; then
 # which single-hop mode removes entirely. See STIQ_VANGUARDS's comment near the top of this script.
 #
 # Rollback: `deploy/stiq-up.sh --no-single-onion` (or RELAY_SINGLE_ONION=0) removes this file and
-# reloads tor — the .onion address is UNCHANGED (this never touches hs_ed25519_secret_key).
+# RESTARTS tor — the .onion address is UNCHANGED (this never touches hs_ed25519_secret_key). The
+# choice is remembered in /var/lib/stiq/single_onion.choice, so later routine re-runs honour it.
+# Use restart, not reload: a reload does not reliably un-apply SocksPort / SingleHopMode.
 SocksPort 0
 HiddenServiceNonAnonymousMode 1
 HiddenServiceSingleHopMode 1
@@ -862,15 +913,92 @@ else
   TOR_UNIT="tor"
 fi
 systemctl enable "$TOR_UNIT" >/dev/null 2>&1 || true
-# Fail-safe before the restart: if the onion drop-ins don't validate (e.g. a pow-module mismatch the
-# probe above didn't catch, or an equix-less tor), strip the HiddenServicePoW* lines and re-verify so
-# tor still starts and the onion still publishes, rather than wedging on an unstartable config.
+# --- Fail-safe ladder BEFORE the restart ---------------------------------------------------------
+# The restart below used to run UNCONDITIONALLY — even when the check right above had just proven
+# the config invalid, which only ever emitted a warn. Under `set -euo pipefail` that turns a bad
+# drop-in into an OUTAGE: tor fails to start, the restart returns non-zero, the script dies, and
+# EVERY onion on this box (relay + dashboard + the SSH-recovery onion) is down. Dying BEFORE the
+# restart instead is strictly more conservative — tor keeps serving the last config that worked.
+#
+# The ladder, in order of how likely each suspect is:
+#   1. HiddenServicePoW* — a pow-module mismatch / equix-less tor. Strip and re-verify.
+#   2. stiq-base.conf (single-onion) — MOVE it aside and re-verify. If that fixes it, single-onion
+#      is genuinely incompatible with this box, so auto-degrade to standard-onion mode and carry
+#      on. If it does NOT fix it, the drop-in was innocent: move it back BYTE-IDENTICAL, so we
+#      never "fix" an unrelated failure by silently disabling a feature the operator asked for.
+#      (Moving, not rewriting, is the whole point — the restored file is the same bytes, same
+#      owner, same mode.)
+#   3. Still invalid ⇒ die, without restarting.
+#
+# The degrade encodes this repo's standing rule — CLIENT-AUTH WINS. RELAY_ONION_AUTH is what keeps
+# non-members out of the descriptor; RELAY_SINGLE_ONION is a latency optimisation. The compat gate
+# between the two has never been run against a real tor (deploy/RUNBOOK_SINGLE_ONION.md), and until
+# this ladder existed that rule lived only as PROSE IN A MARKDOWN FILE, enforced by nothing while
+# both flags defaulted ON. If tor ever rejects the two together, single-onion is what goes.
+#
+# Degrading mutates RELAY_SINGLE_ONION itself (rather than setting some new flag) so that all of
+# its downstream consumers — step 8c's Safe-Browsing instance, step 12b's vanguards, the summary
+# and the epilogue — compose for free and stay consistent with what tor is actually running.
 if ! tor --verify-config >/dev/null 2>&1; then
   warn "tor --verify-config failed after writing onion defenses; stripping HiddenServicePoW* lines and re-verifying so the onion still comes up."
   sed -i '/^HiddenServicePoW/d' /etc/tor/torrc.d/stiq-relay.conf /etc/tor/torrc.d/stiq-dashboard.conf 2>/dev/null || true
-  tor --verify-config >/dev/null 2>&1 || warn "tor --verify-config still failing after stripping PoW — check /etc/tor/torrc.d."
 fi
+
+if ! tor --verify-config >/dev/null 2>&1 \
+   && [[ "$RELAY_SINGLE_ONION" == "1" && -f /etc/tor/torrc.d/stiq-base.conf ]]; then
+  # Probe path is deliberately OUTSIDE /etc/tor/torrc.d — torrc's `%include torrc.d/*.conf` would
+  # otherwise still pick the file up and the probe would prove nothing.
+  SINGLE_ONION_PROBE="/etc/tor/stiq-base.conf.probe"
+  warn "tor --verify-config still failing with single-onion enabled — testing whether stiq-base.conf is the cause."
+  mv -f /etc/tor/torrc.d/stiq-base.conf "$SINGLE_ONION_PROBE"
+  if tor --verify-config >/dev/null 2>&1; then
+    rm -f "$SINGLE_ONION_PROBE"
+    RELAY_SINGLE_ONION=0
+    warn "AUTO-DEGRADED to standard-onion mode: this tor rejects the single-onion config, and client-auth/onion reach wins over a latency optimisation. The .onion address is UNCHANGED (this never touches hs_ed25519_secret_key). Verify with: bash relay/deploy/tor_defense_check.sh — and see deploy/RUNBOOK_SINGLE_ONION.md before retrying with --single-onion."
+    if [[ "$STIQ_VANGUARDS" == "1" ]]; then
+      # Step 8 decided whether to emit stiq-controlport.conf while single-onion was still 1, so it
+      # skipped it — installing vanguards now would leave it with no control socket to attach to
+      # (silently doing nothing). Refuse rather than pretend.
+      STIQ_VANGUARDS=0
+      warn "STIQ_VANGUARDS=1 is being ignored this run: the auto-degrade happened after the ControlPort drop-in decision, so vanguards would have no control socket. Re-run with --no-single-onion to get vanguards properly."
+    fi
+  else
+    mv -f "$SINGLE_ONION_PROBE" /etc/tor/torrc.d/stiq-base.conf
+    warn "stiq-base.conf is NOT the cause (config is invalid without it too) — restored it untouched."
+  fi
+fi
+
+tor --verify-config >/dev/null 2>&1 \
+  || die "tor --verify-config still fails — REFUSING to restart ${TOR_UNIT}, because restarting on a config tor rejects would take every onion on this box down (relay + dashboard + SSH-recovery) while leaving you no way back in. Tor is still running its previous, working config. Inspect: tor --verify-config; ls /etc/tor/torrc.d"
+
+# --- Release 127.0.0.1:9050 BEFORE the restart ---------------------------------------------------
+# Ordering rule: acquire-after-release (flipping single-onion ON) is safe; release-after-acquire
+# (flipping it OFF) is NOT. With single-onion off, stiq-base.conf is gone and this instance reverts
+# to tor's compiled-in `SocksPort 9050` default — but tor@stiq-client, provisioned by a PREVIOUS
+# single-onion run (step 8c), still holds 9050. Tor then fails to bind ("Address already in use"),
+# the restart returns non-zero, and `set -e` aborts with every onion down — BEFORE step 8c's
+# teardown, which lives ~100 lines below this restart, ever runs to free the port. Self-
+# perpetuating: every retry dies at this same line; only a manual
+# `systemctl disable --now tor@stiq-client` unwedges it.
+#
+# That trap sat on the DOCUMENTED rollback path (`--no-single-onion`) — i.e. it was armed on
+# exactly the boxes most likely to need the escape hatch — and the auto-degrade above would have
+# walked straight into it too. So: free the port here, first. Release-only; step 8c below remains
+# authoritative for (re-)provisioning and is unchanged.
+if [[ "$RELAY_SINGLE_ONION" != "1" ]] && systemctl is-active --quiet "tor@${TOR_CLIENT_INSTANCE}" 2>/dev/null; then
+  say "  releasing 127.0.0.1:9050 from tor@${TOR_CLIENT_INSTANCE} before restarting ${TOR_UNIT} (single-onion off ⇒ the main instance reclaims its default SocksPort)."
+  systemctl stop "tor@${TOR_CLIENT_INSTANCE}" >/dev/null 2>&1 || true
+fi
+
 systemctl restart "$TOR_UNIT"
+
+# A restart that RETURNS 0 can still be followed by tor degrading or exiting moments later (a config
+# it accepts at parse time but rejects at runtime). The hostname wait below would then find a STALE
+# hostname file from the previous, working run and report success — reporting a healthy onion over a
+# dead tor. Gate on the unit actually still being up before trusting anything downstream of here.
+sleep 2
+systemctl is-active --quiet "$TOR_UNIT" \
+  || die "${TOR_UNIT} restarted but is not active — it accepted the config at parse time and then failed at runtime. Inspect: journalctl -u ${TOR_UNIT} -n 50"
 
 say "Waiting for the .onion descriptor(s) to be generated..."
 ONION=""
@@ -881,6 +1009,15 @@ done
 [[ -n "$ONION" ]] || die "Tor did not produce ${TOR_HS_DIR}/hostname; check: journalctl -u ${TOR_UNIT}"
 RELAY_ONION_WS="ws://${ONION}"
 say "  relay .onion: ${ONION}"
+
+# --- Persist the EFFECTIVE single-onion mode -----------------------------------------------------
+# Placement is the entire point. This runs downstream of the auto-degrade ladder, the restart, the
+# is-active gate AND the hostname wait — so it records the mode tor is ACTUALLY running and serving
+# an onion under, never the mode that was merely requested. Recording intent earlier would let a
+# failed/degraded run persist a lie that every later re-run would then faithfully honour.
+install -d -m 0700 "$STIQ_STATE_DIR"
+printf '%s\n' "$RELAY_SINGLE_ONION" > "$SINGLE_ONION_CHOICE"
+chmod 0600 "$SINGLE_ONION_CHOICE"
 
 if [[ "$DASHBOARD_ONION" == "1" ]]; then
   for _ in $(seq 1 30); do
@@ -932,7 +1069,6 @@ sys.exit(0 if c.get('safe_browsing_api_key') else 1)
   SAFE_BROWSING_CONFIGURED=1
 fi
 
-TOR_CLIENT_INSTANCE="stiq-client"
 if [[ "$RELAY_SINGLE_ONION" == "1" && "$SAFE_BROWSING_CONFIGURED" == "1" ]]; then
   say "Provisioning a client-only tor instance for Safe-Browsing's SOCKS proxy (single-onion set SocksPort 0 on the main instance)..."
   if [[ ! -d "/etc/tor/instances/${TOR_CLIENT_INSTANCE}" ]]; then
@@ -1171,6 +1307,12 @@ say "Installing the organizer dashboard service..."
 # Persist the resolved onion next to the dashboard too, so manual `node organizer-server.mjs`
 # runs (outside systemd) still pick it up.
 printf '%s\n' "${RELAY_ONION_WS}" > "${ORG_DIR}/relay_onion.txt"
+# Same idea for the relay WS URL. organizer-server.mjs resolves env → relay_ws.txt → onion; writing
+# it here gives the file rung something to find, so a lost/rotated RELAY_WS can't silently strand
+# enrollment and draws. The organizer sits on this box but outside every automated check, and the
+# client cannot self-heal wallet state in the background — so that failure gets misattributed to
+# the app. Written next to relay_onion.txt because the organizer reads both from its OWN directory.
+printf '%s\n' "${RELAY_ONION_WS}" > "${ORG_DIR}/relay_ws.txt"
 
 # When the dashboard onion is on, a login password is mandatory (the bind stays loopback, so the
 # in-process non-loopback guard wouldn't otherwise fire). Generate one if the operator didn't set
