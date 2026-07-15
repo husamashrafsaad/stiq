@@ -160,3 +160,43 @@ export function waitForBackgroundSyncRelease(timeoutMs: number): Promise<void> {
     const timer = setTimeout(finish, timeoutMs);
   });
 }
+
+// ── Foreground-side race guard (TS-3/TS-4/TS-5 regression lock) ────────────────────────────────────
+
+/**
+ * Runs `action` immediately if nothing currently owns the shared Tor daemon. If the background sync
+ * currently owns it, asks it to abort at its next checkpoint (`requestBackgroundSyncAbort`) and waits
+ * (bounded by `timeoutMs`, default 10s — the same bound App.tsx's other callers use) for it to
+ * release ownership before running `action` — so a foreground caller (dormancy `enter()`, the
+ * `StiqTorNetworkChange` live path, dormancy `exit()`/resume) never starts a second, concurrent Tor
+ * operation on top of an in-flight background one and stomps it.
+ *
+ * `isStillValid`, if given, is re-checked right before `action` runs (both on the immediate path and
+ * after the wait): if it returns false, `action` is skipped. This matters for the awaited path
+ * specifically — by the time the wait resolves, the situation that motivated the call may no longer
+ * hold (e.g. the app already resumed to the foreground through a different path while this was
+ * pending), and re-running `action` against stale state would itself be a race.
+ *
+ * This is the single coordination primitive behind the three foreground call sites that must yield to
+ * a live background sync rather than racing it; see App.tsx's dormancy `enter()`, the network-change
+ * handler, and `resumeFromDormant()`.
+ */
+export function runYieldingToBackgroundSync(
+  action: () => void,
+  opts?: {timeoutMs?: number; isStillValid?: () => boolean},
+): void {
+  const isStillValid = opts?.isStillValid ?? (() => true);
+  if (!backgroundSyncOwnsTorNow()) {
+    if (isStillValid()) {
+      action();
+    }
+    return;
+  }
+  requestBackgroundSyncAbort();
+  void (async () => {
+    await waitForBackgroundSyncRelease(opts?.timeoutMs ?? 10_000);
+    if (isStillValid()) {
+      action();
+    }
+  })();
+}

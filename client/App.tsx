@@ -146,6 +146,7 @@ import {
   backgroundSyncOwnsTorNow,
   requestBackgroundSyncAbort,
   waitForBackgroundSyncRelease,
+  runYieldingToBackgroundSync,
   setDormantDaemon,
 } from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
@@ -1337,6 +1338,14 @@ function App(): React.JSX.Element {
         // so the background sync's observable relay/onion activity doesn't fall on a fixed cadence.
         // Flag OFF → scheduleSync(15, SYNC_FLEX_MINUTES) = scheduleSync(15, 5), byte-identical to today.
         workManager.scheduleSync(TIMING_JITTER ? randomizedSyncPeriodMinutes() : 15, SYNC_FLEX_MINUTES);
+        // TS-5: consecutive 'background' transitions without an intervening 'active' (e.g. Android
+        // firing background→inactive→background) must not leak the previous grace timer — an
+        // uncleared one fires later against whatever state has since changed underneath it. Clear
+        // before reassigning in both branches below.
+        if (backgroundGraceTimer !== undefined) {
+          clearTimeout(backgroundGraceTimer);
+          backgroundGraceTimer = undefined;
+        }
         if (TOR_DORMANCY) {
           // T4: after the grace period, idle Tor DORMANT (daemon kept alive, relay closed, reconnect
           // paused) instead of force-killing it. desiredConnected stays TRUE throughout dormancy —
@@ -1636,7 +1645,21 @@ function App(): React.JSX.Element {
           return;
         }
         if (manager.isLive()) {
-          forceRelayReconnectRef.current?.(activeRelayUrl);
+          // TS-4: this fires from a native event and can land at any moment, including while a
+          // WorkManager background sync is mid-flight on the shared daemon (e.g. it grabbed
+          // ownership just before a foreground resume settled `dormant` back to false). Bouncing the
+          // relay straight through forceRelayReconnectRef here would race that in-flight background
+          // attempt on the one shared native Tor daemon — so run it through the same yield-and-wait
+          // coordination as the dormancy resume path above instead of calling it unconditionally.
+          // isStillValid re-checks isLive() too since it can go stale across the (bounded) wait.
+          runYieldingToBackgroundSync(
+            () => {
+              if (manager.isLive()) {
+                forceRelayReconnectRef.current?.(activeRelayUrl);
+              }
+            },
+            {isStillValid: () => !dormant},
+          );
         }
       });
       cleanups.push(() => netChangeSub.remove());
@@ -2338,7 +2361,9 @@ function App(): React.JSX.Element {
       // routes to teardownTor() instead. A live daemon whose best-effort DORMANT signal may not have
       // landed is deliberately KEPT WARM (not torn down) — a genuine death is caught by the
       // control-socket monitor / the isLive() check on resume, not by pre-emptively killing it.
-      const enter = (): void => {
+      // The actual dormancy-enter transition — split out so the ownership guard below can defer it
+      // (via runYieldingToBackgroundSync) without duplicating the body.
+      const doEnter = (): void => {
         // No live daemon to keep dormant → force-kill teardown (the WorkManager wake reconnects).
         if (!manager.isLive()) {
           teardownTor();
@@ -2362,6 +2387,20 @@ function App(): React.JSX.Element {
         clearProactiveTimer();
       };
 
+      // TS-3: enter() fires ~30s after backgrounding (the grace timer above), by which point a
+      // WorkManager background sync can already be mid-flight on the SAME shared daemon (it woke
+      // during that grace window). Signalling DORMANT + closing the relay out from under it would
+      // stomp a live background sync exactly like a foreground resume racing it would — so run
+      // through the same yield-and-wait coordination as resumeFromDormant()/exit() below instead of
+      // calling doEnter() unconditionally. `isStillValid` re-checks AppState after the (bounded) wait
+      // because the app may have resumed to the foreground — running exit() — while this was
+      // pending; doEnter() must not re-enter dormancy on top of that.
+      const enter = (): void => {
+        runYieldingToBackgroundSync(doEnter, {
+          isStillValid: () => AppState.currentState === 'background',
+        });
+      };
+
       // Bring the foreground relay/circuit back after dormancy, coordinating with any in-flight
       // background sync exactly as the legacy resume path does so the two never write the shared
       // cache file at once (the sync adopts the SAME daemon, but a second relay socket on the same
@@ -2369,7 +2408,6 @@ function App(): React.JSX.Element {
       // one relay reconnect for a network change we ignored while dormant.
       const resumeFromDormant = (bounce: boolean): void => {
         const doResume = (): void => {
-          if (dormant) return; // re-entered dormancy while waiting — abandon this resume
           if (manager.isLive()) {
             // Daemon rode through dormancy alive: bring the relay back (enter() closed it). A network
             // change forces the reconnect path (fresh circuit); an already-open relay is only bounced.
@@ -2384,17 +2422,11 @@ function App(): React.JSX.Element {
             void runCascade();
           }
         };
-        if (backgroundSyncOwnsTorNow()) {
-          // A WorkManager sync currently owns the shared daemon — ask it to abort at its next
-          // checkpoint and wait (bounded) for it to release before we drive the relay ourselves.
-          requestBackgroundSyncAbort();
-          void (async () => {
-            await waitForBackgroundSyncRelease(10_000);
-            doResume();
-          })();
-        } else {
-          doResume();
-        }
+        // A WorkManager sync currently owning the shared daemon gets asked to abort at its next
+        // checkpoint and we wait (bounded) for it to release before driving the relay ourselves.
+        // isStillValid guards the case where dormancy was re-entered while we were waiting — abandon
+        // this resume rather than fight the fresh enter().
+        runYieldingToBackgroundSync(doResume, {isStillValid: () => !dormant});
       };
 
       // exit(): wake the daemon ACTIVE (BEFORE any liveness check), drop the adoptable handle so the
@@ -2495,20 +2527,6 @@ function App(): React.JSX.Element {
       // foreground-service notification simply appears once/if it's granted — so kick it off in
       // parallel and press on. (The disposed check still catches an unmount during the awaits above.)
       void requestNotificationPermission();
-
-      // One-time reliability nudge (Tor stability+speed, contract C3): on devices whose OS/OEM is
-      // prone to freezing or killing the backgrounded Tor daemon, fire the battery-optimization
-      // exemption request once — same fire-and-forget, non-blocking shape as the notification prompt
-      // above. maybePromptReliability() gates on OEM aggressiveness + prior dismissal; we skip the
-      // system dialog when the exemption is already granted (an aggressive-but-exempt device still
-      // gets its OEM-specific step list via the Settings → Reliability pill, not a redundant dialog),
-      // and record the dismissal only after actually asking so a later-revoked exemption re-nudges.
-      void (async () => {
-        if (!(await maybePromptReliability())) return;
-        if (await isIgnoringBatteryOptimizations()) return;
-        requestIgnoreBatteryOptimizations();
-        void setReliabilityPromptDismissed(true);
-      })();
 
       if (disposed) {
         return;
@@ -2611,6 +2629,30 @@ function App(): React.JSX.Element {
             }
             setInitTimedOut(false);
             setHydrated(true);
+
+            // One-time reliability nudge (Tor stability+speed, contract C3): on devices whose OS/OEM
+            // is prone to freezing or killing the backgrounded Tor daemon, fire the
+            // battery-optimization exemption request once — same fire-and-forget, non-blocking shape
+            // as the notification prompt above. Gated on the REAL post-init enrolled state (X3):
+            // firing this at mount time (before runtime.init() has read the keystore) meant it could
+            // ask an un-enrolled user — who hasn't joined a community yet — for battery permissions
+            // with zero context, stacked right behind the notification-permission dialog. Reusing
+            // runtime.getSnapshot().enrolled here (the same signal AppScreen/enrolledRef read
+            // elsewhere) instead of a new signal means the nudge now only ever fires once a community
+            // is actually active. maybePromptReliability() still gates on OEM aggressiveness + prior
+            // dismissal (dismissal persists across cold launches — that part already worked and is
+            // untouched); we skip the system dialog when the exemption is already granted (an
+            // aggressive-but-exempt device still gets its OEM-specific step list via the
+            // Settings → Reliability pill, not a redundant dialog), and record the dismissal only
+            // after actually asking so a later-revoked exemption re-nudges.
+            if (runtime.getSnapshot().enrolled) {
+              void (async () => {
+                if (!(await maybePromptReliability())) return;
+                if (await isIgnoringBatteryOptimizations()) return;
+                requestIgnoreBatteryOptimizations();
+                void setReliabilityPromptDismissed(true);
+              })();
+            }
           });
       };
       retryInitRef.current = attemptInit;
