@@ -20,7 +20,7 @@ function makeInlinePicture(): InlinePicture {
     'none',
   );
   const payloadBase64 = bytesToBase64(raw);
-  return {res: 2, colours: 2, payloadBase64, weightBytes: payloadBase64.length};
+  return {res: 2, colours: 2, source: {kind: 'inline', payloadBase64}, weightBytes: payloadBase64.length};
 }
 
 /** Find the idle chip's root Pressable (accessibilityLabel="picture-chip") in a rendered tree. */
@@ -37,7 +37,7 @@ describe('PictureChip hardware-texture lifecycle (Android stage-expand)', () => 
     jest.useRealTimers();
   });
 
-  it('rasterizes the stage only while the expand animation runs, then drops it once it completes', () => {
+  it('rasterizes the stage only while the expand animation runs, then drops it once it completes', async () => {
     const picture = makeInlinePicture();
     let tree: renderer.ReactTestRenderer | undefined;
     act(() => {
@@ -55,7 +55,7 @@ describe('PictureChip hardware-texture lifecycle (Android stage-expand)', () => 
     });
 
     // Mid-animation: the stage view should be rasterized to a hardware texture so Android can
-    // cheaply re-draw the otherwise-static placeholder content while `height` is being animated.
+    // cheaply re-draw the otherwise-static content while `height` is being animated.
     const stageMidAnim = tree!.root.findByProps({renderToHardwareTextureAndroid: true});
     expect(stageMidAnim).toBeTruthy();
 
@@ -63,6 +63,12 @@ describe('PictureChip hardware-texture lifecycle (Android stage-expand)', () => 
     act(() => {
       jest.advanceTimersByTime(500);
     });
+
+    // Resolving the picture's bytes is now genuinely ASYNCHRONOUS (an inline source settles on the
+    // microtask queue; a blob source would be a real REQ over Tor), so the load lands after the
+    // synchronous animation work above. Flush it INSIDE act, or the `loaded` commit would land after
+    // the test returns — against a torn-down module registry.
+    await act(async () => {});
 
     // Once the resize settles, nothing in the tree should still be holding a hardware texture —
     // this is the exact regression: a stale rasterized layer left on after the animation, which on

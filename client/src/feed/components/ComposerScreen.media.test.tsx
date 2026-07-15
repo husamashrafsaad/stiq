@@ -43,7 +43,7 @@ import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import {ComposerScreen} from './ComposerScreen';
-import {encodeInlineVoice} from '../voice';
+import {encodeInlineVoice, type VoiceMessage} from '../voice';
 
 const BIG_PIC_B64 = 'A'.repeat(60 * 1024);
 const FULL_PIC = `[[pic:16;4;l=art;${BIG_PIC_B64}]]`;
@@ -115,7 +115,7 @@ describe('ComposerScreen — inline media never crosses the WebView bridge as ba
     act(() => { tree.unmount(); });
   });
 
-  it('after publishing, a re-armed autosave cannot resurrect the draft or persist a dangling placeholder', () => {
+  it('after publishing, a re-armed autosave cannot resurrect the draft or persist a dangling placeholder', async () => {
     jest.useFakeTimers();
     try {
       const saved: {id: string; content: string}[] = [];
@@ -140,7 +140,10 @@ describe('ComposerScreen — inline media never crosses the WebView bridge as ba
       // Faithfully reproduce the RichEditor 'flushed' path: onChange (re-arms the autosave) THEN the
       // publish callback (deletes the draft). This is the exact ordering that used to leave a zombie
       // timer armed after the draft was deleted.
-      act(() => { rich.onChange!(placeholder); rich.flushCb!(placeholder); });
+      // The draft is deleted on doPublish's CLOSING path — which waits one microtask for onSubmit's
+      // "refused?" verdict, since a refused write must keep its draft — so flush microtasks before
+      // asserting the delete landed.
+      await act(async () => { rich.onChange!(placeholder); rich.flushCb!(placeholder); await Promise.resolve(); });
 
       expect(onSubmit.mock.calls[0][0]).toBe(FULL_PIC); // published with the real picture
       expect(deleted).toContain('d1');
@@ -163,8 +166,17 @@ describe('ComposerScreen — inline media never crosses the WebView bridge as ba
     let tree!: renderer.ReactTestRenderer;
     act(() => { tree = renderer.create(<ComposerScreen {...baseProps(onSubmit)} />); });
 
-    const voiceFull = encodeInlineVoice({audioBase64: 'B'.repeat(200 * 1024), mimeType: 'audio/mp4', durationSec: 20});
-    act(() => { media.onSend!({audioBase64: 'B'.repeat(200 * 1024), mimeType: 'audio/mp4', durationSec: 20}); });
+    // A freshly recorded clip: bytes in hand, so an `inline` source (feed/voice.ts). The composer
+    // always embeds inline; the payload is moved out to a blob later, at publish.
+    const audio = 'B'.repeat(200 * 1024);
+    const clip: VoiceMessage = {
+      source: {kind: 'inline', payloadBase64: audio},
+      mimeType: 'audio/mp4',
+      durationSec: 20,
+      weightBytes: audio.length,
+    };
+    const voiceFull = encodeInlineVoice(clip);
+    act(() => { media.onSend!(clip); });
     const placeholder = rich.inserted[0]!;
     expect(placeholder).not.toContain('B'.repeat(1024));
     act(() => { rich.onChange!(placeholder); });

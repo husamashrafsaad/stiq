@@ -18,7 +18,7 @@ import {
   SUBSCRIBED_KINDS,
   KIND_VOICE_MESSAGE,
   KIND_VOICE_COMMENT,
-  KIND_PICTURE,
+  KIND_MEDIA_BLOB,
 } from '../contracts';
 import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
 import {clearRecentLogs, getRecentLogs} from '../util/log';
@@ -153,7 +153,7 @@ describe('TEXT_ONLY_FEED_KINDS (T10-S6 low-bandwidth degraded reconcile)', () =>
   it('excludes the media-heavy voice/picture kinds', () => {
     expect(TEXT_ONLY_FEED_KINDS).not.toContain(KIND_VOICE_MESSAGE); // 1222
     expect(TEXT_ONLY_FEED_KINDS).not.toContain(KIND_VOICE_COMMENT); // 1244
-    expect(TEXT_ONLY_FEED_KINDS).not.toContain(KIND_PICTURE); // 30351
+    expect(TEXT_ONLY_FEED_KINDS).not.toContain(KIND_MEDIA_BLOB); // 30351
   });
 
   it('keeps the text feed kinds: post, reaction, comment, report, article, polls, channels', () => {
@@ -173,7 +173,7 @@ describe('TEXT_ONLY_FEED_KINDS (T10-S6 low-bandwidth degraded reconcile)', () =>
   });
 
   it('is exactly FEED_KINDS minus the excluded media kinds (a strict, derived subset)', () => {
-    const excluded = new Set([KIND_VOICE_MESSAGE, KIND_VOICE_COMMENT, KIND_PICTURE]);
+    const excluded = new Set([KIND_VOICE_MESSAGE, KIND_VOICE_COMMENT, KIND_MEDIA_BLOB]);
     expect(TEXT_ONLY_FEED_KINDS).toEqual(FEED_KINDS.filter(k => !excluded.has(k)));
     // Every text kind is drawn from FEED_KINDS — nothing new is invented.
     TEXT_ONLY_FEED_KINDS.forEach(k => expect(FEED_KINDS).toContain(k));

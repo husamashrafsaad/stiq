@@ -40,7 +40,7 @@ import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {isOnline, phaseAwareLabel, type ConnectionState} from '../../connection';
 import type {ConnectionPhase} from '../../tor/ladder';
-import {GUIDED_AUTO_LADDER} from '../../config';
+import {GUIDED_AUTO_LADDER, AUTHOR_NOTE_ENABLED} from '../../config';
 import type {Feed, FeedItem} from '../../feed/feed';
 import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
@@ -362,6 +362,13 @@ export interface MainScreenProps {
   /** Open/close the group-scoped relay subscription as the group view mounts/unmounts. */
   onOpenGroup?: (groupId: string) => void;
   onCloseGroup?: (groupId: string) => void;
+  /**
+   * Open/close the channel-scoped relay subscription as the channel view mounts/unmounts — the exact
+   * twin of onOpenGroup/onCloseGroup (bug 8; config's SCOPED_CHANNEL_SYNC). Undefined and inert while
+   * the flag is off, when kind-1311 rides the firehose and no per-view sub is needed.
+   */
+  onOpenChannel?: (channelId: string) => void;
+  onCloseChannel?: (channelId: string) => void;
   /** NIP-51 kind-10003 bookmarked post ids. */
   bookmarkedPostIds?: readonly string[];
   /** Toggle bookmark state for a post (adds if not bookmarked, removes if already bookmarked). */
@@ -548,6 +555,8 @@ export function MainScreen({
   onGetGroupReplies,
   onOpenGroup,
   onCloseGroup,
+  onOpenChannel,
+  onCloseChannel,
   bookmarkedPostIds = [],
   onToggleBookmark,
   onReportPost,
@@ -804,6 +813,24 @@ export function MainScreen({
     onOpenGroupRef.current?.(openGroupId);
     return () => onCloseGroupRef.current?.(openGroupId);
   }, [openGroupId]);
+
+  // Channels (NIP-53), bug 8: subscribe to the open channel's kind-1311 chat while its view is
+  // mounted. Structurally identical to the group effect above — including the refs, which are
+  // load-bearing for the same documented reason: App.tsx hands these down as fresh inline arrows on
+  // every render, so depending on the callbacks themselves would close+reopen the subscription on
+  // every relay emit. Depends on openChannelId ALONE.
+  //
+  // Inert with SCOPED_CHANNEL_SYNC off: App.tsx leaves the underlying deps undefined, so
+  // AppRuntime.openChannel/closeChannel do nothing and this effect is a pair of no-op calls.
+  const onOpenChannelRef = useRef(onOpenChannel);
+  onOpenChannelRef.current = onOpenChannel;
+  const onCloseChannelRef = useRef(onCloseChannel);
+  onCloseChannelRef.current = onCloseChannel;
+  useEffect(() => {
+    if (!openChannelId) return;
+    onOpenChannelRef.current?.(openChannelId);
+    return () => onCloseChannelRef.current?.(openChannelId);
+  }, [openChannelId]);
 
   // Tag chips: selected → pinned community tags → rest by frequency.
   // Gated on the feed tab AND memoised so feedTags()/sort/search never run while the user is on the
@@ -2135,7 +2162,11 @@ export function MainScreen({
                 </View>
 
                 {/* ── Author's note (the only editable space) ── */}
-                {(noteText || (isAuthor && onSetPinnedComment)) && (
+                {/* AUTHOR_NOTE_ENABLED (config.ts): ship-dark — OFF hides this whole block (an
+                    existing post's note text, the author's edit affordance, the counter, and the
+                    "view prior edits" entry point below) with no gap left in its place. Nothing
+                    underneath is deleted; flipping the flag back on restores this byte-identical. */}
+                {AUTHOR_NOTE_ENABLED && (noteText || (isAuthor && onSetPinnedComment)) && (
                   <View style={styles.noteWrap}>
                     {noteEditing ? (
                       <View style={[styles.note, styles.noteEditing]}>
@@ -2296,7 +2327,11 @@ export function MainScreen({
               </Pressable>
             </Pressable>
           </Modal>
-          {/* ── Author's-note edit-history dialog — scrollable list of every version ── */}
+          {/* ── Author's-note edit-history dialog — scrollable list of every version ──
+              AUTHOR_NOTE_ENABLED (config.ts): its only entry point ("view prior edits" above)
+              is already gated, so historyModalOpen can never flip true while OFF — this element
+              is also gated directly as defense-in-depth so no trace of the surface remains. */}
+          {AUTHOR_NOTE_ENABLED && (
           <Modal visible={historyModalOpen} transparent animationType="fade" onRequestClose={() => setHistoryModalOpen(false)}>
             <Pressable style={styles.histBack} onPress={() => setHistoryModalOpen(false)}>
               <Pressable style={styles.histSheet} onPress={() => {}}>
@@ -2328,6 +2363,7 @@ export function MainScreen({
               </Pressable>
             </Pressable>
           </Modal>
+          )}
         </View>
         </ErrorBoundary>
         )}

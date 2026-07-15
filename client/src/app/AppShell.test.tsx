@@ -56,12 +56,16 @@ describe('AppShell', () => {
     expect(text).toContain('I have a request code');
   });
 
-  it('renders the lock screen when enrolled and locked', () => {
+  // The PIN lock UI ships dark (PIN_LOCK_UI false — config.ts, bugs 5+6), so AppShell can no longer
+  // route to LockScreen: resolveScreen never names it. AppShell.pinLockOn.test.tsx is the mirror,
+  // asserting the lock screen comes straight back when the flag is flipped.
+  it('does NOT render the lock screen when enrolled and locked — the PIN UI is dark', () => {
     const text = render(
       <AppShell
         {...baseProps}
         enrolled
         lock="locked"
+        pinEnabled
         connection="connected"
         feed={emptyFeed}
         inbox={[]}
@@ -69,9 +73,11 @@ describe('AppShell', () => {
         onSendDm={noop}
       />,
     );
-    // LockScreen now renders the shared PinKeypad (stiq-onboarding-pin-lock-unification) — same
-    // component/copy as OnboardingScreen's PIN step, not the old standalone PinPad's "Enter PIN".
-    expect(text).toContain('Enter your PIN');
+    // `pinEnabled` is passed TRUE on purpose: that is what a member who is on a PIN today reads back
+    // from the persisted default, and what App.tsx's pre-hydration INITIAL snapshot hardcodes. They
+    // must land in the app, not on a lock screen they could never dismiss.
+    expect(text).not.toContain('Enter your PIN');
+    expect(text).toContain('Log'); // the feed chrome — MainScreen mounted instead
   });
 
   it('renders the feed (with the post) when enrolled and unlocked', () => {

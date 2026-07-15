@@ -39,6 +39,14 @@ export interface Profile {
   /** NIP-22 kind-1111 comments (+ hybrid kind-1 stiq-comments) by this author, resolved. Populated
    *  by AppRuntime.getProfile — always 0 straight out of buildProfile. */
   ideaCount: number;
+  /**
+   * Set only on the VIEWER'S OWN profile, and only when their display name has definitively lost
+   * the longest-held-wins arbitration to an earlier claimant — meaning the community currently
+   * renders them as a bare npub (see displayName.ts `nameConflict`). Undefined otherwise, which is
+   * NOT a guarantee the name is unique: it only means no conflict is known from what has synced.
+   * Populated by AppRuntime.getProfile — always undefined straight out of buildProfile.
+   */
+  nameConflict?: import('./displayName').NameConflict;
 }
 
 function safeJson(content: string): Record<string, unknown> {

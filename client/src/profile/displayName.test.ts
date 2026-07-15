@@ -104,3 +104,121 @@ describe('DisplayNameStore — longest-held-wins', () => {
     expect(s2.nameFor(B)).toBeUndefined();
   });
 });
+
+describe('DisplayNameStore.nameConflict — surfacing the silent loss', () => {
+  const NOW = 1_000;
+
+  it('reports nothing when nobody else claims the name', async () => {
+    const s = new DisplayNameStore(null);
+    await s.setMyName('Ada');
+    expect(s.nameConflict(A, undefined, NOW)).toBeUndefined();
+  });
+
+  it('reports nothing when the viewer has no name set', async () => {
+    const s = new DisplayNameStore(null);
+    await s.learn(B, 'Ada', 100);
+    expect(s.nameConflict(A, undefined, NOW)).toBeUndefined();
+  });
+
+  it('reports the earlier claimant when the viewer has definitively lost', async () => {
+    const s = new DisplayNameStore(null);
+    await s.setMyName('Ada');
+    await s.learn(B, 'Ada', 100); // B was using it before us
+    await s.learn(A, 'Ada', 200); // our own content round-tripped, claiming later
+    expect(s.nameConflict(A, undefined, NOW)).toEqual({name: 'Ada', owner: B, ownerSince: 100});
+    // ...and this is exactly the state where the community renders us as a bare npub:
+    expect(s.nameFor(A)).toBeUndefined();
+  });
+
+  it('reports nothing when the viewer is the earlier claimant (they keep the name)', async () => {
+    const s = new DisplayNameStore(null);
+    await s.setMyName('Ada');
+    await s.learn(A, 'Ada', 100); // we claimed first
+    await s.learn(B, 'Ada', 200); // a later impersonator
+    expect(s.nameConflict(A, undefined, NOW)).toBeUndefined();
+    expect(s.nameFor(A)).toBe('Ada');
+  });
+
+  it('agrees with ownerOf whenever the viewer has already authored under the name', async () => {
+    // The two must never disagree: nameConflict is ownerOf's arbitration, seeded with our claim.
+    for (const [myAt, theirAt] of [[100, 200], [200, 100], [150, 150]]) {
+      const s = new DisplayNameStore(null);
+      await s.setMyName('Ada');
+      await s.learn(A, 'Ada', myAt!);
+      await s.learn(B, 'Ada', theirAt!);
+      const lost = s.ownerOf('Ada') !== A;
+      expect(!!s.nameConflict(A, undefined, NOW)).toBe(lost);
+    }
+  });
+
+  it('breaks an exact timestamp tie the same way ownerOf does (lower hex wins)', async () => {
+    const s = new DisplayNameStore(null);
+    await s.setMyName('Ada');
+    await s.learn(B, 'Ada', 100);
+    await s.learn(C, 'Ada', 100); // same instant as B; A is 'aaa…' so A would win a tie
+    // C ('ccc…') claims at the same second as us — we win on hex order, so no conflict.
+    await s.learn(A, 'Ada', 100);
+    expect(s.ownerOf('Ada')).toBe(A);
+    expect(s.nameConflict(A, undefined, NOW)).toBeUndefined();
+  });
+
+  it('picks the OLDEST rival when several hold the name', async () => {
+    const s = new DisplayNameStore(null);
+    await s.setMyName('Ada');
+    await s.learn(B, 'Ada', 300);
+    await s.learn(C, 'Ada', 50); // the true owner
+    await s.learn(A, 'Ada', 400);
+    expect(s.nameConflict(A, undefined, NOW)).toEqual({name: 'Ada', owner: C, ownerSince: 50});
+  });
+
+  it('treats a name we have chosen but never posted under as claimed from "now"', async () => {
+    // The subtle one. Our claim is absent from the phonebook until our own content round-trips, so
+    // it must be modelled as starting now — every existing claimant is therefore earlier, which is
+    // the truth: peers cannot award us a name on the strength of content they've never seen.
+    const s = new DisplayNameStore(null);
+    await s.setMyName('Ada');
+    await s.learn(B, 'Ada', 100);
+    expect(s.nameConflict(A, undefined, NOW)).toEqual({name: 'Ada', owner: B, ownerSince: 100});
+  });
+
+  it('does NOT use "now" once our own earlier claim is known (no false positive)', async () => {
+    // The false-positive guard for the case above: our claim IS in the book and predates theirs,
+    // so we must be told we're fine even though `now` is later than both.
+    const s = new DisplayNameStore(null);
+    await s.setMyName('Ada');
+    await s.learn(A, 'Ada', 100);
+    await s.learn(B, 'Ada', 200);
+    expect(s.nameConflict(A, undefined, NOW)).toBeUndefined();
+  });
+
+  it('models a not-yet-published RENAME from "now", ignoring our claim on the old name', async () => {
+    // We're recorded under 'Ada' (an old, still-unrevised claim) but have just chosen 'Bea'
+    // locally. Our 'Ada' timestamp says nothing about 'Bea' — that claim starts now.
+    const s = new DisplayNameStore(null);
+    await s.learn(A, 'Ada', 100);
+    await s.learn(B, 'Bea', 500);
+    await s.setMyName('Bea');
+    expect(s.nameConflict(A, undefined, NOW)).toEqual({name: 'Bea', owner: B, ownerSince: 500});
+  });
+
+  it('answers for an explicit name, not just the viewer\'s own', async () => {
+    const s = new DisplayNameStore(null);
+    await s.setMyName('Ada');
+    await s.learn(B, 'Bea', 100);
+    expect(s.nameConflict(A, 'Bea', NOW)).toEqual({name: 'Bea', owner: B, ownerSince: 100});
+    expect(s.nameConflict(A, 'Cy', NOW)).toBeUndefined();
+  });
+
+  it('compares sanitized names, so header-breaking input can\'t dodge a real clash', async () => {
+    const s = new DisplayNameStore(null);
+    await s.learn(B, 'Ada', 100);
+    expect(s.nameConflict(A, '  Ada  ', NOW)).toEqual({name: 'Ada', owner: B, ownerSince: 100});
+  });
+
+  it('reports nothing for an empty pubkey or name', async () => {
+    const s = new DisplayNameStore(null);
+    await s.learn(B, 'Ada', 100);
+    expect(s.nameConflict('', 'Ada', NOW)).toBeUndefined();
+    expect(s.nameConflict(A, '', NOW)).toBeUndefined();
+  });
+});

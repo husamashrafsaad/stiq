@@ -53,7 +53,7 @@ import {createEventVerifier} from './src/nostr/nativeVerify';
 import {MirrorSet} from './src/nostr/MirrorSet';
 import type {ReqFilter} from './src/nostr/protocol';
 import {relayBackoffMs, shouldRotateCircuit} from './src/nostr/reconnectBackoff';
-import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, groupChatSince} from './src/nostr/subscriptionPlan';
+import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, FIREHOSE_FEED_KINDS, groupChatSince, channelChatSince} from './src/nostr/subscriptionPlan';
 import {loadWatermark, saveWatermark, setWatermarkRuntime, getWatermarkRuntime} from './src/nostr/syncWatermark';
 import {recordSyncStat} from './src/nostr/syncStats';
 import {buildFeedSnapshot, saveFeedSnapshot, loadFeedSnapshot} from './src/nostr/feedSnapshot';
@@ -62,12 +62,12 @@ import {communityId, CommunityStore} from './src/communities/communityStore';
 import {toRetentionPolicy} from './src/moderation/organizerConfig';
 import {randomizedSyncPeriodMinutes, SYNC_FLEX_MINUTES} from './src/background/syncSchedule';
 import {pushEnabled, buildRegistration, registerWithWatcher, registerApp, getDistributor, getEndpoint, hasUnifiedPushModule} from './src/push/unifiedPush';
-import {Kind, GroupKind} from './src/contracts';
+import {Kind, GroupKind, type Event} from './src/contracts';
 import {createTorRelaySocket} from './src/nostr/torSocket';
 import {torFetchText} from './src/media/torHttp';
 import {getActiveCommunityKey} from './src/blind/communityKey';
 import {warmAuthorResolution} from './src/blind/identity';
-import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, T4_METRIC, COMMUNITY_SEEDED_BRIDGES, SYNC_TOR_TUNING, SYNC_LOW_BANDWIDTH, SYNC_TOR_BUCKETS, SYNC_TOR_FRAME_BYTES, COMPACTION_V2, PUSH_UNIFIEDPUSH, TIMING_JITTER, APK_UPDATES} from './src/config';
+import {RELAY_ONION_WS, ENROLL_POW_DIFFICULTY, ORGANIZER_NPUB, NEGENTROPY_SYNC, COLD_FEED_LIMIT, RELAY_SUPPORTS_NIP29, GUIDED_AUTO_LADDER, TOR_DORMANCY, T4_METRIC, COMMUNITY_SEEDED_BRIDGES, SYNC_TOR_TUNING, SYNC_LOW_BANDWIDTH, SYNC_TOR_BUCKETS, SYNC_TOR_FRAME_BYTES, COMPACTION_V2, PUSH_UNIFIEDPUSH, TIMING_JITTER, APK_UPDATES, AUTO_LOCK_MS, LOCK_ON_BACKGROUND, IDLE_LOCK_ENABLED, SCOPED_CHANNEL_SYNC} from './src/config';
 // Signed in-app APK updates (T9, ship-dark behind APK_UPDATES). Fed the active community's join-code
 // update repo (up/uf/af/ua) resolved below; both entry points no-op with the flag off / native module
 // absent, so importing them is inert until a supported build with a repo-carrying community.
@@ -151,6 +151,7 @@ import {
 } from './src/tor/foregroundLock';
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
+import {setMediaBlobService, createMediaBlobService} from './src/media/mediaBlobService';
 import {SafeLinkHost} from './src/ui/SafeWebView';
 import {listInstalledBrowsers} from './src/browser/browserData';
 import {setLinkChecker} from './src/safebrowsing/service';
@@ -320,7 +321,11 @@ function App(): React.JSX.Element {
   // surface has cached locally. requestOlder itself dedupes an in-flight page by subKey; MainScreen
   // adds its own re-entrancy guard on top so a stationary scroll doesn't refire every tick.
   const requestOlderFeed = (until: number): void => {
-    relayRef.current?.requestOlder({subKey: 'feed', filter: {kinds: FEED_KINDS}, until});
+    // FIREHOSE_FEED_KINDS, not FEED_KINDS: scroll-back must ask for exactly the universe the firehose
+    // owns. Under SCOPED_CHANNEL_SYNC channel messages are not in it — paging the feed back in time
+    // would otherwise re-pull every channel's history unscoped, which is the bug. A channel's own
+    // scroll-back has always had its own scoped primitive (requestOlderChannelPage, just below).
+    relayRef.current?.requestOlder({subKey: 'feed', filter: {kinds: FIREHOSE_FEED_KINDS}, until});
   };
   const requestOlderChannelPage = (coordinate: string, until: number): void => {
     // Channel messages (kind 1311) carry an `['a', coordinate, '', 'root']` tag — see channels.ts.
@@ -1332,7 +1337,21 @@ function App(): React.JSX.Element {
         // (security finding #22). Relying on the inactivity timer alone left the app fully unlocked on
         // a quick resume — a device-seizure gap — and background timers are throttled/unreliable
         // anyway. No-op when the user has turned the lock screen off. Also drops the vault session.
-        runtimeRef.current?.lock();
+        //
+        // REVERSED by user decision, bug round 2026-07-15 (see config.ts's LOCK_ON_BACKGROUND):
+        // finding #22's device-seizure defense had a worse cost — the OS image/document/camera
+        // picker backgrounds the app as its own foreground Activity (it briefly takes over the
+        // screen), so this fired on EVERY picture pick, locking the app before the user had even
+        // chosen a photo. Unlocking then remounted a brand-new MainScreen straight to the feed,
+        // silently discarding the whole in-progress composer and the picked photo — a page-blanking
+        // loop the user could not get past. The user chose to accept the reduced device-seizure
+        // protection in exchange for a working picker: PIN now re-locks only on a genuine cold
+        // start (AutoLock's `state` starts 'locked' and is never persisted, so any real process
+        // restart — including "swipe out of recents" — still requires the PIN). Gated, not deleted,
+        // so finding #22 is a one-flag revert if this tradeoff is ever revisited.
+        if (LOCK_ON_BACKGROUND) {
+          runtimeRef.current?.lock();
+        }
         // T15-S4 (timing-correlation defense): with TIMING_JITTER on (ships default-ON), the PERIOD
         // itself is randomized in [15,26] min per background transition — not just the flex window —
         // so the background sync's observable relay/onion activity doesn't fall on a fixed cadence.
@@ -1388,6 +1407,13 @@ function App(): React.JSX.Element {
       let pushGroupIds: string[] = [];
       // Track the current relay socket so the community switcher can close it (→ reconnect).
       let activeSocket: ReturnType<typeof createTorRelaySocket> | null = null;
+      // Arrival listeners for the lazy media-blob fetch service (see setMediaBlobService below).
+      // Session-stable ON PURPOSE, rather than handing the service `relay.onEvent` directly: a blob
+      // fetch keeps its listener registered for the whole FETCH_TIMEOUT_MS deadline, and `relay` is
+      // rebuilt on every (re)connect — a reconnect inside that window would strand the listener on a
+      // closed MirrorSet and the fetch would report a bogus timeout for bytes that did arrive. Fed by
+      // the live relay's onEvent handler in startRelay(); empty unless a chip has a fetch in flight.
+      const blobEventListeners = new Set<(event: Event) => void>();
       // Suppresses the relay's auto-reconnect while a community switch tears the socket down on
       // purpose — the runtime reconnects to the NEW community's relay right after the swap, so we
       // must not let the down-handler race a reconnect to the OLD one.
@@ -1435,6 +1461,39 @@ function App(): React.JSX.Element {
         return;
       }
 
+      // Bind the lazy media-blob service to this session's store + relay, mirroring setMediaService
+      // above. This is the thing that turns a tap on a blob-backed picture/voice chip into a REAL
+      // id-scoped REQ over Tor (media/mediaBlobService.ts); unbound, such a chip fails honestly as
+      // 'offline' rather than spinning. Torn down on unmount so a stale relay/store can't be dialed.
+      //
+      // Deliberately inside setup() (not beside setMediaService at the top of this effect): the deps
+      // it needs — `store` and `relay` — only exist here. It follows the two lifetimes correctly:
+      //   • `store` is the ONE SwappableEventStore held for the whole session. A community switch
+      //     swaps its INNER store, so getById automatically follows the switch and can never answer
+      //     a blob out of the wrong silo — no rebind needed, which is why this binds once.
+      //   • `relay` is a `let` torn down and rebuilt on every (re)connect / dormancy cycle, so
+      //     fetchById and isConnected read it LIVE through a closure — exactly the idiom `publish`
+      //     and `fetchEvents` use below — rather than capturing one MirrorSet a reconnect would
+      //     strand.
+      setMediaBlobService(
+        createMediaBlobService({
+          getById: id => store.getById(id),
+          fetchById: ids => relay?.fetchById(ids),
+          onEvent: cb => {
+            blobEventListeners.add(cb);
+            return () => {
+              blobEventListeners.delete(cb);
+            };
+          },
+          // `relay` is non-null only between a completed Tor bootstrap (startRelay) and the next
+          // offline/disconnect/dormancy teardown — the SAME liveness test `publish` uses to decide a
+          // write is "offline". A tap while Tor is down then fails fast and honestly instead of
+          // spinning for the full fetch deadline to arrive at the answer we already had.
+          isConnected: () => relay !== null,
+        }),
+      );
+      cleanups.push(() => setMediaBlobService(null));
+
       // Set once the token-draw orchestration is defined below; lets the runtime force a fresh token
       // draw on demand (empty wallet at write time) so posting/voting never blocks on the invisible
       // anti-spam token. Until then it's a no-op.
@@ -1443,6 +1502,14 @@ function App(): React.JSX.Element {
       const runtime = new AppRuntime({
         secureStorage,
         store,
+        // PIN lock triggers (bug round 2026-07-15, user decision — see config.ts's
+        // IDLE_LOCK_ENABLED for the full reasoning). false (default): Infinity disables
+        // AutoLock's idle timer entirely (lock/autolock.ts's arm() then never schedules), so the
+        // PIN never re-locks from foreground inactivity — only a genuine cold start (a fresh
+        // AutoLock always constructs 'locked') or an explicit lock() call (see LOCK_ON_BACKGROUND
+        // below) locks it. true restores the AUTO_LOCK_MS-based idle lock byte-identical to
+        // before this round.
+        autoLockMs: IDLE_LOCK_ENABLED ? AUTO_LOCK_MS : Number.POSITIVE_INFINITY,
         // Lets the runtime open/swap each community's own encrypted store on init and on switch.
         createStore: makeStore,
         // Transparent on-demand token top-up: called when a blind write finds the wallet empty.
@@ -1504,6 +1571,36 @@ function App(): React.JSX.Element {
           ]);
         },
         unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),
+        // Bug 8 (SCOPED_CHANNEL_SYNC): open a channel-scoped kind-1311 subscription while a channel
+        // view is on screen — the NIP-53 twin of subscribeGroup above, and gated here so that with
+        // the flag OFF the dep is undefined, AppRuntime.openChannel/closeChannel are no-ops, and
+        // nothing about today's firehose behaviour changes.
+        //
+        // Why this exists ALONGSIDE the plan's standing `channels` sub: that one covers channels the
+        // member is already IN. This covers the channel they just OPENED — which, when reached from a
+        // profile, a stiq:space embed or a deep link, is a channel they have NOT joined and the
+        // standing sub deliberately does not carry. It also pages in an opened channel's own history
+        // instead of leaving it whatever slice of the standing sub's shared `limit` it happened to get.
+        //
+        // Incremental `since` off this channel's own cached high-water (minus a 300s overlap for relay
+        // lag), falling back to a bounded newest-first `limit` on a channel we hold nothing for —
+        // identical in shape and rationale to subscribeGroup's chatFilter. Re-requested messages
+        // inside the overlap dedupe on id in ingest().
+        subscribeChannelChat: !SCOPED_CHANNEL_SYNC
+          ? undefined
+          : channelId => {
+              const chatFilter: ReqFilter = {kinds: [Kind.LiveChat], '#a': [channelId]};
+              const since = channelChatSince(store, channelId, 300);
+              if (since !== undefined) {
+                chatFilter.since = since;
+              } else {
+                chatFilter.limit = COLD_FEED_LIMIT;
+              }
+              relay?.subscribeScoped(`channel:${channelId}`, [chatFilter]);
+            },
+        unsubscribeChannelChat: !SCOPED_CHANNEL_SYNC
+          ? undefined
+          : channelId => relay?.closeSub(`channel:${channelId}`),
         // Pull-to-refresh: re-run the relay's feed reconciliation. Resolves immediately when the
         // relay isn't connected yet so the spinner never hangs.
         resyncFeed: () => relay?.resyncFeed() ?? Promise.resolve(),
@@ -2117,7 +2214,7 @@ function App(): React.JSX.Element {
           // These are the PRIMARY child's options, extracted to a named const because MirrorSet
           // (federation P2 §1.1/§1.4) reuses this shape for its reconcile-only secondary children,
           // swapping only `plan`.
-          const feedIsWarm = highWaterSince(store, FEED_KINDS, 0) !== undefined;
+          const feedIsWarm = highWaterSince(store, FIREHOSE_FEED_KINDS, 0) !== undefined;
           // T10/T16 sync-tuning inputs, all derived once per (re)connect. `cid` is the active
           // community's stable onion-host id (the watermark + snapshot keys). Every branch below is
           // flag-gated so with SYNC_TOR_TUNING/SYNC_LOW_BANDWIDTH/COMPACTION_V2 all OFF the negentropy
@@ -2145,7 +2242,11 @@ function App(): React.JSX.Element {
           // T10-S6: the kind universe the reconcile fingerprints. Low-bandwidth mode drops the
           // media-heavy kinds so text lands first over a metered circuit; BOTH the wire filter and
           // getItems MUST use this identical set or the two sides fingerprint different universes.
-          const reconcileKinds = SYNC_LOW_BANDWIDTH ? TEXT_ONLY_FEED_KINDS : FEED_KINDS;
+          // FIREHOSE_FEED_KINDS (not the raw FEED_KINDS) is the non-low-bandwidth arm: it already
+          // resolves to FEED_KINDS with SCOPED_CHANNEL_SYNC off, and to the channel-free set with it
+          // on. TEXT_ONLY_FEED_KINDS derives from the same base, so both arms stay channel-consistent
+          // and the reconcile can never re-pull unscoped channel history behind the scoping's back.
+          const reconcileKinds = SYNC_LOW_BANDWIDTH ? TEXT_ONLY_FEED_KINDS : FIREHOSE_FEED_KINDS;
           const snapshotFloor = (): Record<number, number> | undefined =>
             COMPACTION_V2 ? snapshotHighWaterByCid.get(cid) : undefined;
           const primaryOptions: RelayClientOptions = {
@@ -2168,6 +2269,13 @@ function App(): React.JSX.Element {
               getMyPubkey: () => runtime.getPubkey(),
               getOrganizerPubkey: () => runtime.getOrganizerPubkey(),
               getAllowedKinds: () => runtime.relayCapabilities().allowedKinds,
+              // Bug 8 (SCOPED_CHANNEL_SYNC): the real channel coordinates the standing `channels`
+              // sub hides in its decoy cover set, and the candidate universe those decoys are drawn
+              // from. Live getters — membership changes while the app runs, and the plan re-reads
+              // them on every (re)connect. Both are inert with the flag off (the plan never calls
+              // them), so wiring them unconditionally keeps this call site flag-free.
+              getJoinedChannelIds: () => runtime.channelSyncSet(),
+              getKnownChannelIds: () => runtime.knownChannelIds(),
               // T16-S3: seed the plan's since-derived subs from the durable feed snapshot floor
               // (undefined flag-off → byte-identical). The standing live feed REQ stays limit-only.
               snapshotHighWater: snapshotFloor(),
@@ -2331,6 +2439,14 @@ function App(): React.JSX.Element {
           });
           relay.onEvent(ev => {
             runtime.handleIncomingEvent(ev);
+            // Fan out to the media-blob service's arrival listeners (see setMediaBlobService above).
+            // onEvent — not onSeen — is the right hook: it fires for NEWLY STORED events, which is
+            // exactly when a fetched blob has become readable via getById. A listener exists only
+            // while a chip actually has a fetch in flight, so on the ingest hot path this is an
+            // empty-Set iteration.
+            for (const listener of blobEventListeners) {
+              listener(ev);
+            }
           });
           // C2/C3 consumers: surface a relay CLOSED reason (auth-required/restricted → the user may
           // need to re-auth/re-join) and route every NOTICE into diagnostics. Registered on this
@@ -2771,6 +2887,21 @@ function App(): React.JSX.Element {
     setAddCommunityMode(true);
   }, []);
 
+  // Post-failure feedback for the onSubmit prop below: runtime.post() is now called fire-and-forget
+  // (never awaited there), so this is the ONLY place a post failure — a background blind-draw
+  // exhaustion, offline, or (in principle) a pre-render validation throw — surfaces to the user, via
+  // a `.catch`. Never mentions the token — a failed background refill reads as a transient
+  // connectivity hiccup, never "draw more tokens".
+  const postFailureAlert = useCallback((e: unknown): void => {
+    const tokenExhausted = e instanceof Error && e.name === 'BlindTokensExhausted';
+    Alert.alert(
+      'Couldn’t post right now',
+      tokenExhausted
+        ? 'We couldn’t reach your community — check your connection and try again in a moment.'
+        : e instanceof Error ? e.message : 'Something went wrong — please try again.',
+    );
+  }, []);
+
   // Give feedback when a fire-and-forget write actually fails, instead of a dead tap. Master makes
   // vote/reaction/pinned/DM writes swallow silently; we surface them so nothing vanishes without a
   // trace. Mirrors the composer/comment wording: the blind-posting token is an invisible detail, so
@@ -2894,29 +3025,24 @@ function App(): React.JSX.Element {
       onSubmit={(content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => {
         // Long-form articles (title set) are not rate-limited; plain notes are.
         const notice = title ? null : runtimeRef.current?.checkLimit('posts');
-        // RETURN the post() promise so the composer overlay can gate its "Posted ✓" recap on the
-        // ACTUAL result. On failure (limit / token exhausted / offline / key mismatch) we still surface
-        // the framed Alert here, then RE-THROW so the composer dismisses its success overlay and the
-        // feed's durable 'failed' placeholder + Retry stands — instead of falsely claiming success.
+        // A rate-limit hit is known SYNCHRONOUSLY, before anything is rendered — reject so the
+        // composer dismisses its overlay (never a false "Posted") rather than closing on a write that
+        // never happened.
         if (notice) { Alert.alert('Limit reached', notice); return Promise.reject(new Error(notice)); }
-        return (async () => {
-          try {
-            await runtimeRef.current?.post(content, tags, title, label, contentWarning);
-          } catch (e) {
-            // The blind-posting anti-spam token is an invisible background detail — NEVER surface it.
-            // If a write still fails after the runtime's transparent on-demand top-up, the wallet
-            // couldn't be refilled (offline, or the per-epoch cap was genuinely hit — i.e. a spammer),
-            // so frame it as a transient connectivity hiccup, not "draw more tokens".
-            const tokenExhausted = e instanceof Error && e.name === 'BlindTokensExhausted';
-            Alert.alert(
-              'Couldn’t post right now',
-              tokenExhausted
-                ? 'We couldn’t reach your community — check your connection and try again in a moment.'
-                : e instanceof Error ? e.message : 'Something went wrong — please try again.',
-            );
-            throw e;
-          }
-        })();
+        // Fire-and-forget from here — do NOT await/return runtime.post()'s promise. post() renders the
+        // durable optimistic placeholder SYNCHRONOUSLY (before its own first `await`), then draws+signs
+        // a blind posting token, which can take many seconds over Tor (PoW mining + round-trips).
+        // Awaiting that whole promise here — as this used to — is exactly the "publish tap hangs for
+        // seconds" bug: ComposerScreen.doPublish holds a blocking "Posting…" overlay on whatever this
+        // handler returns, so the user stared at a spinner for the entire draw even though their post
+        // was ALREADY durable in the feed behind it. The placeholder is durable by the time this call
+        // returns (see above), so the composer can stop waiting right here (this handler returns
+        // `undefined`, resolved immediately); the feed's own durable sendStatus ('sending' ring →
+        // 'failed'+Retry, see AppRuntime.ts signPendingWrite) shows the TRUE outcome once the draw
+        // settles. A background failure (final token exhaustion / offline) can no longer reject
+        // anyone's `await`, so postFailureAlert surfaces the SAME one-shot Alert here instead — the
+        // user still gets told, just not by blocking the compose flow on it.
+        runtimeRef.current?.post(content, tags, title, label, contentWarning)?.catch(postFailureAlert);
       }}
       onPromoteChannelPost={(message, content, tags, title, label, contentWarning) => {
         runWrite(runtimeRef.current?.promoteChannelPost(message, content, tags, title, label, contentWarning));
@@ -2994,6 +3120,8 @@ function App(): React.JSX.Element {
       onGetGroupReplies={groupId => runtimeRef.current?.getGroupReplies(groupId) ?? new Map()}
       onOpenGroup={groupId => runtimeRef.current?.openGroup(groupId)}
       onCloseGroup={groupId => runtimeRef.current?.closeGroup(groupId)}
+      onOpenChannel={channelId => runtimeRef.current?.openChannel(channelId)}
+      onCloseChannel={channelId => runtimeRef.current?.closeChannel(channelId)}
       onRetry={eventId => {
         void runtimeRef.current?.retry(eventId);
       }}

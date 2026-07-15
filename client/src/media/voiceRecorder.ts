@@ -72,6 +72,10 @@ export async function startRecording(): Promise<void> {
 /**
  * Stop recording and return the clip as a VoiceMessage. Rejects (and the caller should discard)
  * if the clip exceeds the inline size cap.
+ *
+ * A freshly recorded clip's bytes are in hand, so its source is `inline` — the composer embeds it
+ * inline and the shared `splitMediaBlobs` moves the payload out to a blob at publish (gated on
+ * LAZY_MEDIA_BLOBS), exactly as it does for a freshly framed picture.
  */
 export async function stopRecording(): Promise<VoiceMessage> {
   const mod = native();
@@ -80,7 +84,7 @@ export async function stopRecording(): Promise<VoiceMessage> {
   if (base64ByteLength(base64) > MAX_VOICE_BYTES) {
     throw new Error(`clip too long — keep it under ${MAX_VOICE_SECONDS}s`);
   }
-  return {audioBase64: base64, mimeType: mime, durationSec};
+  return {source: {kind: 'inline', payloadBase64: base64}, mimeType: mime, durationSec, weightBytes: base64.length};
 }
 
 /**
@@ -99,7 +103,12 @@ export async function importVoiceFile(): Promise<VoiceMessage | null> {
     throw new Error(`that file is too long — keep voice clips under ~${Math.round(MAX_VOICE_BYTES / 1024)} KB`);
   }
   const mime = res.mime && res.mime.startsWith('audio/') ? res.mime : 'audio/mp4';
-  return {audioBase64: res.base64, mimeType: mime, durationSec: Math.max(0, Math.round(res.durationSec || 0))};
+  return {
+    source: {kind: 'inline', payloadBase64: res.base64},
+    mimeType: mime,
+    durationSec: Math.max(0, Math.round(res.durationSec || 0)),
+    weightBytes: res.base64.length,
+  };
 }
 
 /** Discard an in-progress recording. */
@@ -107,11 +116,18 @@ export async function cancelRecording(): Promise<void> {
   await native()?.cancelRecording();
 }
 
-/** Play an inline voice clip. */
-export async function playVoice(voice: VoiceMessage): Promise<void> {
+/**
+ * Play an audio payload (base64, no data-URI prefix). Native decodes it — there is no JS decode step.
+ *
+ * Takes the PAYLOAD, not a VoiceMessage: a clip's bytes may live in a blob event rather than in the
+ * message, so only the caller (which has resolved the clip's `source` through the shared load
+ * machine — see feed/components/VoicePlayer.tsx) knows the audio is actually in hand. Handing this a
+ * VoiceMessage would mean reaching into a source that might hold nothing but a blob id.
+ */
+export async function playVoice(payloadBase64: string): Promise<void> {
   const mod = native();
   if (!mod) throw new Error('voice playback is not available on this build');
-  await mod.playBase64(voice.audioBase64);
+  await mod.playBase64(payloadBase64);
 }
 
 /** Stop any current playback. */

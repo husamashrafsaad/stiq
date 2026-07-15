@@ -264,7 +264,16 @@ export interface ParsedRichText {
   text: string;
   /** Whether {@link text} has any visible content. */
   hasText: boolean;
-  /** Inline voice clips (document order), rendered as player blocks. */
+  /**
+   * Inline voice clips (document order), rendered as lazy player bars. Like {@link pics}, these are
+   * REFERENCES: each carries only its metadata (mime/duration/waveform) plus a source saying where
+   * the audio lives, so parsing a body never touches a clip's payload. The bytes are fetched on the
+   * first press of play.
+   *
+   * (This used to read "rendered as player blocks", against pictures' "lazy chips" — a real asymmetry
+   * that this described accurately: a voice clip WAS eagerly parsed and fully staged at parse time
+   * while a picture waited for a tap. Both modalities are now lazy, through one shared machine.)
+   */
   voices: VoiceMessage[];
   /** Inline pictures (document order), rendered as lazy chips. */
   pics: InlinePicture[];

@@ -9,7 +9,7 @@ import {
   supportsNip29,
 } from './capabilities';
 import {DM_POW_DIFFICULTY, ENROLL_POW_DIFFICULTY, RELAY_SUPPORTS_NIP29} from '../config';
-import {GROUP_KINDS, SUBSCRIBED_KINDS} from '../contracts';
+import {FETCH_ONLY_KINDS, GROUP_KINDS, KIND_MEDIA_BLOB, SUBSCRIBED_KINDS} from '../contracts';
 
 describe('parseRelayCapabilities', () => {
   it('parses a full stiq-capabilities block', () => {
@@ -73,10 +73,14 @@ describe('parseRelayCapabilities', () => {
     expect(caps.supportedNips).toEqual([1, 11]);
   });
 
-  it('defaults allowedKinds to the client kind union (SUBSCRIBED_KINDS ∪ GROUP_KINDS)', () => {
+  it('defaults allowedKinds to the client kind union (SUBSCRIBED_KINDS ∪ GROUP_KINDS ∪ FETCH_ONLY_KINDS)', () => {
+    // The union spans every kind the client PUBLISHES or ACCEPTS — which is not the same as what it
+    // REQs. It therefore includes both off-firehose allow-lists: group kinds (arriving on a
+    // group-scoped sub) and media blobs (arriving on an id-scoped fetch).
     const def = defaultRelayCapabilities();
-    const union = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP_KINDS]));
+    const union = Array.from(new Set([...SUBSCRIBED_KINDS, ...GROUP_KINDS, ...FETCH_ONLY_KINDS]));
     expect(def.allowedKinds).toEqual(union);
+    expect(def.allowedKinds).toContain(KIND_MEDIA_BLOB);
   });
 
   it('does not throw on malformed fields and degrades each to the fallback', () => {
