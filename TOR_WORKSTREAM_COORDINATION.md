@@ -1,7 +1,7 @@
 # ⚠️ Tor Stability/Speed Workstream — READ BEFORE TOUCHING THESE FILES
 
 **Owner branch:** `worktree-tor-stability-speed` (worktree at `.claude/worktrees/tor-stability-speed`)
-**Status:** `PLANNED` — plan committed, implementation NOT started (will flip to `IMPLEMENTING`, then `DONE`)
+**Status:** `IMPLEMENTING` — Phase A (manifest groundwork) landed; Phase B slots (W1–W4) in progress on this branch. Do NOT edit claimed files on parallel branches until status = `DONE`.
 **Full plan:** `TOR_STABILITY_SPEED_PLAN.md` (same branch)
 **Contact:** this doc is the contract. If your task needs one of the claimed files, either wait for this branch to merge, rebase onto it, or confine your edit to regions listed as safe below.
 

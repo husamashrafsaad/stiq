@@ -9,6 +9,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Android 13+: runtime permission to show the TorService foreground notification -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Doze/battery-optimization exemption (Tor stability workstream): lets StiqPowerModule prompt
+         the user to whitelist the app so the OS does not suspend the dormant Tor daemon in deep sleep.
+         Not auto-granted; the app requests it via ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Voice messages (NIP-A0): record audio for inline voice notes -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -91,6 +95,7 @@
         android:name="org.torproject.jni.TorService"
         android:exported="false"
         android:process=":tor"
+        android:stopWithTask="false"
         android:foregroundServiceType="dataSync" />
       <!-- Headless JS service for WorkManager background sync (PLAN.md Obj. 4).
            Not exported — only SyncWorker (same process) or the UnifiedPush receiver (T1, same
