@@ -4,8 +4,8 @@
  * Two shapes, chosen by the content:
  *  • article-like — a titled (or long) post: identity row on top, title, a 3-line teaser,
  *    then a footer carrying the ✦ vote, the idea (reply) count, the label, and the time.
- *  • tweet-like  — a short, titleless note (≤140 chars): avatar + text-forward body, then a
- *    compact footer.
+ *  • tweet-like  — a titleless note that reads short (≤140 chars of PROSE — an attached picture or
+ *    voice clip doesn't count toward it): avatar + text-forward body, then a compact footer.
  *
  * The whole card opens the thread; the ✦ vote, the ⋯ menu and the author identity are their own
  * tappable targets (nested Pressables don't bubble, so they never also open the thread).
@@ -16,6 +16,7 @@ import Clipboard from '@react-native-clipboard/clipboard';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
+import {bodyForMeasure} from '../inlineMedia';
 import {colors} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -33,8 +34,25 @@ function shortNpub(npub: string): string {
   return shortenNpub(npub, {lead: 8, tail: 4, minLen: 16});
 }
 
-/** A post is "tweet-like" when it has no title, no special body, and reads short. */
+/** The prose length at/below which a titleless note renders in the compact tweet shape. */
 const TWEET_MAX_CHARS = 140;
+
+/**
+ * Which of the two shapes a post renders in — the single source of truth, shared with the post-detail
+ * header in MainScreen so a note can never open in a different shape than it had in the feed.
+ *
+ * Length is measured over `bodyForMeasure` (media tokens stripped), never the raw body: a picture is
+ * not prose. Measuring raw also made the shape FLIP mid-send, because the two representations of the
+ * same picture have wildly different lengths — the optimistic placeholder carries the pixel bytes
+ * INLINE (multi-KB base64, so any picture note measured article-like), while the confirmed event
+ * carries a ~72-char `STIQBLOB` reference to the blob event minted during signing (back under 140, so
+ * it measured tweet-like). Stripped, both forms measure identically and the shape holds still.
+ */
+export function isTweetLike(item: FeedItem, cwRevealed = false): boolean {
+  const hasSpecialBody =
+    Boolean(item.locked) || Boolean(item.voice) || Boolean(item.contentWarning && !cwRevealed);
+  return !item.title && !hasSpecialBody && bodyForMeasure(item.content).length <= TWEET_MAX_CHARS;
+}
 
 export interface PostCardProps {
   item: FeedItem;
@@ -115,9 +133,7 @@ export const PostCard = React.memo(function PostCard({
     copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
   };
 
-  const hasSpecialBody =
-    Boolean(item.locked) || Boolean(item.voice) || Boolean(item.contentWarning && !cwRevealed);
-  const isTweet = !item.title && !hasSpecialBody && item.content.length <= TWEET_MAX_CHARS;
+  const isTweet = isTweetLike(item, cwRevealed);
   const voted = item.myVote === 'up';
   const scoreText = item.score > 0 ? `+${item.score}` : `${item.score}`;
   const ideasN = item.commentCount ?? 0;
@@ -210,6 +226,15 @@ export const PostCard = React.memo(function PostCard({
             <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} style={s.twAv} />
           </Pressable>
           <View style={s.twBody}>
+            {/* Delivery sits at the card's top-right, above the body — a note is text-forward and has
+                no identity row to hang it from, and crowding it between the topics and the time made
+                the one moment the reader wants it (their own post, in flight) the hardest to find.
+                Mounted only while a status exists, so a note nobody is sending has no reserved gap. */}
+            {status ? (
+              <View style={s.twSend}>
+                <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
+              </View>
+            ) : null}
             {renderBody(undefined, [s.twText, paragraphAlign(bodyText)])}
             <View style={s.twFoot}>
               {votePill}
@@ -219,7 +244,6 @@ export const PostCard = React.memo(function PostCard({
               </View>
               {tagsTopics}
               <View style={s.spacer} />
-              <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
               <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
               {moreBtn}
             </View>
@@ -406,6 +430,9 @@ const s = StyleSheet.create({
   twAv: {marginTop: 2},
   twBody: {flex: 1, minWidth: 0},
   twText: {fontSize: 18.5, fontWeight: '400', lineHeight: 26.8, letterSpacing: -0.2, color: colors.textPrimary},
+  // Delivery row: right-aligned above the body. `alignItems` (not a spacer) so the failed state's
+  // multi-line reason block stays flush right too.
+  twSend: {alignItems: 'flex-end', marginBottom: 8},
   twFoot: {flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 14},
 
   // ── Footer ──

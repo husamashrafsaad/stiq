@@ -45,6 +45,7 @@ import type {Feed, FeedItem} from '../../feed/feed';
 import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
+import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
@@ -2028,7 +2029,7 @@ export function MainScreen({
               // snapshot). Stable fields (id/authorPubkey/title) are identical, so falling back to
               // openPost when the post has scrolled out of the cache is safe.
               const livePost = feed.items.find(p => p.id === openPost.id) ?? openPost;
-              const isTweetPost = !livePost.title && !livePost.voice && livePost.content.length <= 140;
+              const isTweetPost = isTweetLike(livePost);
               const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
               const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
               const detailNpub = shortenNpub(openPost.author, {lead: 8, tail: 4});

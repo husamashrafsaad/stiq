@@ -6,8 +6,8 @@ import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import Clipboard from '@react-native-clipboard/clipboard';
-import {PostCard} from './PostCard';
-import {toFeedItem} from '../feed';
+import {PostCard, isTweetLike} from './PostCard';
+import {toFeedItem, type FeedItem} from '../feed';
 import {buildPost} from '../compose';
 
 it('renders a composed tagged post as a feed card', async () => {
@@ -72,6 +72,43 @@ it('keeps Retry (and Cancel) on a retryable failed post', async () => {
   expect(text).toContain('failed');
   expect(text).toContain('Retry'); // an ambiguous/transient failure may still land on a fresh attempt
   expect(text).toContain('Cancel');
+});
+
+describe('a picture note keeps ONE shape from placeholder to confirmed', () => {
+  // The same picture has two wire forms, and a note carrying it must not re-shape between them: the
+  // optimistic placeholder holds the pixel bytes INLINE (multi-KB base64), while the event that lands
+  // holds a ~72-char STIQBLOB reference to the blob minted during signing. Measuring the RAW body made
+  // the first article-like and the second tweet-like, so the card re-laid itself out mid-send.
+  const PROSE = 'look at this';
+  const INLINE = `[[pic:16;4;l=cat;U${'A'.repeat(4000)}]]`;
+  const BLOB = `[[pic:16;4;l=cat;w=3001;STIQBLOB${'b'.repeat(64)}]]`;
+  const itemFor = (body: string, id: string): FeedItem =>
+    toFeedItem({...buildPost(body, []), id, pubkey: 'a'.repeat(64), sig: ''});
+
+  it('measures the prose, not the payload — so both forms agree on tweet-like', () => {
+    expect(INLINE.length).toBeGreaterThan(140); // the raw body that used to force the article shape
+    expect(isTweetLike(itemFor(`${PROSE} ${INLINE}`, 'local-1'))).toBe(true);
+    expect(isTweetLike(itemFor(`${PROSE} ${BLOB}`, 'post-1'))).toBe(true);
+  });
+
+  it('still shapes LONG prose as an article — stripping media is not a bypass', () => {
+    expect(isTweetLike(itemFor(`${'x'.repeat(141)} ${INLINE}`, 'post-2'))).toBe(false);
+    expect(isTweetLike(itemFor(`${'x'.repeat(141)} ${BLOB}`, 'post-3'))).toBe(false);
+  });
+
+  it('renders the in-flight placeholder in the tweet shape, delivery above the body', async () => {
+    let tree: renderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      tree = renderer.create(<PostCard item={itemFor(`${PROSE} ${INLINE}`, 'local-2')} status="sending" />);
+    });
+    const text = JSON.stringify(tree!.toJSON());
+    // "N ideas" is spelled out only by the article footer; the tweet footer shows a bare count.
+    expect(text).not.toContain('ideas');
+    // Delivery sits at the card's top-right — i.e. ahead of the body in the tree, not down in the footer.
+    expect(text.indexOf('Sending…')).toBeGreaterThan(-1);
+    expect(text.indexOf('Sending…')).toBeLessThan(text.indexOf(PROSE));
+    act(() => { tree!.unmount(); });
+  });
 });
 
 it('copies a nostr:-prefixed link from the ⋯ menu (B12)', async () => {
