@@ -1,8 +1,15 @@
 # Tor onion-rendezvous stability — findings + work plan
 
-**Status 2026-07-15.** Branch `worktree-tor-stability-speed`, last commit `dad8a7f`.
+**Status 2026-07-15.** Branch `worktree-tor-stability-speed`, last commit `e8d5a6b`.
 Written to survive compaction: everything needed to resume is in this file. Companion docs:
 `TOR_HARDENING_HANDOFF.md` (the W1–W4 hardening pass), `deploy/RUNBOOK_SINGLE_ONION.md`.
+
+> **W1–W4 are CODE-COMPLETE and committed (`131ae91`, `e8d5a6b`) but NOT device-verified.**
+> tsc clean · jest 244/2533 · eslint 0 errors · Kotlin compiles · arm64 APK built
+> (`app-arm64-v8a-debug.apk`, md5 `2b97158741a6d3352c8cd574d357a5ae`) — but the phone dropped off
+> USB before it could be installed, so **nothing below §2 has run on hardware.** See §9 for exactly
+> what to do when the device is back; **W1's acceptance is still the gate on trusting W3/W4.**
+> W5–W7 are NOT started.
 
 ---
 
@@ -185,7 +192,16 @@ either way. Native tags (`StiqTor`, `StiqSocket`) are the real instrumentation.
 Ordering rationale: **W1 first — tuning W3/W4 without knowing whether a failure is a descriptor miss
 or an auth failure is guesswork.**
 
-### W1 — `ExtendedErrors` on the SOCKS port (do this FIRST; nearly free)
+### W1 — `ExtendedErrors` on the SOCKS port — **CODE DONE @`131ae91`, ACCEPTANCE PENDING**
+Landed: `SOCKSPort auto IsolateSOCKSAuth ExtendedErrors` + a shared `SocksReply.kt` decoder wired
+into **all four** SOCKS callers (`StiqSocketModule`, `StiqHttpModule`, `StiqUpdateModule`; iOS
+`StiqSocket.swift:133` / `StiqHttpModule.swift` still print the raw byte — Android is the field
+device, so this was left alone deliberately). Failure reason is now logged INLINE on the
+`connect failed:` line so the §7 one-line grep shows the cause. Also fixed a latent trap: Kotlin's
+`Byte.toInt()` sign-extends, so `0xF0` would have printed as `-16` — `SocksReply` masks with `0xff`.
+**Still owed: run §9 and read the real codes.** Everything in W3/W4 is reasoned, not yet evidenced.
+
+<details><summary>original plan</summary>
 Today every failure is `SOCKS connect failed rep=1` (StiqSocketModule.kt:240) — descriptor-not-found,
 intro-failed, rendezvous-failed and *wrong client auth* are all the same opaque byte.
 
@@ -201,29 +217,42 @@ intro-failed, rendezvous-failed and *wrong client auth* are all the same opaque 
 
 **Acceptance:** reproduce §1 and read the actual code behind the four failures. Everything below is
 tuned against that answer.
+</details>
 
-### W2 — Don't let the resume path hammer the onion (fixes §3, incl. my regression)
-- Gate the reliability nudge (App.tsx:462) on Tor connected **and** the relay synced — not the bare
-  enrolled transition. It must not fire at +6s into a rendezvous.
-- Make `doResume()`/`startRelay()` respect `relayBackoffMs` / a minimum inter-attempt interval, so a
-  focus-steal can't inject an un-backed-off dial.
-- Don't send `SIGNAL ACTIVE` when the daemon was never dormant (`exit()` at App.tsx:2465-2473 runs
-  unconditionally on `'active'`; `dormant` was false).
+### W2 — Don't let the resume path hammer the onion — **DONE @`131ae91`, not device-verified**
+- Nudge now gated on a new `relayEverSynced` (set on the first `relay.onSynced`), not the bare
+  enrolled transition. Synced is strictly stronger than Tor-connected: it proves a rendezvous
+  *completed*. Gating on `connected` alone would NOT have helped — in §1 Tor was connected at
+  16:00:28.655 and the dialog fired at 16:00:29.203.
+- **The dial floor is the real fix, and it's bigger than the nudge.** `nextRelayAttemptAt` +
+  `scheduleRelay()`: every caller of `startRelay()` now honours the backoff, deferring (not
+  dropping). Stored as a **deadline**, not recomputed per check — `relayBackoffMs()` is jittered, so
+  recomputing would compare against a different value each time and could defer a dial repeatedly.
+  Only enforced while `relayFailureStreak > 0`, so every streak-reset path (markRelayAlive, community
+  switch, escalation) keeps its immediate first dial with **no extra bookkeeping at those 5 sites**.
+- `exit()` now only sends `SIGNAL ACTIVE` if it actually signalled DORMANT. The rest of the resume
+  still runs unconditionally — it's also what recovers an OS-killed daemon, which can happen in any
+  background window.
 
-### W3 — Stop NEWNYM-ing mid-rendezvous
-- `RELAY_NEWNYM_EVERY = 2` (reconnectBackoff.ts:34) rotates on failures 1,3,5 — i.e. the *first*
-  failure already nukes the descriptor cache.
-- Don't rotate for the first N failures; rotate only on a long streak; never within ~10s of a prior
-  NEWNYM (tor rate-limits it anyway, so early rotations are both harmful and ignored).
-- Honour StiqTorModule.kt:1526's own stated policy.
+### W3 — Stop NEWNYM-ing mid-rendezvous — **DONE @`131ae91`, not device-verified**
+`RELAY_NEWNYM_AFTER = 2` added: rotation now starts at failure **3** (3,5,7…) instead of 1.
+No wall-clock guard was added — with the W2 floor restored, failures are spaced by the 5/10/20/40s
+backoff, so rotations are naturally >10s apart (a test pins that they're never adjacent). If W1's
+codes show something else, revisit.
 
-### W4 — Re-tune escalation: time, not count; and let it de-escalate
-- App.tsx:2099 `relayFailureStreak >= 4` → require a high streak **AND** a real elapsed window
-  (60–90s) since the transport reached `connected`.
-- Never escalate away from a transport that bootstrapped fast (e.g. < 10s) on a rendezvous-only
-  signal.
-- Make `bridgeStartTier` (App.tsx:637) **de-escalate**: periodically re-probe direct instead of
-  ratcheting one-way for the session.
+### W4 — Re-tune escalation — **DONE @`131ae91` + `e8d5a6b`, not device-verified**
+- Verdict extracted to `isTransportCondemned()` in `reconnectBackoff.ts` (pure + unit-tested, matching
+  that module's stated reason for existing). Requires streak ≥ 4 **AND** `transportSettledMs ≥ 90s`,
+  timestamped by a new `transportConnectedAt` stamped in `manager.onChange`.
+- **Deliberately did NOT implement "never escalate away from a fast-bootstrapping transport".** As
+  written that vetoes escalation forever on any network where Tor bootstraps fast but rendezvous is
+  throttled — which is the exact case escalation exists for (App.tsx's own stated intent). The time
+  gate solves the device bug without defanging the mechanism; a test pins that a genuinely throttled
+  network still escalates.
+- De-escalation: `bridgeStartTier = -1` on `StiqTorNetworkChange` (not a periodic re-probe). The
+  ratchet recorded "direct fails on THIS network" and the network just changed. Only affects the
+  NEXT cascade — this handler bounces the relay, it doesn't rebuild the transport — so a working
+  connection is never disturbed.
 
 ### W5 — Race the rendezvous instead of retrying serially (the big win)
 Onion rendezvous is a lottery — buy 3 tickets at once instead of one every 5 seconds.
@@ -291,7 +320,49 @@ cd android && export JAVA_HOME="C:/Program Files/Android/Android Studio/jbr"
 grep -E "DEV_SUPPORT|DEBUG" app/build/generated/source/buildConfig/debug/com/stiq/client/BuildConfig.java
 ```
 
-## 8. Anchor table (verified against the tree at `dad8a7f`)
+## 9. NEXT SESSION — do this first, when the phone is back
+
+W1–W4 are committed but have **never run on hardware**. The APK is already built and waiting.
+
+```sh
+adb devices -l                       # expect SM-S918B; it dropped off USB mid-run on 2026-07-15
+cd /d/stiq/.claude/worktrees/tor-stability-speed/client/android/app/build/outputs/apk/debug
+adb install -r app-arm64-v8a-debug.apk       # md5 2b97158741a6d3352c8cd574d357a5ae
+adb shell am force-stop com.stiq.client; adb logcat -c
+adb shell am start -n com.stiq.client/.MainActivity
+# then, after ~60s:
+adb logcat -d | grep -E "StiqSocket: stiq-socket-[0-9]+ connect (start|failed)|StiqTor : (startTor|stopTor|newCircuit|setActive)"
+```
+
+**Read the SOCKS code — this is W1's whole point, and it decides what's true:**
+- `0xF0` descriptor-can't-be-found → the descriptor wasn't ready. Confirms the diagnosis; **W6
+  (HSFETCH pre-warm) becomes the highest-value item** and W5 (racing dials) helps.
+- `0xF2`/`0xF3`/`0xF7` intro/rendezvous failed or timed out → a rendezvous lottery; **W5 is the win**,
+  W6 helps less.
+- `0xF4`/`0xF5` missing/wrong client auth → **STOP. The diagnosis moves and W3/W4 are treating a
+  symptom** — no retry policy fixes a bad key. Check `authorized_clients/community.auth` on the
+  server against the client's key. (Argues against it: snowflake's first dial succeeded with the same
+  key, so auth was fine on that run — but verify, don't assume.)
+
+Then confirm the four W1–W4 behaviours actually hold on device:
+| Expect | Command / what to look for |
+|---|---|
+| decoded cause, not `rep=1` | `connect failed: SOCKS connect failed rep=0xF?` on ONE line |
+| no early NEWNYM | no `newCircuit` before the 3rd `connect failed` |
+| no 16s escalation | no `startTor(obfs4)` within ~90s of a healthy `startTor(direct)` |
+| dials respect backoff | gaps between `connect start` ≈ 5/10/20/40s, not 1–2s |
+| nudge doesn't race | battery dialog only AFTER the relay syncs, not at +6s |
+
+**If direct now holds and the feed syncs, the bug is fixed** — that is the headline result to report.
+
+## 8. Anchor table
+**STALE as of `131ae91`:** App.tsx line numbers below shifted (~+15 near the top, ~+40 past
+`startRelay`). The *files* and *symbol names* are right; re-grep for the symbol rather than trusting
+the number. New symbols worth knowing: `nextRelayAttemptAt` / `scheduleRelay` / `relayEverSynced` /
+`transportConnectedAt` (App.tsx), `isTransportCondemned` / `RELAY_NEWNYM_AFTER` (reconnectBackoff.ts),
+`SocksReply.kt` (new file, next to the other native modules).
+
+### Original table (verified against the tree at `dad8a7f`)
 
 | Anchor | File:line |
 |---|---|
