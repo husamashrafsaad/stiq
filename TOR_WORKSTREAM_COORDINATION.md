@@ -1,7 +1,7 @@
 # ⚠️ Tor Stability/Speed Workstream — READ BEFORE TOUCHING THESE FILES
 
 **Owner branch:** `worktree-tor-stability-speed` (worktree at `.claude/worktrees/tor-stability-speed`)
-**Status:** `IMPLEMENTING` — Phase A (manifest groundwork) landed; Phase B slots (W1–W4) in progress on this branch. Do NOT edit claimed files on parallel branches until status = `DONE`.
+**Status:** `DONE` — all slots (S0, W1–W4) + Phase C wiring landed on this branch (HEAD `a8c553c`). Verify: tsc 0 / jest 2515 pass / lint 0 new errors. One review pass applied (2 fixes: a control-monitor socket-leak on in-process reattach; dormancy best-effort-dispatch doc accuracy). Ready to merge to master. NOTE: the server single-onion flip is a separate, user-run step over SSH — see `deploy/RUNBOOK_SINGLE_ONION.md` (includes a hard client-auth × single-onion compat gate that ABORTS the flip if incompatible). The native Kotlin (W2/W3) is compile-validated at the post-merge APK build, not in this worktree.
 **Full plan:** `TOR_STABILITY_SPEED_PLAN.md` (same branch)
 **Contact:** this doc is the contract. If your task needs one of the claimed files, either wait for this branch to merge, rebase onto it, or confine your edit to regions listed as safe below.
 
