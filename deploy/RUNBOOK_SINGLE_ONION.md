@@ -70,6 +70,24 @@ without a join code); single-onion is the one that gets rolled back, never the o
   tor --version
   tor --list-modules | grep -i pow
   ```
+
+> #### ⚠️ NEVER run `tor --verify-config` as root — the answer is always "invalid" and means nothing
+> Tor validates `HiddenServiceDir` ownership against the **invoking** user. As root, on every box
+> this repo has ever provisioned, you get:
+> ```
+> /var/lib/tor/stiq-dashboard/ is not owned by this user (root, 0) but by debian-tor (115)
+> Failed to parse/validate config: Failed to configure rendezvous options.
+> [err] Reading config failed
+> ```
+> …on a config the daemon is running happily. Ask the user the daemon actually runs as:
+> ```sh
+> runuser -u debian-tor -- tor --verify-config     # the only verdict that means anything
+> ```
+> Verified live (tor 0.4.9.11): root → exit 1, `debian-tor` → `Configuration was valid`, exit 0,
+> same config. This bit `stiq-up.sh` itself for its whole existence — its "fail-safe" fired on
+> every run and silently stripped the `HiddenServicePoW*` DoS defenses it had just written, then
+> restarted anyway. Fixed (`tor_verify_config()`), but if you are ever debugging tor config on
+> these boxes by hand, this will waste an hour of your life first.
 - Sanity-check what's currently dialing the Tor SOCKS port, BEFORE anything changes. This matters
   because `RELAY_SINGLE_ONION=1` sets `SocksPort 0` on the main tor instance — if something OTHER
   than the known `STIQ_TOR_SOCKS` (Safe-Browsing, `relay/main.go`) consumer is quietly using
@@ -243,6 +261,19 @@ Only proceed here if Part (a) passed cleanly.
 
 ### b.1 — Baseline latency (BEFORE)
 
+> **Already measured on `43.98.175.213` (2026-07-15, pre-flip, standard onion).** Probe = NIP-11
+> `GET /` over the relay onion from a client tor holding the **real** `community_priv.pem` (the same
+> key material a v4 join code carries; verified to match the live `authorized_clients` entry):
+>
+> | | result |
+> |---|---|
+> | auth-holding client, cold first connect | `200` — **6.35 s** |
+> | auth-holding client, warm ×4 | `200` — 2.38 / 2.64 / 2.27 / 2.66 s (**median ≈ 2.6 s**) |
+> | keyless client | **blocked** — `Fail to decrypt descriptor… likely requiring client authorization` |
+>
+> So the pre-flip state is confirmed good in both directions: members reach it, non-members can't.
+> `deploy/flip-single-onion.sh` re-runs this exact probe after the flip for the comparison.
+
 From a dev client machine with Tor already running (NOT this box), measure a handful of cold
 rendezvous connects to the real relay onion, current (non-single-onion) mode:
 
@@ -258,7 +289,24 @@ number, not a rigorous benchmark. Run it 5+ times; onion rendezvous latency has 
 
 Record the numbers.
 
-### b.2 — Run the installer
+### b.2 — Run the flip
+
+> #### ⚠️ On the current production box, `stiq-up.sh` is the WRONG tool — use the flip script
+> `43.98.175.213` is **not maintained by the installer**. It has **no Go toolchain** and **no git
+> checkout** (the relay is a cross-compiled binary deployed by hand), and the only `stiq-up.sh` on
+> its disk is from `d90a360`, which predates single-onion entirely (`grep -c RELAY_SINGLE_ONION` →
+> 0). Running the full installer there would try to build the relay from source and rewrite config
+> it doesn't own — a much bigger and riskier action than the flip itself.
+>
+> ```sh
+> sudo bash deploy/flip-single-onion.sh              # b.1 baseline -> flip -> b.3 verify -> b.4 latency
+> sudo bash deploy/flip-single-onion.sh --verify-only  # prove current state, change nothing
+> ```
+> It reproduces stiq-up.sh's step 8/8c exactly, in the same order, and nothing else — and it runs
+> Parts b.1–b.4 for you, including the real-key member-reach check below.
+
+On a box the installer **does** maintain, use the installer — it does all of the above plus
+everything else that box needs:
 
 ```sh
 cd /path/to/stiq-checkout
