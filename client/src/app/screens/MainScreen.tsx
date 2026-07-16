@@ -1414,6 +1414,9 @@ export function MainScreen({
             markSourceSeen(chSeenId(ref), onGetChannelMessages(ref));
             setChannelDetailOpen(false);
             setOpenChannelId(ref);
+          } else if (type === 'user') {
+            // A featured person opens as their profile — the same route as tapping any post author.
+            if (onGetProfile) setOpenProfile(onGetProfile(ref));
           } else {
             setOpenGroupId(ref);
           }

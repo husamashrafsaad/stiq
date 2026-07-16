@@ -22,7 +22,7 @@ import {startMailbox, isOnionRelayUrl} from './mailbox.mjs';
 import {issueInviteCredential} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
-import {organizerIdentity, signConfig, signRoster, signLimits, signGuide, signPermissions, signBridges, signMirrors, publish} from './organizer-nostr.mjs';
+import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, fetchEvents, encodeNpub, decodeNpub} from './organizer-nostr.mjs';
 import {buildArchive, collectArtifactPaths} from './archive.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -477,7 +477,9 @@ function loadLimits() {
 }
 function saveLimits(l) { writeJsonAtomic(LIMITS_PATH, l); }
 
-// ── Community guide (kind-30023, shown atop the app's Guide & Mod-Log screen) ────
+// ── Community guide (kind-30078 stiq:guide, shown atop the app's Log tab) ────────
+// Longest title the client will surface (organizerConfig.ts MAX_GUIDE_TITLE) — keep in sync.
+const MAX_GUIDE_TITLE = 120;
 const DEFAULT_GUIDE = {title: 'Community Guide', content: ''};
 function loadGuide() {
   try { return existsSync(GUIDE_PATH) ? JSON.parse(readFileSync(GUIDE_PATH, 'utf8')) : {...DEFAULT_GUIDE}; }
@@ -707,9 +709,18 @@ function saveCommunity(c) { writeJsonAtomic(COMMUNITY_CFG_PATH, c); }
 // re-caps all of this (moderation/organizerConfig.ts currentFeaturedSpaces) — these caps MUST match
 // MAX_FEATURED_SPACES / MAX_FEATURED_LABEL there, or the dashboard would silently publish rows the
 // app drops on the floor.
+/** First value of the named single-letter/string tag on a Nostr event, or '' when absent. */
+function evTag(ev, name) {
+  const t = ev.tags && ev.tags.find(x => x[0] === name);
+  return t && typeof t[1] === 'string' ? t[1] : '';
+}
+
 const MAX_FEATURED = 12;
 const MAX_FEATURED_LABEL = 24;
-const FEATURED_TYPES = ['channel', 'group'];
+// 'user' features a person by hex pubkey (opened as their profile in the app); 'channel'/'group'
+// address spaces. Keep in sync with the client's currentFeaturedSpaces parser.
+const FEATURED_TYPES = ['channel', 'group', 'user'];
+const HEX64 = /^[0-9a-f]{64}$/;
 
 function sanitizeFeatured(body) {
   const src = Array.isArray(body?.items) ? body.items : [];
@@ -720,6 +731,9 @@ function sanitizeFeatured(body) {
     const a = typeof it.a === 'string' ? it.a.trim() : '';
     if (!a || seen.has(a)) continue;
     if (!FEATURED_TYPES.includes(it.t)) continue;
+    // A user ref must be a 64-char hex pubkey — the client's profile route decodes it, so a
+    // malformed one would publish a dead row. (The picker always sends hex.)
+    if (it.t === 'user' && !HEX64.test(a)) continue;
     seen.add(a);
     items.push({
       a,
@@ -1845,7 +1859,11 @@ const server = createServer(async (req, res) => {
     } catch (e) { return fail(res, e); }
   }
 
-  // Community guide: GET current draft, POST to save + sign + publish a kind-30023 article.
+  // Community guide: GET current draft, POST to save + sign + publish. Signed as a kind-30078
+  // organizer config (d="stiq:guide"), NOT a kind-30023 article: a blind community (blind_required)
+  // rejects a tokenless content kind from every author — organizers included — so the guide must
+  // ride the same privileged config path as the announcement banner. The client reads it via
+  // organizerConfig.ts currentGuide(); keep this wire {v,title,content} in sync with that parser.
   if (req.method === 'GET' && url.pathname === '/api/guide') {
     return json(res, loadGuide());
   }
@@ -1853,11 +1871,11 @@ const server = createServer(async (req, res) => {
     try {
       const body = JSON.parse(await readBody(req));
       const guide = {
-        title: (typeof body.title === 'string' && body.title.trim()) || 'Community Guide',
+        title: ((typeof body.title === 'string' && body.title.trim()) || 'Community Guide').slice(0, MAX_GUIDE_TITLE),
         content: typeof body.content === 'string' ? body.content : '',
       };
       saveGuide(guide);
-      const event  = signGuide(guide.title, guide.content);
+      const event  = signConfig('stiq:guide', [], JSON.stringify({v: 1, title: guide.title, content: guide.content}));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, guide, event});
     } catch (e) { return fail(res, e); }
@@ -2059,6 +2077,75 @@ const server = createServer(async (req, res) => {
       const event = signConfig('stiq:featured', [], JSON.stringify(featured));
       const result = await publish(event, RELAY_WS);
       return json(res, {ok: result.ok, message: result.message, featured, event});
+    } catch (e) { return fail(res, e); }
+  }
+
+  // Featured-space PICKER source: read the community's featureable entities off the relay so the
+  // organizer clicks to add instead of hand-typing a `30311:…` coordinate or a hex pubkey.
+  //   - channels: kind-30311 rides the firehose, so an unscoped REQ is allowed (latest-per-coord).
+  //   - users:    pubkeys the relay CAN tie to a public identity — channel owners/admins + the
+  //               moderator roster — enriched with a SCOPED (by-author, therefore allowed) kind-0
+  //               name lookup. A blind community hides authorship, so there is no "list all members".
+  //   - groups:   NIP-29 metadata (39000) is anti-enumeration-gated by the relay, so groups stay a
+  //               manual paste in the dashboard (the "featuring a group leaks its name" edge case).
+  if (req.method === 'GET' && url.pathname === '/api/discover') {
+    try {
+      const chEvents = await fetchEvents([{kinds: [30311], limit: 300}], {relayWs: RELAY_WS, timeoutMs: 4500});
+      // 30311 is addressable — keep the latest event per coordinate.
+      const latestByCoord = new Map();
+      for (const ev of chEvents) {
+        const dTag = evTag(ev, 'd');
+        if (!dTag) continue;
+        const coord = `30311:${ev.pubkey}:${dTag}`;
+        const prev = latestByCoord.get(coord);
+        if (!prev || ev.created_at > prev.created_at) latestByCoord.set(coord, ev);
+      }
+
+      const hints = new Map(); // hex pubkey -> role hint (first writer wins: mods before owners)
+      const noteUser = (hex, hint) => { if (HEX64.test(hex) && !hints.has(hex)) hints.set(hex, hint); };
+      // Moderators first, so their hint wins even if they also own a channel.
+      for (const npub of loadMods()) { const hex = decodeNpub(npub); if (hex) noteUser(hex, 'Moderator'); }
+
+      const channels = [];
+      for (const ev of latestByCoord.values()) {
+        const dTag = evTag(ev, 'd');
+        channels.push({
+          ref: `30311:${ev.pubkey}:${dTag}`,
+          name: evTag(ev, 'title') || 'channel',
+          owner: ev.pubkey,
+          open: evTag(ev, 'mode') === 'open',
+        });
+        noteUser(ev.pubkey, 'Channel owner');
+        for (const t of ev.tags) if (t[0] === 'p' && t[2] === 'admin' && t[1]) noteUser(t[1], 'Channel admin');
+      }
+      channels.sort((a, b) => a.name.localeCompare(b.name));
+
+      // Scoped kind-0 lookup for any names those pubkeys published (latest per author).
+      const pks = [...hints.keys()];
+      const names = new Map();
+      if (pks.length) {
+        const metas = await fetchEvents([{kinds: [0], authors: pks, limit: 500}], {relayWs: RELAY_WS, timeoutMs: 4000});
+        const latestMeta = new Map();
+        for (const ev of metas) {
+          const prev = latestMeta.get(ev.pubkey);
+          if (!prev || ev.created_at > prev.created_at) latestMeta.set(ev.pubkey, ev);
+        }
+        for (const [pk, ev] of latestMeta) {
+          try {
+            const j = JSON.parse(ev.content);
+            const nm = String(j.display_name || j.name || '').trim().slice(0, 80);
+            if (nm) names.set(pk, nm);
+          } catch { /* ignore malformed kind-0 */ }
+        }
+      }
+      const users = pks.map(pk => ({
+        ref: pk,
+        npub: encodeNpub(pk) || pk,
+        name: names.get(pk) || '',
+        hint: hints.get(pk) || '',
+      })).sort((a, b) => (a.name || a.hint).localeCompare(b.name || b.hint));
+
+      return json(res, {channels, users});
     } catch (e) { return fail(res, e); }
   }
 

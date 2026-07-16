@@ -80,6 +80,26 @@ describe('GuideAndLog — featured rail', () => {
     expect(onOpenFeatured).toHaveBeenNthCalledWith(2, 'g-1', 'group');
   });
 
+  it('routes a featured user as a user (opened as a profile)', () => {
+    const onOpenFeatured = jest.fn();
+    const PK = 'e'.repeat(64);
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <GuideAndLog
+          isModerator={false}
+          featuredSpaces={[row({ref: PK, name: 'Alice', kind: 'user', glyph: '👤'})]}
+          onOpenFeatured={onOpenFeatured}
+        />,
+      );
+    });
+    const card = tree.root
+      .findAllByType(Pressable)
+      .find(p => p.props.accessibilityLabel === 'Open Alice');
+    act(() => card!.props.onPress());
+    expect(onOpenFeatured).toHaveBeenCalledWith(PK, 'user');
+  });
+
   it('renders an unreachable space but refuses to open it', () => {
     const onOpenFeatured = jest.fn();
     let tree!: renderer.ReactTestRenderer;

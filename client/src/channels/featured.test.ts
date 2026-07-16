@@ -95,8 +95,27 @@ describe('resolveFeatured', () => {
   });
 
   it('gives every kind a distinct glyph', () => {
-    const kinds = ['channel', 'open', 'group', 'group-closed', 'group-private', 'group-broadcast'] as const;
+    const kinds = ['channel', 'open', 'group', 'group-closed', 'group-private', 'group-broadcast', 'user'] as const;
     const glyphs = kinds.map(featuredGlyph);
     expect(new Set(glyphs).size).toBe(kinds.length);
+  });
+
+  it("resolves a featured user to the viewer's learned display name, and is always reachable", () => {
+    const PK = 'e'.repeat(64);
+    const featured: FeaturedSpace[] = [{ref: PK, type: 'user', label: 'Ask me', name: 'Snapshot'}];
+    const [row] = resolveFeatured(featured, [], [], pk => (pk === PK ? 'Live name' : undefined));
+    expect(row).toMatchObject({ref: PK, name: 'Live name', label: 'Ask me', kind: 'user', reachable: true});
+    expect(row!.glyph).toBe(featuredGlyph('user'));
+  });
+
+  it('falls back to the organizer snapshot then a stand-in when a user name is unknown', () => {
+    const featured: FeaturedSpace[] = [
+      {ref: 'e'.repeat(64), type: 'user', name: 'Snapshot'},
+      {ref: 'f'.repeat(64), type: 'user'},
+    ];
+    // No name resolver at all — still reachable (any pubkey opens a profile).
+    const rows = resolveFeatured(featured, [], []);
+    expect(rows.map(r => r.name)).toEqual(['Snapshot', 'Member']);
+    expect(rows.every(r => r.reachable)).toBe(true);
   });
 });

@@ -771,7 +771,7 @@ function publishLabels() {
 // would become stored DOM XSS in this dashboard (see the removeMod note above).
 var featuredDefs = [];
 
-var FEATURED_TYPE_OPTS = [['channel', '📢 Channel'], ['group', '👥 Group']];
+var FEATURED_TYPE_OPTS = [['channel', '📢 Channel'], ['group', '👥 Group'], ['user', '👤 User']];
 
 function featuredRow(arr, i, rerender) {
   var d = arr[i];
@@ -779,7 +779,7 @@ function featuredRow(arr, i, rerender) {
   row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px';
 
   var type = document.createElement('select');
-  type.title = 'Space type — a channel is addressed by its 30311 coordinate, a group by its id';
+  type.title = 'Type — a channel by its 30311 coordinate, a group by its id, a user by hex pubkey';
   type.style.cssText = 'height:38px;padding:0 8px;font-size:12px;border:1px solid var(--bdr);border-radius:8px;background:var(--surf);color:var(--tx);cursor:pointer';
   for (var k = 0; k < FEATURED_TYPE_OPTS.length; k++) {
     var o = document.createElement('option');
@@ -792,8 +792,8 @@ function featuredRow(arr, i, rerender) {
 
   var ref = document.createElement('input');
   ref.type = 'text'; ref.value = d.a || '';
-  ref.placeholder = d.t === 'group' ? 'group id' : '30311:<owner-pubkey>:<d>';
-  ref.title = 'The space reference members’ apps resolve';
+  ref.placeholder = d.t === 'group' ? 'group id' : d.t === 'user' ? 'hex pubkey (64 chars)' : '30311:<owner-pubkey>:<d>';
+  ref.title = 'The reference members’ apps resolve (add channels/users with the picker above)';
   ref.style.cssText = 'flex:1;min-width:150px;height:38px;padding:0 11px;font-size:12px;font-family:ui-monospace,monospace';
   ref.oninput = function () { d.a = ref.value.trim(); };
 
@@ -859,6 +859,7 @@ async function loadFeatured() {
     return {a: it.a || '', t: it.t || 'channel', l: it.l || '', n: it.n || ''};
   });
   renderFeaturedRows();
+  renderPicker(); // show the "Load from relay" prompt (discover is fetched on demand, not eagerly)
 }
 
 function publishFeatured() {
@@ -866,6 +867,101 @@ function publishFeatured() {
   // become a dead entry in the published rail.
   var items = featuredDefs.filter(function (d) { return d.a; });
   return publishConfig('/api/featured', {items: items}, 'pub-featured-btn', 'featured-pub', 'featured-err');
+}
+
+// ── Featured picker: pull the community's channels + featureable people off the relay ───────────
+// Everything rendered here (channel titles, display names) is MEMBER-controlled, so rows are built
+// with createElement + textContent only — never innerHTML — the same stored-DOM-XSS guard used by
+// the featured/label rows above. Only the fixed, developer-authored strings use innerHTML.
+var discoverData = null; // {channels:[{ref,name,owner,open}], users:[{ref,npub,name,hint}]} or null
+
+async function loadDiscover() {
+  var btn = document.getElementById('featured-load-btn');
+  var box = document.getElementById('featured-picker');
+  var prev = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Loading…';
+  try {
+    var r = await fetch('/api/discover');
+    var d = await r.json();
+    if (d.error) throw new Error(d.error);
+    discoverData = {channels: d.channels || [], users: d.users || []};
+    renderPicker();
+  } catch (e) {
+    box.textContent = 'Could not load from the relay: ' + e.message;
+    box.style.color = '#e0867a';
+  } finally {
+    btn.disabled = false; btn.innerHTML = prev;
+  }
+}
+
+function pickerItem(glyph, name, sub, alreadyAdded, onAdd) {
+  var row = document.createElement('div');
+  row.style.cssText = 'display:flex;align-items:center;gap:10px;padding:7px 4px;border-bottom:1px solid var(--bdr)';
+  var g = document.createElement('span'); g.textContent = glyph;
+  g.style.cssText = 'font-size:16px;width:22px;text-align:center;flex:none';
+  var mid = document.createElement('div'); mid.style.cssText = 'flex:1;min-width:0';
+  var nm = document.createElement('div'); nm.textContent = name;
+  nm.style.cssText = 'font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+  var sb = document.createElement('div'); sb.textContent = sub;
+  sb.style.cssText = 'font-size:11px;color:var(--mu);white-space:nowrap;overflow:hidden;text-overflow:ellipsis';
+  mid.appendChild(nm); mid.appendChild(sb);
+  var add = document.createElement('button');
+  add.className = 'btn sm'; add.style.cssText = 'min-width:64px;flex:none';
+  if (alreadyAdded) { add.textContent = '✓ Added'; add.disabled = true; }
+  else { add.textContent = '＋ Add'; add.onclick = onAdd; }
+  row.appendChild(g); row.appendChild(mid); row.appendChild(add);
+  return row;
+}
+
+function renderPicker() {
+  var box = document.getElementById('featured-picker');
+  box.style.color = '';
+  box.innerHTML = '';
+  if (!discoverData) {
+    box.innerHTML = '<span style="color:var(--mu);font-size:13px">Click “Load from relay” to list your channels and people.</span>';
+    return;
+  }
+  var q = (document.getElementById('featured-search').value || '').trim().toLowerCase();
+  var have = {}; featuredDefs.forEach(function (d) { have[d.a] = true; });
+  var matches = function (s) { return !q || String(s || '').toLowerCase().indexOf(q) >= 0; };
+  var any = false;
+
+  var channels = discoverData.channels.filter(function (c) { return matches(c.name) || matches(c.ref); });
+  if (channels.length) {
+    any = true;
+    var h1 = document.createElement('div'); h1.textContent = 'CHANNELS';
+    h1.style.cssText = 'font-size:11px;letter-spacing:.06em;color:var(--mu);margin:6px 0 2px';
+    box.appendChild(h1);
+    channels.forEach(function (c) {
+      box.appendChild(pickerItem(c.open ? '🌐' : '📢', c.name, c.ref, !!have[c.ref],
+        function () { addFeaturedFromPicker('channel', c.ref, c.name); }));
+    });
+  }
+
+  var users = discoverData.users.filter(function (u) { return matches(u.name) || matches(u.hint) || matches(u.npub); });
+  if (users.length) {
+    any = true;
+    var h2 = document.createElement('div'); h2.textContent = 'PEOPLE';
+    h2.style.cssText = 'font-size:11px;letter-spacing:.06em;color:var(--mu);margin:10px 0 2px';
+    box.appendChild(h2);
+    users.forEach(function (u) {
+      var label = u.name || (u.npub ? u.npub.slice(0, 16) + '…' : u.ref.slice(0, 12));
+      var sub = (u.hint ? u.hint + ' · ' : '') + (u.npub || u.ref);
+      box.appendChild(pickerItem('👤', label, sub, !!have[u.ref],
+        function () { addFeaturedFromPicker('user', u.ref, u.name); }));
+    });
+  }
+
+  if (!any) box.innerHTML = '<span style="color:var(--mu);font-size:13px">Nothing matches your filter.</span>';
+}
+
+function addFeaturedFromPicker(t, a, n) {
+  if (!a) return;
+  if (featuredDefs.some(function (d) { return d.a === a; })) return; // already featured
+  if (featuredDefs.length >= 12) return; // cap mirrors the server + client
+  featuredDefs.push({a: a, t: t, l: '', n: n || ''});
+  renderFeaturedRows();
+  renderPicker(); // reflect the new "✓ Added" state
 }
 
 // Per-post-type rules
