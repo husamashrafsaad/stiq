@@ -37,7 +37,8 @@ import {decodeNameHeader} from '../../profile/displayName';
 import type {FeaturedRow as FeaturedSpaceRow} from '../../channels/featured';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientDot} from '../../ui/GradientDot';
-import {colors} from '../../ui/theme';
+import {GradientAvatar} from '../../ui/GradientAvatar';
+import {colors, space, weight} from '../../ui/theme';
 import {relTime as relTimeStyled} from '../../ui/relTime';
 
 // ── Exported types ────────────────────────────────────────────────────────────
@@ -299,14 +300,16 @@ function statusColors(status: StatusKind): {fg: string; bg: string} {
 // ── Organizer standing-rules card ────────────────────────────────────────────
 
 /**
- * The organizer's curated space rail. Horizontal so the organizer's ORDER reads left-to-right and
- * a long rail costs no vertical room above the log.
+ * The organizer's curated rail. Renders in the SAME row style as the Channels tab (gradient avatar,
+ * name, grey sub-line) so a featured channel/group/person looks identical to how it appears
+ * elsewhere in the app — not a bespoke card.
  *
- * A row shows the space's own name (its owner's), the organizer's optional label chip, and a glyph
- * for the space type. An unreachable row — a featured group whose metadata this member can't see,
- * because NIP-29 groups are off-firehose — is dimmed and inert rather than hidden: the organizer
- * chose to feature it, so it stays visible, but tapping a space we can't open would dead-end.
+ * The sub-line is the organizer's label ("Start here") when set, else the entry's type. An
+ * unreachable row — a featured group whose metadata this member can't see, because NIP-29 groups are
+ * off-firehose — is dimmed and inert rather than hidden: the organizer chose to feature it, so it
+ * stays visible, but tapping something we can't open would dead-end.
  */
+
 /** Which open-route a featured row uses. Every group variant opens as a group; an open community is
  * still a NIP-53 channel; a user opens as their profile. */
 function featuredRouteType(kind: FeaturedSpaceRow['kind']): 'channel' | 'group' | 'user' {
@@ -314,6 +317,17 @@ function featuredRouteType(kind: FeaturedSpaceRow['kind']): 'channel' | 'group' 
   if (kind === 'channel' || kind === 'open') return 'channel';
   return 'group';
 }
+
+/** Fallback sub-line when the organizer set no label — describes what the entry is. */
+const FEATURED_TYPE_LABEL: Record<FeaturedSpaceRow['kind'], string> = {
+  channel: 'Channel',
+  open: 'Open community',
+  group: 'Group',
+  'group-closed': 'Closed group',
+  'group-private': 'Private group',
+  'group-broadcast': 'Broadcast channel',
+  user: 'Featured member',
+};
 
 function FeaturedRail({
   spaces,
@@ -324,28 +338,27 @@ function FeaturedRail({
 }): React.JSX.Element {
   return (
     <View style={s.featuredWrap}>
-      <Text style={s.featuredHeading}>FEATURED</Text>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={s.featuredRow}
-      >
-        {spaces.map(sp => (
-          <Pressable
-            key={sp.ref}
-            style={[s.featuredCard, !sp.reachable && s.featuredCardUnreachable]}
-            disabled={!sp.reachable}
-            onPress={() => onOpen?.(sp.ref, featuredRouteType(sp.kind))}
-            accessibilityLabel={`Open ${sp.name}`}
-          >
-            <Text style={s.featuredGlyph}>{sp.glyph}</Text>
-            <Text style={s.featuredName} numberOfLines={1}>
-              {sp.name}
+      <View style={s.featuredSection}>
+        <Text style={s.featuredHeading}>⭐ FEATURED</Text>
+      </View>
+      {spaces.map(sp => (
+        <Pressable
+          key={sp.ref}
+          style={[s.featuredRow, !sp.reachable && s.featuredRowUnreachable]}
+          disabled={!sp.reachable}
+          onPress={() => onOpen?.(sp.ref, featuredRouteType(sp.kind))}
+          accessibilityRole="button"
+          accessibilityLabel={`Open ${sp.name}`}
+        >
+          <GradientAvatar gradient={sp.gradient} seed={sp.seed} size={44} shape={sp.shape} />
+          <View style={s.featuredRowBody}>
+            <Text style={s.featuredName} numberOfLines={1}>{sp.name}</Text>
+            <Text style={s.featuredSub} numberOfLines={1}>
+              {sp.label || FEATURED_TYPE_LABEL[sp.kind]}
             </Text>
-            {!!sp.label && <Text style={s.featuredLabel}>{sp.label}</Text>}
-          </Pressable>
-        ))}
-      </ScrollView>
+          </View>
+        </Pressable>
+      ))}
     </View>
   );
 }
@@ -1026,40 +1039,24 @@ const s = StyleSheet.create({
   announcementText: {color: '#9ecbff', fontSize: 14, fontWeight: '600'},
 
   // organizer-curated featured spaces rail
-  featuredWrap: {paddingTop: 14},
-  featuredHeading: {
-    fontSize: 11,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-    color: colors.textMuted,
-    marginBottom: 9,
-    paddingHorizontal: 14,
-  },
-  featuredRow: {paddingHorizontal: 14, gap: 9},
-  featuredCard: {
+  // Featured rail — mirrors the Channels tab's section header + row styles (MainScreen channelSection
+  // / channelRow) so a featured entry is visually identical to how it appears in the channel list.
+  featuredWrap: {paddingBottom: 4},
+  featuredSection: {paddingHorizontal: space.lg, paddingTop: 13, paddingBottom: 5},
+  featuredHeading: {fontSize: 11, color: colors.textMuted, fontWeight: '700', letterSpacing: 0.6},
+  featuredRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 9,
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
+    gap: 12,
+    paddingHorizontal: space.lg,
+    paddingVertical: 11,
+    borderBottomColor: colors.border,
+    borderBottomWidth: 1,
   },
-  featuredCardUnreachable: {opacity: 0.55},
-  featuredGlyph: {fontSize: 16},
-  featuredName: {fontSize: 14, fontWeight: '600', color: colors.textPrimary, maxWidth: 150},
-  featuredLabel: {
-    fontSize: 10.5,
-    fontWeight: '700',
-    color: colors.accent,
-    backgroundColor: colors.surfaceAlt,
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    overflow: 'hidden',
-  },
+  featuredRowUnreachable: {opacity: 0.5},
+  featuredRowBody: {flex: 1, minWidth: 0, gap: 3},
+  featuredName: {color: colors.textPrimary, fontSize: 16, fontWeight: weight.semibold},
+  featuredSub: {color: colors.textSecondary, fontSize: 13.5, lineHeight: 19},
 
   // organizer card
   guideWrap: {paddingHorizontal: 14, paddingTop: 14, paddingBottom: 4},

@@ -94,17 +94,51 @@ describe('resolveFeatured', () => {
     ]);
   });
 
+  it('assigns the same avatar shape + gradient the Channels tab uses (channels & groups)', () => {
+    const c2 = `30311:${OWNER}:open`;
+    const chGrad = {} as never;
+    const gGrad = {} as never;
+    const featured: FeaturedSpace[] = [
+      {ref: COORD, type: 'channel'},
+      {ref: c2, type: 'channel'},
+      {ref: 'g-plain', type: 'group'},
+      {ref: 'g-bc', type: 'group'},
+      {ref: 'g-priv-bc', type: 'group'},
+    ];
+    const rows = resolveFeatured(
+      featured,
+      [channel({gradient: chGrad}), channel({id: c2, openCommunity: true})],
+      [
+        group({id: 'g-plain', gradient: gGrad}),
+        group({id: 'g-bc', broadcast: true}),
+        group({id: 'g-priv-bc', broadcast: true, private: true}),
+      ],
+    );
+    // channel → square, open community → octagon (mirrors MainScreen channelRow).
+    expect(rows[0]).toMatchObject({shape: 'square', seed: COORD, gradient: chGrad});
+    expect(rows[1]!.shape).toBe('octagon');
+    // plain group → hexagon, broadcast → octagon, broadcast+private → diamond (mirrors groupRow).
+    expect(rows[2]).toMatchObject({shape: 'hexagon', gradient: gGrad});
+    expect(rows[3]!.shape).toBe('octagon');
+    expect(rows[4]!.shape).toBe('diamond');
+  });
+
   it('gives every kind a distinct glyph', () => {
     const kinds = ['channel', 'open', 'group', 'group-closed', 'group-private', 'group-broadcast', 'user'] as const;
     const glyphs = kinds.map(featuredGlyph);
     expect(new Set(glyphs).size).toBe(kinds.length);
   });
 
-  it("resolves a featured user to the viewer's learned display name, and is always reachable", () => {
+  it("resolves a featured user to the viewer's learned identity, and is always reachable", () => {
     const PK = 'e'.repeat(64);
+    const grad = {} as never; // opaque GradientSpec — resolveFeatured only passes it through
     const featured: FeaturedSpace[] = [{ref: PK, type: 'user', label: 'Ask me', name: 'Snapshot'}];
-    const [row] = resolveFeatured(featured, [], [], pk => (pk === PK ? 'Live name' : undefined));
+    const [row] = resolveFeatured(featured, [], [], pk =>
+      pk === PK ? {name: 'Live name', gradient: grad} : undefined,
+    );
     expect(row).toMatchObject({ref: PK, name: 'Live name', label: 'Ask me', kind: 'user', reachable: true});
+    // Renders like a channel row: seeded avatar (circle), the resolved gradient passed straight through.
+    expect(row).toMatchObject({seed: PK, shape: 'circle', gradient: grad});
     expect(row!.glyph).toBe(featuredGlyph('user'));
   });
 
