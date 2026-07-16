@@ -96,7 +96,7 @@ describe('a picture note keeps ONE shape from placeholder to confirmed', () => {
     expect(isTweetLike(itemFor(`${'x'.repeat(141)} ${BLOB}`, 'post-3'))).toBe(false);
   });
 
-  it('renders the in-flight placeholder in the tweet shape, delivery above the body', async () => {
+  it('renders the in-flight placeholder in the tweet shape, with the footer delivery indicator', async () => {
     let tree: renderer.ReactTestRenderer | undefined;
     await act(async () => {
       tree = renderer.create(<PostCard item={itemFor(`${PROSE} ${INLINE}`, 'local-2')} status="sending" />);
@@ -104,9 +104,9 @@ describe('a picture note keeps ONE shape from placeholder to confirmed', () => {
     const text = JSON.stringify(tree!.toJSON());
     // "N ideas" is spelled out only by the article footer; the tweet footer shows a bare count.
     expect(text).not.toContain('ideas');
-    // Delivery sits at the card's top-right — i.e. ahead of the body in the tree, not down in the footer.
+    // Delivery lives in the footer, below the body — i.e. after the prose in the tree.
     expect(text.indexOf('Sending…')).toBeGreaterThan(-1);
-    expect(text.indexOf('Sending…')).toBeLessThan(text.indexOf(PROSE));
+    expect(text.indexOf('Sending…')).toBeGreaterThan(text.indexOf(PROSE));
     act(() => { tree!.unmount(); });
   });
 });

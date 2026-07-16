@@ -226,15 +226,6 @@ export const PostCard = React.memo(function PostCard({
             <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} style={s.twAv} />
           </Pressable>
           <View style={s.twBody}>
-            {/* Delivery sits at the card's top-right, above the body — a note is text-forward and has
-                no identity row to hang it from, and crowding it between the topics and the time made
-                the one moment the reader wants it (their own post, in flight) the hardest to find.
-                Mounted only while a status exists, so a note nobody is sending has no reserved gap. */}
-            {status ? (
-              <View style={s.twSend}>
-                <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
-              </View>
-            ) : null}
             {renderBody(undefined, [s.twText, paragraphAlign(bodyText)])}
             <View style={s.twFoot}>
               {votePill}
@@ -244,6 +235,7 @@ export const PostCard = React.memo(function PostCard({
               </View>
               {tagsTopics}
               <View style={s.spacer} />
+              <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
               <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
               {moreBtn}
             </View>
@@ -430,9 +422,6 @@ const s = StyleSheet.create({
   twAv: {marginTop: 2},
   twBody: {flex: 1, minWidth: 0},
   twText: {fontSize: 18.5, fontWeight: '400', lineHeight: 26.8, letterSpacing: -0.2, color: colors.textPrimary},
-  // Delivery row: right-aligned above the body. `alignItems` (not a spacer) so the failed state's
-  // multi-line reason block stays flush right too.
-  twSend: {alignItems: 'flex-end', marginBottom: 8},
   twFoot: {flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 14},
 
   // ── Footer ──
