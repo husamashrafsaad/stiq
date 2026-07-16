@@ -24,6 +24,8 @@
 import type {Channel} from './channels';
 import type {GroupState} from './groups';
 import type {FeaturedSpace} from '../moderation/organizerConfig';
+import type {GradientSpec} from '../media/gradient';
+import type {AvatarShape} from '../ui/GradientAvatar';
 
 /** The kind of entry a row points at — drives the icon and how a tap is routed. */
 export type FeaturedKind =
@@ -50,18 +52,25 @@ export function featuredGlyph(kind: FeaturedKind): string {
   return KIND_GLYPH[kind];
 }
 
-/** A resolved, render-ready featured row. */
+/** A resolved, render-ready featured row. Carries the same identity fields the Channels tab uses to
+ * draw a row, so the rail renders in the exact channel-row style rather than a bespoke card. */
 export interface FeaturedRow {
-  /** The space ref — channel coordinate or group id. Stable; safe as a list key. */
+  /** The ref — channel coordinate, group id, or user pubkey. Stable; safe as a list key. */
   ref: string;
-  /** Owner's live name when known, else the organizer's snapshot, else a type-appropriate stand-in. */
+  /** Live name when known (channel title / group name / user display name), else snapshot, else a stand-in. */
   name: string;
   /** Organizer's chip text, if they set one. */
   label?: string;
   kind: FeaturedKind;
   glyph: string;
-  /** True when the space's own metadata is cached — i.e. the row can be opened right now. */
+  /** True when the entry can be opened right now (a user always can; an off-firehose group may not). */
   reachable: boolean;
+  /** Gradient-avatar seed — the ref, so an entry without a crafted gradient still gets a stable one. */
+  seed: string;
+  /** Avatar outline shape, matching how the Channels tab draws this same entity. */
+  shape: AvatarShape;
+  /** Crafted gradient when known; null/undefined falls back to the seeded gradient. */
+  gradient?: GradientSpec | null;
 }
 
 /** Narrow a channel to its precise featured kind. */
@@ -82,6 +91,15 @@ function groupKind(g: GroupState | undefined): FeaturedKind {
   return 'group';
 }
 
+/** Avatar shape for a group row — byte-for-byte the mapping the Channels tab uses (MainScreen
+ * groupRow): a broadcast+private space is a private channel (diamond), a broadcast is an octagon,
+ * everything else a hexagon. Keeps a featured group visually identical to its Channels-tab row. */
+function groupShape(g: GroupState | undefined): AvatarShape {
+  if (g?.broadcast && g?.private) return 'diamond';
+  if (g?.broadcast) return 'octagon';
+  return 'hexagon';
+}
+
 /**
  * Resolve the organizer's featured list against what this client knows.
  *
@@ -90,14 +108,15 @@ function groupKind(g: GroupState | undefined): FeaturedKind {
  * unknown ref — an unresolvable channel/group degrades to an unreachable row with the organizer's
  * snapshot name.
  *
- * `nameForUser` resolves a user ref (hex pubkey) to the viewer's learned display name; it is the
- * only per-viewer input (the display-name phonebook), kept as a plain function so this stays pure.
+ * `userInfo` resolves a user ref (hex pubkey) to the viewer's learned display name + gradient (the
+ * phonebook + gradient store), kept as a plain function so this stays pure. Channels and groups carry
+ * their own gradient in the passed caches; a user's rides here instead.
  */
 export function resolveFeatured(
   featured: readonly FeaturedSpace[] | undefined,
   channels: readonly Channel[],
   groups: readonly GroupState[],
-  nameForUser?: (pubkey: string) => string | undefined,
+  userInfo?: (pubkey: string) => {name?: string; gradient?: GradientSpec | null} | undefined,
 ): FeaturedRow[] {
   if (!featured || featured.length === 0) return [];
   const byChannel = new Map(channels.map(c => [c.id, c]));
@@ -105,14 +124,18 @@ export function resolveFeatured(
 
   return featured.map(f => {
     if (f.type === 'user') {
+      const info = userInfo?.(f.ref);
       return {
         ref: f.ref,
-        name: nameForUser?.(f.ref) || f.name || 'Member',
+        name: info?.name || f.name || 'Member',
         label: f.label,
         kind: 'user',
         glyph: KIND_GLYPH.user,
         // A pubkey always opens a profile — no membership/firehose precondition.
         reachable: true,
+        seed: f.ref,
+        shape: 'circle',
+        gradient: info?.gradient ?? null,
       };
     }
     if (f.type === 'channel') {
@@ -125,6 +148,9 @@ export function resolveFeatured(
         kind,
         glyph: KIND_GLYPH[kind],
         reachable: !!ch,
+        seed: f.ref,
+        shape: ch?.openCommunity ? 'octagon' : 'square',
+        gradient: ch?.gradient ?? null,
       };
     }
     const g = byGroup.get(f.ref);
@@ -136,6 +162,9 @@ export function resolveFeatured(
       kind,
       glyph: KIND_GLYPH[kind],
       reachable: !!g,
+      seed: f.ref,
+      shape: groupShape(g),
+      gradient: g?.gradient ?? null,
     };
   });
 }

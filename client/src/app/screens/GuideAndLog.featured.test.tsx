@@ -11,7 +11,7 @@ import type {FeaturedRow} from '../../channels/featured';
  */
 
 function row(over: Partial<FeaturedRow> = {}): FeaturedRow {
-  return {ref: 'c1', name: 'General', kind: 'channel', glyph: '📢', reachable: true, ...over};
+  return {ref: 'c1', name: 'General', kind: 'channel', glyph: '📢', reachable: true, seed: 'c1', shape: 'square', ...over};
 }
 
 // Flattened rendered text, matching the house helper in NotificationsScreen.test.tsx — walking every

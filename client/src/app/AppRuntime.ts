@@ -3237,9 +3237,10 @@ export class AppRuntime {
       .filter(f => f.type === 'group')
       .map(f => groupStateOf(this.deps.store, f.ref))
       .filter((g): g is GroupState => !!g);
-    // A featured user renders the viewer's own learned display name (the phonebook), so a rename
-    // the viewer has seen follows here too — exactly as a channel follows its owner's title.
-    return resolveFeatured(featured, this.listChannels(), groups, pk => this.displayNames.nameFor(pk));
+    // A featured user renders the viewer's own learned identity (display name + gradient), so a
+    // rename/regradient the viewer has seen follows here too — exactly as a channel follows its
+    // owner's title. getIdentity is the cheap name+gradient lookup (no Profile build).
+    return resolveFeatured(featured, this.listChannels(), groups, pk => this.getIdentity(pk));
   }
 
   /** Governance knobs (newcomer window + channel-create rule). */
