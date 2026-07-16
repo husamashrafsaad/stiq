@@ -78,7 +78,7 @@ export interface GuideAndLogProps {
   /** Organizer-curated space rail (kind-30078 stiq:featured), in the organizer's own order. */
   featuredSpaces?: readonly FeaturedSpaceRow[];
   /** Open a featured space. Absent = the rail renders but is inert. */
-  onOpenFeatured?: (ref: string, type: 'channel' | 'group') => void;
+  onOpenFeatured?: (ref: string, type: 'channel' | 'group' | 'user') => void;
   /** Full moderator-action log, newest first. */
   entries?: ModLogEntry[];
   /** Resolve a peer's display name + gradient identity for rendering. */
@@ -307,12 +307,20 @@ function statusColors(status: StatusKind): {fg: string; bg: string} {
  * because NIP-29 groups are off-firehose — is dimmed and inert rather than hidden: the organizer
  * chose to feature it, so it stays visible, but tapping a space we can't open would dead-end.
  */
+/** Which open-route a featured row uses. Every group variant opens as a group; an open community is
+ * still a NIP-53 channel; a user opens as their profile. */
+function featuredRouteType(kind: FeaturedSpaceRow['kind']): 'channel' | 'group' | 'user' {
+  if (kind === 'user') return 'user';
+  if (kind === 'channel' || kind === 'open') return 'channel';
+  return 'group';
+}
+
 function FeaturedRail({
   spaces,
   onOpen,
 }: {
   spaces: readonly FeaturedSpaceRow[];
-  onOpen?: (ref: string, type: 'channel' | 'group') => void;
+  onOpen?: (ref: string, type: 'channel' | 'group' | 'user') => void;
 }): React.JSX.Element {
   return (
     <View style={s.featuredWrap}>
@@ -327,7 +335,7 @@ function FeaturedRail({
             key={sp.ref}
             style={[s.featuredCard, !sp.reachable && s.featuredCardUnreachable]}
             disabled={!sp.reachable}
-            onPress={() => onOpen?.(sp.ref, sp.kind === 'channel' || sp.kind === 'open' ? 'channel' : 'group')}
+            onPress={() => onOpen?.(sp.ref, featuredRouteType(sp.kind))}
             accessibilityLabel={`Open ${sp.name}`}
           >
             <Text style={s.featuredGlyph}>{sp.glyph}</Text>

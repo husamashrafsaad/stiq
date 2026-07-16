@@ -17,20 +17,23 @@
  * off-firehose: a non-member has no 39000 for a featured group, so `name` falls back to the
  * organizer's curation-time snapshot and `reachable` goes false. The rail still renders the row
  * (the organizer chose to feature it) but the caller can present it as a join-first affordance
- * rather than a dead tap.
+ * rather than a dead tap. A featured USER is always reachable — any pubkey opens a profile with no
+ * membership or firehose precondition — so its only variable is the name (the viewer's learned
+ * display name, else the organizer's snapshot).
  */
 import type {Channel} from './channels';
 import type {GroupState} from './groups';
 import type {FeaturedSpace} from '../moderation/organizerConfig';
 
-/** The kind of space a row points at — drives the icon and how a tap is routed. */
+/** The kind of entry a row points at — drives the icon and how a tap is routed. */
 export type FeaturedKind =
   | 'channel' // NIP-53, owner-voiced broadcast
   | 'open' // NIP-53 with mode=open — a public channel with many voices
   | 'group' // NIP-29, open + public
   | 'group-closed' // NIP-29, join needs an admin's approval
   | 'group-private' // NIP-29, members-only readership
-  | 'group-broadcast'; // NIP-29, admins-only posting
+  | 'group-broadcast' // NIP-29, admins-only posting
+  | 'user'; // a featured person — opens their profile
 
 /** Per-kind glyph. Emoji-only by house rule (see the design-system handoff — no icon fonts). */
 const KIND_GLYPH: Record<FeaturedKind, string> = {
@@ -40,6 +43,7 @@ const KIND_GLYPH: Record<FeaturedKind, string> = {
   'group-closed': '🔒',
   'group-private': '🕶️',
   'group-broadcast': '📣',
+  user: '👤',
 };
 
 export function featuredGlyph(kind: FeaturedKind): string {
@@ -79,22 +83,38 @@ function groupKind(g: GroupState | undefined): FeaturedKind {
 }
 
 /**
- * Resolve the organizer's featured list against the spaces this client knows about.
+ * Resolve the organizer's featured list against what this client knows.
  *
- * Pure: takes the caches rather than a store, so it is trivially testable and can't trigger a query.
- * Preserves the organizer's order exactly. Never throws on an unknown ref — an unresolvable entry
- * degrades to an unreachable row with the organizer's snapshot name.
+ * Pure: takes the caches (and a name lookup for users) rather than a store, so it is trivially
+ * testable and can't trigger a query. Preserves the organizer's order exactly. Never throws on an
+ * unknown ref — an unresolvable channel/group degrades to an unreachable row with the organizer's
+ * snapshot name.
+ *
+ * `nameForUser` resolves a user ref (hex pubkey) to the viewer's learned display name; it is the
+ * only per-viewer input (the display-name phonebook), kept as a plain function so this stays pure.
  */
 export function resolveFeatured(
   featured: readonly FeaturedSpace[] | undefined,
   channels: readonly Channel[],
   groups: readonly GroupState[],
+  nameForUser?: (pubkey: string) => string | undefined,
 ): FeaturedRow[] {
   if (!featured || featured.length === 0) return [];
   const byChannel = new Map(channels.map(c => [c.id, c]));
   const byGroup = new Map(groups.map(g => [g.id, g]));
 
   return featured.map(f => {
+    if (f.type === 'user') {
+      return {
+        ref: f.ref,
+        name: nameForUser?.(f.ref) || f.name || 'Member',
+        label: f.label,
+        kind: 'user',
+        glyph: KIND_GLYPH.user,
+        // A pubkey always opens a profile — no membership/firehose precondition.
+        reachable: true,
+      };
+    }
     if (f.type === 'channel') {
       const ch = byChannel.get(f.ref);
       const kind = channelKind(ch);

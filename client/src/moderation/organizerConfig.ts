@@ -437,6 +437,58 @@ export function currentCommunityConfig(
   };
 }
 
+// ── Community guide (d="stiq:guide") ─────────────────────────────────────────
+
+/**
+ * The welcome / rules page shown at the top of the Log tab.
+ *
+ * It is ORGANIZER config (kind-30078), NOT a member long-form article. It used to be a kind-30023,
+ * but a blind community (blind_required) rejects any tokenless content kind — including kind-30023 —
+ * from every author, organizers included, so an organizer-signed guide could never be published.
+ * Riding the same privileged config path as the announcement banner fixes that, and has two happy
+ * side effects: the guide is organizer-signed (a moderator can no longer overwrite the rules by
+ * publishing a newer article), and it never leaks onto the feed as a stray article.
+ */
+export const ORGANIZER_D_GUIDE = 'stiq:guide';
+
+/** Longest guide title the client will surface (a heading, not a paragraph). */
+export const MAX_GUIDE_TITLE = 120;
+
+export interface GuideDoc {
+  title: string;
+  content: string;
+  /** When the organizer last republished it (the signing event's created_at). */
+  updatedAt?: number;
+}
+
+/**
+ * The organizer's current community guide, or undefined when none is published. An empty body is
+ * treated as absent (the organizer's "cleared" state) so the screen hides the section rather than
+ * rendering an empty card.
+ */
+export function currentGuide(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): GuideDoc | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_GUIDE);
+  if (!ev) return undefined;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(ev.content) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+  const content = typeof raw.content === 'string' ? raw.content : '';
+  if (!content) return undefined;
+  const title =
+    typeof raw.title === 'string' && raw.title.trim()
+      ? raw.title.trim().slice(0, MAX_GUIDE_TITLE)
+      : 'Community Guide';
+  return {title, content, updatedAt: ev.created_at};
+}
+
 // ── Featured spaces (d="stiq:featured") ──────────────────────────────────────
 
 export const ORGANIZER_D_FEATURED = 'stiq:featured';
@@ -449,19 +501,21 @@ export const MAX_FEATURED_LABEL = 24;
 /**
  * One organizer-curated entry in the Log tab's featured rail.
  *
- * `ref` identifies the space and `type` says how to read it, because the two space families are
+ * `ref` identifies the entry and `type` says how to read it, because the three families are
  * addressed differently and are NOT interchangeable:
  *   - channel: a NIP-53 addressable coordinate `30311:<owner>:<d>` (channels.ts `Channel.id`).
  *   - group:   a NIP-29 group id (the `h` tag / `GroupState.id`).
+ *   - user:    a member's hex pubkey — a featured person, opened as their profile.
  *
- * `name` is a FALLBACK only. The rail renders the owner's live, self-published name whenever the
- * space's own metadata is cached — the organizer curates WHICH spaces appear and what label rides
- * along, never what a space calls itself. The fallback exists because NIP-29 groups are off-firehose:
- * a non-member has no 39000 for a featured group and would otherwise render a nameless row.
+ * `name` is a FALLBACK only. The rail renders the live, self-published name whenever it is known —
+ * a channel's owner-set title, a group's metadata name, or a user's learned display name — so the
+ * organizer curates WHO/WHAT appears and what label rides along, never what a space calls itself.
+ * The fallback exists because NIP-29 groups are off-firehose (a non-member has no 39000) and a
+ * user's display name may not have been learned yet; both would otherwise render a nameless row.
  */
 export interface FeaturedSpace {
   ref: string;
-  type: 'channel' | 'group';
+  type: 'channel' | 'group' | 'user';
   /** Organizer-controlled chip shown beside the name ("Start here", "Read only"). Empty = none. */
   label?: string;
   /** Organizer's snapshot of the name at curation time — used ONLY when live metadata is absent. */
@@ -497,9 +551,11 @@ export function currentFeaturedSpaces(
     if (!it || typeof it !== 'object') continue;
     const {a, t, l, n} = it as Record<string, unknown>;
     // A ref must be a non-empty string and the type must be one we can actually open — an entry we
-    // can't route is dropped rather than rendered as a dead row.
+    // can't route is dropped rather than rendered as a dead row. A user ref must be a 64-char hex
+    // pubkey (the profile route decodes it); a malformed one would dead-end, so it is dropped too.
     if (typeof a !== 'string' || !a) continue;
-    if (t !== 'channel' && t !== 'group') continue;
+    if (t !== 'channel' && t !== 'group' && t !== 'user') continue;
+    if (t === 'user' && !/^[0-9a-f]{64}$/.test(a)) continue;
     if (seen.has(a)) continue;
     seen.add(a);
     out.push({

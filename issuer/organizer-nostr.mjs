@@ -144,24 +144,6 @@ export function signPermissions(defaultScopes, modScopesByNpub) {
 }
 
 /**
- * Sign the community guide as a NIP-23 long-form article (kind 30023), addressable by a fixed
- * `d` tag so re-publishing replaces the prior guide. The app shows the latest kind-30023 from a
- * moderator/organizer pubkey at the top of the Guide & Mod-Log screen.
- */
-export function signGuide(title, content) {
-  const {sk} = organizerIdentity();
-  return finalizeEvent(
-    {
-      kind: 30023,
-      created_at: Math.floor(Date.now() / 1000),
-      tags: [['d', 'stiq:guide'], ['title', title || 'Community Guide']],
-      content,
-    },
-    sk,
-  );
-}
-
-/**
  * Best-effort publish a signed event to the relay. Returns {ok, message, event}. Never throws —
  * the caller can fall back to manual publishing of the returned event.
  */
@@ -175,4 +157,55 @@ export async function publish(event, relayWs) {
   } catch (e) {
     return {ok: false, message: `publish failed: ${e?.message ?? e}`, event};
   }
+}
+
+/**
+ * Best-effort READ from the relay: connect, subscribe with the given filters, collect events until
+ * EOSE (or a timeout / connection failure), then close. Never throws — returns whatever arrived,
+ * de-duped by id and capped at `limit`. Used by the dashboard's featured-space picker to list the
+ * community's channels (kind-30311) and the profiles of pubkeys it wants to feature (scoped kind-0).
+ */
+export async function fetchEvents(filters, {relayWs = null, timeoutMs = 4500, limit = 500} = {}) {
+  if (!relayWs) return [];
+  let relay;
+  try {
+    relay = await Relay.connect(relayWs);
+  } catch {
+    return [];
+  }
+  const byId = new Map();
+  await new Promise((resolve) => {
+    let sub = null;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { sub && sub.close(); } catch { /* already closed */ }
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    try {
+      sub = relay.subscribe(filters, {
+        onevent(ev) { if (ev && ev.id && byId.size < limit) byId.set(ev.id, ev); },
+        oneose() { finish(); },
+        onclose() { finish(); },
+      });
+    } catch {
+      finish();
+    }
+  });
+  try { relay.close(); } catch { /* already closed */ }
+  return [...byId.values()];
+}
+
+/** Encode a hex pubkey as an npub, or null if malformed. */
+export function encodeNpub(hex) {
+  try { return nip19.npubEncode(hex); } catch { return null; }
+}
+
+/** Decode an npub to its hex pubkey, or null if not a valid npub. */
+export function decodeNpub(npub) {
+  try { const d = nip19.decode(npub); return d.type === 'npub' ? d.data : null; }
+  catch { return null; }
 }

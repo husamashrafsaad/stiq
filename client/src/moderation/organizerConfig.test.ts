@@ -9,6 +9,7 @@ import {
   currentSeededBridges,
   currentCommunityConfig,
   currentFeaturedSpaces,
+  currentGuide,
   toRetentionPolicy,
   ORGANIZER_D_MODERATORS,
   ORGANIZER_D_LIMITS,
@@ -16,8 +17,10 @@ import {
   ORGANIZER_D_BRIDGES,
   ORGANIZER_D_COMMUNITY,
   ORGANIZER_D_FEATURED,
+  ORGANIZER_D_GUIDE,
   MAX_FEATURED_SPACES,
   MAX_FEATURED_LABEL,
+  MAX_GUIDE_TITLE,
 } from './organizerConfig';
 import {REACTION_RETENTION, TIMELINE_RETENTION} from '../nostr/sqliteStore';
 
@@ -289,6 +292,50 @@ describe('organizerConfig — community (announcement banner)', () => {
   });
 });
 
+describe('organizerConfig — community guide', () => {
+  // Byte-for-byte the wire issuer/organizer-server.mjs's /api/guide POST now signs (kind-30078
+  // stiq:guide), replacing the old kind-30023 article the blind-token gate silently rejected. If
+  // this drifts, the guide dies exactly the way it used to — dashboard says "published", app shows
+  // nothing.
+  const SERVER_WIRE = JSON.stringify({v: 1, title: 'House rules', content: '# Welcome\nBe kind.'});
+
+  it('parses the guide out of the organizer server wire', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_GUIDE, [], SERVER_WIRE, 42));
+    expect(currentGuide(store, ORGANIZER_NPUB)).toEqual({
+      title: 'House rules',
+      content: '# Welcome\nBe kind.',
+      updatedAt: 42,
+    });
+  });
+
+  it('returns undefined with no organizer and with nothing published', () => {
+    const store = new InMemoryEventStore();
+    expect(currentGuide(store, undefined)).toBeUndefined();
+    expect(currentGuide(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('treats an empty body as the organizer\'s "cleared" state (absent)', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_GUIDE, [], JSON.stringify({v: 1, title: 'x', content: ''})));
+    expect(currentGuide(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('falls back to a default title and truncates an over-long one', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_GUIDE, [], JSON.stringify({v: 1, content: 'body'}), 1));
+    expect(currentGuide(store, ORGANIZER_NPUB)?.title).toBe('Community Guide');
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_GUIDE, [], JSON.stringify({v: 1, title: 'T'.repeat(200), content: 'body'}), 2));
+    expect(currentGuide(store, ORGANIZER_NPUB)?.title).toHaveLength(MAX_GUIDE_TITLE);
+  });
+
+  it('ignores a stiq:guide doc signed by a non-organizer (a mod can no longer overwrite the rules)', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(MOD_A, ORGANIZER_D_GUIDE, [], SERVER_WIRE));
+    expect(currentGuide(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+});
+
 describe('organizerConfig — featured spaces', () => {
   const COORD = `30311:${'d'.repeat(64)}:general`;
   const wire = (items: unknown[]): string => JSON.stringify({v: 1, items});
@@ -373,5 +420,18 @@ describe('organizerConfig — featured spaces', () => {
     const store = new InMemoryEventStore();
     store.save(appData(MOD_A, ORGANIZER_D_FEATURED, [], wire([{a: COORD, t: 'channel'}])));
     expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('parses a featured user, but only with a valid 64-char hex ref', () => {
+    const store = new InMemoryEventStore();
+    const HEX = 'e'.repeat(64);
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], wire([
+      {a: HEX, t: 'user', l: 'Ask me anything', n: 'Alice'},
+      {a: 'npub1notdecoded', t: 'user'}, // not hex → dropped (the profile route needs hex)
+      {a: 'ABCDEF', t: 'user'}, // too short → dropped
+    ])));
+    expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toEqual([
+      {ref: HEX, type: 'user', label: 'Ask me anything', name: 'Alice'},
+    ]);
   });
 });

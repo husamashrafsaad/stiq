@@ -242,7 +242,7 @@ import {Kind} from '../nostr/events';
 import {buildConversations, attachDmReactions, type Conversation, type DmReactionRecord} from '../dm/conversations';
 import type {DirectMessage, ConversationKeyCache} from '../dm/dm';
 import * as nip19 from 'nostr-tools/nip19';
-import {MODERATOR_NPUBS, moderatorPubkeySet, isModerator} from '../moderation/moderators';
+import {MODERATOR_NPUBS, isModerator} from '../moderation/moderators';
 import {
   currentModerators,
   currentLimits,
@@ -251,6 +251,7 @@ import {
   currentModLimits,
   currentCommunityConfig,
   currentFeaturedSpaces,
+  currentGuide,
   currentGovernance,
   currentStoragePolicy,
   currentSeededBridges,
@@ -3236,7 +3237,9 @@ export class AppRuntime {
       .filter(f => f.type === 'group')
       .map(f => groupStateOf(this.deps.store, f.ref))
       .filter((g): g is GroupState => !!g);
-    return resolveFeatured(featured, this.listChannels(), groups);
+    // A featured user renders the viewer's own learned display name (the phonebook), so a rename
+    // the viewer has seen follows here too — exactly as a channel follows its owner's title.
+    return resolveFeatured(featured, this.listChannels(), groups, pk => this.displayNames.nameFor(pk));
   }
 
   /** Governance knobs (newcomer window + channel-create rule). */
@@ -4871,17 +4874,12 @@ export class AppRuntime {
     return loadPinnedHistory(this.deps.store, postId, postAuthor);
   }
 
-  /** Return the most recent organizer guide (kind-30023 from a moderator), or null. */
+  /**
+   * The organizer's community guide (kind-30078 d="stiq:guide"), or null. Organizer-signed config,
+   * not a member article — see currentGuide()'s note on why the blind-token gate forced this.
+   */
   getGuide(): {title: string; content: string; updatedAt?: number} | null {
-    const mods = [...moderatorPubkeySet(this.moderatorNpubs())];
-    if (mods.length === 0) return null;
-    const guides = this.deps.store
-      .query({kinds: [Kind.Article], authors: mods})
-      .sort((a, b) => b.created_at - a.created_at);
-    if (guides.length === 0) return null;
-    const ev = guides[0]!;
-    const titleTag = ev.tags.find(t => t[0] === 'title');
-    return {title: titleTag?.[1] ?? 'Community Guide', content: ev.content, updatedAt: ev.created_at};
+    return currentGuide(this.deps.store, this.organizerNpub()) ?? null;
   }
 
   private listChannels(): Channel[] {
