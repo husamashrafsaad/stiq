@@ -737,16 +737,46 @@ function loadFeatured() {
 }
 function saveFeatured(f) { writeJsonAtomic(FEATURED_PATH, f); }
 
-// ── Rising ranking (kind-30078 stiq:ranking) — tunes the feed's velocity sort ────
-// Compact wire {hl: half-life hours, sw: score weight}; matches the client's parseRanking.
-const DEFAULT_RANKING_CFG = {hl: 3.85, sw: 0.1};
-function sanitizeRanking(body) {
-  const hl = Number.isFinite(body?.hl) && body.hl > 0 ? body.hl : DEFAULT_RANKING_CFG.hl;
-  const sw = Number.isFinite(body?.sw) && body.sw >= 0 ? body.sw : DEFAULT_RANKING_CFG.sw;
-  return {hl, sw};
+// ── Rising ranking (kind-30078 stiq:ranking) — tunes the feed's Rising sort ──────
+// This file stores the COMPACT WIRE shape directly (the route publishes it verbatim), so these keys
+// are the cross-layer contract with the client's parseRanking in client/src/feed/sort.ts — keep the
+// two in lockstep. Four engagement signals, each with a weight and (where it has a clock of its
+// own) a half-life, plus two editorial multipliers:
+//   tw  freshness weight        thl freshness half-life (hours) — the post's OWN clock
+//   vw  vote weight             hl  vote half-life (hours)
+//   cw  comment weight          chl comment half-life (hours)
+//   sw  all-time score weight
+//   lw  prose-length weight     ty  per-type multipliers {n: note, a: article}; 1 = neutral
+// tw/vw ship LIVE; cw/lw/ty ship dark (0/0/1) — an untuned community sees nothing from them.
+const DEFAULT_RANKING_CFG = {
+  hl: 3.85, sw: 0.1, tw: 1, thl: 6, vw: 1, cw: 0, chl: 6, lw: 0, ty: {n: 1, a: 1},
+};
+// Tolerant of numbers OR numeric strings (the UI posts raw <input type="text"> values), like
+// sanitizeStorage. Every field falls back to ITS OWN default, so a partial or garbage POST can never
+// drag the other fields off their current meaning.
+function rankNum(v, dflt, min) {
+  const n = typeof v === 'number' ? v : (/^-?\d*\.?\d+$/.test(String(v).trim()) ? parseFloat(v) : NaN);
+  return Number.isFinite(n) && n >= min ? n : dflt;
 }
+function sanitizeRanking(body) {
+  const ty = (body && typeof body.ty === 'object' && body.ty) || {};
+  // MIN_VALUE (not 0) for every half-life: λ = ln2/hl, so a 0 would publish an infinite decay.
+  return {
+    hl: rankNum(body?.hl, DEFAULT_RANKING_CFG.hl, Number.MIN_VALUE),
+    sw: rankNum(body?.sw, DEFAULT_RANKING_CFG.sw, 0),
+    tw: rankNum(body?.tw, DEFAULT_RANKING_CFG.tw, 0),
+    thl: rankNum(body?.thl, DEFAULT_RANKING_CFG.thl, Number.MIN_VALUE),
+    vw: rankNum(body?.vw, DEFAULT_RANKING_CFG.vw, 0),
+    cw: rankNum(body?.cw, DEFAULT_RANKING_CFG.cw, 0),
+    chl: rankNum(body?.chl, DEFAULT_RANKING_CFG.chl, Number.MIN_VALUE),
+    lw: rankNum(body?.lw, DEFAULT_RANKING_CFG.lw, 0),
+    ty: {n: rankNum(ty.n, DEFAULT_RANKING_CFG.ty.n, 0), a: rankNum(ty.a, DEFAULT_RANKING_CFG.ty.a, 0)},
+  };
+}
+// Sanitize on READ too: a ranking.json written before the new fields existed holds only {hl, sw},
+// and the dashboard must show the real effective values (defaults filled in) rather than blanks.
 function loadRanking() {
-  try { return existsSync(RANKING_PATH) ? JSON.parse(readFileSync(RANKING_PATH, 'utf8')) : {...DEFAULT_RANKING_CFG}; }
+  try { return existsSync(RANKING_PATH) ? sanitizeRanking(JSON.parse(readFileSync(RANKING_PATH, 'utf8'))) : {...DEFAULT_RANKING_CFG}; }
   catch { return {...DEFAULT_RANKING_CFG}; }
 }
 function saveRankingCfg(r) { writeJsonAtomic(RANKING_PATH, r); }

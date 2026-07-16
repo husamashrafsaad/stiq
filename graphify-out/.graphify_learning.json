@@ -1,0 +1,625 @@
+{
+  "generated_at": "2026-07-06T21:09:33.075251+00:00",
+  "nodes": {
+    "client_android_app_src_main_java_com_stiq_client_stiqsocketmodule_stiqsocketmodule": {
+      "code_fingerprint": "648171746d46019c0762153341aed43fa857ae637c65288fd2bb7bbf63e84024",
+      "label": "StiqSocketModule",
+      "last": "2026-07-05T14:34:00.392029+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T14:34:00.392029+00:00",
+          "outcome": "useful",
+          "q": "posts are still failing, what would be the best strategy to diagnose what's happening?"
+        },
+        {
+          "date": "2026-07-05T02:21:55.805447+00:00",
+          "outcome": "useful",
+          "q": "I just logged in with the latest build, it is great except for one thing, I can't post! it is refusing to post. although posting tokens are being drawn, posts are not returning, rather the are failing. they are rendering optimistically with a loading bar, but they don't get posted eventuallly, rather they fail"
+        }
+      ],
+      "score": 1.930617436,
+      "source_file": "client/android/app/src/main/java/com/stiq/client/StiqSocketModule.kt",
+      "status": "preferred",
+      "uses": 2
+    },
+    "client_app_tsx_client_app": {
+      "code_fingerprint": "534df57ce5c0d10d09ad6447a0842c1e5bf6b03b9fdb050d4f5b952c1f691e73",
+      "label": "App.tsx",
+      "last": "2026-07-06T16:47:18.778385+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T16:47:18.778385+00:00",
+          "outcome": "useful",
+          "q": "make the onboarding functional with a quick, functional fix and we can get to the rest later"
+        },
+        {
+          "date": "2026-07-06T01:40:31.252858+00:00",
+          "outcome": "useful",
+          "q": "It seems like some users, when they are in the onboarding process, their tour is not connecting. It is taking a very long time and it's failing, while other users it works. I suspect that the problem might be in the tour connection cascade in the onboarding process, where it's launching an early step without reaching 100% tour connection. Maybe it's somewhere else and not there. Investigate this, and investigate it thoroughly, and try to fix it."
+        },
+        {
+          "date": "2026-07-06T01:07:59.997893+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working; the interface is functional before Tor connection and non functional after Tor connection. Make first load smooth without breaking anything."
+        },
+        {
+          "date": "2026-07-05T20:54:51.151350+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working, why is that? is it because the app is downloading a lot of text? idk, I want the experience of my users when they first load the apk to be smooth, the report the app interface being functional before tor connection and non functional after the tor connection."
+        },
+        {
+          "date": "2026-07-05T02:21:55.805447+00:00",
+          "outcome": "useful",
+          "q": "I just logged in with the latest build, it is great except for one thing, I can't post! it is refusing to post. although posting tokens are being drawn, posts are not returning, rather the are failing. they are rendering optimistically with a loading bar, but they don't get posted eventuallly, rather they fail"
+        }
+      ],
+      "score": 4.894693481,
+      "source_file": "client/App.tsx",
+      "status": "preferred",
+      "uses": 5
+    },
+    "client_src_app_appruntime_appruntime": {
+      "code_fingerprint": "db9cfce174ca906d7d2f2f9cf0edec10053a73be754550444016a45e17567967",
+      "label": "AppRuntime",
+      "last": "2026-07-06T21:07:00.963327+00:00",
+      "neg": 1,
+      "provenance": [
+        {
+          "date": "2026-07-06T21:07:00.963327+00:00",
+          "outcome": "useful",
+          "q": "continue verifying the real user registers and enters the community"
+        },
+        {
+          "date": "2026-07-06T21:04:35.877076+00:00",
+          "outcome": "corrected",
+          "q": "it did not work, the onboarding is still stuck, make it functional so the user is registered and enters the community"
+        },
+        {
+          "date": "2026-07-05T20:54:51.151350+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working, why is that? is it because the app is downloading a lot of text? idk, I want the experience of my users when they first load the apk to be smooth, the report the app interface being functional before tor connection and non functional after the tor connection."
+        },
+        {
+          "date": "2026-07-05T14:34:00.392029+00:00",
+          "outcome": "useful",
+          "q": "posts are still failing, what would be the best strategy to diagnose what's happening?"
+        }
+      ],
+      "score": 1.947946354,
+      "source_file": "client/src/app/AppRuntime.ts",
+      "status": "contested",
+      "uses": 3,
+      "verdict": "useful"
+    },
+    "client_src_app_appruntime_appruntime_completeenrollment": {
+      "code_fingerprint": "db9cfce174ca906d7d2f2f9cf0edec10053a73be754550444016a45e17567967",
+      "label": ".completeEnrollment()",
+      "last": "2026-07-06T21:08:28.630317+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T21:08:28.630317+00:00",
+          "outcome": "useful",
+          "q": "audit whether successful enrollment can remain stuck on onboarding"
+        },
+        {
+          "date": "2026-07-06T21:07:00.963327+00:00",
+          "outcome": "useful",
+          "q": "continue verifying the real user registers and enters the community"
+        }
+      ],
+      "score": 1.99994209,
+      "source_file": "client/src/app/AppRuntime.ts",
+      "status": "preferred",
+      "uses": 2
+    },
+    "client_src_app_appshell": {
+      "code_fingerprint": "f0fc55d5631f164bbf5f3e44c68680c44760ad4fd0b615ba0a71a1a3990adb85",
+      "label": "AppShell.tsx",
+      "last": "2026-07-06T21:08:28.630317+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T21:08:28.630317+00:00",
+          "outcome": "useful",
+          "q": "audit whether successful enrollment can remain stuck on onboarding"
+        }
+      ],
+      "score": 0.999982766,
+      "source_file": "client/src/app/AppShell.tsx",
+      "status": "tentative",
+      "uses": 1
+    },
+    "client_src_app_route_resolvescreen": {
+      "code_fingerprint": "8e69333fcf7d8f08f4d730a063becf922b6f7c9f547fc86c215f83cc95f3b89e",
+      "label": "resolveScreen()",
+      "last": "2026-07-06T21:08:28.630317+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T21:08:28.630317+00:00",
+          "outcome": "useful",
+          "q": "audit whether successful enrollment can remain stuck on onboarding"
+        }
+      ],
+      "score": 0.999982766,
+      "source_file": "client/src/app/route.ts",
+      "status": "tentative",
+      "uses": 1
+    },
+    "client_src_app_screens_onboardingscreen": {
+      "code_fingerprint": "702a24939f0a010bbdd367b4f2fd60bfb5a5551b9803581198651bb0e15e90c9",
+      "label": "OnboardingScreen.tsx",
+      "last": "2026-07-06T21:08:28.630317+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T21:08:28.630317+00:00",
+          "outcome": "useful",
+          "q": "audit whether successful enrollment can remain stuck on onboarding"
+        },
+        {
+          "date": "2026-07-06T21:07:00.963327+00:00",
+          "outcome": "useful",
+          "q": "continue verifying the real user registers and enters the community"
+        },
+        {
+          "date": "2026-07-06T01:40:31.252858+00:00",
+          "outcome": "useful",
+          "q": "It seems like some users, when they are in the onboarding process, their tour is not connecting. It is taking a very long time and it's failing, while other users it works. I suspect that the problem might be in the tour connection cascade in the onboarding process, where it's launching an early step without reaching 100% tour connection. Maybe it's somewhere else and not there. Investigate this, and investigate it thoroughly, and try to fix it."
+        }
+      ],
+      "score": 2.981359733,
+      "source_file": "client/src/app/screens/OnboardingScreen.tsx",
+      "status": "preferred",
+      "uses": 3
+    },
+    "client_src_blind_drawexchange": {
+      "code_fingerprint": "b22b32233f05f2c60aa0d8d3c3c23efab9a88a70a9855781a232830c7c863b3d",
+      "label": "drawExchange.ts",
+      "last": "2026-07-05T02:21:55.805447+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T02:21:55.805447+00:00",
+          "outcome": "useful",
+          "q": "I just logged in with the latest build, it is great except for one thing, I can't post! it is refusing to post. although posting tokens are being drawn, posts are not returning, rather the are failing. they are rendering optimistically with a loading bar, but they don't get posted eventuallly, rather they fail"
+        }
+      ],
+      "score": 0.959639419,
+      "source_file": "client/src/blind/drawExchange.ts",
+      "status": "tentative",
+      "uses": 1
+    },
+    "client_src_nostr_relayclient_relayclient": {
+      "code_fingerprint": "ef0376a5a14cb1e75cc2be02335f2ece7609c704b1bf599130387084a52b10f8",
+      "label": "RelayClient",
+      "last": "2026-07-06T01:07:59.997893+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T01:07:59.997893+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working; the interface is functional before Tor connection and non functional after Tor connection. Make first load smooth without breaking anything."
+        },
+        {
+          "date": "2026-07-05T20:54:51.151350+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working, why is that? is it because the app is downloading a lot of text? idk, I want the experience of my users when they first load the apk to be smooth, the report the app interface being functional before tor connection and non functional after the tor connection."
+        },
+        {
+          "date": "2026-07-05T15:32:14.830433+00:00",
+          "outcome": "useful",
+          "q": "ok, go diagnosing"
+        },
+        {
+          "date": "2026-07-05T14:34:00.392029+00:00",
+          "outcome": "useful",
+          "q": "posts are still failing, what would be the best strategy to diagnose what's happening?"
+        },
+        {
+          "date": "2026-07-05T02:21:55.805447+00:00",
+          "outcome": "useful",
+          "q": "I just logged in with the latest build, it is great except for one thing, I can't post! it is refusing to post. although posting tokens are being drawn, posts are not returning, rather the are failing. they are rendering optimistically with a loading bar, but they don't get posted eventuallly, rather they fail"
+        }
+      ],
+      "score": 4.860338445,
+      "source_file": "client/src/nostr/RelayClient.ts",
+      "status": "preferred",
+      "uses": 5
+    },
+    "client_src_nostr_sqlitestore": {
+      "code_fingerprint": "7bfc687dcf0ab67d13d70cde27a60592fd6f2149302e33dfd514e4db57d5210f",
+      "label": "sqliteStore.ts",
+      "last": "2026-07-06T01:07:59.997893+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T01:07:59.997893+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working; the interface is functional before Tor connection and non functional after Tor connection. Make first load smooth without breaking anything."
+        },
+        {
+          "date": "2026-07-05T20:54:51.151350+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working, why is that? is it because the app is downloading a lot of text? idk, I want the experience of my users when they first load the apk to be smooth, the report the app interface being functional before tor connection and non functional after the tor connection."
+        }
+      ],
+      "score": 1.957835212,
+      "source_file": "client/src/nostr/sqliteStore.ts",
+      "status": "preferred",
+      "uses": 2
+    },
+    "client_src_nostr_subscriptionplan": {
+      "code_fingerprint": "26f53239474739ce54b390691ab3a8e18ba51f7dd33eacc534b350295739dc87",
+      "label": "subscriptionPlan.ts",
+      "last": "2026-07-06T01:07:59.997893+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T01:07:59.997893+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working; the interface is functional before Tor connection and non functional after Tor connection. Make first load smooth without breaking anything."
+        },
+        {
+          "date": "2026-07-05T20:54:51.151350+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working, why is that? is it because the app is downloading a lot of text? idk, I want the experience of my users when they first load the apk to be smooth, the report the app interface being functional before tor connection and non functional after the tor connection."
+        }
+      ],
+      "score": 1.957835212,
+      "source_file": "client/src/nostr/subscriptionPlan.ts",
+      "status": "preferred",
+      "uses": 2
+    },
+    "client_src_nostr_torsocket": {
+      "code_fingerprint": "c851da052ddd09f64ac8a89cebc529eb11825c0e1d743baa8bec019baaf61cb1",
+      "label": "torSocket.ts",
+      "last": "2026-07-06T01:40:31.252858+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T01:40:31.252858+00:00",
+          "outcome": "useful",
+          "q": "It seems like some users, when they are in the onboarding process, their tour is not connecting. It is taking a very long time and it's failing, while other users it works. I suspect that the problem might be in the tour connection cascade in the onboarding process, where it's launching an early step without reaching 100% tour connection. Maybe it's somewhere else and not there. Investigate this, and investigate it thoroughly, and try to fix it."
+        },
+        {
+          "date": "2026-07-05T02:21:55.805447+00:00",
+          "outcome": "useful",
+          "q": "I just logged in with the latest build, it is great except for one thing, I can't post! it is refusing to post. although posting tokens are being drawn, posts are not returning, rather the are failing. they are rendering optimistically with a loading bar, but they don't get posted eventuallly, rather they fail"
+        }
+      ],
+      "score": 1.941057061,
+      "source_file": "client/src/nostr/torSocket.ts",
+      "status": "preferred",
+      "uses": 2
+    },
+    "client_src_onboarding_exchange_runcredentialexchange": {
+      "code_fingerprint": "5b333e15cc328c25155e9eed6d68edd113ce95ef1707c86ae6e3c2aa8533006b",
+      "label": "runCredentialExchange()",
+      "last": "2026-07-06T21:07:00.963327+00:00",
+      "neg": 1,
+      "provenance": [
+        {
+          "date": "2026-07-06T21:07:00.963327+00:00",
+          "outcome": "useful",
+          "q": "continue verifying the real user registers and enters the community"
+        },
+        {
+          "date": "2026-07-06T21:04:35.877076+00:00",
+          "outcome": "corrected",
+          "q": "it did not work, the onboarding is still stuck, make it functional so the user is registered and enters the community"
+        },
+        {
+          "date": "2026-07-06T16:47:18.778385+00:00",
+          "outcome": "useful",
+          "q": "make the onboarding functional with a quick, functional fix and we can get to the rest later"
+        },
+        {
+          "date": "2026-07-06T15:14:03.793607+00:00",
+          "outcome": "useful",
+          "q": "go ahead diagnosing this problem thoroughly please"
+        }
+      ],
+      "score": 1.990152408,
+      "source_file": "client/src/onboarding/exchange.ts",
+      "status": "contested",
+      "uses": 3,
+      "verdict": "useful"
+    },
+    "client_src_tor_tormanager_tormanager": {
+      "code_fingerprint": "85cbd39f482cde2319865acb00810c106f718587150d694ddb9b71477441a253",
+      "label": "TorManager",
+      "last": "2026-07-06T15:14:03.793607+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T15:14:03.793607+00:00",
+          "outcome": "useful",
+          "q": "go ahead diagnosing this problem thoroughly please"
+        },
+        {
+          "date": "2026-07-06T01:40:31.252858+00:00",
+          "outcome": "useful",
+          "q": "It seems like some users, when they are in the onboarding process, their tour is not connecting. It is taking a very long time and it's failing, while other users it works. I suspect that the problem might be in the tour connection cascade in the onboarding process, where it's launching an early step without reaching 100% tour connection. Maybe it's somewhere else and not there. Investigate this, and investigate it thoroughly, and try to fix it."
+        },
+        {
+          "date": "2026-07-05T20:54:51.151350+00:00",
+          "outcome": "useful",
+          "q": "When my users are downloading the apk for the first time, it is making the screen of the app non responsive and barely working, why is that? is it because the app is downloading a lot of text? idk, I want the experience of my users when they first load the apk to be smooth, the report the app interface being functional before tor connection and non functional after the tor connection."
+        }
+      ],
+      "score": 2.952659587,
+      "source_file": "client/src/tor/TorManager.ts",
+      "status": "preferred",
+      "uses": 3
+    },
+    "deploy_stiq_up": {
+      "code_fingerprint": "15d83c53993cf563d3361f467d5d67737de910ab3df1200b9217ca4a44d3c990",
+      "label": "stiq-up.sh",
+      "last": "2026-07-06T16:47:18.778385+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T16:47:18.778385+00:00",
+          "outcome": "useful",
+          "q": "make the onboarding functional with a quick, functional fix and we can get to the rest later"
+        },
+        {
+          "date": "2026-07-06T15:14:03.793607+00:00",
+          "outcome": "useful",
+          "q": "go ahead diagnosing this problem thoroughly please"
+        }
+      ],
+      "score": 1.990113612,
+      "source_file": "deploy/stiq-up.sh",
+      "status": "preferred",
+      "uses": 2
+    },
+    "issuer_mailbox_startmailbox": {
+      "code_fingerprint": "a7ba0c433ea690cd7bd332aed5e8ba5c9a52ed4c010cd5c0e30a87ce8b9ccb74",
+      "label": "startMailbox()",
+      "last": "2026-07-06T21:04:35.877076+00:00",
+      "neg": 1,
+      "provenance": [
+        {
+          "date": "2026-07-06T21:04:35.877076+00:00",
+          "outcome": "corrected",
+          "q": "it did not work, the onboarding is still stuck, make it functional so the user is registered and enters the community"
+        },
+        {
+          "date": "2026-07-06T15:14:03.793607+00:00",
+          "outcome": "useful",
+          "q": "go ahead diagnosing this problem thoroughly please"
+        }
+      ],
+      "score": -0.005608123,
+      "source_file": "issuer/mailbox.mjs",
+      "status": "contested",
+      "uses": 1,
+      "verdict": "dead end"
+    },
+    "issuer_organizer_server": {
+      "code_fingerprint": "292fd841c66e8c150736de67792e19508a512ff6645e77f8409e5aeeb4b34727",
+      "label": "organizer-server.mjs",
+      "last": "2026-07-06T16:47:18.778385+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-06T16:47:18.778385+00:00",
+          "outcome": "useful",
+          "q": "make the onboarding functional with a quick, functional fix and we can get to the rest later"
+        },
+        {
+          "date": "2026-07-06T15:14:03.793607+00:00",
+          "outcome": "useful",
+          "q": "go ahead diagnosing this problem thoroughly please"
+        },
+        {
+          "date": "2026-07-05T20:40:49.987027+00:00",
+          "outcome": "useful",
+          "q": "it's just that the org dash is very slow to load, would it be better if I run it on another instant? or smth like that"
+        },
+        {
+          "date": "2026-07-05T20:36:40.084452+00:00",
+          "outcome": "useful",
+          "q": "then way am I unable to access orgdash?"
+        }
+      ],
+      "score": 3.943467965,
+      "source_file": "issuer/organizer-server.mjs",
+      "status": "preferred",
+      "uses": 4
+    },
+    "issuer_organizer_server_server": {
+      "code_fingerprint": "292fd841c66e8c150736de67792e19508a512ff6645e77f8409e5aeeb4b34727",
+      "label": "server",
+      "last": "2026-07-05T20:40:49.987027+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T20:40:49.987027+00:00",
+          "outcome": "useful",
+          "q": "it's just that the org dash is very slow to load, would it be better if I run it on another instant? or smth like that"
+        }
+      ],
+      "score": 0.976709812,
+      "source_file": "issuer/organizer-server.mjs",
+      "status": "tentative",
+      "uses": 1
+    },
+    "membership_badgerspentset": {
+      "code_fingerprint": "761eb85ae7dba0912baad2c094b986ecc21c3e2c2ed13f2c379673337d68b956",
+      "label": "badgerSpentSet",
+      "last": "2026-07-05T20:03:31.289234+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T20:03:31.289234+00:00",
+          "outcome": "useful",
+          "q": "get back to the works fixing the relay up to standard"
+        }
+      ],
+      "score": 0.976125262,
+      "source_file": "relay/internal/membership/spentset_badger.go",
+      "status": "tentative",
+      "uses": 1
+    },
+    "membership_memstore": {
+      "code_fingerprint": "64d259a9d5fdff7784ac52a6d0c7be13e80b2e9757b287d63483b0fb2b1e1611",
+      "label": "MemStore",
+      "last": "2026-07-05T20:03:31.289234+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T20:03:31.289234+00:00",
+          "outcome": "useful",
+          "q": "get back to the works fixing the relay up to standard"
+        }
+      ],
+      "score": 0.976125262,
+      "source_file": "relay/internal/membership/store.go",
+      "status": "tentative",
+      "uses": 1
+    },
+    "policy_membership": {
+      "code_fingerprint": "d41f356acbc0fd28222c6f6edf9b0a27ef9e9d546d031605d88f8440d3f30628",
+      "label": "Membership",
+      "last": "2026-07-05T20:03:31.289234+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T20:03:31.289234+00:00",
+          "outcome": "useful",
+          "q": "get back to the works fixing the relay up to standard"
+        }
+      ],
+      "score": 0.976125262,
+      "source_file": "relay/internal/policy/membership.go",
+      "status": "tentative",
+      "uses": 1
+    },
+    "ratelimit_limiter": {
+      "code_fingerprint": "65167867269196dfa1209916751007d09c555a2337b7b9d5b47597d436b74bc2",
+      "label": "Limiter",
+      "last": "2026-07-05T20:03:31.289234+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T20:03:31.289234+00:00",
+          "outcome": "useful",
+          "q": "get back to the works fixing the relay up to standard"
+        },
+        {
+          "date": "2026-07-05T15:32:14.830433+00:00",
+          "outcome": "useful",
+          "q": "ok, go diagnosing"
+        },
+        {
+          "date": "2026-07-05T14:34:00.392029+00:00",
+          "outcome": "useful",
+          "q": "posts are still failing, what would be the best strategy to diagnose what's happening?"
+        },
+        {
+          "date": "2026-07-05T02:35:09.406622+00:00",
+          "outcome": "useful",
+          "q": "can you fix the relay and redeploy a relay with the fix?"
+        }
+      ],
+      "score": 3.878832174,
+      "source_file": "relay/internal/ratelimit/ratelimit.go",
+      "status": "preferred",
+      "uses": 4
+    },
+    "ratelimit_limiter_admitmailbox": {
+      "code_fingerprint": "65167867269196dfa1209916751007d09c555a2337b7b9d5b47597d436b74bc2",
+      "label": ".admitMailbox()",
+      "last": "2026-07-05T02:35:09.406622+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T02:35:09.406622+00:00",
+          "outcome": "useful",
+          "q": "can you fix the relay and redeploy a relay with the fix?"
+        }
+      ],
+      "score": 0.959843098,
+      "source_file": "relay/internal/ratelimit/ratelimit.go",
+      "status": "tentative",
+      "uses": 1
+    },
+    "relay_internal_membership_spentset_badger_openbadgerspentset": {
+      "code_fingerprint": "761eb85ae7dba0912baad2c094b986ecc21c3e2c2ed13f2c379673337d68b956",
+      "label": "openBadgerSpentSet()",
+      "last": "2026-07-05T15:32:14.830433+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T15:32:14.830433+00:00",
+          "outcome": "useful",
+          "q": "ok, go diagnosing"
+        }
+      ],
+      "score": 0.971885796,
+      "source_file": "relay/internal/membership/spentset_badger.go",
+      "status": "tentative",
+      "uses": 1
+    },
+    "relay_internal_ratelimit_ratelimit": {
+      "code_fingerprint": "65167867269196dfa1209916751007d09c555a2337b7b9d5b47597d436b74bc2",
+      "label": "ratelimit.go",
+      "last": "2026-07-05T02:35:09.406622+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T02:35:09.406622+00:00",
+          "outcome": "useful",
+          "q": "can you fix the relay and redeploy a relay with the fix?"
+        }
+      ],
+      "score": 0.959843098,
+      "source_file": "relay/internal/ratelimit/ratelimit.go",
+      "status": "tentative",
+      "uses": 1
+    },
+    "safebrowsing_service": {
+      "code_fingerprint": "1bbde8cc2c69c2f64de65c3c8594324fa010f67354a680c298538d78bae0957d",
+      "label": "Service",
+      "last": "2026-07-05T20:36:40.084452+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T20:36:40.084452+00:00",
+          "outcome": "useful",
+          "q": "then way am I unable to access orgdash?"
+        }
+      ],
+      "score": 0.976644542,
+      "source_file": "relay/internal/safebrowsing/safebrowsing.go",
+      "status": "tentative",
+      "uses": 1
+    },
+    "stiq_pictures_handoff_dashboard_issuer": {
+      "code_fingerprint": "bc9bfbc4c034a5003521b27d09f6f7fed5551423d087b6f32f7b1a9d64082007",
+      "label": "Dashboard (issuer/)",
+      "last": "2026-07-05T20:40:49.987027+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T20:40:49.987027+00:00",
+          "outcome": "useful",
+          "q": "it's just that the org dash is very slow to load, would it be better if I run it on another instant? or smth like that"
+        },
+        {
+          "date": "2026-07-05T20:36:40.084452+00:00",
+          "outcome": "useful",
+          "q": "then way am I unable to access orgdash?"
+        }
+      ],
+      "score": 1.953354354,
+      "source_file": "STIQ_PICTURES_HANDOFF.md",
+      "status": "preferred",
+      "uses": 2
+    },
+    "tor": {
+      "code_fingerprint": "1b0567b1098c763b65c98d854057a2bf42daa655921739317018f4f83c23b1d4",
+      "label": "Tor",
+      "last": "2026-07-05T20:40:49.987027+00:00",
+      "provenance": [
+        {
+          "date": "2026-07-05T20:40:49.987027+00:00",
+          "outcome": "useful",
+          "q": "it's just that the org dash is very slow to load, would it be better if I run it on another instant? or smth like that"
+        },
+        {
+          "date": "2026-07-05T20:36:40.084452+00:00",
+          "outcome": "useful",
+          "q": "then way am I unable to access orgdash?"
+        }
+      ],
+      "score": 1.953354354,
+      "source_file": "client/ios/stiq/StiqTor.swift",
+      "status": "preferred",
+      "uses": 2
+    }
+  },
+  "version": 1
+}

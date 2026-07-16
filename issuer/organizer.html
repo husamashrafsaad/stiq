@@ -630,11 +630,59 @@ input.lim:focus{border-color:var(--acc)}
 <!-- RISING -->
 <section id="tab-ranking">
   <h2>Rising Algorithm</h2>
-  <p class="sub">Tune the feed's <strong>Rising</strong> sort. Each vote's weight decays exponentially — a shorter half-life makes the feed move faster (recent votes dominate). Score weight controls how much a post's net score counts vs recent-vote velocity. Publishing signs a kind-30078 stiq:ranking event applied live in every app.</p>
-  <label style="margin-top:0">Vote half-life (hours) <span style="color:var(--mu);font-size:11px">— lower = faster-moving feed (default 3.85)</span></label>
-  <input type="text" id="rank-hl" style="width:120px;height:36px;padding:0 11px;font-size:13px">
-  <label>Score weight <span style="color:var(--mu);font-size:11px">— 0 = pure velocity; higher keeps high-scoring posts up (default 0.1)</span></label>
-  <input type="text" id="rank-sw" style="width:120px;height:36px;padding:0 11px;font-size:13px">
+  <p class="sub">Tune the feed's <strong>Rising</strong> sort. A post's score adds up <strong>four independent signals</strong> — time, votes, comments, and all-time score — then scales the total by the post's <strong>type</strong> and <strong>length</strong>. Every weight is <strong>0 = off</strong>, so any signal can be switched out of the algorithm entirely. All four are measured on the same scale, so the weights are directly comparable: at equal weight, a vote and a comment count the same. Publishing signs a kind-30078 stiq:ranking event applied live in every app.</p>
+  <pre style="background:var(--surf);border:1px solid var(--bdr);border-radius:6px;padding:11px;font-family:var(--mono);font-size:11px;color:var(--mu);overflow-x:auto;margin:0 0 4px">( time×freshness + votes×log(1+recent votes) + comments×log(1+recent commenters) + score×log(1+score) ) × type × ( 1 + length×log(1+words) )</pre>
+
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:22px;align-items:start">
+   <div>
+    <h3 style="font-size:13px;margin:18px 0 0">⏱ Time <span style="color:var(--mu);font-weight:normal;font-size:11px">— freshness, on its own clock</span></h3>
+    <p class="sub" style="margin-top:4px">Time is its <strong>own signal, independent of votes</strong>: a post starts at full freshness the moment it's published and decays from there, whether or not anyone has voted. This is what lets a brand-new post surface before it gets its first vote. Set the weight to 0 and age only reaches the feed through the timestamps of a post's votes.</p>
+    <label style="margin-top:0">Time weight <span style="color:var(--mu);font-size:11px">— default 1</span></label>
+    <input type="text" id="rank-tw" style="width:110px;height:34px;padding:0 11px;font-size:13px">
+    <label>Freshness half-life (hours) <span style="color:var(--mu);font-size:11px">— time until a post is half as fresh (default 6)</span></label>
+    <input type="text" id="rank-thl" style="width:110px;height:34px;padding:0 11px;font-size:13px">
+
+    <h3 style="font-size:13px;margin:22px 0 0">▲ Votes</h3>
+    <p class="sub" style="margin-top:4px">Recent votes, each decaying on its own half-life, so a burst of interest now outranks a stale favourite. Damped, so a landslide can't drown every other signal. <strong>Score</strong> is separate: it's the post's all-time approval, which keeps proven posts visible below actively-rising ones.</p>
+    <label style="margin-top:0">Vote weight <span style="color:var(--mu);font-size:11px">— default 1</span></label>
+    <input type="text" id="rank-vw" style="width:110px;height:34px;padding:0 11px;font-size:13px">
+    <label>Vote half-life (hours) <span style="color:var(--mu);font-size:11px">— lower = recent votes dominate (default 3.85)</span></label>
+    <input type="text" id="rank-hl" style="width:110px;height:34px;padding:0 11px;font-size:13px">
+    <label>Score weight <span style="color:var(--mu);font-size:11px">— 0 = pure velocity (default 0.1)</span></label>
+    <input type="text" id="rank-sw" style="width:110px;height:34px;padding:0 11px;font-size:13px">
+   </div>
+   <div>
+    <h3 style="font-size:13px;margin:18px 0 0">💬 Comments</h3>
+    <p class="sub" style="margin-top:4px">How much active discussion lifts a post. Counts <strong>distinct people</strong>, not comments — one member replying fifty times is one person talking, not a crowd — and each commenter decays on the half-life below, so a thread that died yesterday stops rising however long it got. <strong>Default 0 = comments don't affect Rising.</strong></p>
+    <label style="margin-top:0">Comment weight <span style="color:var(--mu);font-size:11px">— same scale as votes (default 0)</span></label>
+    <input type="text" id="rank-cw" style="width:110px;height:34px;padding:0 11px;font-size:13px">
+    <label>Comment half-life (hours) <span style="color:var(--mu);font-size:11px">— independent of the vote half-life (default 6)</span></label>
+    <input type="text" id="rank-chl" style="width:110px;height:34px;padding:0 11px;font-size:13px">
+
+    <h3 style="font-size:13px;margin:22px 0 0">📏 Length</h3>
+    <p class="sub" style="margin-top:4px">Rewards longer, more substantial writing. Measured in <strong>words of prose</strong> — pictures and voice notes never count, so a one-word note carrying a big picture is not a long post. The boost saturates, so a 5,000-word wall doesn't bury a good 500-word piece. <strong>Default 0 = length doesn't affect Rising.</strong></p>
+    <label style="margin-top:0">Length weight <span style="color:var(--mu);font-size:11px">— at 0.5 a 500-word post ranks ~2.6× a two-word one (default 0)</span></label>
+    <input type="text" id="rank-lw" style="width:110px;height:34px;padding:0 11px;font-size:13px">
+
+    <h3 style="font-size:13px;margin:22px 0 0">📄 Type</h3>
+    <p class="sub" style="margin-top:4px">Promote a whole post type — e.g. set <strong>Article</strong> to 1.5 to rank articles half again as high as notes. This multiplies a post's <em>whole</em> score, so it's proportional, not a handout: a dead article still won't outrank a lively note. Pictures and voice notes ride inside a note or an article, so they follow their carrier's weight. <strong>1 = neutral.</strong></p>
+    <p class="sub" style="margin-top:6px"><strong>These two stack.</strong> Articles are long by definition, so raising Article <em>and</em> Length multiplies the same posts twice — an article at 1.5 with Length 0.3 ends up around 4–5× a short note, not 1.5×. The preview below shows the real total; trust it over the individual numbers.</p>
+    <table>
+      <thead><tr><th>Type</th><th>Weight</th></tr></thead>
+      <tbody>
+        <tr><td>Note <span style="color:var(--mu);font-size:11px">(short, tweet-like)</span></td>
+          <td><input type="text" id="rank-ty-n" class="lim" title="Multiplier on a note's Rising score; 1 = neutral"></td></tr>
+        <tr><td>Article <span style="color:var(--mu);font-size:11px">(titled long-form)</span></td>
+          <td><input type="text" id="rank-ty-a" class="lim" title="Multiplier on an article's Rising score; 1 = neutral"></td></tr>
+      </tbody>
+    </table>
+   </div>
+  </div>
+
+  <h3 style="font-size:13px;margin:26px 0 0">👁 Preview <span style="color:var(--mu);font-weight:normal;font-size:11px">— how these weights would order a sample feed, live as you type</span></h3>
+  <p class="sub" style="margin-top:4px">Six representative posts, ranked by the weights above. The bar shows what each signal contributed, so you can see <em>why</em> a post is where it is. Illustrative only — it does not read your live feed, and nothing here is published until you press the button.</p>
+  <div id="rank-preview" style="background:var(--surf);border:1px solid var(--bdr);border-radius:6px;padding:13px"></div>
+
   <div class="row">
     <button class="btn" id="pub-ranking-btn" onclick="publishRanking()">⇪ Save &amp; publish ranking</button>
   </div>

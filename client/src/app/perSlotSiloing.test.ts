@@ -206,7 +206,7 @@ describe('per-account (slot) siloing', () => {
       authorNoteMax: 280,
     };
     const customReasons: ReasonsConfig = {buckets: DEFAULT_REASONS.buckets, reportThreshold: 7};
-    const customRanking: RankingConfig = {halfLifeHours: 7.5, scoreWeight: 0.5};
+    const customRanking: RankingConfig = {...DEFAULT_RANKING, halfLifeHours: 7.5, scoreWeight: 0.5};
     const withConfig: EnrolledCommunity = {
       ...recA,
       tagPolicy: customTagPolicy,

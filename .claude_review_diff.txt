@@ -1,0 +1,1137 @@
+diff --git a/client/App.tsx b/client/App.tsx
+index 1f93bd5..8b28ce9 100644
+--- a/client/App.tsx
++++ b/client/App.tsx
+@@ -33,7 +33,7 @@ import {
+ } from './src/tor';
+ // Not yet re-exported from './src/tor' (P2 multi-mirror onion-auth, synthesis §1.7/§1.9) — imported
+ // straight from the module, matching this file's existing direct-module imports (e.g. './src/tor/bridges').
+-import {getActiveOnionAuthExtra} from './src/tor/onionAuth';
++import {getActiveOnionAuthExtra, preserveDisplacedActivePrimary} from './src/tor/onionAuth';
+ import type {ConnectionState} from './src/connection';
+ import {AppShell} from './src/app';
+ import {StiqAlertHost} from './src/ui/StiqAlert';
+@@ -86,6 +86,7 @@ import {
+   runCredentialExchange,
+   type ExchangeResult,
+   type PreparedCredentialExchange,
++  type CircuitHooks,
+ } from './src/onboarding/exchange';
+ import {RealBlindRsa} from './src/onboarding/realBlindRsa';
+ import type {Community} from './src/onboarding/community';
+@@ -202,6 +203,7 @@ const INITIAL: AppSnapshot = {
+   modScopes: [],
+   sendStatus: new Map(),
+   sendReasons: new Map(),
++  sendQueuedOffline: new Set(),
+   tagPolicy: DEFAULT_TAG_POLICY,
+   labels: DEFAULT_LABELS,
+   postRules: DEFAULT_POST_RULES,
+@@ -214,6 +216,7 @@ const INITIAL: AppSnapshot = {
+   lockedPostIds: [],
+   pinnedPostIds: [],
+   storeVersions: {channels: 0, groups: 0, identity: 0},
++  syncing: false,
+ };
+ 
+ /**
+@@ -330,7 +333,12 @@ function App(): React.JSX.Element {
+   const enrolledRef = useRef(false);
+   /** Set during setup() once the Tor manager exists — runs the automated enroll exchange. */
+   const exchangeFnRef = useRef<
+-    ((community: Community, inviteCode: string) => Promise<ExchangeResult>) | null
++    | ((
++        community: Community,
++        inviteCode: string,
++        hooks?: CircuitHooks,
++      ) => Promise<ExchangeResult>)
++    | null
+   >(null);
+   // Releases the temporary join-code onion credential after enrollment completes, or restores the
+   // active community's credential when an additive join is cancelled.
+@@ -462,7 +470,16 @@ function App(): React.JSX.Element {
+       // Secondary-mirror reach credentials (P2 §1.7/§1.9 multi-relay client transport). Inert
+       // until a joined community actually carries a distinct-key secondary mirror — the active
+       // community's onion-auth set is empty otherwise, so a single-mirror build is unaffected.
+-      resolveOnionAuthExtra: () => getActiveOnionAuthExtra(),
++      // Also folds in the ACTIVE community's primary credential when a pending join's
++      // onboardingOnionAuth override has displaced it from the native "primary" slot (A3: multi-
++      // community onion-auth clobber) — see preserveDisplacedActivePrimary.
++      resolveOnionAuthExtra: () =>
++        preserveDisplacedActivePrimary(
++          getActiveOnionAuthExtra(),
++          getActiveOnionAuth(),
++          onboardingOnionAuth !== undefined,
++          onboardingOnionAuth ?? null,
++        ),
+     });
+     // Expose the manager to the render body for the signed-update fetches (T9). Cleared on unmount
+     // (below) so a stale manager can't be dialed after teardown.
+@@ -1619,12 +1636,16 @@ function App(): React.JSX.Element {
+       let pendingEnrollment: PendingEnrollment | null = null;
+       let exchangeFlight: {key: string; promise: Promise<ExchangeResult>} | null = null;
+       let completedEnrollment: {key: string; result: Extract<ExchangeResult, {ok: true}>} | null = null;
++      // Latches the key of the exchange whose transport circuit has opened. A second caller that
++      // attaches to an already-in-flight exchange (below) replays onCircuitOpen synchronously from
++      // this instead of missing the event, mirroring torSocket.ts's late-subscriber onOpen replay.
++      let circuitOpenedForKey: string | null = null;
+ 
+       // Open a dedicated socket to the community's OWN relay (from the join code, which may differ
+       // from the active feed relay). Calls for the same invite are single-flight: a Tor state blip
+       // can remount the exchange phase, but it must attach to the existing round-trip instead of
+       // launching a second request while the first may already have consumed the invite.
+-      exchangeFnRef.current = (community, inviteCode): Promise<ExchangeResult> => {
++      exchangeFnRef.current = (community, inviteCode, hooks): Promise<ExchangeResult> => {
+         const key = `${community.relayUrl}\u0000${community.organizerPubkey ?? ''}\u0000${inviteCode}`;
+         // The screen intentionally leaves the exchange phase when Tor reports a drop. A response can
+         // still win that race just before the socket closes; retain it so the remounted phase consumes
+@@ -1633,6 +1654,9 @@ function App(): React.JSX.Element {
+           return Promise.resolve(completedEnrollment.result);
+         }
+         if (exchangeFlight?.key === key) {
++          if (circuitOpenedForKey === key) {
++            hooks?.onCircuitOpen?.();
++          }
+           return exchangeFlight.promise;
+         }
+ 
+@@ -1738,6 +1762,11 @@ function App(): React.JSX.Element {
+             // A new WebSocket can otherwise reuse the same failed onion rendezvous circuit.
+             // Rotate before attempts 2/3; runCredentialExchange's backoff gives NEWNYM time to land.
+             onRetry: () => requestNewTorCircuit(),
++            onCircuitOpen: () => {
++              circuitOpenedForKey = key;
++              hooks?.onCircuitOpen?.();
++            },
++            onCircuitFailed: reason => hooks?.onCircuitFailed?.(reason),
+           });
+           if (result.ok && pendingEnrollment === entry) {
+             pendingEnrollment = null;
+@@ -2676,6 +2705,8 @@ function App(): React.JSX.Element {
+       onCheckModLimit={action => runtimeRef.current?.checkModLimit(action) ?? null}
+       sendStatus={snapshot.sendStatus}
+       sendReasons={snapshot.sendReasons}
++      sendQueuedOffline={snapshot.sendQueuedOffline}
++      syncing={snapshot.syncing}
+       incomingJoinCode={incomingJoinCode}
+       onJoinCodeConsumed={() => setIncomingJoinCode(null)}
+       pendingNav={pendingNav}
+@@ -2686,8 +2717,8 @@ function App(): React.JSX.Element {
+       onSetNotificationPrefs={(p: NotificationPrefs) => { void runtimeRef.current?.setNotificationPrefs(p); }}
+       onMarkNotificationRead={(id: string) => { void runtimeRef.current?.markNotificationRead(id); }}
+       onMarkAllNotificationsRead={() => { void runtimeRef.current?.markAllNotificationsRead(); }}
+-      onAutoExchange={(community, inviteCode) =>
+-        exchangeFnRef.current?.(community, inviteCode) ??
++      onAutoExchange={(community, inviteCode, hooks) =>
++        exchangeFnRef.current?.(community, inviteCode, hooks) ??
+         Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})
+       }
+       onEnroll={async (session, pin, duressPin, gradient, handle) => {
+@@ -2712,6 +2743,7 @@ function App(): React.JSX.Element {
+       onVerifyPin={async pin => (await runtimeRef.current?.verifyPin(pin)) ?? false}
+       onWipe={() => { void runtimeRef.current?.wipeAllData(); }}
+       onUserActivity={() => runtimeRef.current?.touch()}
++      onSetScrolling={scrolling => runtimeRef.current?.setScrolling(scrolling)}
+       onSubmitPin={async pin =>
+         (await runtimeRef.current?.submitPin(pin)) ?? 'rejected'
+       }
+diff --git a/client/src/app/AppRuntime.ts b/client/src/app/AppRuntime.ts
+index 964275b..572d684 100644
+--- a/client/src/app/AppRuntime.ts
++++ b/client/src/app/AppRuntime.ts
+@@ -550,6 +550,12 @@ export interface AppSnapshot {
+   sendStatus: ReadonlyMap<string, SendStatus>;
+   /** Per-event relay rejection reason (only ids the relay rejected) — shown next to "failed". */
+   sendReasons: ReadonlyMap<string, string>;
++  /**
++   * Ids whose 'sending' sendStatus is a pre-connect QUEUE (relay/Tor not up yet) rather than an
++   * active in-flight publish — see Outbox.queuedOfflineIds(). Render-only distinction so the feed can
++   * show "Queued — connecting…" instead of "Sending…" (M7).
++   */
++  sendQueuedOffline: ReadonlySet<string>;
+   /** Active community's tag policy (organizer-defined). */
+   tagPolicy: TagPolicy;
+   /** Organizer-defined post labels (drives composer + feed chips). */
+@@ -593,6 +599,14 @@ export interface AppSnapshot {
+   };
+   /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
+   notifUnreadCount: number;
++  /**
++   * True while a relay sync round is in progress (see setRelaySyncing/relaySyncing — the same signal
++   * that widens the deferred-emit throttle). Cheap primitive read, not store-derived: never gates or
++   * forces a feed rebuild. Drives a quiet "Syncing…" indicator (M7) so the widened 1 Hz cadence during
++   * a backlog reads as intentional rather than laggy. Always false on the idle/locked snapshot — no
++   * sync UI is on screen behind the lock gate.
++   */
++  syncing: boolean;
+ }
+ 
+ /**
+@@ -1679,10 +1693,11 @@ export class AppRuntime {
+    *
+    *  Wrapped so that an empty wallet NEVER blocks or surfaces to the user: if the blind signer throws
+    *  BlindTokensExhausted, we transparently draw a fresh batch (host-provided drawTokensNow) and retry
+-   *  once. Drawing is normally proactive (on connect/foreground), so this on-demand path is a rare
+-   *  safety net — but it's what makes the anti-spam token an invisible background detail rather than a
+-   *  "draw tokens" prompt. If no draw capability is wired or the draw fails, the original error
+-   *  propagates (tests / offline). */
++   *  once. Drawing is normally proactive (on connect/foreground) PLUS a low-water refill fired after
++   *  every successful spend (see maybeRefillWallet below), so this on-demand path is a rare safety net
++   *  — but it's what makes the anti-spam token an invisible background detail rather than a "draw
++   *  tokens" prompt. If no draw capability is wired or the draw fails, the original error propagates
++   *  (tests / offline). */
+   private get feedSigner(): Signer {
+     const inner = (this.contentSigner ?? this.identity)!;
+     const drawNow = this.deps.drawTokensNow;
+@@ -1699,11 +1714,15 @@ export class AppRuntime {
+     return {
+       sign: async unsigned => {
+         try {
+-          return await inner.sign(unsigned);
++          const event = await inner.sign(unsigned);
++          this.maybeRefillWallet(drawNow); // fire-and-forget low-water top-up; never blocks the write
++          return event;
+         } catch (e) {
+           if (!(e instanceof BlindTokensExhausted)) throw e;
+           // Top up behind the scenes, then retry exactly once. A second exhaustion (draw yielded
+-          // nothing — offline, or the organizer's per-epoch cap is genuinely hit) propagates.
++          // nothing — offline, or the organizer's per-epoch cap is genuinely hit) propagates. No
++          // maybeRefillWallet here — drawNow() just topped the wallet up as part of handling the
++          // exhaustion itself, so an immediate low-water re-check would be redundant.
+           const drew = await drawNow();
+           if (!drew) throw e;
+           return inner.sign(unsigned);
+@@ -1712,6 +1731,38 @@ export class AppRuntime {
+     };
+   }
+ 
++  /** Below this many unspent tokens, a successful spend (see feedSigner above) fires a background
++   *  refill so the wallet restocks long before it can hit zero and force the RARE on-demand
++   *  draw-and-retry to actually engage. Well under DRAW_BATCH so one top-up lasts a good while. */
++  private static readonly LOW_WATER_REFILL_THRESHOLD = 15;
++
++  /** Guards the low-water refill so a burst of spends landing in the same tick (post + vote + comment
++   *  all completing together) fires at most ONE drawTokensNow() rather than stacking draws. Set
++   *  SYNCHRONOUSLY (before the async wallet-count check) so two back-to-back calls can't both slip
++   *  past the guard while the first is still awaiting; cleared in the draw's finally regardless of
++   *  outcome, so a later spend can try again. */
++  private _lowWaterRefillInFlight = false;
++
++  /** Fire-and-forget: never awaited on a write path (see feedSigner). Checks the wallet AFTER a
++   *  successful spend and, if it dropped below LOW_WATER_REFILL_THRESHOLD, draws a fresh batch in the
++   *  background via the same host-provided drawTokensNow used for the on-demand safety net. */
++  private maybeRefillWallet(drawNow: () => Promise<boolean>): void {
++    if (this._lowWaterRefillInFlight || !this.wallet) return;
++    this._lowWaterRefillInFlight = true;
++    void (async () => {
++      try {
++        const wallet = this.wallet; // snapshot — a switch mid-check must not query/refill the wrong account
++        if (wallet && (await wallet.count()) < AppRuntime.LOW_WATER_REFILL_THRESHOLD) {
++          await drawNow();
++        }
++      } catch {
++        // best-effort background top-up — a later spend retries
++      } finally {
++        this._lowWaterRefillInFlight = false;
++      }
++    })();
++  }
++
+   /**
+    * How many blind posting tokens to draw per top-up. Deliberately generous: every post, comment,
+    * AND reaction/vote spends one token, so an active member burns them fast, and the whole point is
+@@ -2509,7 +2560,7 @@ export class AppRuntime {
+         // queued ("sending") so it shows a quiet progress bar, not a red "failed" badge, and let
+         // onRelayConnected() re-deliver it automatically once the relay (re)connects. Marking it
+         // failed here is exactly what made a post composed during "Connecting…" look broken.
+-        await this.outbox.markSending(event.id);
++        await this.outbox.markSending(event.id, true); // queued offline — see queuedOfflineIds()
+         await this.syncDmEcho(event, 'sending');
+         // Also self-drive a bounded local retry (see scheduleResend) rather than relying SOLELY on
+         // the next reconnect — a single blind post's dedicated Tor circuit can fail transiently
+@@ -2893,6 +2944,7 @@ export class AppRuntime {
+           : [],
+       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
+       sendReasons: this.outbox.reasons(),
++      sendQueuedOffline: this.outbox.queuedOfflineIds(),
+       tagPolicy: this.tagPolicy,
+       labels: this.labels,
+       postRules: this.postRules,
+@@ -2911,6 +2963,7 @@ export class AppRuntime {
+         identity: this._identityVersion,
+       },
+       notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
++      syncing: this.relaySyncing(),
+     };
+     this._lastSnapshot = snapshot;
+     return snapshot;
+@@ -2939,6 +2992,7 @@ export class AppRuntime {
+       modScopes: EMPTY_SCOPES,
+       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
+       sendReasons: this.outbox.reasons(),
++      sendQueuedOffline: this.outbox.queuedOfflineIds(),
+       tagPolicy: this.tagPolicy,
+       labels: this.labels,
+       postRules: this.postRules,
+@@ -2962,6 +3016,10 @@ export class AppRuntime {
+       // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
+       // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.
+       notifUnreadCount: 0,
++      // Nothing sync-related renders behind the lock gate / off the splash critical path — always
++      // false here regardless of the live relaySyncing() flag; the real build (unlock/deferred-heavy
++      // lift) picks up the true value immediately.
++      syncing: false,
+     };
+   }
+ 
+@@ -6942,14 +7000,17 @@ export class AppRuntime {
+   }
+ 
+   /**
+-   * Optimistically render an unsigned feed write (comment / vote) INSTANTLY, then draw+sign AFTER and
+-   * swap the placeholder for the real signed event — or, on failure, drop the placeholder and
+-   * propagate. Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a switch mid-draw
+-   * DROPS the write (never delivered into the other account) rather than leaking it. Unlike post(),
+-   * comment/vote are not queued for durable recovery (a re-tap / re-comment is cheap); the win here is
+-   * the instant render + the silo guard. `sign` is invoked once to produce the real signed event.
++   * Optimistically render an unsigned feed write (comment / vote / pinned-comment / promote) INSTANTLY,
++   * then draw+sign AFTER and swap the placeholder for the real signed event — or, on failure, drop the
++   * placeholder and propagate. Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a
++   * switch mid-draw DROPS the write (never delivered into the other account) rather than leaking it.
++   * Unlike post(), these writes are not queued for durable recovery (a re-tap / re-comment is cheap);
++   * the win here is the instant render + the silo guard. `sign` is invoked once to produce the real
++   * signed event. Returns the delivered event, or null when the silo guard dropped it — callers with a
++   * dependent follow-up write (promoteChannelPost's source-message edit) chain off that return value;
++   * callers that don't need it (vote/comment) simply await and ignore it.
+    */
+-  private async signOptimisticWrite(unsigned: UnsignedEvent, sign: () => Promise<Event>): Promise<void> {
++  private async signOptimisticWrite(unsigned: UnsignedEvent, sign: () => Promise<Event>): Promise<Event | null> {
+     const cid = this.activeCid;
+     const slotId = this.activeSlotId;
+     const id = this.localComposeId();
+@@ -6959,10 +7020,11 @@ export class AppRuntime {
+       if (cid !== this.activeCid || slotId !== this.activeSlotId) {
+         this.discardPlaceholder(id); // switched away mid-draw — never deliver into the other account
+         this.emit();
+-        return;
++        return null;
+       }
+       this.discardPlaceholder(id);
+       await this.publishOptimistic(event);
++      return event;
+     } catch (e) {
+       this.discardPlaceholder(id);
+       this.emit();
+@@ -6995,11 +7057,14 @@ export class AppRuntime {
+       if (sourceGid && (this.isPrivateSpace(sourceGid) || isEncryptedSpace(sourceGid))) return;
+     }
+     const body = this.withMyName(content);
+-    // 1) Publish the canonical feed thread (article if titled, else a plain note).
+-    const feedEvent = title
+-      ? await publishArticle(this.feedSigner, title, body, tags, undefined, label)
+-      : await publishPost(this.feedSigner, body, tags, this.mediaForContent(content), contentWarning);
+-    await this.publishOptimistic(feedEvent);
++    // 1) Publish the canonical feed thread (article if titled, else a plain note). Build the UNSIGNED
++    // template FIRST and render it optimistically via signOptimisticWrite — mirrors post()'s
++    // publish-durability fix (#3/#5): promoting must not block on a Tor blind-token draw.
++    const unsigned = title
++      ? buildArticle(title, body, tags, undefined, label)
++      : buildPost(body, tags, this.mediaForContent(content), contentWarning);
++    const feedEvent = await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
++    if (!feedEvent) return; // silo guard dropped it (switched community/account mid-draw)
+     // 2) Edit the source channel/group message in place: final text + the promoted marker.
+     let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
+     if (message.kind === Kind.LiveChat) {
+@@ -7042,13 +7107,14 @@ export class AppRuntime {
+     await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
+   }
+ 
+-  /** Publish or update the pinned/accompanying comment on one of the author's own posts. */
++  /** Publish or update the pinned/accompanying comment on one of the author's own posts. Rendered
++   *  optimistically BEFORE the blind draw+sign (which can await a Tor token draw for seconds), same as
++   *  vote/comment — see signOptimisticWrite. */
+   async setPinnedComment(postId: string, postAuthorPubkey: string, postKind: number, content: string): Promise<void> {
+     if (!this.identity) return;
+     const postRef: EventRef = {id: postId, pubkey: postAuthorPubkey, kind: postKind};
+     const unsigned = buildPinnedComment(content, postRef);
+-    const event = await this.feedSigner.sign(unsigned);
+-    await this.publishOptimistic(event);
++    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
+   }
+ 
+   /**
+@@ -7094,6 +7160,10 @@ export class AppRuntime {
+       clearTimeout(this._refreshInboxTimer);
+       this._refreshInboxTimer = undefined;
+     }
++    if (this._scrollExpiryTimer !== undefined) {
++      clearTimeout(this._scrollExpiryTimer);
++      this._scrollExpiryTimer = undefined;
++    }
+     // Flush any pending debounced persists so nothing is lost on shutdown.
+     void this.flushSentMessages();
+     void this.flushFailedWraps();
+@@ -7125,12 +7195,24 @@ export class AppRuntime {
+    * can never leave the app permanently on the widened throttle.
+    */
+   private static readonly RELAY_SYNCING_MAX_MS = 60_000;
++  /**
++   * Stale-flag cap for the scroll park below (same backstop role as RELAY_SYNCING_MAX_MS): a scroll
++   * that never reports settling (a missed onScrollEndDrag/onMomentumScrollEnd) can't wedge deferred
++   * emits forever — auto-clears and flushes after this many ms of continuous _scrolling.
++   */
++  private static readonly RELAY_SCROLL_MAX_MS = 1_200;
+   /** Date.now() when the current relay sync round started; undefined = not syncing. */
+   private _relaySyncingSince: number | undefined;
+   /** App is backgrounded (no UI visible) — deferred emits park until foreground. */
+   private _appBackgrounded = false;
+   /** A deferred emit arrived while backgrounded; flush one emitDeferred on foreground. */
+   private _emitPendingWhileBackgrounded = false;
++  /** Feed list is mid-drag/fling (MainScreen onScrollBeginDrag..settle) — deferred emits park. */
++  private _scrolling = false;
++  /** A deferred emit arrived while scrolling; flush one emitDeferred on settle. */
++  private _emitPendingWhileScrolling = false;
++  /** RELAY_SCROLL_MAX_MS backstop timer; cleared on any explicit setScrolling call. */
++  private _scrollExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+ 
+   /**
+    * Relay sync-in-progress signal (App.tsx: set true when the relay (re)connects and opens its
+@@ -7162,11 +7244,43 @@ export class AppRuntime {
+     }
+   }
+ 
++  /**
++   * Scroll signal (MainScreen FeedList: true on onScrollBeginDrag, false on onScrollEndDrag /
++   * onMomentumScrollEnd — both firing is fine, this is idempotent). While scrolling, relay-driven
++   * DEFERRED emits park: a full snapshot build + whole-tree render mid-drag is exactly what makes the
++   * list jump under the user's finger during a sync burst. Settling flushes at most ONE coalesced
++   * deferred emit so the feed catches up. Self-expires after RELAY_SCROLL_MAX_MS so a missed
++   * scroll-end callback can never wedge emits permanently. Urgent emits (the user's own optimistic
++   * post/vote/comment) are untouched — see emit().
++   */
++  setScrolling(scrolling: boolean): void {
++    this._scrolling = scrolling;
++    if (this._scrollExpiryTimer !== undefined) {
++      clearTimeout(this._scrollExpiryTimer);
++      this._scrollExpiryTimer = undefined;
++    }
++    if (scrolling) {
++      this._scrollExpiryTimer = setTimeout(() => {
++        this._scrollExpiryTimer = undefined;
++        this.setScrolling(false); // liveness backstop — no scroll-end callback ever arrived
++      }, AppRuntime.RELAY_SCROLL_MAX_MS);
++      return;
++    }
++    if (this._emitPendingWhileScrolling) {
++      this._emitPendingWhileScrolling = false;
++      this.emitDeferred();
++    }
++  }
++
+   private emitDeferred(): void {
+     if (this._appBackgrounded) {
+       this._emitPendingWhileBackgrounded = true; // park — flushed by setAppBackgrounded(false)
+       return;
+     }
++    if (this._scrolling) {
++      this._emitPendingWhileScrolling = true; // park — flushed by setScrolling(false) or self-expiry
++      return;
++    }
+     if (this._deferredTimer !== undefined) return;
+     const throttleMs = this.relaySyncing()
+       ? AppRuntime.RELAY_EMIT_THROTTLE_SYNCING_MS
+@@ -7178,6 +7292,9 @@ export class AppRuntime {
+   }
+ 
+   private emit(urgent = true): void {
++    // Urgent (user-action) emits are never parked, and this fresh snapshot already reflects whatever
++    // a concurrent scroll had parked — clear the flag so settle doesn't fire a redundant catch-up.
++    if (urgent) this._emitPendingWhileScrolling = false;
+     const snapshot = this.getSnapshot();
+     for (const listener of this.listeners) {
+       listener(snapshot, urgent);
+diff --git a/client/src/app/AppShell.tsx b/client/src/app/AppShell.tsx
+index 49ce602..03ea217 100644
+--- a/client/src/app/AppShell.tsx
++++ b/client/src/app/AppShell.tsx
+@@ -70,6 +70,12 @@ export interface AppShellProps {
+   sendStatus: ReadonlyMap<string, SendStatus>;
+   /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
+   sendReasons?: ReadonlyMap<string, string>;
++  /** Ids whose 'sending' status is a pre-connect queue (relay/Tor not up yet) rather than an active
++   *  in-flight publish — see AppSnapshot.sendQueuedOffline / Outbox.queuedOfflineIds(). Drives
++   *  "Queued — connecting…" vs "Sending…" in the feed (M7). */
++  sendQueuedOffline?: ReadonlySet<string>;
++  /** True while a relay sync round is in progress — drives the quiet "Syncing…" header pill (M7). */
++  syncing?: boolean;
+   /** Retry a failed optimistic write. */
+   onRetry?: (eventId: string) => void;
+   /** Cancel an unsent write (stop retrying + drop the local copy). */
+@@ -81,6 +87,7 @@ export interface AppShellProps {
+   onAutoExchange?: (
+     community: import('../onboarding/community').Community,
+     inviteCode: string,
++    hooks?: import('../onboarding/exchange').CircuitHooks,
+   ) => Promise<import('../onboarding/exchange').ExchangeResult>;
+   onEnroll?: (
+     session: Session,
+@@ -103,6 +110,9 @@ export interface AppShellProps {
+   onSubmitPin?: (pin: string) => Promise<UnlockOutcome>;
+   /** Called on any user interaction; resets the auto-lock inactivity timer. */
+   onUserActivity?: () => void;
++  /** M5: feed list drag/fling start-stop (AppRuntime.setScrolling) — parks deferred relay-driven
++   *  re-renders for the duration so a sync burst can't jump the list under the user's finger. */
++  onSetScrolling?: (scrolling: boolean) => void;
+   onSubmit: (content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
+   /** No.5: promote a channel post into a feed thread (publishes a feed post + marks the channel message). */
+   onPromoteChannelPost?: (message: import('nostr-tools/pure').Event, content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
+@@ -368,10 +378,13 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
+           onCheckModLimit={props.onCheckModLimit}
+           sendStatus={props.sendStatus}
+           sendReasons={props.sendReasons}
++          sendQueuedOffline={props.sendQueuedOffline}
++          syncing={props.syncing}
+           connection={props.connection}
+           torBootstrap={props.torBootstrap}
+           torPhase={props.torPhase}
+           onUserActivity={props.onUserActivity}
++          onSetScrolling={props.onSetScrolling}
+           onRetry={props.onRetry}
+           onCancelSend={props.onCancelSend}
+           onSubmit={props.onSubmit}
+diff --git a/client/src/app/screens/MainScreen.tsx b/client/src/app/screens/MainScreen.tsx
+index df670ab..a561ab9 100644
+--- a/client/src/app/screens/MainScreen.tsx
++++ b/client/src/app/screens/MainScreen.tsx
+@@ -141,6 +141,12 @@ export interface MainScreenProps {
+   sendStatus: ReadonlyMap<string, SendStatus>;
+   /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
+   sendReasons?: ReadonlyMap<string, string>;
++  /** Ids whose 'sending' status is a pre-connect queue (relay/Tor not up yet) rather than an active
++   *  in-flight publish — drives "Queued — connecting…" vs "Sending…" on a post's send indicator (M7). */
++  sendQueuedOffline?: ReadonlySet<string>;
++  /** True while a relay sync round is in progress — shows a quiet "Syncing…" pill by the wordmark,
++   *  so the widened 1 Hz emit cadence during a backlog reads as intentional, not laggy (M7). */
++  syncing?: boolean;
+   connection: ConnectionState;
+   /** Live Tor bootstrap progress (real percent), so the offline banner can show forward progress. */
+   torBootstrap?: import('../../tor/types').BootstrapProgress | null;
+@@ -152,6 +158,9 @@ export interface MainScreenProps {
+    */
+   torPhase?: ConnectionPhase | null;
+   onUserActivity?: () => void;
++  /** M5: feed list drag/fling start-stop (AppRuntime.setScrolling) — parks deferred relay-driven
++   *  re-renders for the duration so a sync burst can't jump the list under the user's finger. */
++  onSetScrolling?: (scrolling: boolean) => void;
+   onRetry?: (eventId: string) => void;
+   onCancelSend?: (eventId: string) => void;
+   onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void;
+@@ -419,8 +428,11 @@ export function MainScreen({
+   onCheckModLimit,
+   sendStatus,
+   sendReasons,
++  sendQueuedOffline,
++  syncing,
+   connection,
+   onUserActivity,
++  onSetScrolling,
+   onRetry,
+   onCancelSend,
+   onSubmit,
+@@ -1580,11 +1592,22 @@ export function MainScreen({
+             )
+           ) : (
+             <>
+-              <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
+-                <Text style={styles.stiqTitle}>
+-                  Stiq<Text style={styles.stiqDot}>.</Text>
+-                </Text>
+-              </Pressable>
++              <View style={styles.headerLeft}>
++                <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
++                  <Text style={styles.stiqTitle}>
++                    Stiq<Text style={styles.stiqDot}>.</Text>
++                  </Text>
++                </Pressable>
++                {/* M7: quiet "background sync" legibility — present only while a relay sync round is
++                    actually running, so the widened 1 Hz emit cadence during a backlog reads as
++                    intentional rather than the app being laggy. No icon libs: a plain muted dot. */}
++                {tab === 'feed' && syncing && (
++                  <View style={styles.syncPill} accessibilityLabel="Syncing">
++                    <Text style={styles.syncDot}>●</Text>
++                    <Text style={styles.syncPillText}>Syncing…</Text>
++                  </View>
++                )}
++              </View>
+               <View style={styles.headerActions}>
+                 {searchAvailable && (
+                   <Pressable
+@@ -1832,7 +1855,10 @@ export function MainScreen({
+             onRefresh={onRefreshFeed ? handleRefresh : undefined}
+             sendStatus={sendStatus}
+             sendReasons={sendReasons}
++            sendQueuedOffline={sendQueuedOffline}
+             onScroll={feedScroll.onScroll}
++            onScrollBeginDrag={() => onSetScrolling?.(true)}
++            onScrollSettle={() => onSetScrolling?.(false)}
+             onVote={onVote}
+             onLookupEvent={onGetEvent}
+             onOpenNostrPost={openEmbedTarget}
+@@ -3122,6 +3148,16 @@ const styles = StyleSheet.create({
+   loadMoreBtn: {alignItems: 'center', paddingVertical: 12, paddingHorizontal: space.md},
+   loadMoreText: {color: colors.textMuted, fontSize: 12.5, fontWeight: '500'},
+   header: {paddingTop: 2, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
++  headerLeft: {flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1},
++  // M7: quiet background-sync pill — deliberately muted (surfaceAlt/textMuted, no accent) so it reads
++  // as ambient status, not an alert. accessibilityLabel dupes the visible text.
++  syncPill: {
++    flexDirection: 'row', alignItems: 'center', gap: 5,
++    backgroundColor: colors.surfaceAlt, borderRadius: radius.pill,
++    paddingHorizontal: 8, paddingVertical: 3,
++  },
++  syncDot: {fontSize: 7, color: colors.textMuted, lineHeight: 8},
++  syncPillText: {fontSize: typeScale.micro, color: colors.textMuted, fontWeight: weight.medium},
+   stiqTitle: {
+     // Platform serif (fonts.serif) needs an explicit weight — it carries no bundled bold.
+     fontFamily: fontSerif,
+diff --git a/client/src/feed/components/FeedList.tsx b/client/src/feed/components/FeedList.tsx
+index 8d5e1cc..474267e 100644
+--- a/client/src/feed/components/FeedList.tsx
++++ b/client/src/feed/components/FeedList.tsx
+@@ -18,12 +18,21 @@ export interface FeedListProps {
+   sendStatus?: ReadonlyMap<string, SendStatus>;
+   /** Per-event relay rejection reason (only rejected ids) — shown next to "failed". */
+   sendReasons?: ReadonlyMap<string, string>;
++  /** Ids whose 'sending' status is a pre-connect queue (relay/Tor not up yet) rather than an active
++   *  in-flight publish — drives "Queued — connecting…" vs "Sending…" on a card's send indicator (M7). */
++  sendQueuedOffline?: ReadonlySet<string>;
+   onVote?: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
+   onItemPress?: (item: FeedItem) => void;
+   onRetry?: (eventId: string) => void;
+   onCancel?: (eventId: string) => void;
+   onAuthorPress?: (authorPubkey: string) => void;
+   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
++  /** M5: drag started (park deferred relay-driven re-renders so the list doesn't jump under a sync
++   *  burst mid-scroll) — see AppRuntime.setScrolling. */
++  onScrollBeginDrag?: () => void;
++  /** M5: drag/fling settled — flush the parked deferred emit. Fired from BOTH onScrollEndDrag and
++   *  onMomentumScrollEnd (idempotent), same as the existing onScroll settle-evaluation below. */
++  onScrollSettle?: () => void;
+   /** Auto-pagination: fired as the user nears the end so more items load without a manual tap. */
+   onEndReached?: () => void;
+   onLookupEvent?: (id: string) => import('../../ui/NostrLinkPreview').NostrEventSummary | null;
+@@ -80,7 +89,7 @@ function FeedSkeleton(): React.JSX.Element {
+ }
+ 
+ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
+-  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent, header, footer, refreshing, onRefresh, connection},
++  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, sendQueuedOffline, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onScrollBeginDrag, onScrollSettle, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent, header, footer, refreshing, onRefresh, connection},
+   ref,
+ ): React.JSX.Element {
+   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
+@@ -90,6 +99,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
+       labels={labels}
+       status={sendStatus?.get(item.id)}
+       statusReason={sendReasons?.get(item.id)}
++      queuedOffline={sendQueuedOffline?.has(item.id)}
+       onVote={onVote ? dir => onVote(item.id, item.authorPubkey, dir) : undefined}
+       onPress={onItemPress ? () => onItemPress(item) : undefined}
+       onRetry={onRetry ? () => onRetry(item.id) : undefined}
+@@ -120,7 +130,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
+           : undefined
+       }
+     />
+-  ), [bookmarkedSet, labels, sendStatus, sendReasons, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent]);
++  ), [bookmarkedSet, labels, sendStatus, sendReasons, sendQueuedOffline, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent]);
+ 
+   return (
+     <FlatList
+@@ -130,11 +140,15 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
+       data={items}
+       keyExtractor={item => item.id}
+       onScroll={onScroll}
++      // M5: park deferred relay-driven emits for the duration of a drag/fling (AppRuntime.setScrolling)
++      // so a sync burst can't yank the list mid-touch.
++      onScrollBeginDrag={onScrollBeginDrag}
+       // Also evaluate on settle: a throttled onScroll drops the final resting frame when a fling
+       // stops between windows, which would otherwise leave the jump-to-top button stuck visible at
+-      // the very top. Momentum/drag end always report the true final offset.
+-      onMomentumScrollEnd={onScroll}
+-      onScrollEndDrag={onScroll}
++      // the very top. Momentum/drag end always report the true final offset. Both also flush the
++      // scroll park above — firing from either/both is harmless (setScrolling(false) is idempotent).
++      onMomentumScrollEnd={e => { onScroll?.(e); onScrollSettle?.(); }}
++      onScrollEndDrag={e => { onScroll?.(e); onScrollSettle?.(); }}
+       onEndReached={onEndReached}
+       onEndReachedThreshold={0.6}
+       scrollEventThrottle={16}
+diff --git a/client/src/feed/components/PostCard.tsx b/client/src/feed/components/PostCard.tsx
+index 8dcaab1..a72903f 100644
+--- a/client/src/feed/components/PostCard.tsx
++++ b/client/src/feed/components/PostCard.tsx
+@@ -44,6 +44,9 @@ export interface PostCardProps {
+   status?: SendStatus;
+   /** Relay's rejection reason (when status is 'rejected') — shown next to "failed". */
+   statusReason?: string;
++  /** True when `status === 'sending'` is a pre-connect queue (relay/Tor not up yet) rather than an
++   *  active in-flight publish — renders "Queued — connecting…" instead of "Sending…" (M7). */
++  queuedOffline?: boolean;
+   /** Cast / retract the viewer's vote on this post. */
+   onVote?: (direction: VoteDirection) => void;
+   onPress?: () => void;
+@@ -80,6 +83,7 @@ export const PostCard = React.memo(function PostCard({
+   labels = DEFAULT_LABELS,
+   status,
+   statusReason,
++  queuedOffline,
+   onVote,
+   onPress,
+   onRetry,
+@@ -215,7 +219,7 @@ export const PostCard = React.memo(function PostCard({
+               </View>
+               {tagsTopics}
+               <View style={s.spacer} />
+-              <SendProgress status={status} reason={statusReason} onRetry={onRetry} onCancel={onCancel} />
++              <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
+               <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
+               {moreBtn}
+             </View>
+@@ -255,7 +259,7 @@ export const PostCard = React.memo(function PostCard({
+             <Text style={s.replies}>{`${ideasN} ${ideasN === 1 ? 'idea' : 'ideas'}`}</Text>
+           </View>
+           <View style={s.spacer} />
+-          <SendProgress status={status} reason={statusReason} onRetry={onRetry} onCancel={onCancel} />
++          <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
+           {labelChip}
+           <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
+           {moreBtn}
+@@ -363,6 +367,7 @@ export const PostCard = React.memo(function PostCard({
+   prev.item === next.item &&
+   prev.status === next.status &&
+   prev.statusReason === next.statusReason &&
++  prev.queuedOffline === next.queuedOffline &&
+   (prev.moderator != null) === (next.moderator != null) &&
+   prev.moderator?.hidden === next.moderator?.hidden &&
+   prev.moderator?.locked === next.moderator?.locked &&
+diff --git a/client/src/feed/components/SendProgress.tsx b/client/src/feed/components/SendProgress.tsx
+index 6d29782..78841cb 100644
+--- a/client/src/feed/components/SendProgress.tsx
++++ b/client/src/feed/components/SendProgress.tsx
+@@ -28,9 +28,16 @@ export interface SendProgressProps {
+   onCancel?: () => void;
+   /** Nominal scale; the bar width derives from it (kept for call-site compatibility). */
+   size?: number;
++  /**
++   * True when a 'sending' status is a pre-connect QUEUE (relay/Tor not up yet) rather than an active
++   * in-flight publish (see AppSnapshot.sendQueuedOffline). Only changes the label text next to the
++   * indeterminate bar — "Queued — connecting…" instead of "Sending…" — so the deliberate wait during
++   * a sync/reconnect reads as intentional, not stuck (M7). Ignored for any other status.
++   */
++  queuedOffline?: boolean;
+ }
+ 
+-export function SendProgress({status, reason, onRetry, onCancel, size = 16}: SendProgressProps): React.JSX.Element | null {
++export function SendProgress({status, reason, onRetry, onCancel, size = 16, queuedOffline}: SendProgressProps): React.JSX.Element | null {
+   const trackWidth = Math.round(size * 2.6);
+   const segWidth = Math.round(trackWidth * 0.4);
+   const slide = useRef(new Animated.Value(0)).current;
+@@ -113,19 +120,27 @@ export function SendProgress({status, reason, onRetry, onCancel, size = 16}: Sen
+     return <Animated.Text style={[s.check, {opacity: fade}]}>✓</Animated.Text>;
+   }
+ 
+-  // In flight: thin indeterminate bar.
++  // In flight: a quiet label + thin indeterminate bar. 'sending' while queued offline (relay/Tor not
++  // up yet) reads "Queued — connecting…" instead of "Sending…" (M7) — a render-only distinction; the
++  // delivery/retry logic behind it is unchanged.
+   const translateX = slide.interpolate({
+     inputRange: [0, 1],
+     outputRange: [-segWidth, trackWidth],
+   });
++  const inFlightLabel = status === 'sending' && queuedOffline ? 'Queued — connecting…' : 'Sending…';
+   return (
+-    <View style={[s.track, {width: trackWidth}]} accessibilityLabel="sending">
+-      <Animated.View style={[s.segment, {width: segWidth, transform: [{translateX}]}]} />
++    <View style={s.inFlightWrap}>
++      <Text style={s.inFlightLabel} numberOfLines={1}>{inFlightLabel}</Text>
++      <View style={[s.track, {width: trackWidth}]} accessibilityLabel="sending">
++        <Animated.View style={[s.segment, {width: segWidth, transform: [{translateX}]}]} />
++      </View>
+     </View>
+   );
+ }
+ 
+ const s = StyleSheet.create({
++  inFlightWrap: {flexDirection: 'row', alignItems: 'center', gap: 6},
++  inFlightLabel: {fontSize: typeScale.micro, color: colors.textMuted, fontWeight: weight.regular},
+   track: {
+     height: 3,
+     borderRadius: 1.5,
+diff --git a/client/src/nostr/RelayClient.ts b/client/src/nostr/RelayClient.ts
+index 8c498ea..9a1c637 100644
+--- a/client/src/nostr/RelayClient.ts
++++ b/client/src/nostr/RelayClient.ts
+@@ -27,6 +27,7 @@ import type {EventStore} from './store';
+ import {TAG_TOKEN} from '../blind/protocol';
+ import {log} from '../util/log';
+ import {OLDER_PAGE_LIMIT} from '../config';
++import {sharedInboundBudget} from './inboundBudget';
+ 
+ /**
+  * NIP-77 set-reconciliation for the feed, run as a SUPPLEMENTAL gap-repair pass on a warm cache
+@@ -144,7 +145,13 @@ export interface RelayClientOptions {
+    * synchronous behaviour for tests; production enables it so touch handling can run during sync.
+    */
+   inboundBatchSize?: number;
+-  /** Stop an inbound batch after this much JS time even if `inboundBatchSize` was not reached. */
++  /**
++   * @deprecated No longer read by `drainInboundQueue`, which now caps its per-tick JS time against
++   * the cross-client `sharedInboundBudget` (I3) instead of a fixed slice per client — the previous
++   * mechanism this option configured let N simultaneously-live RelayClients (primary + mirrors)
++   * each spend a full slice in the same wall-clock window. Still accepted (and clamped) for
++   * call-site/back-compat; has no effect on drain pacing.
++   */
+   inboundTimeSliceMs?: number;
+   /**
+    * The relay's advertised allow-list (`caps.allowedKinds`). A GETTER because caps are negotiated
+@@ -259,6 +266,15 @@ const FETCH_CHUNK_SIZE = 25;
+ /** Briefly yield between missing-id chunks so rendering and touch dispatch get a turn. */
+ const FETCH_NEXT_CHUNK_DELAY_MS = 25;
+ const DEFAULT_INBOUND_TIME_SLICE_MS = 8;
++/**
++ * Cap on cumulative raw-frame bytes processed in a single drainInboundQueue tick (I6). A handful
++ * of large media events (each already ~200KB of base64, whose parse+verify+encrypted-INSERT alone
++ * can run 30-50ms) must not all land in the same tick just because inboundBatchSize/the shared time
++ * budget hadn't yet caught up — this ends the tick early once their combined size crosses the cap,
++ * same as the existing `processed < inboundBatchSize` count cap, and composes with it (whichever
++ * limit is hit first wins).
++ */
++const INBOUND_BYTE_CAP = 256 * 1_024;
+ const MAX_PAGINATION_PAGE_SIZE = 500;
+ 
+ interface PagedBackfillState {
+@@ -277,6 +293,19 @@ interface PagedBackfillState {
+ 
+ type IngestResult = 'stored' | 'known' | 'rejected';
+ 
++/**
++ * Events accepted (deduped + verified) during ONE drainInboundQueue tick, held here instead of
++ * stored immediately so the tick can flush them with a single saveNewBatch call at the end (M6)
++ * instead of one autocommitting INSERT per event. `ids` lets ingestEvent recognize a duplicate id
++ * arriving twice within the SAME tick — before it's durable, so `store.has()` alone can't see it
++ * yet — and classify it as 'known' (skip verify, no double-store) exactly like an already-durable
++ * duplicate.
++ */
++interface PendingIngestBatch {
++  events: Event[];
++  ids: Set<string>;
++}
++
+ /**
+  * Allowed-kinds lockstep check (C6): WARN — never reject — when any of the client's `subscribed`
+  * kinds is absent from the relay's advertised `allowedKinds`, i.e. the client asks for / accepts a
+@@ -1113,14 +1142,31 @@ export class RelayClient {
+     this.inboundTimer = undefined;
+     const started = Date.now();
+     let processed = 0;
++    let tickBytes = 0;
++    const pending: PendingIngestBatch = {events: [], ids: new Set()};
+     while (
+       this.inboundHead < this.inboundQueue.length &&
+       processed < this.inboundBatchSize &&
+-      (processed === 0 || Date.now() - started < this.inboundTimeSliceMs)
++      // Forward progress (I3/I6): the FIRST event of a tick always runs regardless of the shared
++      // budget or byte cap below, so an already-exhausted cross-client pool, or one oversized
++      // frame, can never wedge this client's queue — worst case ~one event per client per window,
++      // never zero.
++      (processed === 0 ||
++        (sharedInboundBudget.remaining(Date.now()) > 0 && tickBytes < INBOUND_BYTE_CAP))
+     ) {
+-      this.handleMessage(this.inboundQueue[this.inboundHead++]!);
++      const frame = this.inboundQueue[this.inboundHead++]!;
++      this.handleMessage(frame, pending);
+       processed++;
++      // Raw frame length is the cheap proxy for the byte cap — it's already a plain string, so
++      // this avoids re-stringifying the parsed event just to estimate cost.
++      tickBytes += frame.length;
+     }
++    this.flushPendingIngest(pending);
++    // Shared budget (I3): charge the pool for this tick's actual JS time — whatever ended the loop
++    // above (batch size, the byte cap, or the budget itself) — so every RelayClient's drain loop on
++    // the JS thread draws from the SAME bounded total instead of each capping only against its own
++    // wall clock.
++    sharedInboundBudget.charge(Date.now() - started);
+     if (this.inboundHead === this.inboundQueue.length) {
+       this.inboundQueue.length = 0;
+       this.inboundHead = 0;
+@@ -1237,19 +1283,22 @@ export class RelayClient {
+    * failure on ONE frame must never kill the socket/session or abort the batched drain loop, so
+    * every frame is processed inside this per-frame try/catch. A frame that throws is simply
+    * dropped (counted, not re-thrown) and the next frame is unaffected.
++   *
++   * `ingestBatch`, when supplied (only by `drainInboundQueue`), collects newly-accepted EVENT
++   * frames instead of storing them immediately — see {@link flushPendingIngest}.
+    */
+-  private handleMessage(data: string): void {
++  private handleMessage(data: string, ingestBatch?: PendingIngestBatch): void {
+     try {
+-      this.handleMessageUnsafe(data);
++      this.handleMessageUnsafe(data, ingestBatch);
+     } catch {
+       this.droppedFrames++;
+     }
+   }
+ 
+-  private handleMessageUnsafe(data: string): void {
++  private handleMessageUnsafe(data: string, ingestBatch?: PendingIngestBatch): void {
+     const msg = parseRelayMessage(data);
+     if (msg.type === 'EVENT' && this.knownSubIds.has(msg.subId)) {
+-      const result = this.ingestEvent(msg.event);
++      const result = this.ingestEvent(msg.event, ingestBatch);
+       this.recordPagedEvent(msg.subId, msg.event, result);
+     } else if (msg.type === 'EOSE' && this.pendingSubs.has(msg.subId)) {
+       if (!this.handlePagedEose(msg.subId)) {
+@@ -1292,7 +1341,7 @@ export class RelayClient {
+     return this.ingestEvent(event) === 'stored';
+   }
+ 
+-  private ingestEvent(event: Event): IngestResult {
++  private ingestEvent(event: Event, ingestBatch?: PendingIngestBatch): IngestResult {
+     // Accept the firehose kinds plus NIP-29 group kinds (which only arrive on an explicitly
+     // opened, group-scoped subscription — never the firehose).
+     if (!this.kinds.includes(event.kind) && !GROUP_KINDS.includes(event.kind)) {
+@@ -1316,7 +1365,12 @@ export class RelayClient {
+     // store or hand an unverified event to a store-changing listener. Known ids still fire the
+     // "seen" listeners so echo-confirmation and liveness keep working; they never re-save or reach
+     // the `eventListeners`, matching the store.save()-dedupe behaviour they had before.
+-    if (this.store.has(event.id)) {
++    //
++    // A batched drain tick also checks `ingestBatch.ids`: an event collected earlier THIS tick isn't
++    // durable yet (its saveNewBatch hasn't run), so store.has() alone can't see it — without this it
++    // would be misjudged brand-new and re-verified/re-queued instead of recognized as the same-tick
++    // duplicate it is.
++    if (this.store.has(event.id) || ingestBatch?.ids.has(event.id)) {
+       for (const listener of this.seenListeners) {
+         listener(event);
+       }
+@@ -1334,6 +1388,15 @@ export class RelayClient {
+     for (const listener of this.seenListeners) {
+       listener(event);
+     }
++    if (ingestBatch) {
++      // Only the STORE step batches: this event is verified + deduped now, exactly as above; the
++      // durable write and the store-changing listeners are deferred to flushPendingIngest() at the
++      // end of THIS SAME drain tick (M6), so a sync burst costs one transaction instead of one
++      // autocommitting INSERT per event.
++      ingestBatch.ids.add(event.id);
++      ingestBatch.events.push(event);
++      return 'stored';
++    }
+     const stored = this.store.saveNew?.(event) ?? this.store.save(event);
+     if (!stored) {
+       this.onIngestEvent?.(event);
+@@ -1346,6 +1409,35 @@ export class RelayClient {
+     return 'stored';
+   }
+ 
++  /**
++   * End-of-tick flush for `drainInboundQueue`'s batched ingest (M6): stores every event collected
++   * this tick with ONE saveNewBatch call, then fires the SAME per-event notifications ingestEvent's
++   * immediate path would have fired (`eventListeners` + `onIngestEvent`), in collection order — so
++   * batching is invisible to listeners except for landing together at tick-end instead of
++   * interleaved with parsing. Falls back to per-event saveNew/save when the store doesn't implement
++   * saveNewBatch (e.g. the in-memory test double), preserving today's exact behavior there.
++   *
++   * Each event's notification runs in its own try/catch, matching handleMessage's per-frame
++   * isolation guarantee: a listener throwing for one event must not stop the rest of the batch from
++   * being notified.
++   */
++  private flushPendingIngest(batch: PendingIngestBatch): void {
++    if (batch.events.length === 0) return;
++    const stored =
++      this.store.saveNewBatch?.(batch.events) ??
++      batch.events.filter(event => this.store.saveNew?.(event) ?? this.store.save(event));
++    for (const event of stored) {
++      try {
++        for (const listener of this.eventListeners) {
++          listener(event);
++        }
++        this.onIngestEvent?.(event);
++      } catch {
++        this.droppedFrames++;
++      }
++    }
++  }
++
+   /** Fires for every newly-stored event (drives feed re-render). */
+   onEvent(cb: (event: Event) => void): () => void {
+     this.eventListeners.add(cb);
+diff --git a/client/src/nostr/outbox.ts b/client/src/nostr/outbox.ts
+index 39a2b1e..da69d74 100644
+--- a/client/src/nostr/outbox.ts
++++ b/client/src/nostr/outbox.ts
+@@ -37,6 +37,14 @@ interface OutboxEntry {
+   status: SendStatus;
+   /** Relay's rejection reason (only set alongside status 'rejected'), surfaced next to "failed". */
+   reason?: string;
++  /**
++   * Only meaningful while status is 'sending': true when this entry is queued because the relay
++   * isn't connected yet (deliver()'s `result.offline` branch — Tor still building the circuit, or
++   * the socket dropped), as opposed to actively in flight over an open publish() call. Render-only
++   * distinction (M7 — legible sync): "Queued — connecting…" vs "Sending…". Never changes retry/resend
++   * behavior — unsent()/deliver() are untouched.
++   */
++  offline?: boolean;
+ }
+ 
+ export class Outbox {
+@@ -86,7 +94,8 @@ export class Outbox {
+     await this.storage.setItem(this.key, JSON.stringify([...this.entries.values()]));
+   }
+ 
+-  /** Record a freshly published event as in-flight (2/5). */
++  /** Record a freshly published event as in-flight (2/5). `offline` starts unset (falsy) — this is
++   *  the original send, actively attempting the network, not a queued-offline re-send. */
+   async add(event: Event): Promise<void> {
+     this.entries.set(event.id, {event, status: 'sending'});
+     await this.persist();
+@@ -104,9 +113,21 @@ export class Outbox {
+    * Re-queue an entry as still in flight. Used when a publish attempt finds the relay offline
+    * (Tor not connected yet / connection dropped): the write isn't a failure, it's waiting for a
+    * relay, so it keeps the quiet "sending" indicator and is retried on the next reconnect.
++   *
++   * `offline` records WHY it's still 'sending' — true when this call is deliver()'s offline branch
++   * (queued, waiting for a relay), false/omitted for the initial in-flight send (add()'s implicit
++   * 'sending'). Purely descriptive for the UI (queuedOfflineIds()); doesn't change status semantics
++   * or retry behavior. setStatus()'s own no-op guard only checks `status`, so this sets both fields
++   * directly to make sure a changed `offline` flag still persists even when status was already
++   * 'sending'.
+    */
+-  async markSending(id: string): Promise<void> {
+-    await this.setStatus(id, 'sending');
++  async markSending(id: string, offline = false): Promise<void> {
++    const entry = this.entries.get(id);
++    if (entry && (entry.status !== 'sending' || entry.offline !== offline)) {
++      entry.status = 'sending';
++      entry.offline = offline;
++      await this.persist();
++    }
+   }
+ 
+   /** Relay returned OK (4/5) — keep the entry until the event is echoed back to us. */
+@@ -176,6 +197,20 @@ export class Outbox {
+     return out;
+   }
+ 
++  /**
++   * Ids currently 'sending' because they're queued offline (deliver()'s `result.offline` branch —
++   * relay/Tor not connected yet), rather than actively in flight over an open publish() call. Render
++   * hint only (M7): distinguishes "Queued — connecting…" from "Sending…" in the UI. An id leaves this
++   * set the instant it moves to any other status (accepted/confirmed/failed/rejected).
++   */
++  queuedOfflineIds(): ReadonlySet<string> {
++    const out = new Set<string>();
++    for (const [id, entry] of this.entries) {
++      if (entry.status === 'sending' && entry.offline) out.add(id);
++    }
++    return out;
++  }
++
+   has(id: string): boolean {
+     return this.entries.has(id);
+   }
+diff --git a/client/src/nostr/sqliteStore.ts b/client/src/nostr/sqliteStore.ts
+index 82f3c48..d255272 100644
+--- a/client/src/nostr/sqliteStore.ts
++++ b/client/src/nostr/sqliteStore.ts
+@@ -16,6 +16,7 @@
+  *     raw         TEXT NOT NULL    -- full event JSON
+  *   );
+  *   CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events(kind, created_at DESC);
++ *   CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);
+  *
+  * Notes:
+  *  - INSERT OR IGNORE on id provides dedupe; the boolean `save` returns is `changes > 0`.
+@@ -195,6 +196,10 @@ export class SqliteEventStore implements EventStore {
+     this.db.execute(
+       'CREATE INDEX IF NOT EXISTS idx_events_kind_created ON events(kind, created_at DESC);',
+     );
++    // Plain (kind) index: warmKindChunked paginates on `WHERE kind=? AND rowid>? ORDER BY rowid`,
++    // which the composite (kind, created_at DESC) index above doesn't serve well (rowid isn't its
++    // trailing column). IF NOT EXISTS makes this self-apply to existing DBs — no migration needed.
++    this.db.execute('CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind);');
+     // Bootstrap the durable row count once so size() is correct even for a reopened file that
+     // already holds rows. Maintained incrementally by save()/clear() thereafter.
+     const row = this.db.execute('SELECT COUNT(*) AS n FROM events;').rows._array[0] as
+@@ -684,6 +689,42 @@ export class SqliteEventStore implements EventStore {
+     return true;
+   }
+ 
++  /**
++   * Batch fast path for RelayClient's inbound drain: store multiple events with only ONE durable
++   * round-trip (`BEGIN IMMEDIATE; ... COMMIT;`) instead of one autocommitting INSERT per event —
++   * during a sync burst that was one fsync per row. Rolls back (and rethrows) on error, so a batch
++   * either commits in full or leaves the durable table untouched.
++   *
++   * Unlike saveNew() (which trusts the caller's just-taken has() check), each event here is re-gated
++   * on has() immediately before its insert: a burst can legitimately contain an id already durable
++   * from an earlier tick, or — rarer — the same id twice within one tick, and skipping the write must
++   * skip its RAM-mirror index + version bump too, exactly like the caller-side has() gate does for a
++   * single saveNew(). Only the INSERT itself is inside the transaction; the RAM-mirror update, `_size`,
++   * and the per-kind version bump happen inline per event, in order — identical to saveNew(), just not
++   * batched. Returns the subset of `events` that were newly stored (same relative order), so a caller
++   * that fires per-event listeners knows exactly which ones actually changed the store.
++   */
++  saveNewBatch(events: Event[]): Event[] {
++    if (events.length === 0) return [];
++    const stored: Event[] = [];
++    this.db.execute('BEGIN IMMEDIATE;');
++    try {
++      for (const event of events) {
++        if (this.has(event.id)) continue; // already durable, or a dup earlier in this same batch
++        this.insert(event);
++        this._size++;
++        this.index(event);
++        this.bumpKind(event.kind);
++        stored.push(event);
++      }
++      this.db.execute('COMMIT;');
++    } catch (err) {
++      this.db.execute('ROLLBACK;');
++      throw err;
++    }
++    return stored;
++  }
++
+   /**
+    * Delete one event by id: durable SQL DELETE + in-memory mirror removal + version bump, so upstream
+    * caches invalidate exactly as they do on save(). Used to prune permanently-undecryptable gift wraps
+diff --git a/client/src/nostr/store.ts b/client/src/nostr/store.ts
+index 72acd17..60ab920 100644
+--- a/client/src/nostr/store.ts
++++ b/client/src/nostr/store.ts
+@@ -36,6 +36,14 @@ export interface EventStore {
+    * Implementations may skip their own duplicate lookup; semantics otherwise match save().
+    */
+   saveNew?(event: Event): boolean;
++  /**
++   * Optional batch fast path for a caller that already applied saveNew's has()-gate to each event
++   * this tick: store multiple events with one durable round-trip instead of one per event. An
++   * implementation still re-gates each event on has() (a batch can legitimately contain a duplicate
++   * of an id already durable, or repeated within the same batch); returns the subset of `events` that
++   * were newly stored, in the same relative order, so the caller knows exactly which to notify.
++   */
++  saveNewBatch?(events: Event[]): Event[];
+   has(id: string): boolean;
+   getById(id: string): Event | undefined;
+   /** Matching events, newest first. */
+@@ -453,6 +461,10 @@ export class SwappableEventStore implements EventStore {
+   saveNew(event: Event): boolean {
+     return this.inner.saveNew?.(event) ?? this.inner.save(event);
+   }
++  saveNewBatch(events: Event[]): Event[] {
++    if (this.inner.saveNewBatch) return this.inner.saveNewBatch(events);
++    return events.filter(event => this.inner.saveNew?.(event) ?? this.inner.save(event));
++  }
+   has(id: string): boolean {
+     return this.inner.has(id);
+   }
