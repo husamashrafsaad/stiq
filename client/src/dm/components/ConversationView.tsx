@@ -8,7 +8,7 @@
  * `ChatBubble` primitive so DMs and group chats share exactly one bubble implementation.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, FlatList, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Alert, FlatList, Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {decodeNameHeader} from '../../profile/displayName';
 import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, savedEmbedUri, spaceEmbedLabel, type SavedEmbed} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
@@ -282,7 +282,10 @@ export function ConversationView({
   };
 
   return (
-    <View style={s.root}>
+    // SafeAreaView (not View): ConversationView renders inside MainScreen's DM overlay, which is
+    // position:absolute top:0 and covers the app's root SafeAreaView — so this screen must re-apply
+    // the top inset itself, or the header flanks the Dynamic Island. This is the single top inset.
+    <SafeAreaView style={s.root}>
       {/* Header — back chevron + tappable identity block + ⋯, both open the detail sheet */}
       <View style={s.header}>
         {onBack && <BackButton onPress={onBack} style={s.backBtn} />}
@@ -529,7 +532,7 @@ export function ConversationView({
         onClose={() => setTimeSheetOpen(false)}
         onApply={setTimeSel}
       />
-    </View>
+    </SafeAreaView>
   );
 }
 

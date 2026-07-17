@@ -193,6 +193,14 @@ function tryCreateSecureStorage(): SecureStorage | null {
 }
 
 async function requestNotificationPermission(): Promise<void> {
+  // iOS: notifications require an explicit UNUserNotificationCenter authorization request, which
+  // notifee.requestPermission() wraps. It is called NOWHERE else, so without this every
+  // displayNotification() silently no-ops forever on iOS. Fire it and return (no PermissionsAndroid
+  // on iOS). Best-effort — a denied grant just means no local notifications, never a crash.
+  if (Platform.OS === 'ios') {
+    try { await notifee?.requestPermission(); } catch { /* notifee absent or denied — no-op */ }
+    return;
+  }
   // POST_NOTIFICATIONS is required on Android 13+ for TorService to show its
   // foreground notification. Without it the service may be killed by the OS.
   if (
@@ -443,6 +451,14 @@ function App(): React.JSX.Element {
         const code = getQueryParam(url, 'c');
         if (code && code.length <= MAX_JOIN_CODE_LEN) {
           setIncomingJoinCode(code);
+          // On first run (!enrolled) the OnboardingScreen is already on-screen and consumes
+          // incomingJoinCode directly. But once you're in the app (an anonymous identity is created
+          // on first launch, so `enrolled` is effectively always true), the onboarding screen is not
+          // routed to — so a join deep-link would otherwise do nothing. Open the "add community"
+          // flow (the same onboarding code screen, in add mode) with the code prefilled.
+          if (enrolledRef.current) {
+            setAddCommunityMode(true);
+          }
         }
       } else if (host === 'channel') {
         // A private-space invite link: stiq://channel/<id>#k=<key>&e=<epoch>. Pass the RAW url so

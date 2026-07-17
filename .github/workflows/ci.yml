@@ -68,3 +68,50 @@ jobs:
       - run: go build ./...
       - run: go vet ./...
       - run: go test ./... -count=1
+
+  # The native shells MUST be built by CI. The iOS scaffold drifted for months precisely because
+  # nothing here ever ran `pod install` / `xcodebuild` (only ubuntu typecheck/test jobs existed), so
+  # a green pipeline said nothing about whether the app links against Tor/OpenSSL or even compiles.
+  # This job is that structural fix: a real device (arm64) build. `pod install` is not evidence —
+  # xcodebuild is.
+  ios-build:
+    name: iOS (pod install + device build)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - name: pod install
+        working-directory: client/ios
+        run: pod install
+      - name: xcodebuild (generic iOS device, arm64)
+        working-directory: client/ios
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace stiq.xcworkspace \
+            -scheme stiq \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build
+      - name: Assert Tor + single-OpenSSL link (the drift that hid for months)
+        working-directory: client/ios
+        run: |
+          DYL="$(find build -name 'stiq.debug.dylib' -o -name 'stiq' -path '*Debug-iphoneos*' | head -1)"
+          APP="$(find build -name 'stiq.debug.dylib' | head -1)"
+          BIN="${APP:-$DYL}"
+          echo "inspecting: $BIN"
+          strings "$BIN" | grep -q "tor 0.4.9" || { echo "::error::tor 0.4.9.x not linked"; exit 1; }
+          # Exactly one SSL_CTX_new symbol (tor's OpenSSL is static+hidden, op-sqlite's is a dynamic
+          # import) — more than one means the two-static-OpenSSL collision reappeared.
+          COUNT="$(nm "$BIN" | grep -c 'SSL_CTX_new' || true)"
+          test "$COUNT" -le 1 || { echo "::error::multiple SSL_CTX_new symbols ($COUNT) — OpenSSL collision"; exit 1; }
+          echo "OK: tor linked, SSL_CTX_new count=$COUNT"

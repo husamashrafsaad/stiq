@@ -16,6 +16,7 @@ import {
   Alert,
   Modal,
   Pressable,
+  SafeAreaView,
   ScrollView,
   StyleSheet,
   Switch,
@@ -452,7 +453,9 @@ export function SettingsScreen({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <View style={[s.page, {backgroundColor: c.bg}]}>
+      {/* SafeAreaView (not View): a Modal renders outside the app's root SafeAreaView, so it
+          re-applies the top inset — otherwise the header flanks the Dynamic Island. */}
+      <SafeAreaView style={[s.page, {backgroundColor: c.bg}]}>
         {/* Page header */}
         <View style={[s.pageHeader, {borderBottomColor: c.border}]}>
           <Pressable onPress={onClose} hitSlop={10} style={s.backBtn}>
@@ -834,7 +837,7 @@ export function SettingsScreen({
 
           <View style={s.bottomPad} />
         </ScrollView>
-      </View>
+      </SafeAreaView>
 
       {/* Identity/community switcher — opened by tapping the active community. Lists every identity
           (tap one to switch) + "Join another community". */}
@@ -1329,7 +1332,7 @@ const s = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: space.lg,
-    paddingTop: space.xl,
+    paddingTop: space.sm,
     paddingBottom: space.md,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },

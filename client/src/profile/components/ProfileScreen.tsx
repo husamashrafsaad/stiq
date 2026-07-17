@@ -6,7 +6,6 @@ import React, {useEffect, useState} from 'react';
 import {
   FlatList,
   Pressable,
-  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
@@ -162,7 +161,10 @@ export function ProfileScreen({
   ];
 
   return (
-    <SafeAreaView style={s.root}>
+    // Plain View, not SafeAreaView: ProfileScreen only ever renders inside MainScreen's profile
+    // overlay, whose SafeAreaView already supplies the top inset — a SafeAreaView here would
+    // double-pad and push the content too far below the Dynamic Island.
+    <View style={s.root}>
       <FlatList
         data={data}
         keyExtractor={(item, i) => {
@@ -358,7 +360,7 @@ export function ProfileScreen({
           </View>
         }
       />
-    </SafeAreaView>
+    </View>
   );
 }
 

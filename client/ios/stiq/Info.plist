@@ -36,21 +36,43 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>com.stiq.client.credresp</string>
+			<string>com.stiq.client.deeplink</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>stiq</string>
 			</array>
 		</dict>
 	</array>
-	<key>UIBackgroundModes</key>
+	<!-- SECURITY: CFBundleURLSchemes claims the ENTIRE `stiq://` scheme — iOS has no per-host filter
+	     (unlike AndroidManifest's host="join"/"channel" intent filters). App.tsx's default-deny link
+	     router is therefore the ONLY enforcement of which deep-link hosts are accepted on iOS. -->
+	<!-- Export-compliance: the app uses only standard/exempt cryptography (TLS, Tor, Keychain). -->
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
+	<!-- Usage strings are MANDATORY: touching a protected API without one is an instant OS
+	     process-kill (not a denied prompt). Shipping all of them costs nothing. -->
+	<key>NSCameraUsageDescription</key>
+	<string>STIQ uses the camera to scan invite/credential QR codes and to attach photos to posts.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>STIQ uses the microphone to record voice notes you choose to send.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>STIQ accesses your photo library so you can attach images to posts.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>STIQ saves images you download to your photo library.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>STIQ can use Face ID to unlock the app.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>STIQ connects to its bundled Tor client on the local loopback interface.</string>
+	<key>NSUserTrackingUsageDescription</key>
+	<string>STIQ does not track you. This permission is never used to build an advertising profile.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>STIQ does not access your contacts.</string>
+	<!-- LSApplicationQueriesSchemes: the only external apps STIQ ever probes with canOpenURL,
+	     for the "open in browser/app" affordance. -->
+	<key>LSApplicationQueriesSchemes</key>
 	<array>
-		<string>fetch</string>
-		<string>processing</string>
-	</array>
-	<key>BGTaskSchedulerPermittedIdentifiers</key>
-	<array>
-		<string>com.stiq.client.sync</string>
+		<string>https</string>
+		<string>http</string>
 	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>

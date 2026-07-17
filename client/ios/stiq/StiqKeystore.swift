@@ -1,32 +1,43 @@
 //
-//  StiqKeystore.swift — hardware-backed secure storage (PLAN.md §3.3 / Step 7).
+//  StiqKeystore.swift — hardware-backed secure storage.
 //
 //  iOS counterpart of android/.../StiqKeystoreModule.kt. Satisfies the JS SecureStorage
 //  interface in client/src/keys/nativeKeystore.ts:
-//      setItem(key, value) -> Promise<void>
-//      getItem(key)        -> Promise<string | null>
-//      removeItem(key)     -> Promise<void>
+//      setItem(key, value)  -> Promise<void>
+//      getItem(key)         -> Promise<string | null>
+//      removeItem(key)      -> Promise<void>
+//      multiGet(keys)       -> Promise<Record<string, string | null>>   (batched init read)
 //
 //  Values are stored as Keychain generic-password items with
-//  kSecAttrAccessibleWhenUnlockedThisDeviceOnly: device-only (never synced to iCloud /
-//  another device) and readable only while the device is unlocked. The item data is
-//  protected at rest by the Secure Enclave-backed class key. There is no export path.
+//  kSecAttrAccessibleWhenUnlockedThisDeviceOnly: device-only (never synced to iCloud / another
+//  device) and readable only while the device is unlocked. The item data is protected at rest by
+//  the Secure-Enclave-backed class key. There is no export path.
 //
-//  Note on the biometric gate: the app enforces its own PIN / duress-wipe lock layer
-//  (client/src/lock), so this store intentionally does NOT attach a per-access biometry
-//  ACL (which would prompt Face ID on every read and is what the Android module does in
-//  practice — a non-exportable key with no per-op user-auth). Device-only + when-unlocked
-//  is the faithful parity with android/StiqKeystoreModule.kt.
+//  LOCKED-DEVICE SEMANTICS (do NOT collapse into a nil-coalesce). A WhenUnlocked item read while the
+//  device is locked returns errSecInteractionNotAllowed, which is NOT "key absent". Resolving null
+//  there would make a locked read look like a fresh install and trip onboarding / duress. So a lock
+//  rejects with a DISTINCT code (KEYSTORE_LOCKED); only errSecItemNotFound resolves null; every other
+//  status rejects with the generic error. See client/src/keys/nativeKeystore.ts.
+//
+//  No biometric ACL: the app enforces its own PIN / duress-wipe lock layer (client/src/lock), and the
+//  headless paths need to decrypt while the screen is locked-but-unlocked-once is NOT used here (we
+//  stay WhenUnlocked, stronger than Android's posture). This matches the audit-#7 scope note in
+//  client/src/keys/nativeKeystore.ts.
 //
 
 import Foundation
 import Security
+import UIKit
 
 @objc(StiqKeystore)
 class StiqKeystore: NSObject {
 
   /// Keychain service namespace. Keys map to kSecAttrAccount under this service.
   private let service = "com.stiq.client.secure"
+
+  /// Distinct rejection code for "device locked, item unreadable" — callers MUST NOT treat this as
+  /// a missing key. Kept separate from the generic KEYSTORE_ERROR on purpose.
+  private let lockedCode = "KEYSTORE_LOCKED"
 
   @objc static func requiresMainQueueSetup() -> Bool { false }
 
@@ -38,6 +49,22 @@ class StiqKeystore: NSObject {
     ]
   }
 
+  /// Whether the protected-data class is currently available (device unlocked at least the
+  /// WhenUnlocked class). Read on the main thread per UIKit contract. Best-effort pre-check; the
+  /// authoritative signal is still errSecInteractionNotAllowed from the Security call below.
+  private func isProtectedDataAvailable() -> Bool {
+    if Thread.isMainThread { return UIApplication.shared.isProtectedDataAvailable }
+    var available = true
+    DispatchQueue.main.sync { available = UIApplication.shared.isProtectedDataAvailable }
+    return available
+  }
+
+  // ── setItem: atomic upsert (SecItemUpdate → SecItemAdd on not-found) ─────────────────────────
+  //
+  // NEVER delete-then-add: a delete that succeeds followed by an add that fails leaves the nsec GONE
+  // and unrecoverable (there is no other copy of a Nostr private key). SecItemUpdate is atomic — the
+  // old value survives a failed write — and we only SecItemAdd when the item genuinely does not exist
+  // yet. Parity intent with StiqKeystoreModule.kt:117's single writeText (no destructive window).
   @objc(setItem:value:resolver:rejecter:)
   func setItem(_ key: String,
                value: String,
@@ -48,45 +75,83 @@ class StiqKeystore: NSObject {
         reject("KEYSTORE_ERROR", "value not UTF-8 encodable", nil)
         return
       }
-      // Delete any existing item first, then add — an idempotent "upsert".
-      SecItemDelete(self.baseQuery(key) as CFDictionary)
 
-      var attrs = self.baseQuery(key)
-      attrs[kSecValueData as String] = data
-      attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-
-      let status = SecItemAdd(attrs as CFDictionary, nil)
-      if status == errSecSuccess {
+      // Try to update an existing item in place first (atomic; never destroys on failure).
+      let updateStatus = SecItemUpdate(
+        self.baseQuery(key) as CFDictionary,
+        [kSecValueData as String: data] as CFDictionary
+      )
+      switch updateStatus {
+      case errSecSuccess:
         resolve(nil)
-      } else {
-        reject("KEYSTORE_ERROR", "SecItemAdd failed (\(status))", nil)
+      case errSecItemNotFound:
+        // No existing item — add a fresh one with the accessibility class attached.
+        var attrs = self.baseQuery(key)
+        attrs[kSecValueData as String] = data
+        attrs[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        let addStatus = SecItemAdd(attrs as CFDictionary, nil)
+        if addStatus == errSecSuccess {
+          resolve(nil)
+        } else if addStatus == errSecInteractionNotAllowed {
+          reject(self.lockedCode, "keystore locked: SecItemAdd (\(addStatus))", nil)
+        } else {
+          reject("KEYSTORE_ERROR", "SecItemAdd failed (\(addStatus))", nil)
+        }
+      case errSecInteractionNotAllowed:
+        reject(self.lockedCode, "keystore locked: SecItemUpdate (\(updateStatus))", nil)
+      default:
+        reject("KEYSTORE_ERROR", "SecItemUpdate failed (\(updateStatus))", nil)
       }
     }
   }
 
+  // ── getItem ──────────────────────────────────────────────────────────────────────────────────
   @objc(getItem:resolver:rejecter:)
   func getItem(_ key: String,
                resolver resolve: @escaping RCTPromiseResolveBlock,
                rejecter reject: @escaping RCTPromiseRejectBlock) {
     DispatchQueue.global(qos: .userInitiated).async {
-      var query = self.baseQuery(key)
-      query[kSecReturnData as String] = true
-      query[kSecMatchLimit as String] = kSecMatchLimitOne
-
-      var item: CFTypeRef?
-      let status = SecItemCopyMatching(query as CFDictionary, &item)
-      switch status {
-      case errSecSuccess:
-        if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
-          resolve(str)
-        } else {
-          resolve(nil)
-        }
-      case errSecItemNotFound:
-        resolve(nil) // contract: missing key resolves to null, not an error
-      default:
-        reject("KEYSTORE_ERROR", "SecItemCopyMatching failed (\(status))", nil)
+      if !self.isProtectedDataAvailable() {
+        reject(self.lockedCode, "keystore locked: protected data unavailable", nil)
+        return
       }
+      switch self.readOne(key) {
+      case .value(let str): resolve(str)
+      case .absent: resolve(nil)
+      case .locked: reject(self.lockedCode, "keystore locked (interaction not allowed)", nil)
+      case .error(let status): reject("KEYSTORE_ERROR", "SecItemCopyMatching failed (\(status))", nil)
+      }
+    }
+  }
+
+  // ── multiGet: one native task, one bridge round-trip for ~25-30 init reads ───────────────────
+  //
+  // Returns { key: value | null }, null for any absent key (mirrors getItem). A LOCKED device rejects
+  // the WHOLE batch with the locked code — identical to the JS Promise.all(getItem) fallback, where a
+  // single locked read rejects the lot. See multiGet() in client/src/keys/nativeKeystore.ts.
+  @objc(multiGet:resolver:rejecter:)
+  func multiGet(_ keys: NSArray,
+                resolver resolve: @escaping RCTPromiseResolveBlock,
+                rejecter reject: @escaping RCTPromiseRejectBlock) {
+    DispatchQueue.global(qos: .userInitiated).async {
+      if !self.isProtectedDataAvailable() {
+        reject(self.lockedCode, "keystore locked: protected data unavailable", nil)
+        return
+      }
+      var out: [String: Any] = [:]
+      for element in keys {
+        guard let key = element as? String else {
+          reject("KEYSTORE_ERROR", "multiGet keys must be strings", nil)
+          return
+        }
+        switch self.readOne(key) {
+        case .value(let str): out[key] = str
+        case .absent: out[key] = NSNull()
+        case .locked: reject(self.lockedCode, "keystore locked (interaction not allowed)", nil); return
+        case .error(let status): reject("KEYSTORE_ERROR", "SecItemCopyMatching failed (\(status))", nil); return
+        }
+      }
+      resolve(out)
     }
   }
 
@@ -98,9 +163,44 @@ class StiqKeystore: NSObject {
       let status = SecItemDelete(self.baseQuery(key) as CFDictionary)
       if status == errSecSuccess || status == errSecItemNotFound {
         resolve(nil)
+      } else if status == errSecInteractionNotAllowed {
+        reject(self.lockedCode, "keystore locked: SecItemDelete (\(status))", nil)
       } else {
         reject("KEYSTORE_ERROR", "SecItemDelete failed (\(status))", nil)
       }
+    }
+  }
+
+  // ── shared read ──────────────────────────────────────────────────────────────────────────────
+
+  private enum ReadResult {
+    case value(String)
+    case absent
+    case locked
+    case error(OSStatus)
+  }
+
+  /// One Keychain read, mapped to the four outcomes the contract distinguishes. Crucially keeps
+  /// errSecItemNotFound (absent → null) SEPARATE from errSecInteractionNotAllowed (locked → reject).
+  private func readOne(_ key: String) -> ReadResult {
+    var query = baseQuery(key)
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var item: CFTypeRef?
+    let status = SecItemCopyMatching(query as CFDictionary, &item)
+    switch status {
+    case errSecSuccess:
+      if let data = item as? Data, let str = String(data: data, encoding: .utf8) {
+        return .value(str)
+      }
+      // Present but not decodable as UTF-8 — treat as a hard error, never as absent.
+      return .error(status)
+    case errSecItemNotFound:
+      return .absent
+    case errSecInteractionNotAllowed:
+      return .locked
+    default:
+      return .error(status)
     }
   }
 }

@@ -22,7 +22,7 @@
  *     rule (restore returns them to the feed) plus any legacy hard-bans (one-tap lift).
  */
 import React, {useEffect, useMemo, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {GradientDot} from '../../ui/GradientDot';
@@ -203,7 +203,9 @@ export function ModeratorConsole({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <View style={s.root}>
+      {/* SafeAreaView (not View): a Modal renders outside the app's root SafeAreaView, so it
+          re-applies the top inset — otherwise the header flanks the Dynamic Island. */}
+      <SafeAreaView style={s.root}>
         {/* header */}
         <View style={s.topbar}>
           <Text style={s.topTitle}>Moderator</Text>
@@ -416,7 +418,7 @@ export function ModeratorConsole({
             routes content to this log. Open the Moderation Log to review the full history.
           </Text>
         </ScrollView>
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 }

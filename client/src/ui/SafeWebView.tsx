@@ -31,6 +31,7 @@ import {
   NativeModules,
   Platform,
   Pressable,
+  SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
@@ -325,7 +326,9 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
   };
 
   return (
-    <View style={s.container}>
+    // SafeAreaView (not View): a Modal renders outside the app's root SafeAreaView, so it
+    // re-applies the top inset — otherwise the header flanks the Dynamic Island.
+    <SafeAreaView style={s.container}>
       {/* Nav bar */}
       <View style={s.navBar}>
         <Pressable style={s.closeBtn} onPress={close} hitSlop={8}>
@@ -495,7 +498,7 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
           </View>
         </View>
       )}
-    </View>
+    </SafeAreaView>
   );
 }
 
@@ -660,7 +663,9 @@ class SafeLinkErrorBoundary extends React.Component<
   override render(): React.ReactNode {
     if (this.state.message !== null) {
       return (
-        <View style={s.container}>
+        // SafeAreaView (not View): a Modal renders outside the app's root SafeAreaView, so it
+        // re-applies the top inset — otherwise the header flanks the Dynamic Island.
+        <SafeAreaView style={s.container}>
           <View style={s.navBar}>
             <Pressable style={s.closeBtn} onPress={this.props.onClose} hitSlop={8}>
               <Text style={s.closeText}>✕</Text>
@@ -674,7 +679,7 @@ class SafeLinkErrorBoundary extends React.Component<
             <Text style={s.errorText}>Something went wrong opening this link.</Text>
             <Text style={s.hint}>{this.state.message}</Text>
           </View>
-        </View>
+        </SafeAreaView>
       );
     }
     return this.props.children;
