@@ -27,6 +27,7 @@ import {GroupKind, messageEpoch} from '../channels/groups';
 import {Kind} from '../nostr/events';
 import {decodeNameHeader, decodeGradientHeader} from '../profile/displayName';
 import {parseInviteLink} from '../channels/invite';
+import {parseInvitePayload} from '../channels/membership';
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
@@ -105,21 +106,27 @@ function seedPrivateGroup(
   store.save(state(GroupKind.Members, [['d', groupId], ...members.map(m => ['p', m])]));
 }
 
-/** Capture the exact invite link `inviteToGroup` produces by intercepting the outgoing DM text. */
-async function captureInviteLink(runtime: AppRuntime, groupId: string): Promise<string> {
-  let captured = '';
-  const rt = runtime as unknown as {sendDM: (pk: string, text: string) => Promise<void>};
+/** Capture the exact invite DM `inviteToGroup` produces (fallback text + SOH-i frame wire) by
+ *  intercepting the outgoing DM layer — the membership-handoff replacement for the old
+ *  `stiq://channel/` link capture. */
+async function captureInviteDm(
+  runtime: AppRuntime,
+  groupId: string,
+): Promise<{text: string; wire: string}> {
+  let captured: {text: string; wire: string} | null = null;
+  const rt = runtime as unknown as {
+    sendDM: (pk: string, text: string, replyTo?: string, wire?: string) => Promise<void>;
+  };
   const original = rt.sendDM.bind(rt);
-  rt.sendDM = async (_pk: string, text: string) => {
-    const m = text.match(/stiq:\/\/channel\/\S+/);
-    if (m) captured = m[0];
+  rt.sendDM = async (_pk: string, text: string, _replyTo?: string, wire?: string) => {
+    captured = {text, wire: wire ?? ''};
   };
   try {
     await runtime.inviteToGroup(groupId, 'd'.repeat(64));
   } finally {
     rt.sendDM = original;
   }
-  if (!captured) throw new Error('failed to capture invite link');
+  if (!captured) throw new Error('failed to capture invite DM');
   return captured;
 }
 
@@ -230,18 +237,23 @@ describe('AppRuntime E2E: private group encryption', () => {
     await author.runtime.postToGroup(groupId, 'members only');
     const encryptedChat = lastOfKind(author.published, GroupKind.Chat)!;
 
-    // The invite link the author DMs is navigate-only: no key fragment, ever.
-    const inviteLink = await captureInviteLink(author.runtime, groupId);
-    expect(inviteLink).toBe(`stiq://channel/${groupId}`);
-    expect(inviteLink).not.toContain('#');
-    expect(parseInviteLink(inviteLink)!.key).toBeUndefined();
+    // The invite DM the author sends is navigate-only: the space embed + invite frame carry
+    // render data (id/name/kind/count) and NEVER a key fragment or decryption material.
+    const invite = await captureInviteDm(author.runtime, groupId);
+    expect(invite.text).toContain('stiq:space:');
+    expect(invite.text).not.toContain('#k=');
+    const frame = parseInvitePayload(invite.wire)!;
+    expect(frame.g).toBe(groupId);
+    expect(JSON.stringify(frame)).not.toContain('key');
+    // The legacy deep link (still accepted from old DMs) is equally keyless.
+    expect(parseInviteLink(`stiq://channel/${groupId}`)!.key).toBeUndefined();
 
-    // A fresh joiner taps the (keyless) link — accepting it alone must NOT hand them a key.
+    // A fresh joiner accepts the invite — accepting alone must NOT hand them a key.
     const joiner = await enrolledRuntime();
     seedPrivateGroup(joiner.store, groupId, [authorPk]);
     joiner.store.save(encryptedChat);
     const joinerPk = joiner.runtime.getSnapshot().currentUserPubkey!;
-    await joiner.runtime.acceptInviteLink(inviteLink);
+    await joiner.runtime.acceptSpaceInvite(groupId);
     joiner.runtime.openGroup(groupId);
     await new Promise(r => setTimeout(r, 0));
 

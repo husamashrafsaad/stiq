@@ -1,7 +1,10 @@
 import {
   DisplayNameStore,
   encodeNameHeader,
+  encodeIdentityHeader,
+  encodeInviteHeader,
   decodeNameHeader,
+  decodeInviteHeader,
   sanitizeName,
   MAX_DISPLAY_NAME,
 } from './displayName';
@@ -30,6 +33,31 @@ describe('name header', () => {
 
   it('a header injected mid-text is NOT decoded (only a leading header counts)', () => {
     expect(decodeNameHeader('hi nEve')).toEqual({text: 'hi nEve'});
+  });
+});
+
+describe('space-invite header (SOH-i frame, membership handoff)', () => {
+  it('round-trips the wire and strips it from the visible text', () => {
+    const body = encodeInviteHeader('You are invited', 'AbC_d-123');
+    expect(decodeInviteHeader(body)).toBe('AbC_d-123');
+    // EVERY text renderer goes through decodeNameHeader — the frame must vanish there too.
+    expect(decodeNameHeader(body)).toEqual({text: 'You are invited'});
+  });
+
+  it('composes with the identity headers in any order', () => {
+    const body = encodeIdentityHeader(encodeInviteHeader('come join', 'Zz9-_'), 'Maeve R.', '');
+    expect(decodeNameHeader(body)).toEqual({name: 'Maeve R.', text: 'come join'});
+    expect(decodeInviteHeader(body)).toBe('Zz9-_');
+  });
+
+  it('refuses a wire that could break the framing (non-base64url or oversized)', () => {
+    expect(encodeInviteHeader('hi', 'has spaces!')).toBe('hi');
+    expect(encodeInviteHeader('hi', 'x'.repeat(601))).toBe('hi');
+    expect(encodeInviteHeader('hi', '')).toBe('hi');
+  });
+
+  it('a frame injected mid-text is NOT decoded', () => {
+    expect(decodeInviteHeader('hello iAbc world')).toBeUndefined();
   });
 });
 
