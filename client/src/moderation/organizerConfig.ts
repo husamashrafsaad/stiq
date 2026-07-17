@@ -19,6 +19,8 @@ import type {EventStore} from '../nostr/store';
 import {REACTION_RETENTION, TIMELINE_RETENTION, type RetentionPolicy} from '../nostr/sqliteStore';
 import {validateBridgeLine} from '../tor/torSettings';
 import {MAX_SEEDED_BRIDGES} from '../onboarding/join';
+import {parseSpaceEmbed, SPACE_EMBED_PREFIX} from '../channels/spaceEmbed';
+import {decodeGradient, type GradientSpec} from '../media/gradient';
 
 export const ORGANIZER_D_MODERATORS = 'stiq:moderators';
 export const ORGANIZER_D_LIMITS = 'stiq:limits';
@@ -507,19 +509,29 @@ export const MAX_FEATURED_LABEL = 24;
  *   - group:   a NIP-29 group id (the `h` tag / `GroupState.id`).
  *   - user:    a member's hex pubkey — a featured person, opened as their profile.
  *
- * `name` is a FALLBACK only. The rail renders the live, self-published name whenever it is known —
- * a channel's owner-set title, a group's metadata name, or a user's learned display name — so the
- * organizer curates WHO/WHAT appears and what label rides along, never what a space calls itself.
- * The fallback exists because NIP-29 groups are off-firehose (a non-member has no 39000) and a
- * user's display name may not have been learned yet; both would otherwise render a nameless row.
+ * A channel/group entry may be curated as a `stiq:space:…` SHARE LINK (spaceEmbed.ts) rather than a
+ * bare coordinate — that link is the only channel reference a member can actually COPY inside the
+ * app, so it is what an organizer naturally pastes. We decode it here to the native coordinate (which
+ * equals `Channel.id`) and adopt the name + gradient it carries, exactly as a space-embed card does.
+ * That is what lets a featured channel render + open natively even before its 30311 has synced.
+ *
+ * `name`/`gradient` are FALLBACKS only. The rail renders the live, self-published identity whenever it
+ * is known — a channel's owner-set title/gradient, a group's metadata, or a user's learned name — so
+ * the organizer curates WHO/WHAT appears and what label rides along, never what a space calls itself.
+ * The fallback carries the offline identity for a space whose live metadata hasn't arrived: NIP-29
+ * groups are off-firehose (a non-member has no 39000), a channel's 30311 may not be in the newest-N
+ * firehose window yet, and a user's display name may not have been learned — all would otherwise
+ * render a nameless, gradient-less row.
  */
 export interface FeaturedSpace {
   ref: string;
   type: 'channel' | 'group' | 'user';
   /** Organizer-controlled chip shown beside the name ("Start here", "Read only"). Empty = none. */
   label?: string;
-  /** Organizer's snapshot of the name at curation time — used ONLY when live metadata is absent. */
+  /** Snapshot of the name at curation time (or carried by a share link) — used when live metadata is absent. */
   name?: string;
+  /** Snapshot gradient carried by a `stiq:space:` share link — used when live metadata is absent. */
+  gradient?: GradientSpec | null;
 }
 
 /**
@@ -549,20 +561,48 @@ export function currentFeaturedSpaces(
   const out: FeaturedSpace[] = [];
   for (const it of items) {
     if (!it || typeof it !== 'object') continue;
-    const {a, t, l, n} = it as Record<string, unknown>;
-    // A ref must be a non-empty string and the type must be one we can actually open — an entry we
-    // can't route is dropped rather than rendered as a dead row. A user ref must be a 64-char hex
-    // pubkey (the profile route decodes it); a malformed one would dead-end, so it is dropped too.
+    const {a, t, l, n, g} = it as Record<string, unknown>;
+    // A ref must be a non-empty string; below we resolve it (a `stiq:space:` link decodes to a
+    // coordinate) and settle its type. An entry we can't route is dropped rather than rendered as a
+    // dead row.
     if (typeof a !== 'string' || !a) continue;
-    if (t !== 'channel' && t !== 'group' && t !== 'user') continue;
-    if (t === 'user' && !/^[0-9a-f]{64}$/.test(a)) continue;
-    if (seen.has(a)) continue;
-    seen.add(a);
+
+    let ref = a;
+    let type: FeaturedSpace['type'];
+    // Fallback identity: the snapshot name and (optionally) a gradient the wire carried directly.
+    let name = typeof n === 'string' && n ? n : undefined;
+    let gradient: GradientSpec | null | undefined =
+      typeof g === 'string' && g ? decodeGradient(g) : undefined;
+
+    if (a.startsWith(SPACE_EMBED_PREFIX)) {
+      // Curated as the app's own share link — decode it to the native coordinate (== Channel.id) and
+      // adopt the name/gradient it carries, so it matches a real channel/group and still renders
+      // offline. The link's kind is authoritative for the type; a malformed link is unroutable → drop.
+      const sp = parseSpaceEmbed(a);
+      if (!sp) continue;
+      ref = sp.coordinate;
+      type = sp.kind === 30311 ? 'channel' : 'group';
+      if (sp.name) name = sp.name;
+      if (sp.gradient) gradient = sp.gradient;
+    } else if (t === 'channel' || t === 'group' || t === 'user') {
+      // Bare coordinate / group id / hex pubkey. A user ref must be a 64-char hex pubkey (the profile
+      // route decodes it); a malformed one would dead-end, so it is dropped.
+      if (t === 'user' && !/^[0-9a-f]{64}$/.test(a)) continue;
+      type = t;
+    } else {
+      continue;
+    }
+
+    // Dedup on the RESOLVED ref (the coordinate), so the same channel curated once as a link and once
+    // as a coordinate can't appear twice.
+    if (seen.has(ref)) continue;
+    seen.add(ref);
     out.push({
-      ref: a,
-      type: t,
+      ref,
+      type,
       label: typeof l === 'string' && l ? l.slice(0, MAX_FEATURED_LABEL) : undefined,
-      name: typeof n === 'string' && n ? n : undefined,
+      name,
+      gradient: gradient ?? undefined,
     });
     if (out.length >= MAX_FEATURED_SPACES) break;
   }

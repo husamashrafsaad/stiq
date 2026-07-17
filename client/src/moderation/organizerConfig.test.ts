@@ -23,6 +23,8 @@ import {
   MAX_GUIDE_TITLE,
 } from './organizerConfig';
 import {REACTION_RETENTION, TIMELINE_RETENTION} from '../nostr/sqliteStore';
+import {encodeSpaceEmbed} from '../channels/spaceEmbed';
+import {decodeGradient} from '../media/gradient';
 
 const ORGANIZER_HEX = 'a'.repeat(64);
 const ORGANIZER_NPUB = nip19.npubEncode(ORGANIZER_HEX);
@@ -433,5 +435,46 @@ describe('organizerConfig — featured spaces', () => {
     expect(currentFeaturedSpaces(store, ORGANIZER_NPUB)).toEqual([
       {ref: HEX, type: 'user', label: 'Ask me anything', name: 'Alice'},
     ]);
+  });
+
+  it('decodes a stiq:space share link to a native coordinate + carried name + gradient', () => {
+    // The only channel/group reference a member can COPY in-app is the `stiq:space:` share link, so
+    // it is what an organizer pastes. It must resolve to the native coordinate (== Channel.id) with
+    // the name + gradient it carries, so the row matches a real channel and renders offline.
+    const store = new InMemoryEventStore();
+    const owner = 'f'.repeat(64);
+    const chLink = encodeSpaceEmbed({
+      kind: 30311, owner, identifier: 'blue', name: 'Blue hour', private: false,
+      gradient: decodeGradient('L180:051e1f,080551')!,
+    });
+    const grpLink = encodeSpaceEmbed({
+      kind: 39000, owner, identifier: 'team-h', name: 'Team', private: true,
+      gradient: decodeGradient('L90:112233,445566')!,
+    });
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], wire([
+      {a: chLink, t: 'channel', l: 'Start here', n: 'stale snapshot'},
+      {a: grpLink, t: 'group'},
+    ])));
+    const rows = currentFeaturedSpaces(store, ORGANIZER_NPUB)!;
+    expect(rows).toHaveLength(2);
+    // Coordinate + type come from the link; the link's name beats the stale wire `n`.
+    expect(rows[0]).toMatchObject({
+      ref: `30311:${owner}:blue`, type: 'channel', label: 'Start here', name: 'Blue hour',
+    });
+    expect(rows[0]!.gradient).toBeTruthy();
+    expect(rows[1]).toMatchObject({ref: `39000:${owner}:team-h`, type: 'group', name: 'Team'});
+    expect(rows[1]!.gradient).toBeTruthy();
+  });
+
+  it('carries a bare `g` gradient on a coordinate entry and drops an unroutable space link', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_FEATURED, [], wire([
+      {a: COORD, t: 'channel', g: 'L180:051e1f,080551'},
+      {a: 'stiq:space:zzzz', t: 'channel'}, // decodes to non-JSON → unroutable → dropped
+    ])));
+    const rows = currentFeaturedSpaces(store, ORGANIZER_NPUB)!;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ref: COORD, type: 'channel'});
+    expect(rows[0]!.gradient).toBeTruthy();
   });
 });

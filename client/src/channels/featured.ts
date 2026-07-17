@@ -12,14 +12,15 @@
  *   - The LABEL belongs to the ORGANIZER. It is a short chip riding alongside ("Start here"),
  *     carried in the organizer's own signed doc.
  *
- * REACHABILITY. NIP-53 channels ride the firehose, so their 30311 is cached even for a member who
- * never joined — a featured channel always resolves. NIP-29 groups are membership-gated and
- * off-firehose: a non-member has no 39000 for a featured group, so `name` falls back to the
- * organizer's curation-time snapshot and `reachable` goes false. The rail still renders the row
- * (the organizer chose to feature it) but the caller can present it as a join-first affordance
- * rather than a dead tap. A featured USER is always reachable — any pubkey opens a profile with no
- * membership or firehose precondition — so its only variable is the name (the viewer's learned
- * display name, else the organizer's snapshot).
+ * REACHABILITY. A NIP-53 channel is ALWAYS reachable: its 30311 definition is small and addressable,
+ * and the caller fetches it by coordinate on tap when it isn't already cached (the firehose is
+ * newest-N bounded, so an unjoined channel's definition is NOT guaranteed to be resident) — the same
+ * fetch-on-open a tapped space-embed card uses. Its name/gradient come from the live 30311 when known,
+ * else from the `stiq:space:` link the organizer curated (which carries both), else a stand-in. NIP-29
+ * groups are membership-gated and off-firehose: a non-member has no 39000 and cannot fetch one, so an
+ * unresolved group is `reachable:false` — the row still renders (the organizer chose it) with the
+ * carried name/gradient, but as a join-first affordance rather than a dead tap. A featured USER is
+ * always reachable — any pubkey opens a profile with no membership or firehose precondition.
  */
 import type {Channel} from './channels';
 import type {GroupState} from './groups';
@@ -147,10 +148,14 @@ export function resolveFeatured(
         label: f.label,
         kind,
         glyph: KIND_GLYPH[kind],
-        reachable: !!ch,
+        // Always reachable: a NIP-53 channel opens even unjoined — the caller fetches its 30311 by
+        // coordinate on tap (exactly as tapping a space-embed card does), so the row is never inert
+        // just because the definition hasn't reached the firehose window yet. The live gradient wins;
+        // a `stiq:space:` link's carried gradient paints it correctly until then.
+        reachable: true,
         seed: f.ref,
         shape: ch?.openCommunity ? 'octagon' : 'square',
-        gradient: ch?.gradient ?? null,
+        gradient: ch?.gradient ?? f.gradient ?? null,
       };
     }
     const g = byGroup.get(f.ref);
@@ -161,10 +166,12 @@ export function resolveFeatured(
       label: f.label,
       kind,
       glyph: KIND_GLYPH[kind],
+      // A NIP-29 group is off-firehose + membership-gated: a non-member has no 39000 and can't fetch
+      // one, so an unresolved group stays inert (the carried name/gradient still paints the row).
       reachable: !!g,
       seed: f.ref,
       shape: groupShape(g),
-      gradient: g?.gradient ?? null,
+      gradient: g?.gradient ?? f.gradient ?? null,
     };
   });
 }

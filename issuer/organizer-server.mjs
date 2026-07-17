@@ -702,10 +702,14 @@ function loadCommunity() {
 function saveCommunity(c) { writeJsonAtomic(COMMUNITY_CFG_PATH, c); }
 
 // ── Featured spaces (kind-30078 stiq:featured) ───────────────────────────────────
-// The organizer's ORDERED rail atop the Log tab. Wire {v:1, items:[{a,t,l,n}]} — `a` = the space ref
-// (a `30311:<owner>:<d>` coordinate for a channel, a group id for a group), `t` = 'channel'|'group',
-// `l` = the organizer's label chip, `n` = a name snapshot used ONLY as the client's fallback when the
-// space's own metadata is unreachable (NIP-29 groups are off-firehose). The client re-validates and
+// The organizer's ORDERED rail atop the Log tab. Wire {v:1, items:[{a,t,l,n,g?}]} — `a` = the space
+// ref (a `30311:<owner>:<d>` coordinate for a channel, a group id for a group, a hex pubkey for a
+// user), `t` = 'channel'|'group'|'user', `l` = the organizer's label chip, `n` = a name snapshot,
+// `g` = an optional gradient snapshot (encodeGradient wire form). `n`/`g` are the client's fallback
+// when a space's own live metadata is unreachable — NIP-29 groups are off-firehose, and a channel's
+// 30311 may not be in the newest-N firehose window yet — so the row still paints its real name +
+// gradient offline. A pasted `stiq:space:` share link (the only in-app channel reference a member can
+// copy) is normalized here to its coordinate + carried name/gradient. The client re-validates and
 // re-caps all of this (moderation/organizerConfig.ts currentFeaturedSpaces) — these caps MUST match
 // MAX_FEATURED_SPACES / MAX_FEATURED_LABEL there, or the dashboard would silently publish rows the
 // app drops on the floor.
@@ -717,10 +721,37 @@ function evTag(ev, name) {
 
 const MAX_FEATURED = 12;
 const MAX_FEATURED_LABEL = 24;
+const MAX_FEATURED_GRADIENT = 120;
 // 'user' features a person by hex pubkey (opened as their profile in the app); 'channel'/'group'
 // address spaces. Keep in sync with the client's currentFeaturedSpaces parser.
 const FEATURED_TYPES = ['channel', 'group', 'user'];
 const HEX64 = /^[0-9a-f]{64}$/;
+const SPACE_EMBED_PREFIX = 'stiq:space:';
+
+// Decode the app's own `stiq:space:<base64url(JSON)>` share link (client channels/spaceEmbed.ts) —
+// the ONLY channel/group reference a member can copy in-app, so it is what an organizer naturally
+// pastes into the featured list. Returns the native coordinate (== the client's Channel.id) plus the
+// name + gradient the link carries, or null if it isn't a decodable space link. Never throws.
+function decodeSpaceLink(a) {
+  if (typeof a !== 'string' || !a.startsWith(SPACE_EMBED_PREFIX)) return null;
+  const payload = a.slice(SPACE_EMBED_PREFIX.length);
+  if (!payload || payload.length > 1024) return null;
+  try {
+    let b64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const rem = b64.length % 4;
+    if (rem) b64 += '='.repeat(4 - rem);
+    const wire = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+    if (!wire || (wire.k !== 30311 && wire.k !== 39000)) return null;
+    if (typeof wire.o !== 'string' || !wire.o) return null;
+    if (typeof wire.i !== 'string' || !wire.i) return null;
+    return {
+      a: `${wire.k}:${wire.o}:${wire.i}`,
+      t: wire.k === 30311 ? 'channel' : 'group',
+      n: typeof wire.n === 'string' ? wire.n : '',
+      g: typeof wire.g === 'string' ? wire.g : '',
+    };
+  } catch { return null; }
+}
 
 function sanitizeFeatured(body) {
   const src = Array.isArray(body?.items) ? body.items : [];
@@ -728,19 +759,36 @@ function sanitizeFeatured(body) {
   const items = [];
   for (const it of src) {
     if (!it || typeof it !== 'object') continue;
-    const a = typeof it.a === 'string' ? it.a.trim() : '';
-    if (!a || seen.has(a)) continue;
-    if (!FEATURED_TYPES.includes(it.t)) continue;
+    let a = typeof it.a === 'string' ? it.a.trim() : '';
+    if (!a) continue;
+    let t = it.t;
+    let n = typeof it.n === 'string' ? it.n : '';
+    let g = typeof it.g === 'string' ? it.g : '';
+    // A pasted share link normalizes to the native coordinate + carried name/gradient, so the stored
+    // wire is always a coordinate the client can match against a real space.
+    if (a.startsWith(SPACE_EMBED_PREFIX)) {
+      const dec = decodeSpaceLink(a);
+      if (!dec) continue;
+      a = dec.a; t = dec.t;
+      if (dec.n) n = dec.n;
+      if (dec.g) g = dec.g;
+    }
+    if (seen.has(a)) continue;
+    if (!FEATURED_TYPES.includes(t)) continue;
     // A user ref must be a 64-char hex pubkey — the client's profile route decodes it, so a
     // malformed one would publish a dead row. (The picker always sends hex.)
-    if (it.t === 'user' && !HEX64.test(a)) continue;
+    if (t === 'user' && !HEX64.test(a)) continue;
     seen.add(a);
-    items.push({
+    const item = {
       a,
-      t: it.t,
+      t,
       l: (typeof it.l === 'string' ? it.l : '').slice(0, MAX_FEATURED_LABEL),
-      n: (typeof it.n === 'string' ? it.n : '').slice(0, 80),
-    });
+      n: n.slice(0, 80),
+    };
+    // Carry the gradient only when present (a channel/group snapshot from the picker or a share link),
+    // so an entry without one stays byte-identical to the pre-gradient wire.
+    if (g) item.g = g.slice(0, MAX_FEATURED_GRADIENT);
+    items.push(item);
     if (items.length >= MAX_FEATURED) break;
   }
   return {v: 1, items};
@@ -2114,6 +2162,9 @@ const server = createServer(async (req, res) => {
           name: evTag(ev, 'title') || 'channel',
           owner: ev.pubkey,
           open: evTag(ev, 'mode') === 'open',
+          // The channel's own gradient (same tag the client's parseChannel reads) so a picked-but-
+          // unsynced channel still paints its real gradient in the app's featured rail.
+          gradient: evTag(ev, 'gradient'),
         });
         noteUser(ev.pubkey, 'Channel owner');
         for (const t of ev.tags) if (t[0] === 'p' && t[2] === 'admin' && t[1]) noteUser(t[1], 'Channel admin');

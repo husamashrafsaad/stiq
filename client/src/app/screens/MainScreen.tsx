@@ -1411,6 +1411,23 @@ export function MainScreen({
         onOpenFeatured={(ref, type) => {
           cancelSearch();
           if (type === 'channel') {
+            // `ref` is a native `30311:<owner>:<d>` coordinate (a `stiq:space:` link was already
+            // decoded to one in currentFeaturedSpaces). If its definition hasn't reached this device
+            // yet — the firehose is newest-N bounded, so an unjoined channel's 30311 may be absent —
+            // fetch it by naddr, exactly as tapping a space-embed card does, so the channel view
+            // resolves instead of showing a blank screen. No auto-subscribe: this is view-only.
+            if (!channels.some(c => c.id === ref)) {
+              const parts = ref.split(':');
+              if (parts.length === 3) {
+                try {
+                  onGetEvent?.(
+                    nip19.naddrEncode({kind: Number(parts[0]), pubkey: parts[1]!, identifier: parts[2]!}),
+                  );
+                } catch {
+                  /* malformed coordinate — nothing to fetch */
+                }
+              }
+            }
             markSourceSeen(chSeenId(ref), onGetChannelMessages(ref));
             setChannelDetailOpen(false);
             setOpenChannelId(ref);
