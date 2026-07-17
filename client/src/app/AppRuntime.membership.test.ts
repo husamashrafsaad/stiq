@@ -15,6 +15,7 @@ jest.mock('@notifee/react-native', () => ({}), {virtual: true});
 jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
 
 import type {Event} from 'nostr-tools/pure';
+import {getPublicKey} from 'nostr-tools/pure';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
@@ -97,13 +98,16 @@ function seedClosedGroup(
 }
 
 const GID = 'whisper1';
+/** A VALID secp256k1 pubkey fixture — NIP-44 sealing derives a shared secret against it, so a
+ *  made-up hex string like '1'.repeat(64) is (correctly) skipped by the seal loop. */
+const pkOf = (n: number): string => getPublicKey(new Uint8Array(32).fill(n));
 
 describe('requester side', () => {
   it('requestToJoin seals name+note PER ADMIN into the 9021 and goes pending (hidden from inbox)', async () => {
     const {runtime, store, published} = await enrolledRuntime();
     await runtime.setMyDisplayName('Mara V.');
-    const admin1 = '1'.repeat(64);
-    const admin2 = '2'.repeat(64);
+    const admin1 = pkOf(1);
+    const admin2 = pkOf(2);
     seedClosedGroup(store, GID, admin1, [admin1, admin2], [admin1, admin2]);
 
     expect(runtime.joinRequestStateFor(GID)).toBe('none');

@@ -5989,9 +5989,13 @@ export class AppRuntime {
     // list in plaintext. (An admin always holds the key, so this only trips in broken states.)
     const {enc, blocked} = this.outgoingSeal(groupId);
     if (blocked) return;
+    // Strictly-monotonic per-author timestamp: an invite + a revoke in the same wall-clock second
+    // would otherwise tie on created_at and replaceable-latest readers could keep the OLDER doc
+    // (the exact tie the relay's emitState clamps against for its own state events).
+    const createdAt = Math.max(Math.floor(Date.now() / 1000), (latest?.created_at ?? 0) + 1);
     const event = await this.identity.sign({
       kind: KIND_SPACE_INVITES,
-      created_at: Math.floor(Date.now() / 1000),
+      created_at: createdAt,
       tags: [
         ['d', dTag],
         ...(enc ? [['encrypted', 'nip44'], ['ke', String(enc.epoch)]] : []),
