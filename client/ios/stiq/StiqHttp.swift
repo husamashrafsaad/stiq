@@ -1,7 +1,5 @@
-// StiqHttpModule.swift — iOS port of the Tor-routed HTTP fetch (PLAN.md §3.2).
-//
-// SCAFFOLD: compiles inside the generated ios/ project. Mirrors the Android StiqHttpModule and
-// the JS contract in src/media/torHttp.ts:
+// StiqHttp.swift — iOS Tor-routed HTTP fetch. Mirrors Android StiqHttpModule and the JS contract
+// in src/media/torHttp.ts:
 //   request({method,url,socksHost,socksPort,socksUser,socksPass,headers,bodyBase64,maxBytes,timeoutMs})
 //     -> { status, headers, bodyBase64 }
 //
@@ -9,8 +7,9 @@
 // SOCKS5 port, sending the host to the proxy for REMOTE resolution (no DNS leak), then upgrades
 // to TLS for https via CFStream's security level + SNI. Circuit isolation via SOCKS user/pass.
 //
-// NOTE: iOS WKWebView cannot be SOCKS-proxied per-app, so there is no full-page WebView path on
-// iOS — links open in reader-mode only (handled in JS).
+// NOTE: a full-page WebView over Tor is possible on iOS 17+ via WKWebsiteDataStore.proxyConfigurations,
+// but the deployment floor is 15.1, so SafeWebView stays reader-mode on iOS (fetch-over-Tor → extract).
+// This module is that reader-mode fetch path.
 
 import Foundation
 import React

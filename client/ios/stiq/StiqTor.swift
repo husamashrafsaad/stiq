@@ -1,29 +1,36 @@
 //
-//  StiqTor.swift — bundled Tor daemon + obfs4/snowflake (PLAN.md Step 4).
-//  iOS counterpart of android/.../StiqTorModule.kt.
+//  StiqTor.swift — bundled Tor daemon + obfs4/webtunnel/snowflake pluggable transports.
+//  iOS counterpart of android/.../StiqTorModule.kt. Implemented from the JS contract
+//  (client/src/tor/nativeBackend.ts + types.ts), NOT the old scaffold.
 //
-//  JS contract (client/src/tor/nativeBackend.ts + types.ts):
-//      startTor({transport, bridgeLines, socksPort, dataDir}) -> Promise<void>
-//      stopTor()                                              -> Promise<void>
-//      newCircuit()                                           -> Promise<void>   (App.tsx)
-//  Emits "StiqTorStatus" with bodies shaped like TorBackendEvent:
+//  JS contract:
+//      startTor({transport, bridgeLines, socksPort, dataDir, onionAuth, onionAuthExtra, dormancy})
+//                                                             -> Promise<void>   (resolves on connect)
+//      stopTor()            -> Promise<void>
+//      newCircuit()         -> Promise<void>   (App.tsx — SIGNAL NEWNYM)
+//      setDormant()         -> Promise<void>   (dormancy.ts — SIGNAL DORMANT)
+//      setActive()          -> Promise<void>   (dormancy.ts — SIGNAL ACTIVE)
+//      getHttpTunnelPort()  -> Promise<number> (mediaService.ts — 0 when unknown)
+//      getNetworkClass()    -> Promise<string> (nativeBackend.ts — coarse transport class)
+//  Emits "StiqTorStatus" shaped like TorBackendEvent:
 //      {kind:"starting"} / {kind:"bootstrapping",percent,summary} /
-//      {kind:"connected",socks:{host,port}} / {kind:"error",message} / {kind:"stopped"}
+//      {kind:"connected",socks:{host,port},torVersion?} / {kind:"error",message} / {kind:"stopped"}
 //
-//  There is NO clearnet fallback: on any failure we emit {kind:"error"} and the JS layer goes
-//  offline (mirrors the Android module and UnavailableTorBackend).
+//  THE ONE-START INVARIANT (see the port plan's Ruling). A second TorThread in one process re-enters
+//  tor_run_main over tor's shared C globals → SIGABRT. So tor starts AT MOST ONCE per process
+//  lifetime. stopTor() does NOT cancel the thread (it only tells JS we are offline and leaves the
+//  daemon warm for a fast reconnect); a later startTor() RECONFIGURES the live daemon over the
+//  control port (SETCONF transport/bridges + DisableNetwork toggle) instead of spawning a new thread.
 //
-//  Tor.framework (iCepa, pod 'Tor') provides TORConfiguration / TORThread / TORController.
-//  IPtProxy (pod 'IPtProxy' 5.x) provides the obfs4/webtunnel/snowflake transports via its
-//  Controller API (same Go API as the Android build). Both are compiled in only when their
-//  pods are present; the app always builds. When Tor.framework is absent the module reports
-//  the Tor seam as unavailable — the documented device-gated state in docs/HANDOFF.md.
+//  There is NO clearnet fallback: on any failure we emit {kind:"error"} and the JS layer goes offline.
 //
-//  Direct (plain) Tor works with just pod 'Tor'. obfs4/webtunnel/snowflake additionally require
-//  pod 'IPtProxy'; if a bridged transport is requested without it, we emit an error.
+//  Control is over a control PORT (autoControlPort → ControlPort auto + ControlPortWriteToFile), NOT a
+//  unix socket: an app-container control-socket path exceeds the 104-char sun_path limit and tor fails
+//  to bind it. The port file is a regular file, unaffected by that limit.
 //
 
 import Foundation
+import Network
 
 #if canImport(Tor)
 import Tor
@@ -38,14 +45,23 @@ import IPtProxy
 class StiqTor: RCTEventEmitter {
 
   private var hasListeners = false
-  private var torThread: TORThread?
-  private var torController: TORController?
+
+  // One-start state (guarded by `lifecycleLock`).
+  private let lifecycleLock = NSLock()
+  private var torThread: TorThread?
+  private var torController: TorController?
+  private var torDataDir: URL?
+  private var started = false
+  private var lastSocksPort = 0
+  private var lastHttpTunnelPort = 0
+  private var lastTorVersion: String?
+
+  // The current start's one-shot resolve (cleared after the first connect/error).
   private var startResolve: RCTPromiseResolveBlock?
   private var resolved = false
-  private var lastSocksPort = 9050
 
   #if canImport(IPtProxy)
-  // IPtProxy permits ONE Controller per process; create lazily and reuse for the lifetime.
+  // IPtProxy permits ONE Controller per process; create lazily, reuse for the process lifetime.
   private static var ptController: IPtProxyController?
   #endif
 
@@ -58,100 +74,46 @@ class StiqTor: RCTEventEmitter {
     if hasListeners { sendEvent(withName: "StiqTorStatus", body: body) }
   }
 
-  // ── React methods ──────────────────────────────────────────────────────────────────────
+  // ── React methods ──────────────────────────────────────────────────────────────────────────
 
   @objc(startTor:resolver:rejecter:)
   func startTor(_ config: NSDictionary,
                 resolver resolve: @escaping RCTPromiseResolveBlock,
                 rejecter reject: @escaping RCTPromiseRejectBlock) {
     emit(["kind": "starting"])
-    startResolve = resolve
-    resolved = false
 
-    let transport = (config["transport"] as? String) ?? "obfs4"
+    let transport = (config["transport"] as? String) ?? "direct"
     let bridgeLines = (config["bridgeLines"] as? [String]) ?? []
+    let socksPortReq = (config["socksPort"] as? NSNumber)?.intValue ?? 0
+
+    lifecycleLock.lock()
+    let alreadyStarted = started
+    lifecycleLock.unlock()
 
     DispatchQueue.global(qos: .userInitiated).async {
-      do {
-        // App-private state directory (Tor refuses group/other-accessible dirs).
-        let support = try FileManager.default.url(
-          for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let dataDir = support.appendingPathComponent("tor", isDirectory: true)
-        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let controlSocket = dataDir.appendingPathComponent("control.sock")
-
-        var ptPort: Int? = nil
-        if transport != "direct" {
-          guard !bridgeLines.isEmpty else {
-            throw NSError(domain: "StiqTor", code: 1,
-                          userInfo: [NSLocalizedDescriptionKey: "bridgeLines required for \(transport)"])
-          }
-          ptPort = try Self.startPluggableTransport(transport, stateDir: dataDir)
-        }
-
-        let configuration = TORConfiguration()
-        configuration.cookieAuthentication = true
-        configuration.ignoreMissingTorrc = true
-        configuration.dataDirectory = dataDir
-        configuration.controlSocket = controlSocket
-
-        var options: [String: String] = [
-          "SocksPort": "auto",
-          "AvoidDiskWrites": "1",
-          "SafeLogging": "1",
-          "ConfluxEnabled": "0",
-          // Connection liveness / keep-alive (see docs/HANDOFF.md "Keeping Tor alive").
-          // Keep the bundled Tor's connection + onion rendezvous circuit warm across idle
-          // periods so the relay socket survives carrier-NAT timeouts, without churning a new
-          // identity. iOS suspends the process when backgrounded regardless, so this matters
-          // most while in use; reconnect-on-foreground covers the rest.
-          "KeepalivePeriod": "60",                    // default 300
-          "MaxCircuitDirtiness": "3600",              // don't rotate the live onion circuit (default 600)
-          "CircuitsAvailableTimeout": "3600",         // keep a clean circuit pre-warmed (default 1800)
-          "ConnectionPadding": "1",                   // keep TLS connection + NAT mapping warm
-          "ReducedConnectionPadding": "0",            // favor liveness over battery on an active session
-          "DormantTimeoutDisabledByIdleStreams": "1", // held-open relay socket counts as activity
-          "DormantCanceledByStartup": "1",            // each launch starts ACTIVE, never dormant
-        ]
-
-        var args: [String] = []
-        if transport != "direct", let pt = ptPort {
-          options["UseBridges"] = "1"
-          args += ["--ClientTransportPlugin", "\(transport) socks5 127.0.0.1:\(pt)"]
-          for line in bridgeLines { args += ["--Bridge", line] }
-        } else {
-          options["UseBridges"] = "0"
-        }
-        configuration.options = NSMutableDictionary(dictionary: options)
-        if !args.isEmpty { configuration.arguments = NSMutableArray(array: args) }
-
-        let thread = TORThread(configuration: configuration)
-        self.torThread = thread
-        thread.start()
-
-        // Give tor a moment to open the control socket, then connect + authenticate.
-        Thread.sleep(forTimeInterval: 0.8)
-        let controller = TORController(socketURL: controlSocket)
-        self.torController = controller
-        try self.connectAndAuthenticate(controller, dataDir: dataDir)
-        self.observeBootstrap(controller)
-      } catch {
-        self.emit(["kind": "error", "message": error.localizedDescription])
-        self.startResolve?(nil)
-        self.startResolve = nil
+      if alreadyStarted {
+        // ONE-START re-entry: reconfigure the LIVE daemon; never spawn a second thread.
+        self.reconfigureLive(transport: transport, bridgeLines: bridgeLines,
+                             resolve: resolve, reject: reject)
+        return
       }
+      self.firstStart(config: config, transport: transport, bridgeLines: bridgeLines,
+                      socksPortReq: socksPortReq, resolve: resolve, reject: reject)
     }
   }
 
   @objc(stopTor:rejecter:)
   func stopTor(_ resolve: @escaping RCTPromiseResolveBlock,
                rejecter reject: @escaping RCTPromiseRejectBlock) {
-    torController?.disconnect()
-    torController = nil
-    torThread?.cancel()
-    torThread = nil
-    Self.stopPluggableTransport()
+    // ONE-START: do NOT cancel the thread (that re-enters tor_run_main on the next start → SIGABRT).
+    // Take the daemon offline at the network layer and tell JS we stopped; the warm daemon stays
+    // ready for a fast reconnect. DisableNetwork is idempotent and reversible via the next startTor.
+    lifecycleLock.lock()
+    let controller = torController
+    lifecycleLock.unlock()
+    if let c = controller {
+      _ = self.controlSync(c, "SETCONF", ["DisableNetwork=1"], timeout: 5)
+    }
     emit(["kind": "stopped"])
     resolve(nil)
   }
@@ -159,35 +121,248 @@ class StiqTor: RCTEventEmitter {
   @objc(newCircuit:rejecter:)
   func newCircuit(_ resolve: @escaping RCTPromiseResolveBlock,
                   rejecter reject: @escaping RCTPromiseRejectBlock) {
-    guard let controller = torController else { resolve(nil); return }
-    // SIGNAL NEWNYM: only used between FAILED onion attempts so each retry rides a new
-    // rendezvous circuit — not to "refresh" a healthy connection (that would only cost
-    // reachability). The observer returns true to stop after the first reply line.
-    controller.sendCommand("SIGNAL", arguments: ["NEWNYM"], data: nil) { _, _, _ in
-      resolve(nil)
-      return true
+    signal("NEWNYM"); resolve(nil)
+  }
+
+  @objc(setDormant:rejecter:)
+  func setDormant(_ resolve: @escaping RCTPromiseResolveBlock,
+                  rejecter reject: @escaping RCTPromiseRejectBlock) {
+    // Under one-start, SIGNAL DORMANT/ACTIVE is the ONLY lifecycle lever (see the plan). Best-effort,
+    // fire-and-forget: a live daemon that never consumes the signal simply stays warm.
+    signal("DORMANT"); resolve(nil)
+  }
+
+  @objc(setActive:rejecter:)
+  func setActive(_ resolve: @escaping RCTPromiseResolveBlock,
+                 rejecter reject: @escaping RCTPromiseRejectBlock) {
+    signal("ACTIVE"); resolve(nil)
+  }
+
+  @objc(getHttpTunnelPort:rejecter:)
+  func getHttpTunnelPort(_ resolve: @escaping RCTPromiseResolveBlock,
+                         rejecter reject: @escaping RCTPromiseRejectBlock) {
+    lifecycleLock.lock()
+    let controller = torController
+    var port = lastHttpTunnelPort
+    lifecycleLock.unlock()
+    if port == 0, let c = controller {
+      port = parsePort(controlSync(c, "GETINFO", ["net/listeners/httptunnel"], timeout: 5).1)
+      if port > 0 { lifecycleLock.lock(); lastHttpTunnelPort = port; lifecycleLock.unlock() }
+    }
+    resolve(port)
+  }
+
+  @objc(getNetworkClass:rejecter:)
+  func getNetworkClass(_ resolve: @escaping RCTPromiseResolveBlock,
+                       rejecter reject: @escaping RCTPromiseRejectBlock) {
+    // Best-effort coarse class from a one-shot NWPathMonitor. Normalized JS-side (nativeBackend.ts)
+    // — any value it doesn't recognize becomes 'unknown', so an odd result is harmless.
+    resolve(currentNetworkClass())
+  }
+
+  // ── First (and only) start ───────────────────────────────────────────────────────────────────
+
+  private func firstStart(config: NSDictionary, transport: String, bridgeLines: [String],
+                          socksPortReq: Int,
+                          resolve: @escaping RCTPromiseResolveBlock,
+                          reject: @escaping RCTPromiseRejectBlock) {
+    do {
+      // App-private state directory (tor refuses group/other-accessible dirs).
+      let dataDir: URL
+      if let dir = config["dataDir"] as? String, !dir.isEmpty {
+        dataDir = URL(fileURLWithPath: dir, isDirectory: true)
+      } else {
+        let support = try FileManager.default.url(
+          for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        dataDir = support.appendingPathComponent("tor", isDirectory: true)
+      }
+      try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true,
+                                              attributes: [.posixPermissions: 0o700])
+
+      // v3 onion client authorization (lever 2): materialize <host>.auth_private into a private
+      // ClientOnionAuthDir BEFORE boot, so tor can resolve the members-only relay's auth-gated
+      // descriptor. Mirrors StiqTorModule.kt's onion_auth handling and the "<host>:descriptor:x25519:
+      // <key>" line format. The JS layer (src/tor/onionAuth.ts) has already validated host + key shape.
+      let onionAuthDir = dataDir.appendingPathComponent("onion_auth", isDirectory: true)
+      var wroteAnyOnionAuth = false
+      func writeOnionAuth(_ host: String, _ key: String) throws {
+        try FileManager.default.createDirectory(at: onionAuthDir, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = onionAuthDir.appendingPathComponent("\(host).auth_private")
+        try "\(host):descriptor:x25519:\(key)\n".write(to: file, atomically: true, encoding: .utf8)
+        wroteAnyOnionAuth = true
+      }
+      if let auth = config["onionAuth"] as? NSDictionary,
+         let host = auth["onionHost"] as? String, let key = auth["privKeyBase32"] as? String {
+        try writeOnionAuth(host, key)
+      }
+      if let extra = config["onionAuthExtra"] as? [NSDictionary] {
+        for e in extra {
+          if let host = e["onionHost"] as? String, let key = e["privKeyBase32"] as? String {
+            try writeOnionAuth(host, key)
+          }
+        }
+      }
+
+      // Pluggable transport (obfs4/webtunnel/snowflake). Direct needs none. Unlike Android we do NOT
+      // warm an obfs4 PT for direct mode (that Android hack exists for a different reason; lever c).
+      var ptPort: Int? = nil
+      if transport != "direct" {
+        guard !bridgeLines.isEmpty else {
+          throw NSError(domain: "StiqTor", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "bridgeLines required for \(transport)"])
+        }
+        ptPort = try Self.startPluggableTransport(transport, stateDir: dataDir)
+      }
+
+      let configuration = TorConfiguration()
+      configuration.cookieAuthentication = true
+      configuration.autoControlPort = true          // ControlPort auto + ControlPortWriteToFile (port file)
+      configuration.ignoreMissingTorrc = true
+      configuration.avoidDiskWrites = false         // P0 lever (a): warm-cache restart beats Android cold start
+      configuration.clientOnly = true               // pure client — never a relay/dir mirror
+      configuration.dataDirectory = dataDir
+      if wroteAnyOnionAuth { configuration.clientAuthDirectory = onionAuthDir } // ClientOnionAuthDir
+
+      var options: [String: String] = [
+        // 'auto' + IsolateSOCKSAuth: each SOCKS credential (per-socket circuit isolation) gets its own
+        // circuit — the anonymity invariant StiqSocket depends on. ExtendedErrors surfaces onion dial
+        // causes (0xF0-0xF7) the JS layer distinguishes. Pinned, not left to defaults.
+        "SOCKSPort": "auto IsolateSOCKSAuth ExtendedErrors",
+        "SafeSocks": "1",
+        "HTTPTunnelPort": "auto",       // media path (mediaService.ts:getHttpTunnelPort) — was missing before
+        "ClientUseIPv6": "1",           // many mobile carriers are IPv6-only (NAT64/464XLAT)
+        "ConfluxEnabled": "0",
+        "SafeLogging": "1",
+        // KEEP (genuine T1 wins under one-start): don't churn the live onion circuit; keep a clean one warm.
+        "MaxCircuitDirtiness": "3600",
+        "CircuitsAvailableTimeout": "3600",
+        // KEEP, load-bearing under one-start: DORMANT/ACTIVE is the only lifecycle lever, and the
+        // held-open relay socket must count as activity so a foreground-idle session never auto-dormants.
+        "DormantTimeoutDisabledByIdleStreams": "1",
+        "DormantCanceledByStartup": "1",
+        "Log": "notice stderr",
+      ]
+      // DROPPED vs Android (Path A suspends; keepalive can't fire when it would matter, padding only
+      // burns battery + adds a foreground fingerprint): KeepalivePeriod, ConnectionPadding,
+      // ReducedConnectionPadding, AvoidDiskWrites, __OwningControllerProcess (single process — no
+      // dead-man's switch needed).
+
+      var args: [String] = []
+      if transport != "direct", let pt = ptPort {
+        options["UseBridges"] = "1"
+        args += ["--ClientTransportPlugin", "\(transport) socks5 127.0.0.1:\(pt)"]
+        for line in bridgeLines { args += ["--Bridge", line] }
+      } else {
+        options["UseBridges"] = "0"
+      }
+      configuration.options = NSMutableDictionary(dictionary: options)
+      if !args.isEmpty { configuration.arguments = NSMutableArray(array: args) }
+
+      let thread = TorThread(configuration: configuration)
+      lifecycleLock.lock()
+      torThread = thread
+      torDataDir = dataDir
+      started = true
+      startResolve = resolve
+      resolved = false
+      lifecycleLock.unlock()
+      thread.start()
+
+      // Wait for the control PORT FILE (bug: an app-container control SOCKET path exceeds sun_path).
+      // Bounded retry loop instead of a fixed sleep.
+      guard let portFile = configuration.controlPortFile else {
+        throw NSError(domain: "StiqTor", code: 5,
+                      userInfo: [NSLocalizedDescriptionKey: "no controlPortFile from configuration"])
+      }
+      let deadline = Date().addingTimeInterval(15)
+      while !FileManager.default.fileExists(atPath: portFile.path) {
+        if Date() > deadline {
+          throw NSError(domain: "StiqTor", code: 6,
+                        userInfo: [NSLocalizedDescriptionKey: "tor control port file never appeared"])
+        }
+        Thread.sleep(forTimeInterval: 0.05)
+      }
+
+      let controller = TorController(controlPortFile: portFile)
+      lifecycleLock.lock()
+      torController = controller
+      lifecycleLock.unlock()
+      try connectAndAuthenticate(controller, dataDir: dataDir)
+      observeBootstrap(controller)
+    } catch {
+      emit(["kind": "error", "message": error.localizedDescription])
+      lifecycleLock.lock()
+      let r = startResolve; startResolve = nil
+      lifecycleLock.unlock()
+      r?(nil)
     }
   }
 
-  // ── Control connection / bootstrap ───────────────────────────────────────────────────────
+  // ── Live reconfigure (one-start re-entry: transport switch without a new thread) ─────────────
 
-  private func connectAndAuthenticate(_ controller: TORController, dataDir: URL) throws {
-    if !controller.isConnected { try controller.connect() }
+  private func reconfigureLive(transport: String, bridgeLines: [String],
+                               resolve: @escaping RCTPromiseResolveBlock,
+                               reject: @escaping RCTPromiseRejectBlock) {
+    lifecycleLock.lock()
+    let controller = torController
+    startResolve = resolve
+    resolved = false
+    lifecycleLock.unlock()
+    guard let c = controller else {
+      // Started flag set but no controller (mid-first-start). Just resolve; the first start drives events.
+      resolve(nil); return
+    }
+
+    _ = controlSync(c, "SIGNAL", ["ACTIVE"], timeout: 5)
+
+    if transport == "direct" {
+      _ = controlSync(c, "RESETCONF", ["UseBridges", "ClientTransportPlugin", "Bridge"], timeout: 5)
+    } else {
+      do {
+        let pt = try Self.startPluggableTransport(transport, stateDir: currentDataDir())
+        var setArgs = ["UseBridges=1", "ClientTransportPlugin=\(transport) socks5 127.0.0.1:\(pt)"]
+        for line in bridgeLines { setArgs.append("Bridge=\(line)") }
+        _ = controlSync(c, "SETCONF", setArgs, timeout: 8)
+      } catch {
+        emit(["kind": "error", "message": error.localizedDescription])
+        resolve(nil); return
+      }
+    }
+    // Force a clean re-bootstrap through the new transport (a plain SETCONF leaves tor on stale
+    // direct dir-info — see the in-process-restart gotcha).
+    _ = controlSync(c, "SETCONF", ["DisableNetwork=1"], timeout: 5)
+    _ = controlSync(c, "SETCONF", ["DisableNetwork=0"], timeout: 5)
+    // Re-arm bootstrap observation; the observer re-resolves 'connected' at 100%.
+    observeBootstrap(c)
+    // If already fully bootstrapped, tor may not re-emit — probe once.
+    probeBootstrapOnce(c)
+  }
+
+  // ── Control connection / bootstrap ───────────────────────────────────────────────────────────
+
+  private func connectAndAuthenticate(_ controller: TorController, dataDir: URL) throws {
+    try controller.connect()   // -(BOOL)connect:(NSError**) imports as a throwing call
     let cookie = try Data(contentsOf: dataDir.appendingPathComponent("control_auth_cookie"))
     let sem = DispatchSemaphore(value: 0)
     var authError: Error?
-    controller.authenticate(withData: cookie) { success, error in
+    // Explicit `completion:` label — a bare trailing closure is ambiguous against the async overload.
+    controller.authenticate(with: cookie, completion: { success, error in
       if !success {
         authError = error ?? NSError(domain: "StiqTor", code: 2,
                                      userInfo: [NSLocalizedDescriptionKey: "control auth failed"])
       }
       sem.signal()
-    }
+    })
     _ = sem.wait(timeout: .now() + 10)
     if let e = authError { throw e }
   }
 
-  private func observeBootstrap(_ controller: TORController) {
+  private func observeBootstrap(_ controller: TorController) {
+    // SETEVENTS is required: addObserverForStatusEvents registers a PASSIVE observer only; without
+    // listenForEvents(["STATUS_CLIENT"]) tor pushes no BOOTSTRAP lines and the app sits "connecting"
+    // over a daemon that already bootstrapped.
+    controller.listen(forEvents: ["STATUS_CLIENT"], completion: { _, _ in })
     controller.addObserver(forStatusEvents: {
       [weak self] (type, _, action, arguments) -> Bool in
       guard let self = self else { return true }
@@ -195,34 +370,122 @@ class StiqTor: RCTEventEmitter {
       let pct = Int(arguments?["PROGRESS"] ?? "0") ?? 0
       let summary = arguments?["SUMMARY"] ?? "Connecting"
       if pct >= 100 {
-        if !self.resolved {
-          self.resolved = true
-          self.resolveConnected(controller)
-        }
+        self.resolveConnectedOnce(controller)
       } else if pct > 0 {
         self.emit(["kind": "bootstrapping", "percent": pct, "summary": summary])
       }
       return true
     })
+    // tor doesn't replay past events — it may already be at 100% before we subscribed.
+    probeBootstrapOnce(controller)
   }
 
-  private func resolveConnected(_ controller: TORController) {
-    controller.getInfo(forKeys: ["net/listeners/socks"]) { [weak self] values in
-      guard let self = self else { return }
-      var port = self.lastSocksPort
-      if let raw = values.first,
-         let match = raw.range(of: #":(\d+)"#, options: .regularExpression) {
-        let digits = raw[match].dropFirst() // drop ':'
-        if let p = Int(digits) { port = p }
-      }
-      self.lastSocksPort = port
-      self.emit(["kind": "connected", "socks": ["host": "127.0.0.1", "port": port]])
-      self.startResolve?(nil)
-      self.startResolve = nil
+  private func probeBootstrapOnce(_ controller: TorController) {
+    let (_, lines) = controlSync(controller, "GETINFO", ["status/bootstrap-phase"], timeout: 5)
+    let joined = lines.joined(separator: " ")
+    if let r = joined.range(of: #"PROGRESS=(\d+)"#, options: .regularExpression) {
+      let digits = joined[r].dropFirst("PROGRESS=".count)
+      if let pct = Int(digits), pct >= 100 { resolveConnectedOnce(controller) }
     }
   }
 
-  // ── Pluggable transports (obfs4 / webtunnel / snowflake via IPtProxy) ────────────────────
+  private func resolveConnectedOnce(_ controller: TorController) {
+    lifecycleLock.lock()
+    if resolved { lifecycleLock.unlock(); return }
+    resolved = true
+    lifecycleLock.unlock()
+
+    // Learn the daemon version (warn-only >=0.4.8 guard JS-side) — best-effort.
+    let ver = controlSync(controller, "GETINFO", ["version"], timeout: 5).1.joined()
+    if let r = ver.range(of: #"[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?"#, options: .regularExpression) {
+      lastTorVersion = String(ver[r])
+    }
+    let socksPort = parsePort(controlSync(controller, "GETINFO", ["net/listeners/socks"], timeout: 5).1)
+    let httpPort = parsePort(controlSync(controller, "GETINFO", ["net/listeners/httptunnel"], timeout: 5).1)
+    lifecycleLock.lock()
+    if socksPort > 0 { lastSocksPort = socksPort }
+    if httpPort > 0 { lastHttpTunnelPort = httpPort }
+    let port = lastSocksPort
+    let version = lastTorVersion
+    let r = startResolve; startResolve = nil
+    lifecycleLock.unlock()
+
+    var body: [String: Any] = ["kind": "connected", "socks": ["host": "127.0.0.1", "port": port]]
+    if let v = version { body["torVersion"] = v }
+    emit(body)
+    r?(nil)
+  }
+
+  // ── Control helpers ──────────────────────────────────────────────────────────────────────────
+
+  /// Send one control command and block (bounded) for its reply. Returns (allLinesWere250, lines).
+  @discardableResult
+  private func controlSync(_ controller: TorController, _ command: String, _ args: [String],
+                           timeout: TimeInterval) -> (Bool, [String]) {
+    let sem = DispatchSemaphore(value: 0)
+    var ok = true
+    var out: [String] = []
+    controller.sendCommand(command, arguments: args, data: nil) { codes, lines, stop in
+      for code in codes where code.intValue != 250 { ok = false }
+      for line in lines { out.append(String(decoding: line, as: UTF8.self)) }
+      stop.pointee = true
+      sem.signal()
+      return true
+    }
+    if sem.wait(timeout: .now() + timeout) == .timedOut { return (false, out) }
+    return (ok, out)
+  }
+
+  /// Fire a SIGNAL over the live control connection. Best-effort, never throws.
+  private func signal(_ name: String) {
+    lifecycleLock.lock()
+    let c = torController
+    lifecycleLock.unlock()
+    guard let controller = c else { return }
+    _ = controlSync(controller, "SIGNAL", [name], timeout: 5)
+  }
+
+  private func parsePort(_ lines: [String]) -> Int {
+    for line in lines {
+      if let m = line.range(of: #":(\d+)"#, options: .regularExpression) {
+        let digits = line[m].dropFirst()
+        if let p = Int(digits) { return p }
+      }
+    }
+    return 0
+  }
+
+  private func currentDataDir() -> URL {
+    lifecycleLock.lock()
+    let dir = torDataDir
+    lifecycleLock.unlock()
+    if let d = dir { return d }
+    let support = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                appropriateFor: nil, create: true))
+      ?? URL(fileURLWithPath: NSTemporaryDirectory())
+    return support.appendingPathComponent("tor", isDirectory: true)
+  }
+
+  private func currentNetworkClass() -> String {
+    let monitor = NWPathMonitor()
+    let sem = DispatchSemaphore(value: 0)
+    var result = "unknown"
+    monitor.pathUpdateHandler = { path in
+      if path.usesInterfaceType(.wifi) { result = "wifi" }
+      else if path.usesInterfaceType(.cellular) { result = "cellular" }
+      else if path.usesInterfaceType(.wiredEthernet) { result = "ethernet" }
+      else if path.status == .satisfied { result = "other" }
+      else { result = "unknown" }
+      sem.signal()
+    }
+    let q = DispatchQueue(label: "stiq.tor.netclass")
+    monitor.start(queue: q)
+    _ = sem.wait(timeout: .now() + 2)
+    monitor.cancel()
+    return result
+  }
+
+  // ── Pluggable transports (obfs4 / webtunnel / snowflake via IPtProxy) ────────────────────────
 
   #if canImport(IPtProxy)
   private static func startPluggableTransport(_ transport: String, stateDir: URL) throws -> Int {
@@ -251,27 +514,22 @@ class StiqTor: RCTEventEmitter {
     }
     return Int(port)
   }
-
-  private static func stopPluggableTransport() {
-    // Stop the transports but keep the Controller (process singleton) for the next start.
-    StiqTor.ptController?.stop(IPtProxyObfs4)
-    StiqTor.ptController?.stop(IPtProxySnowflake)
-    StiqTor.ptController?.stop(IPtProxyWebtunnel)
-  }
   #else
   private static func startPluggableTransport(_ transport: String, stateDir: URL) throws -> Int {
     throw NSError(domain: "StiqTor", code: 4, userInfo: [NSLocalizedDescriptionKey:
       "pluggable transport \(transport) requires the IPtProxy pod; only 'direct' Tor is built"])
   }
-  private static func stopPluggableTransport() {}
   #endif
 }
 
 #else
 // ── Tor.framework not bundled in this build ──────────────────────────────────────────────
-// The Tor native seam is device-gated (docs/HANDOFF.md §A). With no Tor.framework, the module
-// reports the transport as unavailable so the JS layer surfaces a clean offline state — never
-// a non-Tor fallback. Add `pod 'Tor'` (and optionally `pod 'IPtProxy'`) to activate it.
+// STIQ is Tor-only (config.ts ALLOW_CLEARNET_FALLBACK=false): a binary without Tor.framework is
+// 100% non-functional, so compiling one must be a BUILD error, never a runtime string. The stub
+// below exists solely for explicitly-opted-out tooling builds (STIQ_NO_TOR), which CI never sets.
+#if !STIQ_NO_TOR
+#error("Tor.framework missing: pod 'Tor' failed to resolve/link. A Tor-less stiq binary cannot reach the relay and must not build. Set STIQ_NO_TOR only for tooling builds that never ship.")
+#endif
 
 @objc(StiqTor)
 class StiqTor: RCTEventEmitter {

@@ -12,14 +12,22 @@
 		13B07FBC1A68108700A75B9A /* AppDelegate.mm in Sources */ = {isa = PBXBuildFile; fileRef = 13B07FB01A68108700A75B9A /* AppDelegate.mm */; };
 		13B07FBF1A68108700A75B9A /* Images.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB51A68108700A75B9A /* Images.xcassets */; };
 		13B07FC11A68108700A75B9A /* main.m in Sources */ = {isa = PBXBuildFile; fileRef = 13B07FB71A68108700A75B9A /* main.m */; };
-		1FD0A3E6B25C300200D33E78 /* StiqWorkManager.m in Sources */ = {isa = PBXBuildFile; fileRef = B4302A54A5E253F70B14BA8D /* StiqWorkManager.m */; };
-		4EFAEBDA5D8C5F990BF0F667 /* StiqWorkManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE82330D372838EA876B5BC6 /* StiqWorkManager.swift */; };
+		231C495D20E0CF67E88758D9 /* StiqWebProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81B73935EF10D0B42192FAF0 /* StiqWebProxy.swift */; };
+		25601F35EF6F66819302652F /* StiqAudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6885457271FE1A1798F59751 /* StiqAudio.swift */; };
+		28AF0D2D86467E5DDD265F96 /* StiqKdf.m in Sources */ = {isa = PBXBuildFile; fileRef = 8574924E4D73FAF685BE0C27 /* StiqKdf.m */; };
+		56906A3ADC34CF9E44B2CE25 /* StiqAudio.m in Sources */ = {isa = PBXBuildFile; fileRef = 3832E71C3A9ED6F8B60B6D0F /* StiqAudio.m */; };
 		62CE3D8A14D4C9F9AB1D4770 /* StiqKeystore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58AB4FDD0D45415332E2843F /* StiqKeystore.swift */; };
 		7699B88040F8A987B510C191 /* libPods-stiq-stiqTests.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 19F6CBCC0A4E27FBF8BF4A61 /* libPods-stiq-stiqTests.a */; };
+		7BAA4DFBFDD61EF1306ECD0C /* StiqImage.m in Sources */ = {isa = PBXBuildFile; fileRef = 71E531F90FC319E8D2F6F5F4 /* StiqImage.m */; };
 		802E33D32899707512A1790B /* StiqSocket.m in Sources */ = {isa = PBXBuildFile; fileRef = 5884E79C07F8374377FD46EB /* StiqSocket.m */; };
 		81AB9BB82411601600AC10FF /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */; };
+		89BA41528B43F60DAEFF5E4F /* StiqWebProxy.m in Sources */ = {isa = PBXBuildFile; fileRef = 7CDE2799998D4278E01E9F98 /* StiqWebProxy.m */; };
+		9AFC860EDB309F621A3F92C2 /* StiqHttp.m in Sources */ = {isa = PBXBuildFile; fileRef = 256CFEC0A8A5ABA79F753573 /* StiqHttp.m */; };
+		AB067C993EB40DF15316B29D /* StiqKdf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87C216BF1D693DDFA13BA1BA /* StiqKdf.swift */; };
+		ABA8E14CFB5EAA0ED1014A5E /* StiqHttp.swift in Sources */ = {isa = PBXBuildFile; fileRef = E136C504D146EC59C67D9704 /* StiqHttp.swift */; };
 		AD40BD017322A77E3D34C661 /* StiqKeystore.m in Sources */ = {isa = PBXBuildFile; fileRef = E28E1083CA3E516AFC414B42 /* StiqKeystore.m */; };
 		ADD7CC3570B8460AA75C024C /* StiqPow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 358DE28547AEB364DC5D70AC /* StiqPow.swift */; };
+		B8E066839E68A6D465F8385A /* StiqImage.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED16A03148F28B77AD42CE95 /* StiqImage.swift */; };
 		C7890003DC7777995C3F41DD /* StiqTor.m in Sources */ = {isa = PBXBuildFile; fileRef = 1310BAD25EA0769DC45402D6 /* StiqTor.m */; };
 		D6C440BA2863B0C01F837C4B /* StiqSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67474110804A82DBF6D41A0F /* StiqSocket.swift */; };
 		DAB214470DF1C68F1DB0F2BC /* StiqPow.m in Sources */ = {isa = PBXBuildFile; fileRef = F86697D787098CA85A5DA34D /* StiqPow.m */; };
@@ -52,7 +60,9 @@
 		187DC820ED83F7547A769550 /* StiqTor.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqTor.swift; path = stiq/StiqTor.swift; sourceTree = "<group>"; };
 		196F160F0201BEA5B6FEA7BA /* stiq-Bridging-Header.h */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.h; name = "stiq-Bridging-Header.h"; path = "stiq/stiq-Bridging-Header.h"; sourceTree = "<group>"; };
 		19F6CBCC0A4E27FBF8BF4A61 /* libPods-stiq-stiqTests.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = "libPods-stiq-stiqTests.a"; sourceTree = BUILT_PRODUCTS_DIR; };
+		256CFEC0A8A5ABA79F753573 /* StiqHttp.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqHttp.m; path = stiq/StiqHttp.m; sourceTree = "<group>"; };
 		358DE28547AEB364DC5D70AC /* StiqPow.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqPow.swift; path = stiq/StiqPow.swift; sourceTree = "<group>"; };
+		3832E71C3A9ED6F8B60B6D0F /* StiqAudio.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqAudio.m; path = stiq/StiqAudio.m; sourceTree = "<group>"; };
 		3B4392A12AC88292D35C810B /* Pods-stiq.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-stiq.debug.xcconfig"; path = "Target Support Files/Pods-stiq/Pods-stiq.debug.xcconfig"; sourceTree = "<group>"; };
 		5709B34CF0A7D63546082F79 /* Pods-stiq.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-stiq.release.xcconfig"; path = "Target Support Files/Pods-stiq/Pods-stiq.release.xcconfig"; sourceTree = "<group>"; };
 		5884E79C07F8374377FD46EB /* StiqSocket.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqSocket.m; path = stiq/StiqSocket.m; sourceTree = "<group>"; };
@@ -60,11 +70,17 @@
 		5B7EB9410499542E8C5724F5 /* Pods-stiq-stiqTests.debug.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-stiq-stiqTests.debug.xcconfig"; path = "Target Support Files/Pods-stiq-stiqTests/Pods-stiq-stiqTests.debug.xcconfig"; sourceTree = "<group>"; };
 		5DCACB8F33CDC322A6C60F78 /* libPods-stiq.a */ = {isa = PBXFileReference; explicitFileType = archive.ar; includeInIndex = 0; path = "libPods-stiq.a"; sourceTree = BUILT_PRODUCTS_DIR; };
 		67474110804A82DBF6D41A0F /* StiqSocket.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqSocket.swift; path = stiq/StiqSocket.swift; sourceTree = "<group>"; };
+		6885457271FE1A1798F59751 /* StiqAudio.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqAudio.swift; path = stiq/StiqAudio.swift; sourceTree = "<group>"; };
+		71E531F90FC319E8D2F6F5F4 /* StiqImage.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqImage.m; path = stiq/StiqImage.m; sourceTree = "<group>"; };
+		7CDE2799998D4278E01E9F98 /* StiqWebProxy.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqWebProxy.m; path = stiq/StiqWebProxy.m; sourceTree = "<group>"; };
 		81AB9BB72411601600AC10FF /* LaunchScreen.storyboard */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.storyboard; name = LaunchScreen.storyboard; path = stiq/LaunchScreen.storyboard; sourceTree = "<group>"; };
+		81B73935EF10D0B42192FAF0 /* StiqWebProxy.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqWebProxy.swift; path = stiq/StiqWebProxy.swift; sourceTree = "<group>"; };
+		8574924E4D73FAF685BE0C27 /* StiqKdf.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqKdf.m; path = stiq/StiqKdf.m; sourceTree = "<group>"; };
+		87C216BF1D693DDFA13BA1BA /* StiqKdf.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqKdf.swift; path = stiq/StiqKdf.swift; sourceTree = "<group>"; };
 		89C6BE57DB24E9ADA2F236DE /* Pods-stiq-stiqTests.release.xcconfig */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.xcconfig; name = "Pods-stiq-stiqTests.release.xcconfig"; path = "Target Support Files/Pods-stiq-stiqTests/Pods-stiq-stiqTests.release.xcconfig"; sourceTree = "<group>"; };
-		B4302A54A5E253F70B14BA8D /* StiqWorkManager.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqWorkManager.m; path = stiq/StiqWorkManager.m; sourceTree = "<group>"; };
-		CE82330D372838EA876B5BC6 /* StiqWorkManager.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqWorkManager.swift; path = stiq/StiqWorkManager.swift; sourceTree = "<group>"; };
+		E136C504D146EC59C67D9704 /* StiqHttp.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqHttp.swift; path = stiq/StiqHttp.swift; sourceTree = "<group>"; };
 		E28E1083CA3E516AFC414B42 /* StiqKeystore.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqKeystore.m; path = stiq/StiqKeystore.m; sourceTree = "<group>"; };
+		ED16A03148F28B77AD42CE95 /* StiqImage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqImage.swift; path = stiq/StiqImage.swift; sourceTree = "<group>"; };
 		ED297162215061F000B7C4FE /* JavaScriptCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = JavaScriptCore.framework; path = System/Library/Frameworks/JavaScriptCore.framework; sourceTree = SDKROOT; };
 		F86697D787098CA85A5DA34D /* StiqPow.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqPow.m; path = stiq/StiqPow.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -124,9 +140,17 @@
 				E28E1083CA3E516AFC414B42 /* StiqKeystore.m */,
 				358DE28547AEB364DC5D70AC /* StiqPow.swift */,
 				F86697D787098CA85A5DA34D /* StiqPow.m */,
-				CE82330D372838EA876B5BC6 /* StiqWorkManager.swift */,
-				B4302A54A5E253F70B14BA8D /* StiqWorkManager.m */,
 				196F160F0201BEA5B6FEA7BA /* stiq-Bridging-Header.h */,
+				E136C504D146EC59C67D9704 /* StiqHttp.swift */,
+				ED16A03148F28B77AD42CE95 /* StiqImage.swift */,
+				81B73935EF10D0B42192FAF0 /* StiqWebProxy.swift */,
+				87C216BF1D693DDFA13BA1BA /* StiqKdf.swift */,
+				6885457271FE1A1798F59751 /* StiqAudio.swift */,
+				256CFEC0A8A5ABA79F753573 /* StiqHttp.m */,
+				71E531F90FC319E8D2F6F5F4 /* StiqImage.m */,
+				7CDE2799998D4278E01E9F98 /* StiqWebProxy.m */,
+				8574924E4D73FAF685BE0C27 /* StiqKdf.m */,
+				3832E71C3A9ED6F8B60B6D0F /* StiqAudio.m */,
 			);
 			name = stiq;
 			sourceTree = "<group>";
@@ -438,8 +462,16 @@
 				AD40BD017322A77E3D34C661 /* StiqKeystore.m in Sources */,
 				ADD7CC3570B8460AA75C024C /* StiqPow.swift in Sources */,
 				DAB214470DF1C68F1DB0F2BC /* StiqPow.m in Sources */,
-				4EFAEBDA5D8C5F990BF0F667 /* StiqWorkManager.swift in Sources */,
-				1FD0A3E6B25C300200D33E78 /* StiqWorkManager.m in Sources */,
+				ABA8E14CFB5EAA0ED1014A5E /* StiqHttp.swift in Sources */,
+				B8E066839E68A6D465F8385A /* StiqImage.swift in Sources */,
+				231C495D20E0CF67E88758D9 /* StiqWebProxy.swift in Sources */,
+				AB067C993EB40DF15316B29D /* StiqKdf.swift in Sources */,
+				25601F35EF6F66819302652F /* StiqAudio.swift in Sources */,
+				9AFC860EDB309F621A3F92C2 /* StiqHttp.m in Sources */,
+				7BAA4DFBFDD61EF1306ECD0C /* StiqImage.m in Sources */,
+				89BA41528B43F60DAEFF5E4F /* StiqWebProxy.m in Sources */,
+				28AF0D2D86467E5DDD265F96 /* StiqKdf.m in Sources */,
+				56906A3ADC34CF9E44B2CE25 /* StiqAudio.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -1,19 +1,33 @@
 //
-//  StiqSocket.swift — WebSocket tunnelled through Tor's SOCKS5 proxy (PLAN.md Step 5).
-//  iOS counterpart of android/.../StiqSocketModule.kt.
+//  StiqSocket.swift — WebSocket tunnelled through Tor's SOCKS5 proxy.
+//  iOS counterpart of android/.../StiqSocketModule.kt. Implemented from the JS contract
+//  (client/src/nostr/torSocket.ts), NOT from the old 3-arg scaffold.
 //
-//  JS contract (client/src/nostr/torSocket.ts):
-//      connect(url, socksHost, socksPort) -> Promise<void>   (resolves on open)
-//      send(message)                       -> Promise<void>
-//      close()                             -> Promise<void>
-//  Emits "StiqSocket" events:
-//      {type:"open"} / {type:"message",data} / {type:"error",data} / {type:"close"}
+//  JS contract (client/src/nostr/torSocket.ts:17-34):
+//      connect(socketId, url, socksHost, socksPort, socksUser, socksPass) -> Promise<void>
+//      send(socketId, message)                                            -> Promise<void>
+//      close(socketId)                                                    -> Promise<void>
+//  Emits "StiqSocket" events, EACH tagged with its socketId:
+//      {socketId, type:"open"} / {socketId, type:"message", data} /
+//      {socketId, type:"error", data} / {socketId, type:"close"}
 //
-//  Like the Android module, we do the SOCKS5 CONNECT and the WebSocket framing by hand on a
-//  raw socket. The .onion hostname is sent to the proxy for remote resolution
-//  (SOCKS5 ATYP=domain) — never resolved locally, so there is no DNS leak. A NSURLSession /
-//  Network.framework WebSocket cannot be pointed at a SOCKS5 proxy on iOS, so a raw socket is
-//  the correct primitive here.
+//  The RN module is process-global, but the app runs a long-lived feed socket alongside
+//  short-lived enrollment / token-draw / blind-publish sockets, ALL at once. State and events are
+//  therefore keyed by socketId (a [String: Connection] dict), exactly like the Kotlin module — one
+//  module instance can never be one connection.
+//
+//  CIRCUIT ISOLATION (audit #1 / #49 — the whole point of this module): every connect carries a
+//  per-session SOCKS username+password (the socketId). Tor's IsolateSOCKSAuth gives each distinct
+//  credential pair its OWN circuit, so the identity-scoped feed REQs and a blind-post publish never
+//  share a circuit. A NO-AUTH stream carries no isolation signature and would silently collapse
+//  every socket onto one circuit — full deanonymization with no error. So we send
+//  [0x05,0x02,0x00,0x02] (offer NO-AUTH + USER/PASS), do the RFC 1929 user/pass exchange, and
+//  REJECT an empty credential (parity with StiqSocketModule.kt:201-204) — an empty user/pass is a
+//  caller bug, and failing loud beats de-isolating silently.
+//
+//  The .onion hostname is sent to the proxy for REMOTE resolution (SOCKS5 ATYP=domain) — never
+//  resolved locally, so there is no DNS leak. NSURLSession / Network.framework cannot be pointed at
+//  a SOCKS5 proxy on iOS, so a raw POSIX socket is the correct primitive.
 //
 
 import Foundation
@@ -23,9 +37,17 @@ import Darwin
 class StiqSocket: RCTEventEmitter {
 
   private var hasListeners = false
-  private var sockfd: Int32 = -1
-  private var connId: Int = 0
-  private let lock = NSLock()           // guards sockfd + writes (mirrors Kotlin writeLock)
+
+  /// One live tunnel. All mutable fields are guarded by `lock`.
+  private final class Connection {
+    let lock = NSLock()
+    var sockfd: Int32 = -1
+    var closed = false
+  }
+
+  /// Keyed by socketId. Its own lock guards the map itself (insert/lookup/remove).
+  private var connections: [String: Connection] = [:]
+  private let mapLock = NSLock()
 
   enum SocketError: Error { case fail(String) }
 
@@ -34,23 +56,65 @@ class StiqSocket: RCTEventEmitter {
   override func startObserving() { hasListeners = true }
   override func stopObserving() { hasListeners = false }
 
-  private func emit(_ type: String, _ data: String?) {
+  private func emit(_ socketId: String, _ type: String, _ data: String?) {
     guard hasListeners else { return }
-    var body: [String: Any] = ["type": type]
+    var body: [String: Any] = ["socketId": socketId, "type": type]
     if let d = data { body["data"] = d }
     sendEvent(withName: "StiqSocket", body: body)
   }
 
-  // ── React methods ──────────────────────────────────────────────────────────────────────
+  // ── map helpers ────────────────────────────────────────────────────────────────────────────
 
-  @objc(connect:socksHost:socksPort:resolver:rejecter:)
-  func connect(_ url: String,
+  private func putConnection(_ socketId: String, _ connection: Connection) -> Connection? {
+    mapLock.lock(); defer { mapLock.unlock() }
+    let prior = connections[socketId]
+    connections[socketId] = connection
+    return prior
+  }
+
+  private func currentConnection(_ socketId: String) -> Connection? {
+    mapLock.lock(); defer { mapLock.unlock() }
+    return connections[socketId]
+  }
+
+  /// Remove `connection` from the map ONLY if it is still the one registered for `socketId`
+  /// (a newer connect for the same id must not be evicted by an older reader's teardown).
+  /// Returns true when this call is the one that removed it — the single owner of the terminal event.
+  @discardableResult
+  private func removeConnection(_ socketId: String, _ connection: Connection) -> Bool {
+    mapLock.lock(); defer { mapLock.unlock() }
+    if connections[socketId] === connection {
+      connections.removeValue(forKey: socketId)
+      return true
+    }
+    return false
+  }
+
+  // ── React methods ──────────────────────────────────────────────────────────────────────────
+
+  @objc(connect:url:socksHost:socksPort:socksUser:socksPass:resolver:rejecter:)
+  func connect(_ socketId: String,
+               url: String,
                socksHost: String,
                socksPort: NSNumber,
+               socksUser: String,
+               socksPass: String,
                resolver resolve: @escaping RCTPromiseResolveBlock,
                rejecter reject: @escaping RCTPromiseRejectBlock) {
-    let id = nextConnId()
-    closeSocketQuietly()
+
+    // Fail CLOSED before opening anything: an empty SOCKS credential means no per-socket circuit
+    // isolation (see the class header). Parity with StiqSocketModule.kt:201-204 — reject, loudly.
+    if socksUser.isEmpty || socksPass.isEmpty {
+      reject("WS_ERROR", "SOCKS isolation credentials required", nil)
+      return
+    }
+
+    let connection = Connection()
+    // Register first; if an older connection was under this id, tear it down (matches Kotlin's
+    // `connections.put(id, c)?.let(::closeConnection)`).
+    if let prior = putConnection(socketId, connection) {
+      closeConnection(prior)
+    }
 
     DispatchQueue.global(qos: .userInitiated).async {
       do {
@@ -63,64 +127,94 @@ class StiqSocket: RCTEventEmitter {
 
         let fd = try self.tcpConnect(socksHost, Int32(socksPort.intValue))
         do {
-          try self.socks5Connect(fd, host: host, port: port)
+          try self.socks5Connect(fd, host: host, port: port, user: socksUser, pass: socksPass)
           try self.wsHandshake(fd, host: host, port: port, path: path)
         } catch {
           Darwin.close(fd)
           throw error
         }
 
-        if self.currentConnId() != id { Darwin.close(fd); return }
-        self.lock.lock(); self.sockfd = fd; self.lock.unlock()
+        // A newer connect for this id (or a close) may have replaced us while we handshook.
+        if self.currentConnection(socketId) !== connection {
+          Darwin.close(fd)
+          return
+        }
+        connection.lock.lock()
+        if connection.closed {
+          connection.lock.unlock()
+          Darwin.close(fd)
+          return
+        }
+        connection.sockfd = fd
+        connection.lock.unlock()
 
-        self.emit("open", nil)
+        self.emit(socketId, "open", nil)
         resolve(nil)
 
-        self.readLoop(fd, id: id)
+        self.readLoop(fd, socketId: socketId, connection: connection)
       } catch {
-        if self.currentConnId() == id {
-          self.emit("error", error.localizedDescription)
+        // Only the owning connection reports the failure, and only if it hasn't been superseded.
+        if self.removeConnection(socketId, connection) {
+          self.emit(socketId, "error", error.localizedDescription)
         }
+        self.closeConnection(connection)
         reject("WS_ERROR", error.localizedDescription, nil)
       }
     }
   }
 
-  @objc(send:resolver:rejecter:)
-  func send(_ message: String,
+  @objc(send:message:resolver:rejecter:)
+  func send(_ socketId: String,
+            message: String,
             resolver resolve: @escaping RCTPromiseResolveBlock,
             rejecter reject: @escaping RCTPromiseRejectBlock) {
-    lock.lock()
-    let fd = sockfd
-    lock.unlock()
-    guard fd >= 0 else { reject("WS_CLOSED", "socket not open", nil); return }
+    guard let connection = currentConnection(socketId) else {
+      reject("WS_CLOSED", "socket not open", nil)
+      return
+    }
+    connection.lock.lock()
+    let fd = connection.sockfd
+    let closed = connection.closed
+    connection.lock.unlock()
+    guard !closed, fd >= 0 else { reject("WS_CLOSED", "socket not open", nil); return }
     do {
-      try writeFrame(fd, opcode: 0x1, payload: Array(message.utf8))
+      try writeFrame(connection, opcode: 0x1, payload: Array(message.utf8))
       resolve(nil)
     } catch {
       reject("WS_CLOSED", error.localizedDescription, nil)
     }
   }
 
-  @objc(close:rejecter:)
-  func close(_ resolve: @escaping RCTPromiseResolveBlock,
+  @objc(close:resolver:rejecter:)
+  func close(_ socketId: String,
+             resolver resolve: @escaping RCTPromiseResolveBlock,
              rejecter reject: @escaping RCTPromiseRejectBlock) {
-    _ = nextConnId()
-    closeSocketQuietly()
+    mapLock.lock()
+    let connection = connections.removeValue(forKey: socketId)
+    mapLock.unlock()
+    if let c = connection { closeConnection(c) }
     resolve(nil)
   }
 
-  // ── connId helpers (invalidate a stale reader so it can't emit after we move on) ─────────
+  // ── SOCKS5 + WebSocket handshake ─────────────────────────────────────────────────────────────
 
-  private func nextConnId() -> Int { lock.lock(); connId += 1; let v = connId; lock.unlock(); return v }
-  private func currentConnId() -> Int { lock.lock(); let v = connId; lock.unlock(); return v }
-
-  // ── SOCKS5 + WebSocket handshake ─────────────────────────────────────────────────────────
-
-  private func socks5Connect(_ fd: Int32, host: String, port: Int) throws {
-    try writeAll(fd, [0x05, 0x01, 0x00])             // VER, 1 method, NO-AUTH
+  private func socks5Connect(_ fd: Int32, host: String, port: Int, user: String, pass: String) throws {
+    // Offer NO-AUTH + USER/PASS (RFC 1929). See the class header for why NO-AUTH-only fails open.
+    try writeAll(fd, [0x05, 0x02, 0x00, 0x02])
     let sel = try readFully(fd, 2)
-    if sel[0] != 0x05 || sel[1] != 0x00 { throw SocketError.fail("SOCKS auth refused") }
+    if sel[0] != 0x05 { throw SocketError.fail("bad SOCKS version") }
+    switch sel[1] {
+    case 0x00:
+      break // proxy chose NO-AUTH — acceptable
+    case 0x02:
+      let u = Array(user.utf8), p = Array(pass.utf8)
+      var auth: [UInt8] = [0x01, UInt8(u.count)] + u + [UInt8(p.count)] + p
+      try writeAll(fd, auth); auth.removeAll()
+      let ar = try readFully(fd, 2)
+      if ar[1] != 0x00 { throw SocketError.fail("SOCKS auth failed") }
+    default:
+      throw SocketError.fail("SOCKS auth refused")
+    }
 
     let h = Array(host.utf8)
     var req: [UInt8] = [0x05, 0x01, 0x00, 0x03, UInt8(h.count)]  // CONNECT, ATYP=domain
@@ -152,7 +246,6 @@ class StiqSocket: RCTEventEmitter {
       + "Sec-WebSocket-Version: 13\r\n\r\n"
     try writeAll(fd, Array(req.utf8))
 
-    // Read response headers up to CRLFCRLF.
     var bytes = [UInt8]()
     while true {
       let b = readOne(fd)
@@ -167,12 +260,12 @@ class StiqSocket: RCTEventEmitter {
     if !status.contains("101") { throw SocketError.fail("WS upgrade failed: \(status)") }
   }
 
-  // ── Frame I/O ────────────────────────────────────────────────────────────────────────────
+  // ── Frame I/O ──────────────────────────────────────────────────────────────────────────────
 
-  private func readLoop(_ fd: Int32, id: Int) {
+  private func readLoop(_ fd: Int32, socketId: String, connection: Connection) {
     var message = [UInt8]()
     do {
-      while currentConnId() == id {
+      while self.currentConnection(socketId) === connection {
         let b0 = readOne(fd)
         if b0 < 0 { break }
         let opcode = b0 & 0x0F
@@ -201,10 +294,10 @@ class StiqSocket: RCTEventEmitter {
           if fin {
             let text = String(decoding: message, as: UTF8.self)
             message.removeAll(keepingCapacity: true)
-            if currentConnId() == id { emit("message", text) }
+            if currentConnection(socketId) === connection { emit(socketId, "message", text) }
           }
         case 0x9:                                   // ping -> pong
-          try? writeFrame(fd, opcode: 0xA, payload: payload)
+          try? writeFrame(connection, opcode: 0xA, payload: payload)
         case 0x8:                                    // close
           break
         default:                                     // 0xA pong: ignore
@@ -215,16 +308,18 @@ class StiqSocket: RCTEventEmitter {
     } catch {
       // fall through to close
     }
-    if currentConnId() == id {
-      emit("close", nil)
-      closeSocketQuietly()
+    if removeConnection(socketId, connection) {
+      emit(socketId, "close", nil)
     }
+    closeConnection(connection)
   }
 
-  /// Write a client frame (always masked, single FIN frame). Thread-safe.
-  private func writeFrame(_ fd: Int32, opcode: Int, payload: [UInt8]) throws {
-    lock.lock()
-    defer { lock.unlock() }
+  /// Write a client frame (always masked, single FIN frame). Serialized on the connection lock.
+  private func writeFrame(_ connection: Connection, opcode: Int, payload: [UInt8]) throws {
+    connection.lock.lock()
+    defer { connection.lock.unlock() }
+    guard !connection.closed, connection.sockfd >= 0 else { throw SocketError.fail("socket closed") }
+    let fd = connection.sockfd
     var header = [UInt8]()
     header.append(UInt8(0x80 | opcode))
     let len = payload.count
@@ -245,11 +340,11 @@ class StiqSocket: RCTEventEmitter {
     header.append(contentsOf: mask)
     var masked = [UInt8](repeating: 0, count: len)
     for i in 0..<len { masked[i] = payload[i] ^ mask[i % 4] }
-    try writeAllLocked(fd, header)
-    try writeAllLocked(fd, masked)
+    try writeAllRaw(fd, header)
+    try writeAllRaw(fd, masked)
   }
 
-  // ── Raw POSIX socket helpers ─────────────────────────────────────────────────────────────
+  // ── Raw POSIX socket helpers ─────────────────────────────────────────────────────────────────
 
   private func tcpConnect(_ host: String, _ port: Int32) throws -> Int32 {
     var hints = addrinfo()
@@ -275,20 +370,9 @@ class StiqSocket: RCTEventEmitter {
     return fd
   }
 
-  private func writeAll(_ fd: Int32, _ data: [UInt8]) throws {
-    var off = 0
-    try data.withUnsafeBytes { raw in
-      guard let base = raw.baseAddress else { return }
-      while off < data.count {
-        let n = write(fd, base + off, data.count - off)
-        if n <= 0 { throw SocketError.fail("write failed") }
-        off += n
-      }
-    }
-  }
+  private func writeAll(_ fd: Int32, _ data: [UInt8]) throws { try writeAllRaw(fd, data) }
 
-  /// writeAll variant used while `lock` is already held (writeFrame holds it).
-  private func writeAllLocked(_ fd: Int32, _ data: [UInt8]) throws {
+  private func writeAllRaw(_ fd: Int32, _ data: [UInt8]) throws {
     var off = 0
     try data.withUnsafeBytes { raw in
       guard let base = raw.baseAddress else { return }
@@ -321,9 +405,13 @@ class StiqSocket: RCTEventEmitter {
     return r == 1 ? Int(b) : -1
   }
 
-  private func closeSocketQuietly() {
-    lock.lock()
-    if sockfd >= 0 { Darwin.close(sockfd); sockfd = -1 }
-    lock.unlock()
+  private func closeConnection(_ connection: Connection) {
+    connection.lock.lock()
+    if connection.closed { connection.lock.unlock(); return }
+    connection.closed = true
+    let fd = connection.sockfd
+    connection.sockfd = -1
+    connection.lock.unlock()
+    if fd >= 0 { Darwin.close(fd) }
   }
 }

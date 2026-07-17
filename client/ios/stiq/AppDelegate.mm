@@ -2,10 +2,12 @@
 
 #import <React/RCTBundleURLProvider.h>
 #import <React/RCTLinkingManager.h>
-#import <BackgroundTasks/BackgroundTasks.h>
 
-// Must match StiqWorkManager.taskIdentifier and Info.plist BGTaskSchedulerPermittedIdentifiers.
-static NSString *const kStiqSyncTaskIdentifier = @"com.stiq.client.sync";
+// NO BackgroundTasks / BGTaskScheduler. STIQ on iOS is foreground-only Tor (Path A): the app has no
+// background-sync driver, so declaring UIBackgroundModes=[fetch,processing] for a handler that never
+// touches Tor is an unused-capability (Guideline 2.5.4) rejection risk — and a half-built handler
+// that "reads as complete" invites someone to finish it, violating the one-start invariant. Messages
+// arrive on open; background receive is a deliberately-forfeited, separately-reviewed future feature.
 
 @implementation AppDelegate
 
@@ -16,31 +18,7 @@ static NSString *const kStiqSyncTaskIdentifier = @"com.stiq.client.sync";
   // They will be passed down to the ViewController used by React Native.
   self.initialProps = @{};
 
-  // Register the background-sync task (PLAN.md Obj. 4). The OS decides if/when it runs; the
-  // handler re-submits the next request so the jittered cycle continues without the JS layer.
-  // Driving the full React Native headless sync here is the documented iOS gap (docs/HANDOFF.md).
-  if (@available(iOS 13.0, *)) {
-    [[BGTaskScheduler sharedScheduler]
-        registerForTaskWithIdentifier:kStiqSyncTaskIdentifier
-                           usingQueue:nil
-                        launchHandler:^(BGTask *_Nonnull task) {
-                          [self scheduleNextSync];
-                          [task setTaskCompletedWithSuccess:YES];
-                        }];
-  }
-
   return [super application:application didFinishLaunchingWithOptions:launchOptions];
-}
-
-// Re-submit a background-refresh request (~30 min out) so the cycle is self-sustaining.
-- (void)scheduleNextSync
-{
-  if (@available(iOS 13.0, *)) {
-    BGAppRefreshTaskRequest *request =
-        [[BGAppRefreshTaskRequest alloc] initWithIdentifier:kStiqSyncTaskIdentifier];
-    request.earliestBeginDate = [NSDate dateWithTimeIntervalSinceNow:30 * 60];
-    [[BGTaskScheduler sharedScheduler] submitTaskRequest:request error:nil];
-  }
 }
 
 // Deep links: organizer response QR is encoded as stiq://cred-resp?data=<b64>. The system

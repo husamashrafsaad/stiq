@@ -192,6 +192,14 @@ function tryCreateSecureStorage(): SecureStorage | null {
 }
 
 async function requestNotificationPermission(): Promise<void> {
+  // iOS: notifications require an explicit UNUserNotificationCenter authorization request, which
+  // notifee.requestPermission() wraps. It is called NOWHERE else, so without this every
+  // displayNotification() silently no-ops forever on iOS. Fire it and return (no PermissionsAndroid
+  // on iOS). Best-effort — a denied grant just means no local notifications, never a crash.
+  if (Platform.OS === 'ios') {
+    try { await notifee?.requestPermission(); } catch { /* notifee absent or denied — no-op */ }
+    return;
+  }
   // POST_NOTIFICATIONS is required on Android 13+ for TorService to show its
   // foreground notification. Without it the service may be killed by the OS.
   if (

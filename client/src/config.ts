@@ -278,8 +278,10 @@ export const MEDIA_FETCH_TIMEOUT_MS = 30_000;
  * Link opening. The live full page, loaded over Tor (Android WebView pointed at Tor's
  * HTTPTunnelPort), is the PRIMARY renderer — JS on, so most sites work. Reader-mode (fetch
  * over Tor → render extracted text only, no live page, no subresource fetches) is the
- * automatic FALLBACK when the Tor proxy is unavailable, and the only mode on iOS (WKWebView
- * can't be SOCKS-proxied). READER_MODE_DEFAULT is a kill-switch: set it true to force every
+ * automatic FALLBACK when the Tor proxy is unavailable, and the only mode on iOS. (A full-page
+ * WebView over Tor IS technically possible on iOS 17+ via WKWebsiteDataStore.proxyConfigurations,
+ * but the deployment floor is 15.1, so reader-mode is the leak-free path there — not because
+ * WKWebView "can't" be proxied, which is stale.) READER_MODE_DEFAULT is a kill-switch: set it true to force every
  * link back to reader-only (e.g. if full-page rendering is ever deemed too risky).
  */
 export const READER_MODE_DEFAULT = false as const;

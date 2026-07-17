@@ -24,6 +24,9 @@ interface StiqAudioNative {
   /** Open the system audio picker; resolves the chosen clip, or null when the user cancels. Absent
    *  on native builds that predate the upload feature (feature-detect via voiceImportSupported). */
   importAudio?(): Promise<ImportedAudio | null>;
+  /** iOS: request AVAudioSession record permission (Android uses PermissionsAndroid). Optional so an
+   *  older native binary is handled by the feature-detect in ensureMicPermission. */
+  requestMicPermission?(): Promise<boolean>;
 }
 
 function native(): StiqAudioNative | undefined {
@@ -40,8 +43,18 @@ export function voiceImportSupported(): boolean {
   return typeof native()?.importAudio === 'function';
 }
 
-/** Ask for microphone permission (Android runtime). Returns true when granted. */
+/** Ask for microphone permission. Returns true when granted. */
 export async function ensureMicPermission(): Promise<boolean> {
+  // iOS: actually PROMPT via the native AVAudioSession request. Returning true unconditionally (the
+  // old behavior) reported "granted" without ever asking, so the OS then silently blocked recording.
+  if (Platform.OS === 'ios') {
+    const mod = native();
+    if (typeof mod?.requestMicPermission === 'function') {
+      try { return await mod.requestMicPermission(); } catch { return false; }
+    }
+    // No native module (module absent) — nothing can record anyway; report not-granted.
+    return false;
+  }
   if (Platform.OS !== 'android') return true;
   try {
     const perm = PermissionsAndroid.PERMISSIONS.RECORD_AUDIO;
