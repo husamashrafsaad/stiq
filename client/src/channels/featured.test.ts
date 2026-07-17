@@ -60,7 +60,43 @@ describe('resolveFeatured', () => {
       [],
     );
     expect(rows.map(r => r.name)).toEqual(['Group', 'Channel']);
-    expect(rows.every(r => !r.reachable)).toBe(true);
+    // A group with no live 39000 and no member view stays inert; a channel is ALWAYS reachable —
+    // tapping it fetches the 30311 by coordinate, so it must not render as a dead row.
+    expect(rows[0]!.reachable).toBe(false);
+    expect(rows[1]!.reachable).toBe(true);
+  });
+
+  it('keeps an unsynced channel reachable and paints it from the carried snapshot name + gradient', () => {
+    // The 30311 for this featured channel hasn't reached the firehose window yet (byChannel miss).
+    // The row must still render the curated name/gradient and stay tappable (fetch-on-open).
+    const carried = {} as never; // opaque GradientSpec passed straight through
+    const featured: FeaturedSpace[] = [
+      {ref: COORD, type: 'channel', name: 'Blue hour', gradient: carried, label: 'Start here'},
+    ];
+    const [row] = resolveFeatured(featured, [], []);
+    expect(row).toMatchObject({
+      ref: COORD,
+      name: 'Blue hour',
+      gradient: carried,
+      reachable: true,
+      shape: 'square',
+      seed: COORD,
+    });
+  });
+
+  it('prefers the live channel gradient over the carried snapshot once the 30311 is known', () => {
+    const live = {} as never;
+    const carried = {} as never;
+    const featured: FeaturedSpace[] = [{ref: COORD, type: 'channel', name: 'Snapshot', gradient: carried}];
+    const [row] = resolveFeatured(featured, [channel({name: 'Live', gradient: live})], []);
+    expect(row).toMatchObject({name: 'Live', gradient: live});
+  });
+
+  it('paints an unresolved (off-firehose) group from its carried snapshot gradient', () => {
+    const carried = {} as never;
+    const featured: FeaturedSpace[] = [{ref: 'g-priv', type: 'group', name: 'Organizers', gradient: carried}];
+    const [row] = resolveFeatured(featured, [], []);
+    expect(row).toMatchObject({name: 'Organizers', gradient: carried, reachable: false});
   });
 
   it('distinguishes an open community from an owner-voiced channel', () => {

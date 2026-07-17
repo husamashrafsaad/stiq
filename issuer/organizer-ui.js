@@ -792,8 +792,9 @@ function featuredRow(arr, i, rerender) {
 
   var ref = document.createElement('input');
   ref.type = 'text'; ref.value = d.a || '';
-  ref.placeholder = d.t === 'group' ? 'group id' : d.t === 'user' ? 'hex pubkey (64 chars)' : '30311:<owner-pubkey>:<d>';
-  ref.title = 'The reference members’ apps resolve (add channels/users with the picker above)';
+  ref.placeholder = d.t === 'group' ? 'group id' : d.t === 'user' ? 'hex pubkey (64 chars)' : '30311:<owner-pubkey>:<d> or a stiq:space:… share link';
+  ref.title = 'The reference members’ apps resolve. Use the picker above, or paste a channel/group '
+    + '“share link” (stiq:space:…) copied from the app — it is decoded to a coordinate on publish.';
   ref.style.cssText = 'flex:1;min-width:150px;height:38px;padding:0 11px;font-size:12px;font-family:ui-monospace,monospace';
   ref.oninput = function () { d.a = ref.value.trim(); };
 
@@ -856,7 +857,7 @@ async function loadFeatured() {
   var r = await fetch('/api/featured');
   var d = await r.json();
   featuredDefs = (d.items || []).map(function (it) {
-    return {a: it.a || '', t: it.t || 'channel', l: it.l || '', n: it.n || ''};
+    return {a: it.a || '', t: it.t || 'channel', l: it.l || '', n: it.n || '', g: it.g || ''};
   });
   renderFeaturedRows();
   renderPicker(); // show the "Load from relay" prompt (discover is fetched on demand, not eagerly)
@@ -934,7 +935,7 @@ function renderPicker() {
     box.appendChild(h1);
     channels.forEach(function (c) {
       box.appendChild(pickerItem(c.open ? '🌐' : '📢', c.name, c.ref, !!have[c.ref],
-        function () { addFeaturedFromPicker('channel', c.ref, c.name); }));
+        function () { addFeaturedFromPicker('channel', c.ref, c.name, c.gradient); }));
     });
   }
 
@@ -955,11 +956,12 @@ function renderPicker() {
   if (!any) box.innerHTML = '<span style="color:var(--mu);font-size:13px">Nothing matches your filter.</span>';
 }
 
-function addFeaturedFromPicker(t, a, n) {
+function addFeaturedFromPicker(t, a, n, g) {
   if (!a) return;
   if (featuredDefs.some(function (d) { return d.a === a; })) return; // already featured
   if (featuredDefs.length >= 12) return; // cap mirrors the server + client
-  featuredDefs.push({a: a, t: t, l: '', n: n || ''});
+  // Carry the channel's gradient so a picked-but-unsynced channel paints its real gradient in-app.
+  featuredDefs.push({a: a, t: t, l: '', n: n || '', g: g || ''});
   renderFeaturedRows();
   renderPicker(); // reflect the new "✓ Added" state
 }
