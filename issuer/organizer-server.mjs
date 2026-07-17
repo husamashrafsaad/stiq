@@ -358,7 +358,11 @@ function buildJoinCode(inviteCode, expiresAt) {
   };
   // Purpose-specific issuer keys (token domain separation, #3/#4/#29): posting tokens blind against
   // pk, read tokens against rk. Present only when enabled; older clients ignore unknown fields.
-  if (TOKEN_DOMAIN_SEP) { json.pk = postKey.pubB64; json.rk = readKey.pubB64; }
+  if (TOKEN_DOMAIN_SEP) {
+    json.pk = postKey.pubB64; json.rk = readKey.pubB64;
+    json.pwk = picWriteKey.pubB64; json.prk = picReadKey.pubB64;
+    json.awk = audWriteKey.pubB64; json.ark = audReadKey.pubB64;
+  }
   // Embed tag policy (compact keys) so new members get it from day one, before any relay sync.
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
     json.tp = {ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags};
@@ -1247,10 +1251,22 @@ async function loadOrMintPurposeKey(name) {
 // separation is OFF, so the draw + unlock paths are byte-identical to today unless it is enabled.
 let postKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
 let readKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+// Per-media token domains (#3): each media modality has its own WRITE + READ token, drawn under its
+// own key, so the organizer can budget/meter pictures and audio independently of text posts and
+// (for the read side) gate viewing them. All default to the issuer key when domain separation is
+// OFF, so every draw path stays byte-identical to today until an operator flips STIQ_TOKEN_DOMAIN_SEP.
+let picWriteKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+let picReadKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+let audWriteKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+let audReadKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
 if (TOKEN_DOMAIN_SEP) {
   postKey = await loadOrMintPurposeKey('post_token_key');
   readKey = await loadOrMintPurposeKey('read_token_key');
-  console.log('[organizer] token domain separation ON — posting + read tokens use dedicated issuer keys');
+  picWriteKey = await loadOrMintPurposeKey('picture_write_token_key');
+  picReadKey = await loadOrMintPurposeKey('picture_read_token_key');
+  audWriteKey = await loadOrMintPurposeKey('audio_write_token_key');
+  audReadKey = await loadOrMintPurposeKey('audio_read_token_key');
+  console.log('[organizer] token domain separation ON — post/read + picture/audio write+read tokens use dedicated issuer keys');
 }
 
 // Verify a read-token against K_read (the issuer key when domain separation is off). Salt length 48
@@ -1338,7 +1354,15 @@ async function drawTokensForMember(payload) {
   // Posting tokens sign under K_post, read tokens under K_read (both = the issuer key when domain
   // separation is off) so a drawn token can never pass verifyCredential and be replayed as a draw
   // credential (#3/#4) or satisfy the read meter with the wrong purpose (#29).
-  const signKey = payload.purpose === 'read' ? readKey.priv : postKey.priv;
+  const signKeyByPurpose = {
+    post: postKey.priv,
+    read: readKey.priv,
+    'picture-write': picWriteKey.priv,
+    'picture-read': picReadKey.priv,
+    'audio-write': audWriteKey.priv,
+    'audio-read': audReadKey.priv,
+  };
+  const signKey = signKeyByPurpose[payload.purpose] || postKey.priv;
   // Serialize the read-modify-write globally (#15): the whole load→quota-check→sign→persist section
   // runs inside the mutex so concurrent draws — same OR different credential — see each other's
   // committed `used` instead of racing on a stale whole-file snapshot.
@@ -1765,6 +1789,10 @@ const server = createServer(async (req, res) => {
       enrollPubKey: issuerPubKeyB64,
       postPubKey: TOKEN_DOMAIN_SEP ? postKey.pubB64 : '',
       readPubKey: TOKEN_DOMAIN_SEP ? readKey.pubB64 : '',
+      picWritePubKey: TOKEN_DOMAIN_SEP ? picWriteKey.pubB64 : '',
+      picReadPubKey: TOKEN_DOMAIN_SEP ? picReadKey.pubB64 : '',
+      audWritePubKey: TOKEN_DOMAIN_SEP ? audWriteKey.pubB64 : '',
+      audReadPubKey: TOKEN_DOMAIN_SEP ? audReadKey.pubB64 : '',
     });
   }
 
