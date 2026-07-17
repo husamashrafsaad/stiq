@@ -145,19 +145,29 @@ class StiqAudioModule(private val reactContext: ReactApplicationContext) :
         }
     }
 
+    /**
+     * Begin recording. `bitRate` (bps) and `sampleRate` (Hz) come from JS (organizer-tunable via
+     * stiq:audio-limits); out-of-range or 0 values fall back to the voice-optimised defaults. Audio
+     * is always AAC-LC MONO in an MPEG-4/m4a container — mono halves the payload and voice is mono.
+     * Lower defaults than the old 48kbps/44.1kHz cut a clip's bytes ~2x with no perceptible loss for
+     * speech, and make the recorder's 60s duration cap agree with feed/voice.ts's byte cap.
+     */
     @ReactMethod
-    fun startRecording(promise: Promise) {
+    fun startRecording(bitRate: Int, sampleRate: Int, promise: Promise) {
         audio.execute {
             try {
                 stopRecorderQuietly()
                 val file = File.createTempFile("stiq_voice_", ".m4a", reactContext.cacheDir)
+                val br = if (bitRate in MIN_BITRATE..MAX_BITRATE) bitRate else DEFAULT_BITRATE
+                val sr = if (sampleRate in MIN_SAMPLE_RATE..MAX_SAMPLE_RATE) sampleRate else DEFAULT_SAMPLE_RATE
                 @Suppress("DEPRECATION")
                 val rec = MediaRecorder().apply {
                     setAudioSource(MediaRecorder.AudioSource.MIC)
                     setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                     setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-                    setAudioEncodingBitRate(48000)
-                    setAudioSamplingRate(44100)
+                    setAudioChannels(1)
+                    setAudioEncodingBitRate(br)
+                    setAudioSamplingRate(sr)
                     setOutputFile(file.absolutePath)
                     prepare()
                     start()
@@ -286,5 +296,14 @@ class StiqAudioModule(private val reactContext: ReactApplicationContext) :
         private const val IMPORT_AUDIO_REQ = 0xA0D1
         // Coarse OOM ceiling for a picked file; the exact inline cap lives in JS (feed/voice.ts).
         private const val MAX_IMPORT_BYTES = 2 * 1024 * 1024
+        // AAC-LC encoder bounds. Defaults are voice-optimised (mono speech): 24kbps@24kHz keeps a 60s
+        // clip ~176KB, under feed/voice.ts MAX_VOICE_BYTES. JS passes organizer-tuned values from
+        // stiq:audio-limits; anything outside these bounds falls back to the default.
+        private const val DEFAULT_BITRATE = 24_000
+        private const val MIN_BITRATE = 8_000
+        private const val MAX_BITRATE = 128_000
+        private const val DEFAULT_SAMPLE_RATE = 24_000
+        private const val MIN_SAMPLE_RATE = 8_000
+        private const val MAX_SAMPLE_RATE = 48_000
     }
 }

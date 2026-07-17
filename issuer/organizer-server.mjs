@@ -217,6 +217,7 @@ const GUIDE_PATH      = join(__dirname, 'guide.json');
 const LABELS_PATH     = join(__dirname, 'labels.json');
 const POST_RULES_PATH = join(__dirname, 'post_rules.json');
 const PICTURE_RULES_PATH = join(__dirname, 'picture_rules.json');
+const AUDIO_RULES_PATH = join(__dirname, 'audio_rules.json');
 const REASONS_PATH    = join(__dirname, 'reasons.json');
 const PERMISSIONS_PATH = join(__dirname, 'permissions.json');
 const MOD_LIMITS_PATH  = join(__dirname, 'mod_limits.json');
@@ -587,6 +588,41 @@ function loadPictureRules() {
   catch { return {...DEFAULT_PICTURE_RULES_CFG}; }
 }
 function savePictureRules(r) { writeJsonAtomic(PICTURE_RULES_PATH, r); }
+
+// Voice/audio limits (stiq:audio-limits). Bytes are DECODED audio (what the recorder produces), the
+// same unit as the client's MAX_VOICE_BYTES. bitrateKbps/sampleRateHz are the recording knobs the app
+// hands the native AAC encoder; maxBytesPerClip is backstopped by the relay's content-neutral
+// max_event_bytes (accounting for base64 expansion when the clip rides in an event).
+const DEFAULT_AUDIO_RULES_CFG = {
+  allow: true,
+  allowanceBytes: 1024 * 1024,
+  periodHours: 24,
+  maxBytesPerClip: 200 * 1024,
+  maxDurationSec: 60,
+  bitrateKbps: 24,
+  sampleRateHz: 24000,
+};
+function sanitizeAudioRules(body) {
+  const nn = (v, d) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : d);
+  const pos = (v, d) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : d);
+  // Out-of-range bitrate/sample-rate fall back to the default (not clamped) so a garbage value can't
+  // become a surprise encoder setting — matches the client's audioRules.ts clampInt.
+  const rng = (v, lo, hi, d) => (Number.isFinite(v) && v >= lo && v <= hi ? Math.floor(v) : d);
+  return {
+    allow: body?.allow === true,
+    allowanceBytes: nn(body?.allowanceBytes, DEFAULT_AUDIO_RULES_CFG.allowanceBytes),
+    periodHours: pos(body?.periodHours, DEFAULT_AUDIO_RULES_CFG.periodHours),
+    maxBytesPerClip: pos(body?.maxBytesPerClip, DEFAULT_AUDIO_RULES_CFG.maxBytesPerClip),
+    maxDurationSec: pos(body?.maxDurationSec, DEFAULT_AUDIO_RULES_CFG.maxDurationSec),
+    bitrateKbps: rng(body?.bitrateKbps, 8, 128, DEFAULT_AUDIO_RULES_CFG.bitrateKbps),
+    sampleRateHz: rng(body?.sampleRateHz, 8000, 48000, DEFAULT_AUDIO_RULES_CFG.sampleRateHz),
+  };
+}
+function loadAudioRules() {
+  try { return existsSync(AUDIO_RULES_PATH) ? JSON.parse(readFileSync(AUDIO_RULES_PATH, 'utf8')) : {...DEFAULT_AUDIO_RULES_CFG}; }
+  catch { return {...DEFAULT_AUDIO_RULES_CFG}; }
+}
+function saveAudioRules(r) { writeJsonAtomic(AUDIO_RULES_PATH, r); }
 
 const DEFAULT_REASONS_CFG = {
   buckets: [
@@ -2154,6 +2190,42 @@ const server = createServer(async (req, res) => {
         }
       }
       return json(res, {ok: result.ok, message: (result.message || '') + relayNote, pictureRules: rules, event});
+    } catch (e) { return fail(res, e); }
+  }
+
+  // Audio limits: GET current, POST to save + sign + publish kind-30078 stiq:audio-limits.
+  if (req.method === 'GET' && url.pathname === '/api/audio-rules') {
+    return json(res, {audioRules: loadAudioRules()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/audio-rules') {
+    try {
+      const rules = sanitizeAudioRules(JSON.parse(await readBody(req)));
+      saveAudioRules(rules);
+      const event = signConfig('stiq:audio-limits', [], JSON.stringify({
+        al: rules.allow,
+        ab: rules.allowanceBytes,
+        ph: rules.periodHours,
+        mbc: rules.maxBytesPerClip,
+        md: rules.maxDurationSec,
+        br: rules.bitrateKbps,
+        sr: rules.sampleRateHz,
+      }));
+      const result = await publish(event, RELAY_WS);
+      // Same leak-free backstop as pictures: raise the relay's content-neutral event-size cap so a
+      // clip at the new per-clip limit fits. maxBytesPerClip is DECODED bytes; the clip rides as
+      // base64 (~4/3 larger) plus surrounding post text/tags, so size for the base64 form + headroom.
+      let relayNote = '';
+      const cfg = readRelayConfig();
+      if (cfg && relayConfigWritable()) {
+        const needed = Math.ceil(rules.maxBytesPerClip * 4 / 3) + 16 * 1024;
+        const current = cfg.max_event_bytes || 0;
+        if (current < needed) {
+          cfg.max_event_bytes = needed;
+          writeRelayConfig(cfg);
+          relayNote = ` Relay max_event_bytes raised to ${needed} so voice clips fit (restart the relay to apply).`;
+        }
+      }
+      return json(res, {ok: result.ok, message: (result.message || '') + relayNote, audioRules: rules, event});
     } catch (e) { return fail(res, e); }
   }
 

@@ -80,6 +80,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('labels')">Labels</button>
   <button onclick="switchTab('postrules')">Post Rules</button>
   <button onclick="switchTab('pictures')">Pictures</button>
+  <button onclick="switchTab('audio')">Audio</button>
   <button onclick="switchTab('reasons')">Reasons</button>
   <button onclick="switchTab('perms')">Permissions</button>
   <button onclick="switchTab('modlimits')">Mod Limits</button>
@@ -450,6 +451,36 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="pictures-err" class="err" style="display:none"></div>
   <div id="pictures-pub" class="ok" style="display:none"></div>
+</section>
+
+<section id="tab-audio">
+  <h2>Audio</h2>
+  <p class="sub">Limits for voice messages (NIP-A0 inline audio). Recording <strong>bitrate</strong> and <strong>sample rate</strong> are the compression knobs — lower values shrink every clip community-wide (24&nbsp;kbps mono is plenty for speech, roughly half the size of the old 48&nbsp;kbps). The allowance, size/duration caps, and on/off are <strong>enforced in the app</strong> as members record (posts are relay-blind, so a member's cumulative audio bytes can't be attributed at the relay). The per-clip cap is additionally backstopped by the relay's content-neutral event-size limit. This is separate from the <strong>Allow voice</strong> toggle on the Limits tab (that hard-gates voice at the relay); this tunes size/quality. Publishing signs a kind-30078 stiq:audio-limits event.</p>
+  <label style="margin-bottom:14px">
+    <input type="checkbox" id="aud-allow" style="width:auto"> Allow voice messages — when off, the mic + upload are hidden in every composer
+  </label>
+  <table>
+    <thead><tr><th>Setting</th><th>Value</th></tr></thead>
+    <tbody>
+      <tr><td>Per-period allowance <span style="color:var(--mu);font-size:11px">(KB, 0 = unlimited)</span></td>
+        <td><input type="text" id="aud-allowance-kb" class="lim"></td></tr>
+      <tr><td>Allowance period <span style="color:var(--mu);font-size:11px">(hours)</span></td>
+        <td><input type="text" id="aud-period-hours" class="lim"></td></tr>
+      <tr><td>Max per clip <span style="color:var(--mu);font-size:11px">(KB, decoded audio)</span></td>
+        <td><input type="text" id="aud-maxbytes-kb" class="lim"></td></tr>
+      <tr><td>Max duration <span style="color:var(--mu);font-size:11px">(seconds)</span></td>
+        <td><input type="text" id="aud-maxdur-sec" class="lim"></td></tr>
+      <tr><td>Recording bitrate <span style="color:var(--mu);font-size:11px">(kbps: 8–128)</span></td>
+        <td><input type="text" id="aud-bitrate" class="lim"></td></tr>
+      <tr><td>Sample rate <span style="color:var(--mu);font-size:11px">(Hz: 8000–48000)</span></td>
+        <td><input type="text" id="aud-samplerate" class="lim"></td></tr>
+    </tbody>
+  </table>
+  <div class="row">
+    <button class="btn" id="pub-audio-btn" onclick="publishAudioRules()">⇪ Save &amp; publish audio limits</button>
+  </div>
+  <div id="audio-err" class="err" style="display:none"></div>
+  <div id="audio-pub" class="ok" style="display:none"></div>
 </section>
 
 <!-- REASONS -->

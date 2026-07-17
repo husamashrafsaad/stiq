@@ -7,7 +7,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {ActivityIndicator, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import type {VoiceMessage} from '../voice';
-import {MAX_VOICE_SECONDS} from '../voice';
+import {activeAudioRules} from '../audioRules';
 import {
   startRecording,
   stopRecording,
@@ -37,6 +37,9 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
   // Only offer file upload when the native module supports it (older builds record-only).
   const canUpload = voiceImportSupported();
+  // Organizer-tuned recorder knobs + caps (bitrate/sample-rate/duration/byte cap). Read per render
+  // so a live stiq:audio-limits update takes effect on the next recording without a remount.
+  const rules = activeAudioRules();
 
   const clearTimer = (): void => {
     if (timer.current) {
@@ -61,7 +64,7 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
   const finish = async (): Promise<void> => {
     clearTimer();
     try {
-      const voice = await stopRecording();
+      const voice = await stopRecording(activeAudioRules().maxBytesPerClip);
       setClip(voice);
       setPhase('recorded');
     } catch (e) {
@@ -86,14 +89,15 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
   const beginRecording = async (): Promise<void> => {
     setError(null);
     setSource('record');
+    const active = activeAudioRules();
     try {
-      await startRecording();
+      await startRecording({bitRateKbps: active.bitrateKbps, sampleRateHz: active.sampleRateHz});
       setPhase('recording');
       setElapsed(0);
       timer.current = setInterval(() => {
         setElapsed(prev => {
           const next = prev + 1;
-          if (next >= MAX_VOICE_SECONDS) void finish();
+          if (next >= active.maxDurationSec) void finish();
           return next;
         });
       }, 1000);
@@ -129,7 +133,7 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
             <View style={s.center}>
               <View style={s.recDot} />
               <Text style={s.timer}>{fmt(elapsed)}</Text>
-              <Text style={s.hint}>Recording… (max {MAX_VOICE_SECONDS}s)</Text>
+              <Text style={s.hint}>Recording… (max {rules.maxDurationSec}s)</Text>
             </View>
           )}
 

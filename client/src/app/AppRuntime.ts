@@ -343,6 +343,14 @@ import {
   type PictureRules,
 } from '../feed/pictureRules';
 import {PictureAllowanceStore, picturesSpentThisPeriod, setPicturePeriodHours} from '../media/pictureAllowance';
+import {
+  AUDIO_RULES_D_TAG,
+  DEFAULT_AUDIO_RULES,
+  parseAudioRulesEvent,
+  normalizeAudioRules,
+  setActiveAudioRules,
+  type AudioRules,
+} from '../feed/audioRules';
 import {extractInlinePictures} from '../feed/picture';
 import {
   buildMediaBlobEvent,
@@ -663,6 +671,8 @@ export interface AppSnapshot {
   allowVoice: boolean;
   /** Organizer picture limits (allow / size caps / per-period allowance). */
   pictureRules: PictureRules;
+  /** Organizer voice/audio limits (allow / size + duration caps / recording bitrate / allowance). */
+  audioRules: AudioRules;
   /** Picture token bytes the member has spent this period (drives the composer allowance gate). */
   picturesSpentBytes: number;
   /** NIP-51 kind-10003 bookmarked post ids for the current user. */
@@ -930,6 +940,7 @@ export class AppRuntime {
   private postRules: PostRules = DEFAULT_POST_RULES;
   private postRulesAt = 0;
   private pictureRules: PictureRules = DEFAULT_PICTURE_RULES;
+  private audioRules: AudioRules = DEFAULT_AUDIO_RULES;
   private reasons: ReasonsConfig = DEFAULT_REASONS;
   private ranking: RankingConfig = DEFAULT_RANKING;
   /** Organizer Nostr pubkey for the active community — used to validate kind-30078 updates. */
@@ -2548,6 +2559,8 @@ export class AppRuntime {
     this.postRulesAt = active?.postRulesAt ?? 0;
     this.pictureRules = normalizePictureRules(active?.pictureRules);
     setPicturePeriodHours(this.pictureRules.periodHours);
+    this.audioRules = normalizeAudioRules(active?.audioRules);
+    setActiveAudioRules(this.audioRules);
     this.reasons = active?.reasons ?? DEFAULT_REASONS;
     this.ranking = active?.ranking ?? DEFAULT_RANKING;
     this.activeOrganizerPubkey = active?.organizerPubkey;
@@ -3180,6 +3193,29 @@ export class AppRuntime {
   }
 
   /**
+   * The active organizer's pubkey (hex) for gating LIVE org-config ingest (handleIncomingEvent).
+   * Prefers the join-code organizer on the active community; falls back to the build-time pin
+   * (`deps.organizerNpub`, decoded to hex) so a white-label single-community build — whose enrolled
+   * record may carry NO `organizerPubkey` — still ingests live kind-30078 config. This mirrors
+   * {@link organizerNpub}'s resolution exactly, so the live gate trusts the SAME authority the
+   * store-scan readers (currentLimits/currentGovernance/…) already do. Before this, the gate keyed
+   * on the raw `activeOrganizerPubkey` field alone: when that was undefined (organizerPubkey absent,
+   * only the build pin set), every live picture-limits / audio-limits / labels doc was silently
+   * dropped while the readers kept working via the fallback — a real "rules don't sync" asymmetry.
+   */
+  private activeOrganizerHex(): string | undefined {
+    if (this.activeOrganizerPubkey) return this.activeOrganizerPubkey;
+    const npub = this.deps.organizerNpub;
+    if (!npub) return undefined;
+    try {
+      const dec = nip19.decode(npub);
+      return dec.type === 'npub' ? (dec.data as string) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Current moderator roster: the organizer's dynamically published roster when present
    * (community-code v2), otherwise the build-time fallback. Version-cached on versionOf([AppData])
    * + organizer so a freshly-received grant/withdraw (a new kind-30078 roster) takes effect on the
@@ -3450,6 +3486,7 @@ export class AppRuntime {
       ranking: this.ranking,
       allowVoice: this.enrolled && this.cachedLimits()?.allowVoice === true,
       pictureRules: this.pictureRules,
+      audioRules: this.audioRules,
       picturesSpentBytes: picturesSpentThisPeriod(),
       bookmarkedPostIds: this.enrolled ? this.cachedBookmarkedPostIds() : [],
       mutedAuthorPubkeys: this.enrolled ? this.cachedMutedAuthorPubkeys() : EMPTY_IDS,
@@ -3502,6 +3539,7 @@ export class AppRuntime {
       ranking: this.ranking,
       allowVoice: false,
       pictureRules: this.pictureRules,
+      audioRules: this.audioRules,
       picturesSpentBytes: picturesSpentThisPeriod(),
       bookmarkedPostIds: EMPTY_IDS,
       mutedAuthorPubkeys: EMPTY_IDS,
@@ -7531,6 +7569,13 @@ export class AppRuntime {
         setPicturePeriodHours(v.periodHours);
         return {pictureRules: v};
       }
+      case AUDIO_RULES_D_TAG: {
+        const v = parseAudioRulesEvent(content);
+        if (!v) return null;
+        this.audioRules = v;
+        setActiveAudioRules(v);
+        return {audioRules: v};
+      }
       case REASONS_D_TAG: {
         const v = parseReasonsEvent(content);
         if (!v) return null;
@@ -7665,10 +7710,11 @@ export class AppRuntime {
 
     // Live organizer config (kind-30078 from the active organizer): tag policy, labels, post
     // rules, reason buckets. Each is cached on the active community so it survives a restart.
+    const orgConfigHex = this.activeOrganizerHex();
     if (
       event.kind === KIND_ORG_CONFIG &&
-      this.activeOrganizerPubkey &&
-      event.pubkey === this.activeOrganizerPubkey
+      orgConfigHex &&
+      event.pubkey === orgConfigHex
     ) {
       const d = event.tags.find(t => t[0] === 'd')?.[1];
       // Governance union anti-rollback (P2 §1.7, attack H): with mirrors unioned, more than one

@@ -22,6 +22,7 @@ import {normalizeTagPolicy, type TagPolicy} from '../feed/tagPolicy';
 import {normalizeLabels, type LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
 import {normalizePictureRules, type PictureRules} from '../feed/pictureRules';
+import {normalizeAudioRules, type AudioRules} from '../feed/audioRules';
 import type {ReasonsConfig} from '../moderation/reasons';
 import type {StoragePolicy} from '../moderation/organizerConfig';
 import type {RankingConfig} from '../feed/sort';
@@ -114,6 +115,8 @@ export interface EnrolledCommunity {
   postRulesAt?: number;
   /** Organizer picture limits (updated live via kind-30078 d=stiq:picture-limits). */
   pictureRules?: PictureRules;
+  /** Organizer voice/audio limits (updated live via kind-30078 d=stiq:audio-limits). */
+  audioRules?: AudioRules;
   /** Organizer-defined moderation reason buckets (updated live via kind-30078 d=stiq:reasons). */
   reasons?: ReasonsConfig;
   /** Organizer-tuned Rising ranking (updated live via kind-30078 d=stiq:ranking). */
@@ -299,6 +302,7 @@ export function normalizeEnrolledCommunity(c: EnrolledCommunity): EnrolledCommun
     tagPolicy: c.tagPolicy ? normalizeTagPolicy(c.tagPolicy) : undefined,
     labels: c.labels ? normalizeLabels(c.labels) : undefined,
     pictureRules: c.pictureRules ? normalizePictureRules(c.pictureRules) : undefined,
+    audioRules: c.audioRules ? normalizeAudioRules(c.audioRules) : undefined,
     // D1 migrator: a pre-v2 record has no `identityKey` — backfill it from the (already-resolved)
     // issuer key it does carry, so mirror grouping/dedup and identity display work for members who
     // joined before the v2 rollout without touching their storage `id` (still the onion host).

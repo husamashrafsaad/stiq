@@ -3,7 +3,7 @@ var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
 var mirrors = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'audio', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -19,6 +19,7 @@ function switchTab(name) {
   if (name === 'labels') loadLabels();
   if (name === 'postrules') loadPostRules();
   if (name === 'pictures') loadPictureRules();
+  if (name === 'audio') loadAudioRules();
   if (name === 'reasons') loadReasons();
   if (name === 'perms') loadPermissions();
   if (name === 'modlimits') loadModLimits();
@@ -1225,6 +1226,32 @@ function publishPictureRules() {
   return publishConfig('/api/picture-rules', body, 'pub-pictures-btn', 'pictures-pub', 'pictures-err');
 }
 
+async function loadAudioRules() {
+  var r = await fetch('/api/audio-rules');
+  var d = await r.json();
+  var a = d.audioRules || {};
+  document.getElementById('aud-allow').checked = a.allow !== false;
+  document.getElementById('aud-allowance-kb').value = Math.round((a.allowanceBytes === undefined ? 1048576 : a.allowanceBytes) / 1024);
+  document.getElementById('aud-period-hours').value = (a.periodHours === undefined ? 24 : a.periodHours);
+  document.getElementById('aud-maxbytes-kb').value = Math.round((a.maxBytesPerClip === undefined ? 204800 : a.maxBytesPerClip) / 1024);
+  document.getElementById('aud-maxdur-sec').value = (a.maxDurationSec === undefined ? 60 : a.maxDurationSec);
+  document.getElementById('aud-bitrate').value = (a.bitrateKbps === undefined ? 24 : a.bitrateKbps);
+  document.getElementById('aud-samplerate').value = (a.sampleRateHz === undefined ? 24000 : a.sampleRateHz);
+}
+
+function publishAudioRules() {
+  var body = {
+    allow: document.getElementById('aud-allow').checked,
+    allowanceBytes: numOr0(document.getElementById('aud-allowance-kb').value) * 1024,
+    periodHours: numOr0(document.getElementById('aud-period-hours').value),
+    maxBytesPerClip: numOr0(document.getElementById('aud-maxbytes-kb').value) * 1024,
+    maxDurationSec: numOr0(document.getElementById('aud-maxdur-sec').value),
+    bitrateKbps: numOr0(document.getElementById('aud-bitrate').value),
+    sampleRateHz: numOr0(document.getElementById('aud-samplerate').value),
+  };
+  return publishConfig('/api/audio-rules', body, 'pub-audio-btn', 'audio-pub', 'audio-err');
+}
+
 // Reason buckets
 var reasonDefs = [];
 
@@ -1697,6 +1724,7 @@ loadTagPolicy();
 loadLabels();
 loadPostRules();
 loadPictureRules();
+loadAudioRules();
 loadReasons();
 loadModLimits();
 loadGov();

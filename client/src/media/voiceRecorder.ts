@@ -6,7 +6,13 @@
  * size/duration caps from feed/voice.ts so a clip never bloats the relay.
  */
 import {NativeModules, PermissionsAndroid, Platform} from 'react-native';
-import {MAX_VOICE_BYTES, MAX_VOICE_SECONDS, base64ByteLength, type VoiceMessage} from '../feed/voice';
+import {
+  MAX_VOICE_BYTES,
+  DEFAULT_VOICE_BITRATE_KBPS,
+  DEFAULT_VOICE_SAMPLE_RATE_HZ,
+  base64ByteLength,
+  type VoiceMessage,
+} from '../feed/voice';
 
 interface ImportedAudio {
   base64: string;
@@ -15,8 +21,16 @@ interface ImportedAudio {
   size: number;
 }
 
+/** Recording knobs, sourced from the organizer's `stiq:audio-limits` (all optional → voice defaults). */
+export interface VoiceRecordOptions {
+  /** AAC-LC bitrate in kbps (lower = smaller clip). Defaults to {@link DEFAULT_VOICE_BITRATE_KBPS}. */
+  bitRateKbps?: number;
+  /** Sampling rate in Hz. Defaults to {@link DEFAULT_VOICE_SAMPLE_RATE_HZ}. */
+  sampleRateHz?: number;
+}
+
 interface StiqAudioNative {
-  startRecording(): Promise<void>;
+  startRecording(bitRate: number, sampleRate: number): Promise<void>;
   stopRecording(): Promise<{base64: string; mime: string; durationSec: number; size: number}>;
   cancelRecording(): Promise<void>;
   playBase64(base64: string): Promise<void>;
@@ -61,12 +75,17 @@ export async function ensureMicPermission(): Promise<boolean> {
   }
 }
 
-/** Begin recording. Throws if the module is missing or permission is denied. */
-export async function startRecording(): Promise<void> {
+/**
+ * Begin recording at the given (organizer-tuned) bitrate/sample rate — lower values shrink the clip.
+ * Throws if the module is missing or permission is denied. Native clamps the knobs to safe bounds.
+ */
+export async function startRecording(opts: VoiceRecordOptions = {}): Promise<void> {
   const mod = native();
   if (!mod) throw new Error('voice recording is not available on this build');
   if (!(await ensureMicPermission())) throw new Error('microphone permission denied');
-  await mod.startRecording();
+  const bitRate = Math.round((opts.bitRateKbps ?? DEFAULT_VOICE_BITRATE_KBPS) * 1000);
+  const sampleRate = Math.round(opts.sampleRateHz ?? DEFAULT_VOICE_SAMPLE_RATE_HZ);
+  await mod.startRecording(bitRate, sampleRate);
 }
 
 /**
@@ -77,12 +96,15 @@ export async function startRecording(): Promise<void> {
  * inline and the shared `splitMediaBlobs` moves the payload out to a blob at publish (gated on
  * LAZY_MEDIA_BLOBS), exactly as it does for a freshly framed picture.
  */
-export async function stopRecording(): Promise<VoiceMessage> {
+export async function stopRecording(maxBytes: number = MAX_VOICE_BYTES): Promise<VoiceMessage> {
   const mod = native();
   if (!mod) throw new Error('voice recording is not available on this build');
   const {base64, mime, durationSec} = await mod.stopRecording();
-  if (base64ByteLength(base64) > MAX_VOICE_BYTES) {
-    throw new Error(`clip too long — keep it under ${MAX_VOICE_SECONDS}s`);
+  // Byte cap, not a duration cap: at the default 24kbps a 60s clip fits, but a higher organizer
+  // bitrate (or a long clip) can still exceed it, so the message names the real limit — KB — rather
+  // than a seconds figure that may not be why it was rejected.
+  if (base64ByteLength(base64) > maxBytes) {
+    throw new Error(`clip too large — record a shorter one (max ${Math.round(maxBytes / 1024)} KB)`);
   }
   return {source: {kind: 'inline', payloadBase64: base64}, mimeType: mime, durationSec, weightBytes: base64.length};
 }
