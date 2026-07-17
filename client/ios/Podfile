@@ -38,10 +38,11 @@ target 'stiq' do
   # RE-VERIFY BY 2027-01-12: on 2026-07-10 the community's onions went dark for ~5 days because a
   # still-widely-deployed tor 0.4.6.10 hit its network EOL and stopped receiving a valid consensus
   # (see the stiq-tor-eol-consensus-outage handoff). This pin (iCepa's "409.10" encodes tor 0.4.9.x)
-  # and client/src/tor/torVersion.ts's TOR_MIN_SUPPORTED_VERSION (today only enforced as an
-  # Android-side warn-only guard; iOS has no runtime version check) MUST be bumped TOGETHER whenever
-  # either moves — a newer bundled daemon with a stale floor (or vice versa) silently reintroduces
-  # that same outage risk. client/src/tor/torVersionPin.test.ts loosely checks this pin.
+  # and client/src/tor/torVersion.ts's TOR_MIN_SUPPORTED_VERSION (warn-only runtime guard in the
+  # SHARED TorManager.ts — both platforms report torVersion on the 'connected' event) MUST be bumped
+  # TOGETHER whenever either moves — a newer bundled daemon with a stale floor (or vice versa)
+  # silently reintroduces that same outage risk. client/src/tor/torVersionPin.test.ts checks this
+  # pin AND the Podfile.lock-resolved pod version against that floor.
   # :modular_headers is REQUIRED. Without use_frameworks!, CocoaPods builds Tor/Core (the Obj-C
   # TORConfiguration/TORController/TORThread wrapper) as a plain static lib with NO module map, so
   # `import Tor` fails and StiqTor.swift silently falls into its offline `#else` (now an #error).
