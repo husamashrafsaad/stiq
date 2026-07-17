@@ -82,6 +82,7 @@ import {DEFAULT_TAG_POLICY, KIND_TAG_POLICY} from './src/feed/tagPolicy';
 import {DEFAULT_LABELS} from './src/feed/labels';
 import {DEFAULT_POST_RULES} from './src/feed/postRules';
 import {DEFAULT_PICTURE_RULES} from './src/feed/pictureRules';
+import {DEFAULT_AUDIO_RULES} from './src/feed/audioRules';
 import {DEFAULT_REASONS} from './src/moderation/reasons';
 import {DEFAULT_RANKING} from './src/feed/sort';
 import {RemovalSheet} from './src/moderation/components/RemovalSheet';
@@ -239,6 +240,7 @@ const INITIAL: AppSnapshot = {
   ranking: DEFAULT_RANKING,
   allowVoice: false,
   pictureRules: DEFAULT_PICTURE_RULES,
+  audioRules: DEFAULT_AUDIO_RULES,
   picturesSpentBytes: 0,
   bookmarkedPostIds: [],
   lockedPostIds: [],

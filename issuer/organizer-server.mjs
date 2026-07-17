@@ -217,6 +217,7 @@ const GUIDE_PATH      = join(__dirname, 'guide.json');
 const LABELS_PATH     = join(__dirname, 'labels.json');
 const POST_RULES_PATH = join(__dirname, 'post_rules.json');
 const PICTURE_RULES_PATH = join(__dirname, 'picture_rules.json');
+const AUDIO_RULES_PATH = join(__dirname, 'audio_rules.json');
 const REASONS_PATH    = join(__dirname, 'reasons.json');
 const PERMISSIONS_PATH = join(__dirname, 'permissions.json');
 const MOD_LIMITS_PATH  = join(__dirname, 'mod_limits.json');
@@ -358,7 +359,11 @@ function buildJoinCode(inviteCode, expiresAt) {
   };
   // Purpose-specific issuer keys (token domain separation, #3/#4/#29): posting tokens blind against
   // pk, read tokens against rk. Present only when enabled; older clients ignore unknown fields.
-  if (TOKEN_DOMAIN_SEP) { json.pk = postKey.pubB64; json.rk = readKey.pubB64; }
+  if (TOKEN_DOMAIN_SEP) {
+    json.pk = postKey.pubB64; json.rk = readKey.pubB64;
+    json.pwk = picWriteKey.pubB64; json.prk = picReadKey.pubB64;
+    json.awk = audWriteKey.pubB64; json.ark = audReadKey.pubB64;
+  }
   // Embed tag policy (compact keys) so new members get it from day one, before any relay sync.
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
     json.tp = {ct: policy.communityTags, pin: policy.pinCommunityTags, mem: policy.allowMemberTags};
@@ -588,6 +593,41 @@ function loadPictureRules() {
   catch { return {...DEFAULT_PICTURE_RULES_CFG}; }
 }
 function savePictureRules(r) { writeJsonAtomic(PICTURE_RULES_PATH, r); }
+
+// Voice/audio limits (stiq:audio-limits). Bytes are DECODED audio (what the recorder produces), the
+// same unit as the client's MAX_VOICE_BYTES. bitrateKbps/sampleRateHz are the recording knobs the app
+// hands the native AAC encoder; maxBytesPerClip is backstopped by the relay's content-neutral
+// max_event_bytes (accounting for base64 expansion when the clip rides in an event).
+const DEFAULT_AUDIO_RULES_CFG = {
+  allow: true,
+  allowanceBytes: 1024 * 1024,
+  periodHours: 24,
+  maxBytesPerClip: 200 * 1024,
+  maxDurationSec: 60,
+  bitrateKbps: 24,
+  sampleRateHz: 24000,
+};
+function sanitizeAudioRules(body) {
+  const nn = (v, d) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : d);
+  const pos = (v, d) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : d);
+  // Out-of-range bitrate/sample-rate fall back to the default (not clamped) so a garbage value can't
+  // become a surprise encoder setting — matches the client's audioRules.ts clampInt.
+  const rng = (v, lo, hi, d) => (Number.isFinite(v) && v >= lo && v <= hi ? Math.floor(v) : d);
+  return {
+    allow: body?.allow === true,
+    allowanceBytes: nn(body?.allowanceBytes, DEFAULT_AUDIO_RULES_CFG.allowanceBytes),
+    periodHours: pos(body?.periodHours, DEFAULT_AUDIO_RULES_CFG.periodHours),
+    maxBytesPerClip: pos(body?.maxBytesPerClip, DEFAULT_AUDIO_RULES_CFG.maxBytesPerClip),
+    maxDurationSec: pos(body?.maxDurationSec, DEFAULT_AUDIO_RULES_CFG.maxDurationSec),
+    bitrateKbps: rng(body?.bitrateKbps, 8, 128, DEFAULT_AUDIO_RULES_CFG.bitrateKbps),
+    sampleRateHz: rng(body?.sampleRateHz, 8000, 48000, DEFAULT_AUDIO_RULES_CFG.sampleRateHz),
+  };
+}
+function loadAudioRules() {
+  try { return existsSync(AUDIO_RULES_PATH) ? JSON.parse(readFileSync(AUDIO_RULES_PATH, 'utf8')) : {...DEFAULT_AUDIO_RULES_CFG}; }
+  catch { return {...DEFAULT_AUDIO_RULES_CFG}; }
+}
+function saveAudioRules(r) { writeJsonAtomic(AUDIO_RULES_PATH, r); }
 
 const DEFAULT_REASONS_CFG = {
   buckets: [
@@ -1324,10 +1364,22 @@ async function loadOrMintPurposeKey(name) {
 // separation is OFF, so the draw + unlock paths are byte-identical to today unless it is enabled.
 let postKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
 let readKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+// Per-media token domains (#3): each media modality has its own WRITE + READ token, drawn under its
+// own key, so the organizer can budget/meter pictures and audio independently of text posts and
+// (for the read side) gate viewing them. All default to the issuer key when domain separation is
+// OFF, so every draw path stays byte-identical to today until an operator flips STIQ_TOKEN_DOMAIN_SEP.
+let picWriteKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+let picReadKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+let audWriteKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+let audReadKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
 if (TOKEN_DOMAIN_SEP) {
   postKey = await loadOrMintPurposeKey('post_token_key');
   readKey = await loadOrMintPurposeKey('read_token_key');
-  console.log('[organizer] token domain separation ON — posting + read tokens use dedicated issuer keys');
+  picWriteKey = await loadOrMintPurposeKey('picture_write_token_key');
+  picReadKey = await loadOrMintPurposeKey('picture_read_token_key');
+  audWriteKey = await loadOrMintPurposeKey('audio_write_token_key');
+  audReadKey = await loadOrMintPurposeKey('audio_read_token_key');
+  console.log('[organizer] token domain separation ON — post/read + picture/audio write+read tokens use dedicated issuer keys');
 }
 
 // Verify a read-token against K_read (the issuer key when domain separation is off). Salt length 48
@@ -1415,7 +1467,15 @@ async function drawTokensForMember(payload) {
   // Posting tokens sign under K_post, read tokens under K_read (both = the issuer key when domain
   // separation is off) so a drawn token can never pass verifyCredential and be replayed as a draw
   // credential (#3/#4) or satisfy the read meter with the wrong purpose (#29).
-  const signKey = payload.purpose === 'read' ? readKey.priv : postKey.priv;
+  const signKeyByPurpose = {
+    post: postKey.priv,
+    read: readKey.priv,
+    'picture-write': picWriteKey.priv,
+    'picture-read': picReadKey.priv,
+    'audio-write': audWriteKey.priv,
+    'audio-read': audReadKey.priv,
+  };
+  const signKey = signKeyByPurpose[payload.purpose] || postKey.priv;
   // Serialize the read-modify-write globally (#15): the whole load→quota-check→sign→persist section
   // runs inside the mutex so concurrent draws — same OR different credential — see each other's
   // committed `used` instead of racing on a stale whole-file snapshot.
@@ -1842,6 +1902,10 @@ const server = createServer(async (req, res) => {
       enrollPubKey: issuerPubKeyB64,
       postPubKey: TOKEN_DOMAIN_SEP ? postKey.pubB64 : '',
       readPubKey: TOKEN_DOMAIN_SEP ? readKey.pubB64 : '',
+      picWritePubKey: TOKEN_DOMAIN_SEP ? picWriteKey.pubB64 : '',
+      picReadPubKey: TOKEN_DOMAIN_SEP ? picReadKey.pubB64 : '',
+      audWritePubKey: TOKEN_DOMAIN_SEP ? audWriteKey.pubB64 : '',
+      audReadPubKey: TOKEN_DOMAIN_SEP ? audReadKey.pubB64 : '',
     });
   }
 
@@ -2287,6 +2351,42 @@ const server = createServer(async (req, res) => {
       const message = (result.message || 'saved')
         + (empty ? ' — published EMPTY: the banner and covenant sheet are hidden for members until you add content.' : '');
       return json(res, {ok: result.ok, message, postingGuidelines: doc, event});
+    } catch (e) { return fail(res, e); }
+  }
+
+  // Audio limits: GET current, POST to save + sign + publish kind-30078 stiq:audio-limits.
+  if (req.method === 'GET' && url.pathname === '/api/audio-rules') {
+    return json(res, {audioRules: loadAudioRules()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/audio-rules') {
+    try {
+      const rules = sanitizeAudioRules(JSON.parse(await readBody(req)));
+      saveAudioRules(rules);
+      const event = signConfig('stiq:audio-limits', [], JSON.stringify({
+        al: rules.allow,
+        ab: rules.allowanceBytes,
+        ph: rules.periodHours,
+        mbc: rules.maxBytesPerClip,
+        md: rules.maxDurationSec,
+        br: rules.bitrateKbps,
+        sr: rules.sampleRateHz,
+      }));
+      const result = await publish(event, RELAY_WS);
+      // Same leak-free backstop as pictures: raise the relay's content-neutral event-size cap so a
+      // clip at the new per-clip limit fits. maxBytesPerClip is DECODED bytes; the clip rides as
+      // base64 (~4/3 larger) plus surrounding post text/tags, so size for the base64 form + headroom.
+      let relayNote = '';
+      const cfg = readRelayConfig();
+      if (cfg && relayConfigWritable()) {
+        const needed = Math.ceil(rules.maxBytesPerClip * 4 / 3) + 16 * 1024;
+        const current = cfg.max_event_bytes || 0;
+        if (current < needed) {
+          cfg.max_event_bytes = needed;
+          writeRelayConfig(cfg);
+          relayNote = ` Relay max_event_bytes raised to ${needed} so voice clips fit (restart the relay to apply).`;
+        }
+      }
+      return json(res, {ok: result.ok, message: (result.message || '') + relayNote, audioRules: rules, event});
     } catch (e) { return fail(res, e); }
   }
 

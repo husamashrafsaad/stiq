@@ -76,6 +76,8 @@ import type {Session} from '../onboarding/enrollment';
 import {Kind} from '../nostr/events';
 import {GroupKind} from '../channels/groups';
 import {ITEM_WARM_CHUNK_ROWS} from '../feed/feed';
+import {DEFAULT_PICTURE_RULES} from '../feed/pictureRules';
+import {DEFAULT_AUDIO_RULES} from '../feed/audioRules';
 import {encodeGradient} from '../media/gradient';
 import {encodeIdentityHeader, decodeGradientHeader} from '../profile/displayName';
 import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY_PROFILE} from '../profile/identityDoc';
@@ -756,6 +758,12 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
   /** Organizer-signed kind-30078 limits doc. */
   const limitsDoc = (allowVoice: boolean, at: number) =>
     finalizeEvent({kind: Kind.AppData, created_at: at, tags: [['d', 'stiq:limits']], content: JSON.stringify({allow_voice: allowVoice})}, orgSK);
+  /** Organizer-signed kind-30078 picture-limits doc (compact wire shape). */
+  const pictureRulesDoc = (wire: Record<string, unknown>, at: number) =>
+    finalizeEvent({kind: Kind.AppData, created_at: at, tags: [['d', 'stiq:picture-limits']], content: JSON.stringify(wire)}, orgSK);
+  /** Organizer-signed kind-30078 audio-limits doc (compact wire shape). */
+  const audioRulesDoc = (wire: Record<string, unknown>, at: number) =>
+    finalizeEvent({kind: Kind.AppData, created_at: at, tags: [['d', 'stiq:audio-limits']], content: JSON.stringify(wire)}, orgSK);
 
   it('a cache-hit snapshot (no intervening save) issues ZERO store.query calls', async () => {
     const store = new InMemoryEventStore();
@@ -805,6 +813,34 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
 
     store.save(limitsDoc(true, 1000)); // organizer enables voice
     expect(runtime.getSnapshot().allowVoice).toBe(true); // cache invalidated by the 30078 version bump
+    runtime.dispose();
+  });
+
+  it('a live stiq:picture-limits event syncs the snapshot pictureRules', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    // Default before any organizer doc arrives.
+    expect(runtime.getSnapshot().pictureRules.maxRes).toBe(DEFAULT_PICTURE_RULES.maxRes);
+    // Simulate the organizer's kind-30078 doc arriving live over the relay (App.tsx wires
+    // relay.onEvent → handleIncomingEvent → applyOrgConfig).
+    runtime.handleIncomingEvent(pictureRulesDoc({al: true, ab: 999, ph: 12, mbp: 4096, mr: 128, mc: 32}, 1000));
+    const r = runtime.getSnapshot().pictureRules;
+    expect(r.maxRes).toBe(128);
+    expect(r.maxColours).toBe(32);
+    expect(r.allowanceBytes).toBe(999);
+    runtime.dispose();
+  });
+
+  it('a live stiq:audio-limits event syncs the snapshot audioRules (recorder knobs + caps)', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    expect(runtime.getSnapshot().audioRules.bitrateKbps).toBe(DEFAULT_AUDIO_RULES.bitrateKbps);
+    runtime.handleIncomingEvent(audioRulesDoc({al: true, ab: 500_000, ph: 24, mbc: 100_000, md: 45, br: 16, sr: 16_000}, 1000));
+    const r = runtime.getSnapshot().audioRules;
+    expect(r.bitrateKbps).toBe(16); // the recorder will encode at this bitrate
+    expect(r.maxDurationSec).toBe(45);
+    expect(r.maxBytesPerClip).toBe(100_000);
+    expect(r.allowanceBytes).toBe(500_000);
     runtime.dispose();
   });
 

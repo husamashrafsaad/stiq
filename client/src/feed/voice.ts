@@ -33,10 +33,20 @@ import {parseMediaSource, payloadWeightBytes, mediaSourceTail, type MediaSource}
 export const KIND_VOICE_MESSAGE = 1222;
 export const KIND_VOICE_COMMENT = 1244;
 
-/** Hard cap on the decoded audio payload (~200 KB ≈ 30-40s of 48kbps AAC/Opus mono). */
+/** Hard cap on the decoded audio payload. At the default 24kbps mono AAC, ~200 KB ≈ 68s, so a clip
+ *  at the 60s duration cap (~176 KB) always fits — the byte cap and the duration cap finally agree
+ *  (they didn't at the old 48kbps, where 200 KB bit at ~34s and produced a false "clip too long"). */
 export const MAX_VOICE_BYTES = 200 * 1024;
 /** Recommended max clip length the recorder enforces (keeps payload under the byte cap). */
 export const MAX_VOICE_SECONDS = 60;
+
+/**
+ * Default AAC-LC recording knobs — voice-optimised mono speech, lowered from the old 48kbps/44.1kHz
+ * to roughly halve a clip's bytes with no perceptible loss for speech. Organizer-tunable per
+ * community via `stiq:audio-limits` (feed/audioRules.ts); the recorder clamps to native-safe bounds.
+ */
+export const DEFAULT_VOICE_BITRATE_KBPS = 24;
+export const DEFAULT_VOICE_SAMPLE_RATE_HZ = 24_000;
 
 /**
  * A lightweight reference to a voice clip, as pulled out during render. It carries only the metadata
