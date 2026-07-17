@@ -19,6 +19,8 @@ import {
   FlatList,
   InteractionManager,
   Modal,
+  NativeModules,
+  Platform,
   Pressable,
   SafeAreaView,
   ScrollView,
@@ -585,6 +587,23 @@ export function MainScreen({
   onMarkAllNotificationsRead,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // Top safe-area inset (Dynamic Island / notch). The full-screen overlays below are
+  // position:absolute and each nests a SafeAreaView inside the root SafeAreaView, which iOS collapses
+  // to a 0 top inset (the ancestor already consumed it) — so their back headers flanked the island.
+  // Measure the inset once and pad each overlay by it. StatusBarManager.getHeight reports the
+  // status-bar frame height, which equals the top safe-area inset on notch/island iOS. Avoids adding
+  // a react-native-safe-area-context dependency (which would need a native rebuild).
+  const [topInset, setTopInset] = useState(0);
+  useEffect(() => {
+    const sbm = NativeModules.StatusBarManager as
+      | {getHeight?: (cb: (r: {height: number}) => void) => void}
+      | undefined;
+    if (Platform.OS === 'ios' && sbm?.getHeight) {
+      sbm.getHeight(r => {
+        if (typeof r?.height === 'number' && r.height > 0) setTopInset(r.height);
+      });
+    }
+  }, []);
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
@@ -1545,10 +1564,11 @@ export function MainScreen({
   const profileContent = useMemo(() => {
     if (!openProfile) return null;
     return (
-      // SafeAreaView (not View): this overlay is position:absolute top:0, so it covers the app's
-      // root SafeAreaView — it must re-apply the top inset itself, or the BackButton flanks the
-      // Dynamic Island. ProfileScreen's own root is a plain View so this is the SINGLE top inset.
-      <SafeAreaView style={[styles.flex, styles.profileOverlay]}>
+      // position:absolute top:0 overlay covering the root SafeAreaView. A SafeAreaView nested inside
+      // the root gets a 0 top inset on iOS (the ancestor consumed it), so instead we pad by the
+      // measured topInset (see the topInset hook). ProfileScreen's own root is a plain View, so this
+      // is the SINGLE top inset for the surface.
+      <View style={[styles.flex, styles.profileOverlay, {paddingTop: topInset}]}>
         <BackButton label="Back" onPress={() => setOpenProfile(null)} style={styles.backBtn} />
         <ProfileScreen
           profile={openProfile}
@@ -1569,10 +1589,10 @@ export function MainScreen({
             setTab('feed');
           }}
         />
-      </SafeAreaView>
+      </View>
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openProfile, currentUserPubkey]);
+  }, [openProfile, currentUserPubkey, topInset]);
 
   // Memoised wrappers for ChannelList props — stable identity per render, and undefined when the
   // underlying prop is absent (so ChannelList's own "is this provided?" checks stay correct).
@@ -1975,10 +1995,10 @@ export function MainScreen({
         </View>
         {openPost && (
         <ErrorBoundary scope="thread-detail" onReset={() => setOpenPost(null)}>
-        {/* SafeAreaView (not View): this overlay is position:absolute top:0, covering the app's root
-            SafeAreaView, so the appbar below must sit under the top inset (Dynamic Island) — this is
-            the surface's SINGLE top inset (ThreadView has none of its own). */}
-        <SafeAreaView style={[styles.flex, styles.threadOverlay]}>
+        {/* position:absolute top:0 overlay covering the root SafeAreaView. A nested SafeAreaView gets
+            a 0 top inset on iOS, so we pad by the measured topInset (see the topInset hook) — the
+            appbar below then sits under the Dynamic Island. ThreadView has no inset of its own. */}
+        <View style={[styles.flex, styles.threadOverlay, {paddingTop: topInset}]}>
           <View style={styles.appbar}>
             <BackButton label="Back" onPress={() => { setOpenPost(null); setReplyTarget(null); }} />
             <View style={styles.appbarRight}>
@@ -2390,7 +2410,7 @@ export function MainScreen({
             </Pressable>
           </Modal>
           )}
-        </SafeAreaView>
+        </View>
         </ErrorBoundary>
         )}
       </>
@@ -2690,7 +2710,7 @@ export function MainScreen({
         const isChOwner = openChannel.owner === currentUserPubkey;
         const interactions = getChannelMessageInteractions?.(openChannel.id, post.id) ?? {comments: false, reactions: false};
         return (
-          <View style={styles.threadOverlay}>
+          <View style={[styles.threadOverlay, {paddingTop: topInset}]}>
             <ChannelPostView
               channelName={openChannel.name}
               message={post}
@@ -2771,7 +2791,7 @@ export function MainScreen({
       {/* ── DM overlay (accessed via Profile → Message, not a dedicated tab) ── */}
       {messagesContent && (
         <ErrorBoundary scope="dm-conversation" onReset={() => setOpenPeer(null)}>
-        <View style={styles.dmOverlay}>
+        <View style={[styles.dmOverlay, {paddingTop: topInset}]}>
           {messagesContent}
         </View>
         </ErrorBoundary>
