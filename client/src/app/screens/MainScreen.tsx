@@ -1545,7 +1545,10 @@ export function MainScreen({
   const profileContent = useMemo(() => {
     if (!openProfile) return null;
     return (
-      <View style={[styles.flex, styles.profileOverlay]}>
+      // SafeAreaView (not View): this overlay is position:absolute top:0, so it covers the app's
+      // root SafeAreaView — it must re-apply the top inset itself, or the BackButton flanks the
+      // Dynamic Island. ProfileScreen's own root is a plain View so this is the SINGLE top inset.
+      <SafeAreaView style={[styles.flex, styles.profileOverlay]}>
         <BackButton label="Back" onPress={() => setOpenProfile(null)} style={styles.backBtn} />
         <ProfileScreen
           profile={openProfile}
@@ -1566,7 +1569,7 @@ export function MainScreen({
             setTab('feed');
           }}
         />
-      </View>
+      </SafeAreaView>
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openProfile, currentUserPubkey]);
@@ -1972,7 +1975,10 @@ export function MainScreen({
         </View>
         {openPost && (
         <ErrorBoundary scope="thread-detail" onReset={() => setOpenPost(null)}>
-        <View style={[styles.flex, styles.threadOverlay]}>
+        {/* SafeAreaView (not View): this overlay is position:absolute top:0, covering the app's root
+            SafeAreaView, so the appbar below must sit under the top inset (Dynamic Island) — this is
+            the surface's SINGLE top inset (ThreadView has none of its own). */}
+        <SafeAreaView style={[styles.flex, styles.threadOverlay]}>
           <View style={styles.appbar}>
             <BackButton label="Back" onPress={() => { setOpenPost(null); setReplyTarget(null); }} />
             <View style={styles.appbarRight}>
@@ -2384,7 +2390,7 @@ export function MainScreen({
             </Pressable>
           </Modal>
           )}
-        </View>
+        </SafeAreaView>
         </ErrorBoundary>
         )}
       </>
