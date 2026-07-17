@@ -31,6 +31,7 @@
 
 import Foundation
 import Network
+import os
 
 #if canImport(Tor)
 import Tor
@@ -45,6 +46,7 @@ import IPtProxy
 class StiqTor: RCTEventEmitter {
 
   private var hasListeners = false
+  static let logHandle = OSLog(subsystem: "com.stiq.client", category: "StiqTor")
 
   // One-start state (guarded by `lifecycleLock`).
   private let lifecycleLock = NSLock()
@@ -67,10 +69,13 @@ class StiqTor: RCTEventEmitter {
 
   override static func requiresMainQueueSetup() -> Bool { false }
   override func supportedEvents() -> [String]! { ["StiqTorStatus"] }
-  override func startObserving() { hasListeners = true }
+  override func startObserving() { hasListeners = true; os_log("startObserving (JS subscribed)", log: Self.logHandle, type: .info) }
   override func stopObserving() { hasListeners = false }
 
   private func emit(_ body: [String: Any]) {
+    let kind = (body["kind"] as? String) ?? "?"
+    let extra = (body["message"] as? String) ?? (body["percent"].map { "\($0)" } ?? "")
+    os_log("emit %{public}@ %{public}@ (hasListeners=%{public}d)", log: Self.logHandle, type: .info, kind, extra, hasListeners ? 1 : 0)
     if hasListeners { sendEvent(withName: "StiqTorStatus", body: body) }
   }
 
@@ -89,6 +94,8 @@ class StiqTor: RCTEventEmitter {
     lifecycleLock.lock()
     let alreadyStarted = started
     lifecycleLock.unlock()
+    os_log("startTor transport=%{public}@ bridges=%{public}d alreadyStarted=%{public}d",
+           log: Self.logHandle, type: .info, transport, bridgeLines.count, alreadyStarted ? 1 : 0)
 
     DispatchQueue.global(qos: .userInitiated).async {
       if alreadyStarted {
@@ -259,6 +266,18 @@ class StiqTor: RCTEventEmitter {
       configuration.options = NSMutableDictionary(dictionary: options)
       if !args.isEmpty { configuration.arguments = NSMutableArray(array: args) }
 
+      guard let portFile = configuration.controlPortFile else {
+        throw NSError(domain: "StiqTor", code: 5,
+                      userInfo: [NSLocalizedDescriptionKey: "no controlPortFile from configuration"])
+      }
+      // CRITICAL: the control-port file PERSISTS in the DataDirectory across launches. A stale file
+      // names the PREVIOUS (dead) daemon's port, so a fresh launch that reads it before tor rewrites
+      // it connects to a dead port → "Connection refused" → direct Tor wrongly fails and the cascade
+      // needlessly escalates to bridges. Delete it (and the cookie) BEFORE start so the wait below
+      // blocks until THIS daemon writes fresh ones.
+      try? FileManager.default.removeItem(at: portFile)
+      try? FileManager.default.removeItem(at: dataDir.appendingPathComponent("control_auth_cookie"))
+
       let thread = TorThread(configuration: configuration)
       lifecycleLock.lock()
       torThread = thread
@@ -269,26 +288,32 @@ class StiqTor: RCTEventEmitter {
       lifecycleLock.unlock()
       thread.start()
 
-      // Wait for the control PORT FILE (bug: an app-container control SOCKET path exceeds sun_path).
-      // Bounded retry loop instead of a fixed sleep.
-      guard let portFile = configuration.controlPortFile else {
-        throw NSError(domain: "StiqTor", code: 5,
-                      userInfo: [NSLocalizedDescriptionKey: "no controlPortFile from configuration"])
-      }
+      // Wait for THIS daemon's control port file to contain a PARSEABLE port (not just exist — tor
+      // creates the file, then writes to it; reading it empty yields a bad port) AND its cookie.
+      // Parse the port ourselves and use the host/port initializer, exactly like a raw control client
+      // — TorController(controlPortFile:) reads the file once at init and can race tor's write.
       let deadline = Date().addingTimeInterval(15)
-      while !FileManager.default.fileExists(atPath: portFile.path) {
+      let cookieFile = dataDir.appendingPathComponent("control_auth_cookie")
+      var controlPort: UInt16 = 0
+      while controlPort == 0 {
         if Date() > deadline {
           throw NSError(domain: "StiqTor", code: 6,
                         userInfo: [NSLocalizedDescriptionKey: "tor control port file never appeared"])
         }
+        if FileManager.default.fileExists(atPath: cookieFile.path),
+           let contents = try? String(contentsOf: portFile, encoding: .utf8),
+           let m = contents.range(of: #"PORT=127\.0\.0\.1:(\d+)"#, options: .regularExpression) {
+          let portStr = contents[m].replacingOccurrences(of: "PORT=127.0.0.1:", with: "")
+          if let p = UInt16(portStr) { controlPort = p; break }
+        }
         Thread.sleep(forTimeInterval: 0.05)
       }
+      os_log("control port ready: %{public}d", log: Self.logHandle, type: .info, Int(controlPort))
 
-      let controller = TorController(controlPortFile: portFile)
+      let controller = try connectAndAuthWithRetry(port: controlPort, dataDir: dataDir)
       lifecycleLock.lock()
       torController = controller
       lifecycleLock.unlock()
-      try connectAndAuthenticate(controller, dataDir: dataDir)
       observeBootstrap(controller)
     } catch {
       emit(["kind": "error", "message": error.localizedDescription])
@@ -333,35 +358,63 @@ class StiqTor: RCTEventEmitter {
     // direct dir-info — see the in-process-restart gotcha).
     _ = controlSync(c, "SETCONF", ["DisableNetwork=1"], timeout: 5)
     _ = controlSync(c, "SETCONF", ["DisableNetwork=0"], timeout: 5)
-    // Re-arm bootstrap observation; the observer re-resolves 'connected' at 100%.
+    // Re-arm bootstrap tracking; startBootstrapPoll (inside observeBootstrap) re-resolves 'connected'
+    // at 100% by polling — it handles the "already bootstrapped, no replayed event" case itself.
     observeBootstrap(c)
-    // If already fully bootstrapped, tor may not re-emit — probe once.
-    probeBootstrapOnce(c)
   }
 
   // ── Control connection / bootstrap ───────────────────────────────────────────────────────────
 
-  private func connectAndAuthenticate(_ controller: TorController, dataDir: URL) throws {
-    try controller.connect()   // -(BOOL)connect:(NSError**) imports as a throwing call
-    let cookie = try Data(contentsOf: dataDir.appendingPathComponent("control_auth_cookie"))
-    let sem = DispatchSemaphore(value: 0)
-    var authError: Error?
-    // Explicit `completion:` label — a bare trailing closure is ambiguous against the async overload.
-    controller.authenticate(with: cookie, completion: { success, error in
-      if !success {
-        authError = error ?? NSError(domain: "StiqTor", code: 2,
-                                     userInfo: [NSLocalizedDescriptionKey: "control auth failed"])
+  /// Connect + cookie-authenticate a control connection, returning a WORKING controller.
+  ///
+  /// iCepa's `TorController(socketHost:port:)` CONNECTS INSIDE its initializer (`[self connect:nil]`).
+  /// So we must NOT call `connect()` again — a second call hits `if (_channel) return NO` and throws a
+  /// bogus generic error, discarding a perfectly good connection. Instead: construct, check
+  /// `isConnected`, and if the port wasn't listening yet (tor writes the port file a few seconds
+  /// before it binds), discard and retry with a FRESH controller (the init already spent this one's
+  /// single connect attempt). Bounded (~20s) so a genuinely dead daemon still fails.
+  private func connectAndAuthWithRetry(port: UInt16, dataDir: URL) throws -> TorController {
+    let cookiePath = dataDir.appendingPathComponent("control_auth_cookie")
+    var lastError: Error?
+    for attempt in 0..<100 {
+      let controller = TorController(socketHost: "127.0.0.1", port: port)  // connects in init
+      if controller.isConnected {
+        do {
+          let cookie = try Data(contentsOf: cookiePath)
+          let sem = DispatchSemaphore(value: 0)
+          var authError: Error?
+          // Explicit `completion:` label — a bare trailing closure is ambiguous vs the async overload.
+          controller.authenticate(with: cookie, completion: { success, error in
+            if !success {
+              authError = error ?? NSError(domain: "StiqTor", code: 2,
+                                           userInfo: [NSLocalizedDescriptionKey: "control auth failed"])
+            }
+            sem.signal()
+          })
+          _ = sem.wait(timeout: .now() + 10)
+          if let e = authError { throw e }
+          if attempt > 0 { os_log("control connected after %{public}d retries", log: Self.logHandle, type: .info, attempt) }
+          return controller
+        } catch {
+          lastError = error
+          controller.disconnect()
+        }
+      } else {
+        lastError = NSError(domain: "StiqTor", code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "control port not yet listening"])
       }
-      sem.signal()
-    })
-    _ = sem.wait(timeout: .now() + 10)
-    if let e = authError { throw e }
+      Thread.sleep(forTimeInterval: 0.2)
+    }
+    throw lastError ?? NSError(domain: "StiqTor", code: 7,
+                              userInfo: [NSLocalizedDescriptionKey: "control connect failed"])
   }
 
   private func observeBootstrap(_ controller: TorController) {
-    // SETEVENTS is required: addObserverForStatusEvents registers a PASSIVE observer only; without
-    // listenForEvents(["STATUS_CLIENT"]) tor pushes no BOOTSTRAP lines and the app sits "connecting"
-    // over a daemon that already bootstrapped.
+    // Fast path: async STATUS_CLIENT events, when iCepa delivers them. SETEVENTS is required —
+    // addObserverForStatusEvents is a passive observer; listen(forEvents:) sends the subscription.
+    // CRITICAL: never issue a control command from inside this observer block. It runs on iCepa's
+    // control-read queue; a synchronous GETINFO here blocks that queue on a reply the same queue must
+    // read → deadlock. So at 100% we hop OFF this thread before resolving.
     controller.listen(forEvents: ["STATUS_CLIENT"], completion: { _, _ in })
     controller.addObserver(forStatusEvents: {
       [weak self] (type, _, action, arguments) -> Bool in
@@ -370,22 +423,50 @@ class StiqTor: RCTEventEmitter {
       let pct = Int(arguments?["PROGRESS"] ?? "0") ?? 0
       let summary = arguments?["SUMMARY"] ?? "Connecting"
       if pct >= 100 {
-        self.resolveConnectedOnce(controller)
+        DispatchQueue.global(qos: .userInitiated).async { self.resolveConnectedOnce(controller) }
       } else if pct > 0 {
         self.emit(["kind": "bootstrapping", "percent": pct, "summary": summary])
       }
       return true
     })
-    // tor doesn't replay past events — it may already be at 100% before we subscribed.
-    probeBootstrapOnce(controller)
+    // Robust path (the authority): poll bootstrap-phase on a background queue until connected. Does
+    // NOT depend on async event delivery — iCepa's observer can stay silent, and tor never replays a
+    // past 100%, so a single probe that lands early would miss the completion that arrives later.
+    startBootstrapPoll(controller)
   }
 
-  private func probeBootstrapOnce(_ controller: TorController) {
-    let (_, lines) = controlSync(controller, "GETINFO", ["status/bootstrap-phase"], timeout: 5)
-    let joined = lines.joined(separator: " ")
-    if let r = joined.range(of: #"PROGRESS=(\d+)"#, options: .regularExpression) {
-      let digits = joined[r].dropFirst("PROGRESS=".count)
-      if let pct = Int(digits), pct >= 100 { resolveConnectedOnce(controller) }
+  private func startBootstrapPoll(_ controller: TorController) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self else { return }
+      os_log("bootstrap poll: started", log: Self.logHandle, type: .info)
+      let deadline = Date().addingTimeInterval(240)
+      var lastEmitted = -1
+      while Date() < deadline {
+        self.lifecycleLock.lock(); let done = self.resolved; self.lifecycleLock.unlock()
+        if done { return }
+        let (ok, lines) = self.controlSync(controller, "GETINFO", ["status/bootstrap-phase"], timeout: 5)
+        let joined = lines.joined(separator: " ")
+        os_log("bootstrap poll: ok=%{public}d reply=%{public}@", log: Self.logHandle, type: .info, ok ? 1 : 0, joined)
+        if let r = joined.range(of: #"PROGRESS=(\d+)"#, options: .regularExpression) {
+          let pct = Int(joined[r].dropFirst("PROGRESS=".count)) ?? 0
+          if pct >= 100 {
+            os_log("bootstrap poll: 100%% → resolving connected", log: Self.logHandle, type: .info)
+            self.resolveConnectedOnce(controller)
+            return
+          } else if pct > 0 && pct != lastEmitted {
+            lastEmitted = pct
+            var summary = "Connecting"
+            if let sr = joined.range(of: #"SUMMARY="[^"]*""#, options: .regularExpression) {
+              summary = String(joined[sr]).replacingOccurrences(of: "SUMMARY=", with: "")
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            }
+            self.emit(["kind": "bootstrapping", "percent": pct, "summary": summary])
+          }
+        }
+        Thread.sleep(forTimeInterval: 1.0)
+      }
+      os_log("bootstrap poll: deadline reached without 100%% (JS-side timeout handles this)",
+             log: Self.logHandle, type: .error)
     }
   }
 
