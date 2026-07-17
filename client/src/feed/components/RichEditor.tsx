@@ -75,13 +75,40 @@ export type RichEditorCommand =
   | 'italic'
   | 'underline'
   | 'code'
+  | 'body'
   | 'h1'
   | 'h2'
   | 'h3'
   | 'bullet'
   | 'number'
   | 'quote'
-  | 'divider';
+  | 'pull'
+  | 'footer'
+  | 'task'
+  | 'details'
+  | 'table'
+  | 'divider'
+  | 'undo'
+  | 'redo';
+
+/**
+ * The block styles the page reports via its 'state' message (the caret's current block) — drives
+ * the composer's block sheet checkmark and the bubble's Aa label. 'table' is reported but not a
+ * pickable style (tables insert from the bar's ▦ chip).
+ */
+export type RichEditorBlock =
+  | 'body'
+  | 'h1'
+  | 'h2'
+  | 'h3'
+  | 'quote'
+  | 'pull'
+  | 'footer'
+  | 'ul'
+  | 'ol'
+  | 'task'
+  | 'details'
+  | 'table';
 
 export interface RichEditorHandle {
   /** Run a formatting command at the current selection. */
@@ -113,6 +140,10 @@ export interface RichEditorProps {
   autoFocus?: boolean;
   /** The page's 🔗 toolbar button posts here; resolve a URL then call `insertLink` on the ref. */
   onRequestLink?: () => void;
+  /** The bubble's Aa style button posts here; open the native block sheet, then `cmd(<style>)`. */
+  onRequestBlockSheet?: () => void;
+  /** Fires when the caret's block style changes — keeps the block sheet's checkmark current. */
+  onBlockState?: (block: RichEditorBlock) => void;
   /** Override individual theme colors; the rest default from the app palette. */
   theme?: Partial<RichEditorTheme>;
   /** Draw a hairline border + rounded card around the surface. Default true; the Post Editor sets
@@ -147,10 +178,12 @@ type PageMessage =
   | {type: 'flushed'; md: string}
   | {type: 'height'; px: number}
   | {type: 'linkRequest'}
+  | {type: 'state'; block: string}
+  | {type: 'blockSheet'}
   | {type: 'clip'; op: 'copy' | 'cut' | 'paste'; text?: string};
 
 export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function RichEditor(
-  {value, onChange, placeholder, minHeight = 120, maxHeight = 320, autoFocus, onRequestLink, theme, bordered = true},
+  {value, onChange, placeholder, minHeight = 120, maxHeight = 320, autoFocus, onRequestLink, onRequestBlockSheet, onBlockState, theme, bordered = true},
   ref,
 ) {
   const webRef = useRef<WebView>(null);
@@ -228,6 +261,12 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
         case 'linkRequest':
           onRequestLink?.();
           break;
+        case 'blockSheet':
+          onRequestBlockSheet?.();
+          break;
+        case 'state':
+          onBlockState?.(msg.block as RichEditorBlock);
+          break;
         case 'clip':
           // Our bubble owns copy/cut/paste; the actual OS clipboard I/O happens here on the RN side
           // (the WebView can't reliably read the clipboard). copy/cut carry the plain-text selection;
@@ -245,7 +284,7 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
           break;
       }
     },
-    [autoFocus, maxHeight, minHeight, onChange, onRequestLink, placeholder, pushValue, send, value],
+    [autoFocus, maxHeight, minHeight, onChange, onRequestLink, onRequestBlockSheet, onBlockState, placeholder, pushValue, send, value],
   );
 
   // Push the controlled value in whenever the parent changes it to something the editor isn't

@@ -336,6 +336,11 @@ import {
   type PostRules,
 } from '../feed/postRules';
 import {
+  POSTING_GUIDELINES_D_TAG,
+  parsePostingGuidelines,
+  type PostingGuidelines,
+} from '../feed/postingGuidelines';
+import {
   PICTURE_RULES_D_TAG,
   DEFAULT_PICTURE_RULES,
   parsePictureRulesEvent,
@@ -655,6 +660,8 @@ export interface AppSnapshot {
   labels: LabelConfig;
   /** Organizer-defined per-post-type length/label rules (composer guardrail + auto-moderation). */
   postRules: PostRules;
+  /** Organizer posting guidelines (composer rules banner + covenant sheet); null when unset. */
+  postingGuidelines: PostingGuidelines | null;
   /** Organizer-defined moderation reason buckets (removal picker + mod-log flair). */
   reasons: ReasonsConfig;
   /** Organizer-tuned "Rising" ranking parameters (half-life + score weight). */
@@ -929,6 +936,7 @@ export class AppRuntime {
   private labels: LabelConfig = DEFAULT_LABELS;
   private postRules: PostRules = DEFAULT_POST_RULES;
   private postRulesAt = 0;
+  private postingGuidelines: PostingGuidelines | null = null;
   private pictureRules: PictureRules = DEFAULT_PICTURE_RULES;
   private reasons: ReasonsConfig = DEFAULT_REASONS;
   private ranking: RankingConfig = DEFAULT_RANKING;
@@ -2546,6 +2554,7 @@ export class AppRuntime {
     this.labels = active?.labels ?? DEFAULT_LABELS;
     this.postRules = active?.postRules ?? DEFAULT_POST_RULES;
     this.postRulesAt = active?.postRulesAt ?? 0;
+    this.postingGuidelines = active?.postingGuidelines ?? null;
     this.pictureRules = normalizePictureRules(active?.pictureRules);
     setPicturePeriodHours(this.pictureRules.periodHours);
     this.reasons = active?.reasons ?? DEFAULT_REASONS;
@@ -3446,6 +3455,7 @@ export class AppRuntime {
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
+      postingGuidelines: this.postingGuidelines,
       reasons: this.reasons,
       ranking: this.ranking,
       allowVoice: this.enrolled && this.cachedLimits()?.allowVoice === true,
@@ -3498,6 +3508,7 @@ export class AppRuntime {
       tagPolicy: this.tagPolicy,
       labels: this.labels,
       postRules: this.postRules,
+      postingGuidelines: this.postingGuidelines,
       reasons: this.reasons,
       ranking: this.ranking,
       allowVoice: false,
@@ -7523,6 +7534,20 @@ export class AppRuntime {
         this.postRules = v;
         this.postRulesAt = createdAt;
         return {postRules: v, postRulesAt: createdAt};
+      }
+      case POSTING_GUIDELINES_D_TAG: {
+        // A valid-but-EMPTY doc means the organizer CLEARED the guidelines — that must apply (set
+        // null, hide the banner), so only a malformed/foreign doc is ignored here.
+        let raw: unknown;
+        try {
+          raw = JSON.parse(content);
+        } catch {
+          return null;
+        }
+        if (!raw || typeof raw !== 'object' || (raw as {v?: unknown}).v !== 1) return null;
+        const v = parsePostingGuidelines(raw);
+        this.postingGuidelines = v;
+        return {postingGuidelines: v};
       }
       case PICTURE_RULES_D_TAG: {
         const v = parsePictureRulesEvent(content);

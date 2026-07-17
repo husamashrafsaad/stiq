@@ -226,6 +226,7 @@ const INITIAL: AppSnapshot = {
   tagPolicy: DEFAULT_TAG_POLICY,
   labels: DEFAULT_LABELS,
   postRules: DEFAULT_POST_RULES,
+  postingGuidelines: null,
   reasons: DEFAULT_REASONS,
   ranking: DEFAULT_RANKING,
   allowVoice: false,
@@ -3382,6 +3383,7 @@ function App(): React.JSX.Element {
       tagPolicy={snapshot.tagPolicy}
       labels={snapshot.labels}
       postRules={snapshot.postRules}
+      postingGuidelines={snapshot.postingGuidelines}
       ranking={snapshot.ranking}
       allowVoice={snapshot.allowVoice}
       pictureRules={snapshot.pictureRules}

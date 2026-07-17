@@ -3,7 +3,7 @@ var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
 var mirrors = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays', 'guidelines'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -29,6 +29,7 @@ function switchTab(name) {
   if (name === 'storage') loadStorage();
   if (name === 'safebrowsing') loadSafeBrowsing();
   if (name === 'relays') loadMirrors();
+  if (name === 'guidelines') loadGuidelines();
 }
 
 // ── QR ────────────────────────────────────────────────────────────────────────
@@ -1877,4 +1878,122 @@ async function publishMirrors() {
   } finally {
     btn.disabled = false; btn.textContent = '⇪ Publish relay list';
   }
+}
+
+// ── Posting guidelines (kind-30078 stiq:posting-guidelines) ─────────────────────
+// The rules-banner blurb + versioned covenant shown in the composer. `ver`/`at` are SERVER-managed
+// (see organizer-server.mjs sanitizePostingGuidelines) — this UI only ever displays them, never edits
+// them directly. Sections are a dynamic list, each a heading input + an items textarea (one item per
+// line); the blurb and diff are also plain textareas — the server splits/parses their lines.
+var glSections = []; // [{h: string, it: string(raw, one item per line)}]
+var glVer = 0;
+var glAt = 0;
+
+async function loadGuidelines() {
+  var r = await fetch('/api/posting-guidelines');
+  var d = await r.json();
+  var g = d.postingGuidelines || {};
+
+  document.getElementById('gl-blurb').value = (g.b || []).join('\n');
+
+  glSections = (g.sec || []).map(function (s) {
+    return {h: s.h || '', it: (s.it || []).join('\n')};
+  });
+  renderGuidelinesSections();
+
+  document.getElementById('gl-diff').value = (g.df && Array.isArray(g.df.rows))
+    ? g.df.rows.map(function (row) { return row[0] + ' ' + row[1]; }).join('\n')
+    : '';
+
+  glVer = g.ver || 0;
+  glAt = g.at || 0;
+  renderGuidelinesStatus();
+}
+
+function renderGuidelinesStatus() {
+  var el = document.getElementById('gl-status');
+  if (!glVer) {
+    el.textContent = 'not published yet';
+    return;
+  }
+  var dateStr = glAt ? new Date(glAt * 1000).toLocaleDateString(undefined, {month: 'short', day: 'numeric'}) : '';
+  el.textContent = 'v' + glVer + (dateStr ? ' · updated ' + dateStr : '');
+}
+
+function renderGuidelinesSections() {
+  var box = document.getElementById('gl-sections');
+  box.innerHTML = '';
+  if (glSections.length === 0) {
+    var empty = document.createElement('span');
+    empty.style.cssText = 'color:var(--mu);font-size:13px';
+    empty.textContent = 'No sections yet.';
+    box.appendChild(empty);
+    return;
+  }
+  for (var i = 0; i < glSections.length; i++) box.appendChild(glSectionRow(i));
+}
+
+// One heading + items row, XSS-safe: loaded values are set via .value/textContent, never innerHTML.
+function glSectionRow(i) {
+  var s = glSections[i];
+  var wrap = document.createElement('div');
+  wrap.style.cssText = 'border:1px solid var(--bdr);border-radius:8px;padding:12px;margin-bottom:10px';
+
+  var hLabel = document.createElement('label');
+  hLabel.style.marginTop = '0';
+  hLabel.textContent = 'Heading';
+  wrap.appendChild(hLabel);
+
+  var h = document.createElement('input');
+  h.type = 'text'; h.value = s.h; h.placeholder = 'How we post';
+  h.style.cssText = 'width:100%;height:36px;padding:0 11px;font-size:13px';
+  h.oninput = function () { s.h = h.value; };
+  wrap.appendChild(h);
+
+  var itLabel = document.createElement('label');
+  itLabel.textContent = 'Items (one per line, up to 10)';
+  wrap.appendChild(itLabel);
+
+  var it = document.createElement('textarea');
+  it.rows = 4; it.value = s.it; it.placeholder = 'Say what you mean.\nCredit sources.';
+  it.style.cssText = 'width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical';
+  it.oninput = function () { s.it = it.value; };
+  wrap.appendChild(it);
+
+  var rm = document.createElement('button');
+  rm.type = 'button';
+  rm.className = 'btn sm';
+  rm.style.cssText = 'margin-top:10px;background:none;border:1px solid var(--bdr);color:var(--mu)';
+  rm.textContent = 'Remove section';
+  rm.onclick = function () { glSections.splice(i, 1); renderGuidelinesSections(); };
+  wrap.appendChild(rm);
+
+  return wrap;
+}
+
+function addGuidelinesSection() {
+  if (glSections.length >= 8) return; // mirrors MAX_SECTIONS (client/src/feed/postingGuidelines.ts)
+  glSections.push({h: '', it: ''});
+  renderGuidelinesSections();
+}
+
+function readGuidelinesBody() {
+  return {
+    b: document.getElementById('gl-blurb').value,
+    sec: glSections.map(function (s) { return {h: s.h, it: s.it}; }),
+    df: document.getElementById('gl-diff').value,
+  };
+}
+
+async function publishGuidelines() {
+  await publishConfig('/api/posting-guidelines', readGuidelinesBody(), 'pub-guidelines-btn', 'guidelines-pub', 'guidelines-err');
+  // ver/at are computed server-side (content-change comparison) — refresh the status line from the
+  // saved doc rather than guessing locally, whether the publish succeeded or failed.
+  try {
+    var r = await fetch('/api/posting-guidelines');
+    var d = await r.json();
+    var g = d.postingGuidelines || {};
+    glVer = g.ver || 0; glAt = g.at || 0;
+    renderGuidelinesStatus();
+  } catch (e) { /* best-effort refresh only */ }
 }

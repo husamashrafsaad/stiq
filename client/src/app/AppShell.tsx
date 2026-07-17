@@ -25,6 +25,7 @@ import type {DraftStoreApi} from '../feed/drafts';
 import type {TagPolicy} from '../feed/tagPolicy';
 import type {LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
+import type {PostingGuidelines} from '../feed/postingGuidelines';
 import type {PictureRules} from '../feed/pictureRules';
 import type {RankingConfig} from '../feed/sort';
 import type {ModScope} from '../moderation/organizerConfig';
@@ -244,6 +245,8 @@ export interface AppShellProps {
   labels?: LabelConfig;
   /** Organizer-defined per-post-type rules. */
   postRules?: PostRules;
+  /** Organizer posting guidelines (composer rules banner + covenant sheet); null/absent = none. */
+  postingGuidelines?: PostingGuidelines | null;
   /** Organizer-tuned Rising ranking parameters. */
   ranking?: RankingConfig;
   /** Whether the organizer allows NIP-A0 voice messages. */
@@ -493,6 +496,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           tagPolicy={props.tagPolicy}
           labels={props.labels}
           postRules={props.postRules}
+          postingGuidelines={props.postingGuidelines}
           ranking={props.ranking}
           allowVoice={props.allowVoice}
           pictureRules={props.pictureRules}

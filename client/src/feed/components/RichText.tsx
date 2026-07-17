@@ -7,7 +7,7 @@
  * images render as blocks beneath the text.
  */
 import React, {useMemo, useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import {Modal, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
 import {colors, type as typeScale} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
@@ -155,18 +155,55 @@ const BULLET = /^[-*]\s+(.*)$/; // "- item" or "* item"
 const ORDERED = /^\d+\.\s+(.*)$/; // "1. item", "2. item", …
 const QUOTE = /^>\s?(.*)$/; // "> quoted"
 const DIVIDER = /^(?:---|\*\*\*)$/; // a line that is exactly --- or ***
+// ">> pull quote" (also a bare ">>"). MUST be tested before QUOTE above — QUOTE's own `>\s?` would
+// otherwise happily eat the first `>` of a `>>` line and mistake it for an ordinary blockquote.
+const PULLQUOTE = /^>>\s?(.*)$/;
+const FOOTER = /^-#\s+(.*)$/; // "-# small print"
+// "- [ ] item" / "- [x] item" (capital X ok). MUST be tested before BULLET — BULLET's `-\s+` would
+// otherwise swallow the same line and render "[ ] item"/"[x] item" as a literal bullet's text.
+const TASK = /^-\s+\[([ xX])\]\s+(.*)$/;
+const TABLE_ROW = /^\|.*\|\s*$/; // "|cell|cell|"
+const TABLE_SEP = /^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/; // "|---|:--:|--:|" header/body divider row
 
 export type Block =
   | {kind: 'text'; lines: string[]}
   | {kind: 'ul'; items: string[]}
   | {kind: 'ol'; items: string[]}
   | {kind: 'quote'; lines: string[]}
-  | {kind: 'hr'};
+  | {kind: 'hr'}
+  | {kind: 'pull'; lines: string[]}
+  | {kind: 'footer'; lines: string[]}
+  | {kind: 'task'; items: {checked: boolean; text: string}[]}
+  | {kind: 'details'; summary: string; body: string[]}
+  | {kind: 'table'; header: string[]; rows: string[][]};
 
 /**
- * Group a body's lines into typed blocks. Consecutive list/quote lines coalesce into one block;
- * "---"/"***" become a divider; everything else accumulates into a flowing text block (where
- * headings and plain paragraphs are rendered per-line by renderLine). Pure + exported for tests.
+ * Split one "|a|b\|c|" table row into its cells: strip exactly one leading and one trailing `|`,
+ * then split on a `|` that is NOT escaped (`\|` unescapes to a literal pipe inside a cell), and trim
+ * each cell. Assumes `line` already matched {@link TABLE_ROW} (so it has a leading and trailing `|`
+ * once trailing whitespace is trimmed).
+ */
+function splitTableRow(line: string): string[] {
+  const inner = line.trim().slice(1, -1);
+  return inner.split(/(?<!\\)\|/).map(cell => cell.replace(/\\\|/g, '|').trim());
+}
+
+/** Pad a short row with '' or truncate a long one so every row has exactly `count` cells. */
+function padTableRow(cells: string[], count: number): string[] {
+  if (cells.length === count) return cells;
+  return cells.length > count ? cells.slice(0, count) : [...cells, ...Array(count - cells.length).fill('')];
+}
+
+/**
+ * Group a body's lines into typed blocks. Consecutive list/quote/task/pull/footer lines coalesce
+ * into one block each; "---"/"***" become a divider; a `:::…`/`:::` pair becomes a collapsible
+ * details block; a pipe-row + separator-row pair opens a table (consuming every consecutive pipe row
+ * after it); everything else accumulates into a flowing text block (where headings and plain
+ * paragraphs are rendered per-line by renderLine). Pure + exported for tests.
+ *
+ * An index loop, not a for..of: table and details both need to look AHEAD past the current line (a
+ * separator row; a later bare ":::" closer) and, once found, swallow a variable run of lines in one
+ * step — a per-line iterator can't express either.
  */
 export function groupBlocks(lines: string[]): Block[] {
   const blocks: Block[] = [];
@@ -175,12 +212,62 @@ export function groupBlocks(lines: string[]): Block[] {
     if (text && text.length > 0) blocks.push({kind: 'text', lines: text});
     text = null;
   };
-  for (const line of lines) {
-    const trimmed = line.trimEnd();
+  let i = 0;
+  while (i < lines.length) {
+    const raw = lines[i] ?? '';
+    const trimmed = raw.trimEnd();
     let m: RegExpExecArray | null;
+
+    // Table: a "|cell|cell|" row is only a table when the VERY NEXT line is a separator row — a
+    // stray "|" in ordinary prose (with no separator under it) must fall through to plain text.
+    if (TABLE_ROW.test(trimmed) && TABLE_SEP.test((lines[i + 1] ?? '').trimEnd())) {
+      flushText();
+      const header = splitTableRow(trimmed);
+      i += 2; // skip the header row + the separator row
+      const rows: string[][] = [];
+      while (i < lines.length && TABLE_ROW.test((lines[i] ?? '').trimEnd())) {
+        rows.push(padTableRow(splitTableRow((lines[i] ?? '').trimEnd()), header.length));
+        i++;
+      }
+      blocks.push({kind: 'table', header, rows});
+      continue;
+    }
+
+    // Collapsible details: a "::: summary" (or bare ":::") opener is only a details block when a
+    // LATER line in this chunk is exactly ":::" (trimmed) — its closer. No closer anywhere ahead
+    // means this was never a details block at all, so it falls through to plain text below.
+    if (trimmed.startsWith(':::')) {
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j++) {
+        if ((lines[j] ?? '').trim() === ':::') { closeIdx = j; break; }
+      }
+      if (closeIdx !== -1) {
+        flushText();
+        blocks.push({kind: 'details', summary: trimmed.slice(3).trim(), body: lines.slice(i + 1, closeIdx)});
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
     if (DIVIDER.test(trimmed)) {
       flushText();
       blocks.push({kind: 'hr'});
+    } else if ((m = PULLQUOTE.exec(trimmed))) {
+      flushText();
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === 'pull') prev.lines.push(m[1] ?? '');
+      else blocks.push({kind: 'pull', lines: [m[1] ?? '']});
+    } else if ((m = FOOTER.exec(trimmed))) {
+      flushText();
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === 'footer') prev.lines.push(m[1] ?? '');
+      else blocks.push({kind: 'footer', lines: [m[1] ?? '']});
+    } else if ((m = TASK.exec(trimmed))) {
+      flushText();
+      const item = {checked: m[1] !== ' ', text: m[2] ?? ''};
+      const prev = blocks[blocks.length - 1];
+      if (prev && prev.kind === 'task') prev.items.push(item);
+      else blocks.push({kind: 'task', items: [item]});
     } else if ((m = BULLET.exec(trimmed))) {
       flushText();
       const prev = blocks[blocks.length - 1];
@@ -197,8 +284,9 @@ export function groupBlocks(lines: string[]): Block[] {
       if (prev && prev.kind === 'quote') prev.lines.push(m[1] ?? '');
       else blocks.push({kind: 'quote', lines: [m[1] ?? '']});
     } else {
-      (text ??= []).push(line);
+      (text ??= []).push(raw);
     }
+    i++;
   }
   flushText();
   return blocks;
@@ -247,6 +335,67 @@ function renderBlock(
           </Text>
         </View>
       );
+    case 'pull':
+      // Pullquote (design .pullquote): a centred serif-italic emphasis line, bracketed by a short
+      // hairline above and below rather than the quote block's left accent bar.
+      return (
+        <View key={key} style={s.pull}>
+          <View style={[s.pullRule, s.pullRuleTop]} />
+          <Text style={s.pullText}>
+            {block.lines.map((line, li) => (
+              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
+            ))}
+          </Text>
+          <View style={[s.pullRule, s.pullRuleBottom]} />
+        </View>
+      );
+    case 'footer':
+      // Footer / small print (design .footer): a hairline-topped strip of muted caption text.
+      return (
+        <View key={key} style={s.footer}>
+          <Text style={s.footerText}>
+            {block.lines.map((line, li) => (
+              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
+            ))}
+          </Text>
+        </View>
+      );
+    case 'task':
+      // Task list — display-only (never interactive here): a checkbox glyph column + item text,
+      // struck through and muted once checked. Mirrors ul/ol's marker-column + inline-text shape.
+      return (
+        <View key={key} style={s.task}>
+          {block.items.map((item, i) => (
+            <View key={i} style={s.taskRow}>
+              <View style={[s.taskBox, item.checked && s.taskBoxChecked]}>
+                {item.checked && <Text style={s.taskCheck}>{'✓'}</Text>}
+              </View>
+              <Text style={[style, s.taskText, item.checked && s.taskTextChecked]}>
+                {renderInline(item.text, `${key}i${i}`, onLinkPress)}
+              </Text>
+            </View>
+          ))}
+        </View>
+      );
+    case 'details':
+      // Collapsible details needs its own open/closed state, so it's a real component rather than a
+      // static element (see DetailsBlock below).
+      return <DetailsBlock key={key} summary={block.summary} body={block.body} onLinkPress={onLinkPress} />;
+    case 'table':
+      // Table (design .table-wrap): a bordered grid inside a horizontal ScrollView so a wide table
+      // scrolls in place rather than clipping or squeezing every column unreadably thin.
+      return (
+        <View key={key} style={s.tableWrap}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+            <View>
+              {renderTableRow(block.header, `${key}h`, true, block.rows.length === 0, onLinkPress)}
+              {block.rows.map((row, ri) =>
+                renderTableRow(row, `${key}r${ri}`, false, ri === block.rows.length - 1, onLinkPress),
+              )}
+            </View>
+          </ScrollView>
+        </View>
+      );
     default:
       return (
         <Text key={key} style={style}>
@@ -256,6 +405,66 @@ function renderBlock(
         </Text>
       );
   }
+}
+
+/** Render one table row (header or body) — a cell per column, bordered on every side but the last. */
+function renderTableRow(
+  cells: string[],
+  key: string,
+  isHeader: boolean,
+  isLastRow: boolean,
+  onLinkPress: (url: string, title: string) => void,
+): React.ReactNode {
+  return (
+    <View key={key} style={s.tableRow}>
+      {cells.map((cell, ci) => (
+        <View
+          key={ci}
+          style={[
+            s.tableCell,
+            isHeader && s.tableCellHead,
+            ci < cells.length - 1 && s.tableCellBorderRight,
+            !isLastRow && s.tableCellBorderBottom,
+          ]}>
+          <Text style={isHeader ? s.tableHeadText : s.tableBodyText}>
+            {renderInline(cell, `${key}c${ci}`, onLinkPress)}
+          </Text>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+interface DetailsBlockProps {
+  summary: string;
+  body: string[];
+  onLinkPress: (url: string, title: string) => void;
+}
+
+/**
+ * Collapsible `:::summary … :::` block (design <details>). Ships COLLAPSED — that's the design
+ * contract, not a default that happens to start false — so a reader always chooses to expand it
+ * rather than being handed the spoiler up front.
+ */
+function DetailsBlock({summary, body, onLinkPress}: DetailsBlockProps): React.JSX.Element {
+  const [open, setOpen] = useState(false);
+  return (
+    <View style={s.details}>
+      <Pressable style={s.detailsHead} onPress={() => setOpen(o => !o)} accessibilityRole="button">
+        <Text style={[s.detailsChevron, open && s.detailsChevronOpen]}>{'▸'}</Text>
+        <Text style={s.detailsSummary}>{summary || 'Details'}</Text>
+      </Pressable>
+      {open && (
+        <View style={s.detailsBody}>
+          <Text style={s.detailsBodyText}>
+            {body.map((line, li) => (
+              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `db${li}`, onLinkPress)}</Text>
+            ))}
+          </Text>
+        </View>
+      )}
+    </View>
+  );
 }
 
 /** The pure product of parsing a body: what to render, independent of styling & callbacks. */
@@ -337,6 +546,50 @@ export function parseRichText(content: string, imageMetas?: ImageMeta[]): Parsed
   for (const url of images) if (!seen.has(url)) { seen.add(url); imageList.push({url}); }
 
   return {text, hasText, voices, pics, segments, embeds, imageList};
+}
+
+/**
+ * Preview-only (feed teaser) line transform: the full/detail path gives the 5 block constructs
+ * above their own chrome (checkbox rows, a collapsible card, a bordered grid, …), but a clamped or
+ * flowed teaser has no room for any of that AND must never leak their raw markdown syntax onto the
+ * card. So a teaser instead gets one compact line per construct — `☑ item`, a dropped `-#`/`>>`
+ * marker, `▸ summary`, or `▦ Table` for an entire pipe-row run. Pure, single pass over the lines, and
+ * exported for tests; wired in ONLY on RichText's non-full render path (see below) — full bodies
+ * never call this and keep their real blocks untouched.
+ */
+export function previewCompactLines(text: string): string {
+  const lines = text.split('\n');
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i] ?? '';
+    const trimmed = line.trimEnd();
+    let m: RegExpExecArray | null;
+    if (TABLE_ROW.test(trimmed) && TABLE_SEP.test((lines[i + 1] ?? '').trimEnd())) {
+      // Collapse the WHOLE run of consecutive pipe rows (header + separator + every body row) into
+      // one line — a teaser has no grid to show it in.
+      out.push('▦ Table');
+      i += 2;
+      while (i < lines.length && TABLE_ROW.test((lines[i] ?? '').trimEnd())) i++;
+      continue;
+    }
+    if ((m = TASK.exec(trimmed))) {
+      out.push(`${m[1] === ' ' ? '☐' : '☑'} ${m[2] ?? ''}`);
+    } else if ((m = PULLQUOTE.exec(trimmed))) {
+      out.push(m[1] ?? '');
+    } else if ((m = FOOTER.exec(trimmed))) {
+      out.push(m[1] ?? '');
+    } else if (trimmed.startsWith(':::')) {
+      // Only a non-empty opener gets a compact line; a bare ":::" (an empty-summary opener, or a
+      // closer) contributes nothing to the teaser.
+      const summary = trimmed.slice(3).trim();
+      if (summary) out.push(`▸ ${summary}`);
+    } else {
+      out.push(line);
+    }
+    i++;
+  }
+  return out.join('\n');
 }
 
 export function RichText({
@@ -424,13 +677,18 @@ export function RichText({
       return renderTextChunk(seg.value, `seg${i}`);
     });
   } else if (hasText) {
+    // Preview-only: compact the 5 new block constructs into single lines (see previewCompactLines)
+    // BEFORE the flow-collapse/split below — a teaser has no room for their real block chrome and
+    // must never leak their raw markdown syntax. Applies to both the flowed and clamped variants;
+    // the `full` branch above never touches this and keeps its real blocks.
+    const compact = previewCompactLines(text);
     // A flowed preview collapses newlines into spaces so the teaser fills every line instead of
     // breaking early (matches the mockup's white-space:normal cards). Unflowed bodies keep breaks.
     // This is a single collapsed <Text>, so it can carry only one direction — use the first
     // paragraph's first-strong direction (the teaser's lead).
-    const lines = (flow ? text.replace(/\s*\n+\s*/g, ' ') : text).split('\n');
+    const lines = (flow ? compact.replace(/\s*\n+\s*/g, ' ') : compact).split('\n');
     bodyContent = (
-      <Text style={[style, dirAlign(firstStrongDir(text))]} numberOfLines={numberOfLines}>
+      <Text style={[style, dirAlign(firstStrongDir(compact))]} numberOfLines={numberOfLines}>
         {lines.map((line, li) => (
           <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress)}</Text>
         ))}
@@ -510,6 +768,66 @@ const s = StyleSheet.create({
 
   // Divider — a thin horizontal rule.
   hr: {height: StyleSheet.hairlineWidth, backgroundColor: colors.border, marginVertical: 12},
+
+  // Pullquote (design .pullquote) — centred serif-italic emphasis, bracketed by a short hairline
+  // above and below rather than the blockquote's left accent bar.
+  pull: {marginVertical: 12, alignItems: 'center'},
+  pullRule: {width: 44, height: 1, backgroundColor: colors.borderLight},
+  pullRuleTop: {marginBottom: 10},
+  pullRuleBottom: {marginTop: 10},
+  pullText: {
+    fontFamily: fonts.serif,
+    fontStyle: 'italic',
+    fontWeight: '600',
+    fontSize: 19,
+    lineHeight: 27,
+    color: colors.textPrimary,
+    textAlign: 'center',
+  },
+
+  // Footer / small print (design .footer) — a hairline-topped strip of muted caption text.
+  footer: {borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 10, marginTop: 14, marginBottom: 6},
+  footerText: {fontSize: 13, lineHeight: 20, color: colors.textMuted},
+
+  // Task list — a marker column (checkbox, not a glyph) + item text; struck through once checked.
+  task: {marginVertical: 4},
+  taskRow: {flexDirection: 'row', alignItems: 'flex-start', marginBottom: 3},
+  taskBox: {
+    width: 19,
+    height: 19,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    borderColor: colors.borderLight,
+    backgroundColor: colors.surfaceAlt,
+    marginRight: 11,
+    marginTop: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  taskBoxChecked: {backgroundColor: colors.accent, borderColor: colors.accent},
+  taskCheck: {color: colors.onAccent, fontSize: 12, fontWeight: '700'},
+  taskText: {flex: 1},
+  taskTextChecked: {color: colors.textMuted, textDecorationLine: 'line-through'},
+
+  // Collapsible details (design <details>) — a bordered card; the body only mounts while open.
+  details: {borderWidth: 1, borderColor: colors.border, borderRadius: 12, backgroundColor: colors.surfaceAlt, marginVertical: 8},
+  detailsHead: {flexDirection: 'row', alignItems: 'center', gap: 9, paddingVertical: 11, paddingHorizontal: 13},
+  detailsChevron: {fontSize: 11, color: colors.textMuted},
+  detailsChevronOpen: {transform: [{rotate: '90deg'}]},
+  detailsSummary: {fontWeight: '600', fontSize: 15.5, color: colors.textPrimary, flex: 1},
+  detailsBody: {borderTopWidth: 1, borderTopColor: colors.border, paddingTop: 9, paddingHorizontal: 13, paddingBottom: 12},
+  detailsBodyText: {fontSize: 15, lineHeight: 22, color: colors.textPrimary},
+
+  // Table (design .table-wrap) — a bordered grid, horizontally scrollable so a wide table scrolls
+  // in place instead of clipping or squeezing every column unreadably thin.
+  tableWrap: {borderWidth: 1, borderColor: colors.border, borderRadius: 12, marginVertical: 8, overflow: 'hidden'},
+  tableRow: {flexDirection: 'row'},
+  tableCell: {paddingVertical: 9, paddingHorizontal: 12, minWidth: 104},
+  tableCellHead: {backgroundColor: colors.surfaceAlt},
+  tableCellBorderRight: {borderRightWidth: 1, borderRightColor: colors.border},
+  tableCellBorderBottom: {borderBottomWidth: 1, borderBottomColor: colors.border},
+  tableHeadText: {fontWeight: '600', fontSize: 13, color: colors.textSecondary},
+  tableBodyText: {fontSize: 14, lineHeight: 20, color: colors.textPrimary},
 
   // Inline link chip (design .link-chip) + its 🔗 prefix (.lc-ic: faded, slightly smaller)
   linkChip: {color: colors.link, fontWeight: '500', textDecorationLine: 'underline', textDecorationColor: 'rgba(158,198,255,0.42)'},

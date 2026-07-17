@@ -14,10 +14,17 @@
  *
  * Bridge protocol (window.ReactNativeWebView.postMessage(JSON.stringify(...))):
  *   → RN: {type:'ready'} | {type:'change', md} | {type:'height', px} | {type:'linkRequest'}
+ *         | {type:'state', block}   (the block style the caret sits in — drives the RN block sheet)
+ *         | {type:'blockSheet'}     (the bubble's Aa style button asks RN to open the block sheet)
  *         | {type:'clip', op:'copy'|'cut'|'paste', text?}   (copy/cut carry the plain-text selection;
  *                                                            paste asks RN to read the OS clipboard)
  *   ← RN: {type:'setMarkdown', md} | {type:'cmd', name} | {type:'insertToken', token}
  *         | {type:'insertLink', text, url} | {type:'insertText', text} | {type:'focus'}
+ *
+ * The v2 block vocabulary (design_handoff_post_editor_v2) rides the same markdown dialect with
+ * line-based syntax that degrades to readable plain text on older builds:
+ *   pullquote '>> line' · footer small-print '-# line' · task list '- [ ] x' / '- [x] x'
+ *   collapsible details '::: summary' … body … ':::' · table '| a | b |' + '| --- | --- |' rows
  *
  * Clipboard: the OS selection menu is suppressed (menuItems=[] native prop + -webkit-touch-callout
  * on #ed); our bubble owns Copy/Cut/Paste. To dodge the WebView's blocked execCommand('paste') and
@@ -93,8 +100,10 @@ export function richEditorHtml(theme: RichEditorTheme): string {
      nothing collides with it). Hidden by default; on a non-empty selection, positionBubble() shows it
      centered just ABOVE the selection (flipping BELOW when there's no headroom) by setting left/top
      inline. A single compact ICON row, grouped by hairline separators:
-       clipboard (Copy Cut Paste) . B I U . Clear (T-x) . H2 H3 quote
-     No strikethrough (the dialect has no ~~), no PRE. */
+       clipboard (Copy Cut Paste) . B I U link . Clear (T-x) . Aa style (current block + chevron)
+     The block styles (H2/H3/quote and the v2 blocks) are FOLDED behind the Aa button, which asks RN
+     to open the native block sheet (design_handoff_post_editor_v2). No strikethrough (the dialect
+     has no ~~), no PRE. */
   #bar {
     display: none; position: fixed; top: 0; left: 0; z-index: 30;
     flex-direction: row; align-items: center; gap: 0;
@@ -125,6 +134,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   #bar button.u { text-decoration: underline; }
   #bar button.blk { font-size: 13px; }
   #bar button.q { font-size: 19px; }
+  #bar button.lnk { font-size: 14px; }
+  /* Aa style button — the folded block-style entry: shows the current block's short name + a
+     chevron; tapping it opens the native block sheet (H2/H3/quote + the v2 blocks live there). */
+  #bar button.sty { font-size: 13px; padding: 0 8px; }
+  #bar button.sty .chev { font-size: 9px; color: ${t.muted}; margin-left: 3px; }
   /* Clear = a monochrome T-with-x glyph (remove-formatting): an icon, not a word, between marks + blocks. */
   #bar button.clr .cf { position: relative; font-weight: 800; }
   #bar button.clr .cfx { font-size: 9px; font-weight: 700; vertical-align: super; margin-left: 0.5px; }
@@ -170,6 +184,66 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     border: none; border-top: 1px solid ${t.border};
     margin: 0.8em 0;
   }
+  /* v2 rich blocks (design_handoff_post_editor_v2): pullquote, footer small-print, task list,
+     collapsible details, editable table. Class names + structure mirror the handoff prototype so
+     this editor and the feed/detail renderers speak one vocabulary. */
+  #ed blockquote.pull {
+    border: none; padding: 10px 6px; margin: 0 0 0.6em; text-align: center;
+    font-family: Georgia, 'Times New Roman', serif; font-style: italic; font-weight: 600;
+    font-size: 1.2em; line-height: 1.45; color: ${t.text};
+  }
+  #ed blockquote.pull::before, #ed blockquote.pull::after {
+    content: ""; display: block; width: 44px; height: 1px; background: ${t.border}; margin: 0 auto;
+  }
+  #ed blockquote.pull::before { margin-bottom: 10px; }
+  #ed blockquote.pull::after { margin-top: 10px; }
+  #ed p.np-footer {
+    font-size: 0.82em; line-height: 1.55; color: ${t.muted};
+    border-top: 1px solid ${t.border}; padding-top: 9px; margin: 1em 0 0.6em;
+  }
+  #ed ul.np-task { list-style: none; padding-inline-start: 2px; }
+  #ed ul.np-task li { position: relative; padding-inline-start: 30px; margin: 0.3em 0; }
+  #ed ul.np-task li::before {
+    content: ""; position: absolute; inset-inline-start: 0; top: 2px; width: 19px; height: 19px;
+    border-radius: 6px; border: 1.5px solid ${t.border}; background: ${t.surfaceAlt};
+    font-size: 13px; line-height: 19px; font-weight: 700; text-align: center;
+  }
+  #ed ul.np-task li[data-checked="1"]::before {
+    content: "\\2713"; color: ${t.onAccent}; background: ${t.accent}; border-color: ${t.accent};
+  }
+  #ed ul.np-task li[data-checked="1"] { color: ${t.muted}; text-decoration: line-through; }
+  #ed .np-details { border: 1px solid ${t.border}; border-radius: 12px; margin: 0 0 0.6em; background: ${t.surfaceAlt}; }
+  #ed .np-details .dt-head { display: flex; align-items: center; gap: 9px; padding: 10px 12px; cursor: pointer; }
+  #ed .np-details .dt-chev { flex: none; font-size: 11px; color: ${t.muted}; transition: transform 0.2s; }
+  #ed .np-details[data-open="1"] .dt-chev { transform: rotate(90deg); }
+  #ed .np-details .dt-sum { flex: 1; min-width: 0; font-weight: 600; outline: none; unicode-bidi: plaintext; text-align: start; }
+  #ed .np-details .dt-sum:empty::before { content: "Summary"; color: ${t.muted}; }
+  #ed .np-details .dt-body { display: none; padding: 8px 12px 11px; outline: none; border-top: 1px solid ${t.border}; unicode-bidi: plaintext; text-align: start; }
+  #ed .np-details[data-open="1"] .dt-body { display: block; }
+  #ed .np-tablewrap { position: relative; margin: 0 0 0.7em; }
+  #ed .np-tablewrap .tb-scroll { overflow-x: auto; border: 1px solid ${t.border}; border-radius: 12px; -webkit-overflow-scrolling: touch; }
+  #ed table.np-table { border-collapse: collapse; min-width: 100%; }
+  #ed .np-table th, #ed .np-table td {
+    border-right: 1px solid ${t.border}; border-bottom: 1px solid ${t.border};
+    padding: 8px 10px; font-size: 0.9em; line-height: 1.45; text-align: start; vertical-align: top;
+    min-width: 88px; outline: none; color: ${t.text}; unicode-bidi: plaintext;
+  }
+  #ed .np-table th:last-child, #ed .np-table td:last-child { border-right: none; }
+  #ed .np-table tbody tr:last-child td { border-bottom: none; }
+  #ed .np-table th { background: ${t.surfaceAlt}; font-weight: 600; font-size: 0.8em; color: ${t.textSecondary}; }
+  #ed .np-table th:empty::before { content: "Header"; color: ${t.muted}; font-weight: 500; }
+  #ed .np-table td:empty::before { content: "Cell"; color: ${t.muted}; }
+  #ed .np-table th:focus, #ed .np-table td:focus { box-shadow: inset 0 0 0 1.5px ${t.accent}; }
+  /* Floating table edit controls — shown only while the caret is inside that table (.live). */
+  #ed .tb-add, #ed .tb-del {
+    position: absolute; display: none; align-items: center; justify-content: center; padding: 0;
+    border: 1px solid ${t.border}; background: ${t.surface}; color: ${t.textSecondary};
+    cursor: pointer; z-index: 5; font-size: 14px; box-shadow: 0 3px 10px rgba(0,0,0,0.4);
+  }
+  #ed .np-tablewrap.live .tb-add, #ed .np-tablewrap.live .tb-del { display: flex; }
+  #ed .tb-addcol { right: 2px; top: 50%; transform: translateY(-50%); width: 24px; height: 46px; border-radius: 9px; }
+  #ed .tb-addrow { bottom: -12px; left: 50%; transform: translateX(-50%); height: 24px; width: 64px; border-radius: 9px; }
+  #ed .tb-del { top: -10px; right: 2px; width: 22px; height: 22px; border-radius: 50%; font-size: 10px; }
   #ed a { color: ${t.accent}; text-decoration: underline; }
   #ed code {
     font-family: ui-monospace, Menlo, Consolas, monospace;
@@ -219,12 +293,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     <button class="b" data-cmd="bold" title="Bold" aria-label="Bold">B</button>
     <button class="i" data-cmd="italic" title="Italic" aria-label="Italic">I</button>
     <button class="u" data-cmd="underline" title="Underline" aria-label="Underline">U</button>
+    <button class="lnk" data-cmd="link" title="Add link" aria-label="Add link">&#128279;</button>
     <span class="sep"></span>
     <button class="clr" data-cmd="clear" title="Clear formatting" aria-label="Clear formatting"><span class="cf">T<span class="cfx">&#10005;</span></span></button>
     <span class="sep"></span>
-    <button class="blk" data-block="h2" title="Heading 2" aria-label="Heading 2">H2</button>
-    <button class="blk" data-block="h3" title="Heading 3" aria-label="Heading 3">H3</button>
-    <button class="blk q" data-block="quote" title="Quote" aria-label="Quote">&#10077;</button>
+    <button class="sty" data-cmd="style" title="Text style" aria-label="Text style"><span id="styLabel">Body</span><span class="chev">&#9662;</span></button>
   </div>
   <div id="ed" contenteditable="true" data-ph=""></div>
 <script>
@@ -412,12 +485,29 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   }
   function blockToMd(el, lines) {
     var tag = el.tagName;
+    var cls = el.classList;
+    // v2 rich blocks first — each is a DIV/P/UL/BLOCKQUOTE that must NOT fall into the generic
+    // branches below (a details/table DIV would otherwise recurse via hasBlockChild).
+    if (cls && cls.contains('np-tablewrap')) { tableToMd(el, lines); return; }
+    if (cls && cls.contains('np-details')) { detailsToMd(el, lines); return; }
+    if (cls && cls.contains('np-footer')) {
+      var fmd = blockChildrenToMd(el).replace(/\\n{2,}/g, '\\n').trim();
+      lines.push(fmd === '' ? '-# ' : prefixLines(fmd, '-# '));
+      return;
+    }
+    if (tag === 'BLOCKQUOTE' && cls && cls.contains('pull')) {
+      var pmd = blockChildrenToMd(el).replace(/\\n{2,}/g, '\\n').trim();
+      lines.push(pmd === '' ? '>> ' : prefixLines(pmd, '>> '));
+      return;
+    }
     if (tag === 'HR') { lines.push('---'); return; }
     if (tag === 'UL' || tag === 'OL') {
       // Serialize the whole list as ONE tight block: items on consecutive lines with NO blank
       // line between them. (blockChildrenToMd joins blocks with a blank line, so a blank line is
       // emitted only BEFORE/AFTER the list, not between items.) This keeps md→html→md idempotent —
       // blank-separated items would otherwise be re-parsed as separate lists, each restarting at 1.
+      // A task list (ul.np-task) emits GFM checkboxes instead of plain bullets.
+      var isTask = cls && cls.contains('np-task');
       var items = [];
       var n = 0;
       for (var i = 0; i < el.children.length; i++) {
@@ -425,7 +515,10 @@ export function richEditorHtml(theme: RichEditorTheme): string {
         if (li.tagName !== 'LI') { continue; }
         n++;
         var im = inlineBlockOfLi(li).trim();
-        items.push((tag === 'OL' ? (n + '. ') : '- ') + im);
+        var pre = isTask
+          ? (li.getAttribute('data-checked') === '1' ? '- [x] ' : '- [ ] ')
+          : (tag === 'OL' ? (n + '. ') : '- ');
+        items.push(pre + im);
       }
       if (items.length) lines.push(items.join('\\n'));
       return;
@@ -453,6 +546,46 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   function inlineBlockOfLi(li) {
     // A list item may itself wrap inline content (and stray <br>s) — serialize inline only.
     return inlineToMd(li).replace(/\\u00a0/g, ' ');
+  }
+  // Details serialize to a fenced block: an opener line ('::: ' + summary), single-newline body
+  // lines, and a closing ':::' line. The body is flattened to single newlines so a details block
+  // never contains a blank line — the display renderer groups blocks within one paragraph chunk.
+  function detailsToMd(el, lines) {
+    var sum = el.querySelector('.dt-sum');
+    var dbody = el.querySelector('.dt-body');
+    var sumMd = sum ? inlineToMd(sum).replace(/\\u00a0/g, ' ').replace(/\\n+/g, ' ').trim() : '';
+    var bodyMd = dbody ? blockChildrenToMd(dbody).replace(/\\n{2,}/g, '\\n').trim() : '';
+    // A body line that IS ':::' would close the fence early — pad it so the round-trip stays honest.
+    bodyMd = bodyMd.split('\\n').map(function (l) { return l.replace(/^\\s*:::\\s*$/, ': : :'); }).join('\\n');
+    lines.push('::: ' + sumMd + (bodyMd ? '\\n' + bodyMd : '') + '\\n:::');
+  }
+  // Tables serialize to GFM pipe rows: header, a '| --- |' separator, then body rows. Cell text is
+  // flattened to one line; literal pipes are escaped so they can't split a cell on re-parse.
+  function cellMd(cell) {
+    return inlineToMd(cell).replace(/\\u00a0/g, ' ').replace(/\\n+/g, ' ').replace(/\\|/g, '\\\\|').trim();
+  }
+  function tableToMd(el, lines) {
+    var table = el.querySelector('table');
+    if (!table) return;
+    var heads = table.querySelectorAll('thead th');
+    var cols = heads.length;
+    if (!cols) return;
+    var out = [];
+    var row = [];
+    var i;
+    for (i = 0; i < cols; i++) row.push(cellMd(heads[i]));
+    out.push('| ' + row.join(' | ') + ' |');
+    row = [];
+    for (i = 0; i < cols; i++) row.push('---');
+    out.push('| ' + row.join(' | ') + ' |');
+    var trs = table.querySelectorAll('tbody tr');
+    for (i = 0; i < trs.length; i++) {
+      var tds = trs[i].querySelectorAll('td');
+      row = [];
+      for (var c = 0; c < cols; c++) row.push(tds[c] ? cellMd(tds[c]) : '');
+      out.push('| ' + row.join(' | ') + ' |');
+    }
+    lines.push(out.join('\\n'));
   }
   function hasBlockChild(el) {
     for (var i = 0; i < el.children.length; i++) {
@@ -554,6 +687,38 @@ export function richEditorHtml(theme: RichEditorTheme): string {
            inner + '</span>';
   }
 
+  // Parse one GFM pipe row into trimmed cells; a backslash-escaped pipe stays literal.
+  function splitTableRow(line) {
+    var s = line.replace(/^\\s*\\|/, '').replace(/\\|\\s*$/, '');
+    var cells = [];
+    var cur = '';
+    for (var k = 0; k < s.length; k++) {
+      var ch = s.charAt(k);
+      if (ch === '\\\\' && s.charAt(k + 1) === '|') { cur += '|'; k++; continue; }
+      if (ch === '|') { cells.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+  // Rebuild an editable table (np-tablewrap) from its pipe rows: header, separator (skipped), body.
+  // Column count follows the header; short rows pad, long rows truncate.
+  function tableRowsToHtml(rows) {
+    var header = splitTableRow(rows[0]);
+    var cols = header.length;
+    var h = '<div class="np-tablewrap" contenteditable="false"><div class="tb-scroll"><table class="np-table"><thead><tr>';
+    var c;
+    for (c = 0; c < cols; c++) h += '<th contenteditable="true">' + lineToHtml(header[c] || '') + '</th>';
+    h += '</tr></thead><tbody>';
+    for (var r = 2; r < rows.length; r++) {
+      var cells = splitTableRow(rows[r]);
+      h += '<tr>';
+      for (c = 0; c < cols; c++) h += '<td contenteditable="true">' + lineToHtml(cells[c] || '') + '</td>';
+      h += '</tr>';
+    }
+    return h + '</tbody></table></div>' + TB_CTRL + '</div>';
+  }
+
   function markdownToHtml(md) {
     var text = String(md == null ? '' : md);
     var rawLines = text.replace(/\\r\\n?/g, '\\n').split('\\n');
@@ -570,6 +735,82 @@ export function richEditorHtml(theme: RichEditorTheme): string {
         var lvl = h[1].length;
         html += '<h' + lvl + '>' + lineToHtml(h[2]) + '</h' + lvl + '>';
         i++; continue;
+      }
+      // v2 pullquote — consecutive '>>' lines (checked BEFORE the '>' blockquote below)
+      if (/^>>\\s?/.test(trimmed)) {
+        var plines = [];
+        while (i < rawLines.length && /^>>\\s?/.test(rawLines[i].replace(/\\s+$/, ''))) {
+          plines.push(rawLines[i].replace(/\\s+$/, '').replace(/^>>\\s?/, ''));
+          i++;
+        }
+        html += '<blockquote class="pull">' + plines.map(lineToHtml).join('<br />') + '</blockquote>';
+        continue;
+      }
+      // v2 footer small-print — consecutive '-# ' lines
+      if (/^-#\\s/.test(trimmed) || trimmed === '-#') {
+        var flines = [];
+        while (i < rawLines.length) {
+          var fl = rawLines[i].replace(/\\s+$/, '');
+          if (!(/^-#\\s/.test(fl) || fl === '-#')) break;
+          flines.push(fl.replace(/^-#\\s?/, ''));
+          i++;
+        }
+        html += '<p class="np-footer">' + flines.map(lineToHtml).join('<br />') + '</p>';
+        continue;
+      }
+      // v2 task list — '- [ ] item' / '- [x] item' (checked BEFORE the generic bullet below)
+      if (/^-\\s+\\[[ xX]\\]/.test(trimmed)) {
+        html += '<ul class="np-task">';
+        while (i < rawLines.length && /^-\\s+\\[[ xX]\\]/.test(rawLines[i].replace(/\\s+$/, ''))) {
+          var tl = rawLines[i].replace(/\\s+$/, '');
+          var done = /^-\\s+\\[[xX]\\]/.test(tl);
+          html += '<li data-checked="' + (done ? '1' : '0') + '">' +
+            lineToHtml(tl.replace(/^-\\s+\\[[ xX]\\]\\s?/, '')) + '</li>';
+          i++;
+        }
+        html += '</ul>';
+        continue;
+      }
+      // v2 collapsible details — an opener ('::: summary', summary may be empty) fenced by a LATER
+      // line that is exactly ':::'. Without a closing fence the line is plain paragraph text.
+      if (/^:::/.test(trimmed)) {
+        var close = -1;
+        for (var dx = i + 1; dx < rawLines.length; dx++) {
+          if (rawLines[dx].replace(/^\\s+/, '').replace(/\\s+$/, '') === ':::') { close = dx; break; }
+        }
+        if (close > i) {
+          var dsum = trimmed.replace(/^:::\\s?/, '');
+          var dlines = rawLines.slice(i + 1, close);
+          var dbodyHtml = dlines.length
+            ? '<p>' + dlines.map(lineToHtml).join('<br />') + '</p>'
+            : '<p><br /></p>';
+          html += '<div class="np-details" data-open="0" contenteditable="false">' +
+            '<div class="dt-head"><span class="dt-chev">\\u25B8</span>' +
+            '<div class="dt-sum" contenteditable="true">' + lineToHtml(dsum) + '</div></div>' +
+            '<div class="dt-body" contenteditable="true">' + dbodyHtml + '</div></div>';
+          i = close + 1;
+          continue;
+        }
+        html += '<p>' + lineToHtml(line) + '</p>';
+        i++;
+        continue;
+      }
+      // v2 table — a pipe row directly followed by a '| --- |' separator row
+      if (/^\\|.*\\|\\s*$/.test(trimmed)) {
+        var sepNext = i + 1 < rawLines.length &&
+          /^\\|(?:\\s*:?-{2,}:?\\s*\\|)+\\s*$/.test(rawLines[i + 1].replace(/\\s+$/, ''));
+        if (sepNext) {
+          var rows = [];
+          while (i < rawLines.length && /^\\|.*\\|\\s*$/.test(rawLines[i].replace(/\\s+$/, ''))) {
+            rows.push(rawLines[i].replace(/\\s+$/, ''));
+            i++;
+          }
+          html += tableRowsToHtml(rows);
+          continue;
+        }
+        html += '<p>' + lineToHtml(line) + '</p>';
+        i++;
+        continue;
       }
       // bullet list
       if (/^-\\s+/.test(trimmed)) {
@@ -614,7 +855,8 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       while (i < rawLines.length) {
         var ln = rawLines[i].replace(/\\s+$/, '');
         if (ln === '' || /^---\\s*$/.test(ln) || /^(#{1,3})\\s+/.test(ln) ||
-            /^-\\s+/.test(ln) || /^\\d+\\.\\s+/.test(ln) || /^>\\s?/.test(ln)) break;
+            /^-\\s+/.test(ln) || /^\\d+\\.\\s+/.test(ln) || /^>\\s?/.test(ln) ||
+            /^-#(\\s|$)/.test(ln) || /^:::/.test(ln) || /^\\|.*\\|\\s*$/.test(ln)) break;
         para.push(rawLines[i]);
         i++;
       }
@@ -707,13 +949,19 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       case 'italic': exec('italic'); break;
       case 'underline': exec('underline'); break;
       case 'code': toggleCode(); break;
-      case 'paragraph': exec('formatBlock', '<p>'); break;
-      case 'h1': exec('formatBlock', '<h1>'); break;
-      case 'h2': exec('formatBlock', '<h2>'); break;
-      case 'h3': exec('formatBlock', '<h3>'); break;
-      case 'bullet': exec('insertUnorderedList'); break;
-      case 'number': exec('insertOrderedList'); break;
-      case 'quote': exec('formatBlock', '<blockquote>'); break;
+      // Block styles all route through applyBlock — toggle-aware and class-correct for the v2
+      // vocabulary (pull/np-footer/np-task/details), whether they come from the bubble or the
+      // RN block sheet.
+      case 'paragraph': case 'body': applyBlock('body'); return;
+      case 'h1': case 'h2': case 'h3': applyBlock(name); return;
+      case 'bullet': applyBlock('ul'); return;
+      case 'number': applyBlock('ol'); return;
+      case 'quote': case 'pull': case 'footer': case 'task': case 'details': applyBlock(name); return;
+      case 'table': insertTable(); postBlockState(); return;
+      case 'undo': exec('undo'); scheduleChange(); reportHeight(); updateToolbar(); postBlockState(); return;
+      case 'redo': exec('redo'); scheduleChange(); reportHeight(); updateToolbar(); postBlockState(); return;
+      // The bubble's Aa button: ask RN to open the native block sheet.
+      case 'style': post({ type: 'blockSheet' }); return;
       case 'divider': exec('insertHorizontalRule'); break;
       case 'clear': clearFormatting(); break;
       case 'link': post({ type: 'linkRequest' }); return;
@@ -828,6 +1076,62 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     }
     return null;
   }
+  // Anchor-relative closest() constrained to the editor (null when outside it / the root itself).
+  function anchorClosest(selector) {
+    var sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    var n = sel.getRangeAt(0).startContainer;
+    n = n.nodeType === 1 ? n : n.parentNode;
+    var e = n && n.closest ? n.closest(selector) : null;
+    return (e && ed.contains(e) && e !== ed) ? e : null;
+  }
+  // Swap an element's tag, keeping its children (used for UL⇄OL / task-list conversion).
+  function replaceTag(node, tag) {
+    var e = document.createElement(tag);
+    while (node.firstChild) e.appendChild(node.firstChild);
+    node.parentNode.replaceChild(e, node);
+    return e;
+  }
+  // The current block by NAME (the v2 vocabulary) — drives the bubble's Aa label, applyBlock's
+  // toggle, and the 'state' message that marks the current row in RN's block sheet.
+  function currentBlockName() {
+    var sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return 'body';
+    var node = sel.getRangeAt(0).startContainer;
+    node = node.nodeType === 1 ? node : node.parentNode;
+    while (node && node !== ed) {
+      var tag = node.tagName;
+      if (tag === 'TH' || tag === 'TD') return 'table';
+      if (node.classList && node.classList.contains('np-details')) return 'details';
+      if (tag === 'LI') {
+        var list = node.closest ? node.closest('ul,ol') : null;
+        if (list && list.classList.contains('np-task')) return 'task';
+        return list && list.tagName === 'OL' ? 'ol' : 'ul';
+      }
+      if (tag === 'UL') return node.classList.contains('np-task') ? 'task' : 'ul';
+      if (tag === 'OL') return 'ol';
+      if (tag === 'BLOCKQUOTE') return node.classList.contains('pull') ? 'pull' : 'quote';
+      if (tag === 'H1') return 'h1';
+      if (tag === 'H2') return 'h2';
+      if (tag === 'H3') return 'h3';
+      if (tag === 'P') return node.classList.contains('np-footer') ? 'footer' : 'body';
+      node = node.parentNode;
+    }
+    return 'body';
+  }
+  var BLOCK_LABEL = { body: 'Body', h1: 'H1', h2: 'H2', h3: 'H3', quote: 'Quote', pull: 'Pull',
+                      footer: 'Footer', ul: 'List', ol: 'List', task: 'Tasks', details: 'Details',
+                      table: 'Table' };
+  var lastBlockState = '';
+  // Tell RN which block the caret sits in (the block sheet's checkmark) — only when it changes.
+  function postBlockState() {
+    var b = currentBlockName();
+    if (b !== lastBlockState) {
+      lastBlockState = b;
+      post({ type: 'state', block: b });
+    }
+    return b;
+  }
 
   // ── Clear (remove-formatting): strip the selection back to plain body text ───
   // list → off, block → paragraph, removeFormat, unlink, and unwrap inline <code>.
@@ -836,14 +1140,22 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     var blk = currentBlock();
     if (blk) {
       // execCommand toggles the list off; it can throw for an unsupported/no-op state, which is cosmetic (list just stays as-is)
-      if (blk.tagName === 'UL') { try { document.execCommand('insertUnorderedList'); } catch (e) {} }
-      else if (blk.tagName === 'OL') { try { document.execCommand('insertOrderedList'); } catch (e) {} }
+      if (blk.tagName === 'UL') {
+        if (blk.classList.contains('np-task')) stripTask(blk);
+        try { document.execCommand('insertUnorderedList'); } catch (e) {}
+      } else if (blk.tagName === 'OL') { try { document.execCommand('insertOrderedList'); } catch (e) {} }
     }
     // Each of these execCommand calls can throw for an unsupported/no-op state; every failure is
     // cosmetic (that particular formatting step is simply skipped) so clearFormatting keeps going.
     try { document.execCommand('formatBlock', false, '<p>'); } catch (e) {}
     try { document.execCommand('removeFormat'); } catch (e) {}
     try { document.execCommand('unlink'); } catch (e) {}
+    // Strip the v2 block classes too — Clear must return a pullquote/footer to a plain Body line.
+    var pe = anchorClosest('p,blockquote,h1,h2,h3');
+    if (pe && pe.classList) {
+      pe.classList.remove('pull');
+      pe.classList.remove('np-footer');
+    }
     // Unwrap any inline <code> intersecting the selection.
     var sel = window.getSelection();
     if (sel && sel.rangeCount) {
@@ -865,43 +1177,205 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     var b = bar.querySelector('button[data-cmd="' + cmd + '"]');
     if (b) { if (on) b.classList.add('on'); else b.classList.remove('on'); }
   }
-  function blockOn(name, on) {
-    var b = bar.querySelector('button[data-block="' + name + '"]');
-    if (b) { if (on) b.classList.add('on'); else b.classList.remove('on'); }
-  }
   function refreshStates() {
     try {
       markOn('bold', document.queryCommandState('bold'));
       markOn('italic', document.queryCommandState('italic'));
       markOn('underline', document.queryCommandState('underline'));
     } catch (e) {}   // queryCommandState can throw for an unsupported command; failure is cosmetic (toolbar just doesn't light up)
-    // Light up whichever block button (H2 / H3 / quote) the selection currently sits in.
-    var blk = currentBlock();
-    var tag = blk ? blk.tagName : 'P';
-    blockOn('h2', tag === 'H2');
-    blockOn('h3', tag === 'H3');
-    blockOn('quote', tag === 'BLOCKQUOTE');
+    // The Aa style button shows the current block's short name (the folded block-style entry).
+    var b = postBlockState();
+    var lab = document.getElementById('styLabel');
+    if (lab) lab.textContent = BLOCK_LABEL[b] || 'Body';
   }
 
-  // Apply/toggle a block style from the bubble. Tapping the button for the block the caret is
-  // already in reverts to Body — a real toggle, like the inline marks (plain formatBlock never
-  // toggles back on its own). Then re-measure so the floating bubble tracks the reflowed line.
+  // Apply/toggle a block style — from the RN block sheet (opened by the bubble's Aa button or the
+  // insert bar's Aa chip). Picking the style the caret already sits in reverts to Body — a real
+  // toggle, like the inline marks (plain formatBlock never toggles back on its own). Handles the
+  // whole v2 vocabulary: body/h1/h2/h3/quote/pull/footer + ul/ol/task lists + collapsible details.
   function applyBlock(name) {
     restoreHeld();   // put the selection back if the bubble tap collapsed it
-    var target = name === 'h2' ? 'H2' : name === 'h3' ? 'H3' : name === 'quote' ? 'BLOCKQUOTE' : 'P';
-    var blk = currentBlock();
-    var cur = blk ? blk.tagName : 'P';
-    if (cur === target) { exec('formatBlock', '<p>'); }
-    else if (name === 'quote') { exec('formatBlock', '<blockquote>'); }
-    else { exec('formatBlock', '<' + name + '>'); }
+    var cur = currentBlockName();
+    if (name === cur && name !== 'details') name = 'body';
+    if (name === 'ul' || name === 'ol' || name === 'task') {
+      setListBlock(name);
+    } else if (name === 'details') {
+      toggleDetailsBlock(cur);
+    } else {
+      unlist(cur);
+      var target = (name === 'quote' || name === 'pull') ? 'blockquote'
+        : (name === 'h1' || name === 'h2' || name === 'h3') ? name : 'p';
+      exec('formatBlock', '<' + target + '>');
+      var el2 = anchorClosest('p,blockquote,h1,h2,h3');
+      if (el2 && el2.classList) {
+        el2.classList.remove('pull');
+        el2.classList.remove('np-footer');
+        if (name === 'pull') el2.classList.add('pull');
+        if (name === 'footer') el2.classList.add('np-footer');
+      }
+    }
     scheduleChange();
     updateToolbar();
+    postBlockState();
+    reportHeight();
+  }
+  // Leave any list the caret sits in (task class stripped first so a plain list never keeps it).
+  function unlist(cur) {
+    if (cur !== 'ul' && cur !== 'ol' && cur !== 'task') return;
+    var list = anchorClosest('ul,ol');
+    if (list && list.classList.contains('np-task')) stripTask(list);
+    try { document.execCommand(cur === 'ol' ? 'insertOrderedList' : 'insertUnorderedList'); } catch (e) {}   // no-op failure just leaves the list; cosmetic
+  }
+  function stripTask(list) {
+    list.classList.remove('np-task');
+    var items = list.querySelectorAll('li');
+    for (var i = 0; i < items.length; i++) items[i].removeAttribute('data-checked');
+  }
+  // Bullet / numbered / task switching (applyBlock already mapped a same-style tap to 'body').
+  function setListBlock(tag) {
+    focusEd();
+    var list = anchorClosest('ul,ol');
+    if (tag === 'task') {
+      if (list) {
+        if (list.tagName === 'OL') list = replaceTag(list, 'ul');
+        list.classList.add('np-task');
+      } else {
+        try { document.execCommand('insertUnorderedList'); } catch (e) {}   // cosmetic on failure
+        list = anchorClosest('ul');
+        if (list) list.classList.add('np-task');
+      }
+      return;
+    }
+    if (list) {
+      if (list.classList.contains('np-task')) stripTask(list);
+      if (tag === 'ol' && list.tagName === 'UL') replaceTag(list, 'ol');
+      else if (tag === 'ul' && list.tagName === 'OL') replaceTag(list, 'ul');
+      return;
+    }
+    try { document.execCommand(tag === 'ol' ? 'insertOrderedList' : 'insertUnorderedList'); } catch (e) {}   // cosmetic on failure
+  }
+  // Details — a collapsible section. Picking it wraps the caret's top-level block; picking it again
+  // from inside one unwraps it (a non-empty summary becomes an H3 so no text is lost).
+  function toggleDetailsBlock(cur) {
+    if (cur === 'details') {
+      var d = anchorClosest('.np-details');
+      if (d) {
+        var frag = document.createDocumentFragment();
+        var sum = d.querySelector('.dt-sum');
+        var dbody = d.querySelector('.dt-body');
+        if (sum && sum.textContent.replace(/\\s+/g, '') !== '') {
+          var hh = document.createElement('h3');
+          hh.textContent = sum.textContent;
+          frag.appendChild(hh);
+        }
+        if (dbody) { while (dbody.firstChild) frag.appendChild(dbody.firstChild); }
+        d.parentNode.replaceChild(frag, d);
+      }
+      return;
+    }
+    var blk = topBlock();
+    // The wrapped block comes from the editor's OWN DOM (the safe element set) — not raw user text.
+    var inner = blk ? blk.outerHTML : '<p><br /></p>';
+    var html = '<div class="np-details" data-open="1" contenteditable="false">' +
+      '<div class="dt-head"><span class="dt-chev">\\u25B8</span><div class="dt-sum" contenteditable="true"></div></div>' +
+      '<div class="dt-body" contenteditable="true">' + inner + '</div></div>';
+    if (blk && blk.parentNode === ed) {
+      var tmp = document.createElement('div');
+      tmp.innerHTML = html + '<p><br /></p>';
+      var first = tmp.firstChild;
+      while (tmp.firstChild) ed.insertBefore(tmp.firstChild, blk);
+      blk.parentNode.removeChild(blk);
+      var ns = first.querySelector('.dt-sum');
+      if (ns) ns.focus();
+    } else {
+      try { document.execCommand('insertHTML', false, html + '<p><br /></p>'); } catch (e) {}   // cosmetic on failure
+    }
+  }
+  // Nearest ancestor that is a DIRECT child of the editor root.
+  function topBlock() {
+    var sel = window.getSelection();
+    if (!sel || !sel.rangeCount) return null;
+    var n = sel.getRangeAt(0).startContainer;
+    while (n && n !== ed && n.parentNode !== ed) n = n.parentNode;
+    return (n && n !== ed) ? n : null;
+  }
+  // If the caret sits inside an embedded island (table cell / details), structural inserts must not
+  // nest — move the caret just after that block first.
+  function escapeIsland() {
+    var wrap = anchorClosest('.np-tablewrap, .np-details');
+    if (!wrap) return;
+    var nxt = wrap.nextElementSibling;
+    if (!nxt || nxt.tagName !== 'P') {
+      var p = document.createElement('p');
+      p.innerHTML = '<br />';
+      wrap.parentNode.insertBefore(p, wrap.nextSibling);
+      nxt = p;
+    }
+    var sel = window.getSelection();
+    var r = document.createRange();
+    r.selectNodeContents(nxt);
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }
+  function insertBlockHTML(html) {
+    focusEd();
+    escapeIsland();
+    try { document.execCommand('insertHTML', false, html + '<p><br /></p>'); } catch (e) {}   // cosmetic on failure
+    scheduleChange();
+    reportHeight();
+  }
+  // The floating add-row / add-column / remove controls a live table carries (see the .live CSS).
+  var TB_CTRL = '<button class="tb-add tb-addcol" contenteditable="false" aria-label="Add column">\\uFF0B</button>' +
+    '<button class="tb-add tb-addrow" contenteditable="false" aria-label="Add row">\\uFF0B</button>' +
+    '<button class="tb-del" contenteditable="false" aria-label="Remove table">\\u2715</button>';
+  function tableHtml(rows, cols) {
+    var h = '<div class="np-tablewrap" contenteditable="false"><div class="tb-scroll"><table class="np-table"><thead><tr>';
+    var c;
+    for (c = 0; c < cols; c++) h += '<th contenteditable="true"></th>';
+    h += '</tr></thead><tbody>';
+    for (var r = 0; r < rows; r++) {
+      h += '<tr>';
+      for (c = 0; c < cols; c++) h += '<td contenteditable="true"></td>';
+      h += '</tr>';
+    }
+    return h + '</tbody></table></div>' + TB_CTRL + '</div>';
+  }
+  function insertTable() { insertBlockHTML(tableHtml(2, 3)); }
+  function addTableCol(wrap) {
+    if (!wrap) return;
+    var trs = wrap.querySelectorAll('tr');
+    for (var i = 0; i < trs.length; i++) {
+      var cell = document.createElement(trs[i].parentNode.tagName === 'THEAD' ? 'th' : 'td');
+      cell.setAttribute('contenteditable', 'true');
+      trs[i].appendChild(cell);
+    }
+    scheduleChange();
+    reportHeight();
+  }
+  function addTableRow(wrap) {
+    if (!wrap) return;
+    var cols = wrap.querySelectorAll('thead th').length || 3;
+    var tbody = wrap.querySelector('tbody');
+    if (!tbody) return;
+    var tr = document.createElement('tr');
+    for (var i = 0; i < cols; i++) {
+      var td = document.createElement('td');
+      td.setAttribute('contenteditable', 'true');
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+    scheduleChange();
+    reportHeight();
   }
 
-  // Insert a chip (embed/voice token) at the caret.
+  // Insert a chip (embed/voice token) at the caret. Never inside a table cell or details island —
+  // the feed's media segmenter runs over the whole body, so a token inside a fenced block would
+  // split that block's lines across segments and break its render. escapeIsland hops out first.
   function insertToken(tok) {
     if (!isChipToken(tok)) return;
     focusEd();
+    escapeIsland();
     var sel = window.getSelection();
     var range = sel.rangeCount ? sel.getRangeAt(0) : null;
     if (!range || !ed.contains(range.commonAncestorContainer)) {
@@ -1010,6 +1484,65 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   ed.addEventListener('keyup', function () { reportHeight(); });
   window.addEventListener('resize', reportHeight);
 
+  // ── in-body interactions for the v2 blocks ─────────────────────────────────
+  // Task checkboxes toggle on a tap in the box zone (inline-start 30px, RTL-aware); a details
+  // header expands/collapses; the floating table controls add a row/column or remove the table.
+  ed.addEventListener('click', function (e) {
+    var t = e.target;
+    if (!t || !t.closest) return;
+    var li = t.closest('ul.np-task li');
+    if (li && ed.contains(li)) {
+      var r = li.getBoundingClientRect();
+      var rtl = false;
+      try { rtl = getComputedStyle(li).direction === 'rtl'; } catch (err) {}   // cosmetic — LTR zone fallback
+      var hit = rtl ? (r.right - e.clientX < 30) : (e.clientX - r.left < 30);
+      if (hit) {
+        li.setAttribute('data-checked', li.getAttribute('data-checked') === '1' ? '0' : '1');
+        scheduleChange();
+        return;
+      }
+    }
+    var head = t.closest('.np-details .dt-head');
+    if (head && (t.classList.contains('dt-chev') || t === head)) {
+      var d = head.closest('.np-details');
+      d.setAttribute('data-open', d.getAttribute('data-open') === '1' ? '0' : '1');
+      reportHeight();
+      return;
+    }
+    if (t.classList.contains('tb-addcol')) { addTableCol(t.closest('.np-tablewrap')); return; }
+    if (t.classList.contains('tb-addrow')) { addTableRow(t.closest('.np-tablewrap')); return; }
+    if (t.classList.contains('tb-del')) {
+      var w = t.closest('.np-tablewrap');
+      if (w && w.parentNode) {
+        w.parentNode.removeChild(w);
+        scheduleChange();
+        reportHeight();
+      }
+      return;
+    }
+  });
+  // Table edit controls follow the caret: only the table being edited shows its +row/+col/remove.
+  ed.addEventListener('focusin', function (e) {
+    var wrap = e.target && e.target.closest ? e.target.closest('.np-tablewrap') : null;
+    var wraps = ed.querySelectorAll('.np-tablewrap');
+    for (var i = 0; i < wraps.length; i++) {
+      if (wraps[i] === wrap) wraps[i].classList.add('live');
+      else wraps[i].classList.remove('live');
+    }
+  });
+  // Enter in a details summary moves into its body instead of splitting the header row.
+  ed.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter' && e.target && e.target.closest && e.target.closest('.dt-sum')) {
+      e.preventDefault();
+      var d = e.target.closest('.np-details');
+      var b = d ? d.querySelector('.dt-body') : null;
+      if (b) {
+        d.setAttribute('data-open', '1');
+        b.focus();
+      }
+    }
+  });
+
   // Float the bubble centered just ABOVE the selection, flipping BELOW when there's no headroom and
   // clamping within the viewport — the geometry the OS bubble used. Coordinates are viewport px
   // (getBoundingClientRect) and the bar is position:fixed, so both share one frame; #ed scrolling is
@@ -1057,7 +1590,10 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   // hides the bar. We deliberately do NOT hide on 'blur' — on touch WebViews a format-button tap can
   // transiently blur the editor, and hiding the bar mid-tap would swallow the button press. Also
   // reposition as the editor or window scrolls so the bubble stays glued to the selected text.
-  document.addEventListener('selectionchange', updateToolbar);
+  document.addEventListener('selectionchange', function () {
+    updateToolbar();
+    postBlockState();   // keep RN's block sheet current even for a collapsed caret
+  });
   function repositionIfShown() { if (bar.classList.contains('sel')) updateToolbar(); }
   ed.addEventListener('scroll', repositionIfShown);
   window.addEventListener('scroll', repositionIfShown, true);
