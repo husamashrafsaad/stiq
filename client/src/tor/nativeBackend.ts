@@ -14,8 +14,9 @@ import type {TorBackendEvent, TorStartConfig} from './types';
 interface StiqTorNativeModule {
   startTor(config: TorStartConfig): Promise<void>;
   stopTor(): Promise<void>;
-  // Optional (Android-only, added by T2-S2): coarse transport class of the current default network.
-  // Absent on iOS/older binaries → getNetworkClass() below returns 'unknown'.
+  // Optional (added by T2-S2): coarse transport class of the current default network. Implemented
+  // on BOTH platforms (Android: ConnectivityManager, StiqTorModule.kt; iOS: one-shot NWPathMonitor,
+  // StiqTor.swift). Absent only on older binaries/jest → getNetworkClass() below returns 'unknown'.
   getNetworkClass?(): Promise<string>;
 }
 
@@ -25,7 +26,7 @@ const STATUS_EVENT = 'StiqTorStatus';
  * Coarse transport class of the device's default network. Mirrors the native
  * StiqTorModule.getNetworkClass() (and the StiqTorNetworkChange payload). Used to key the
  * per-network-class bridge cache. 'unknown' means the device could not classify (no native
- * module in jest/iOS, no active network, or a value the native layer didn't recognize).
+ * module in jest, no active network, or a value the native layer didn't recognize).
  */
 export type NetworkClass =
   | 'wifi'

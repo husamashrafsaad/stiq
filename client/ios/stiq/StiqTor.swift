@@ -15,6 +15,8 @@
 //  Emits "StiqTorStatus" shaped like TorBackendEvent:
 //      {kind:"starting"} / {kind:"bootstrapping",percent,summary} /
 //      {kind:"connected",socks:{host,port},torVersion?} / {kind:"error",message} / {kind:"stopped"}
+//  Emits "StiqTorNetworkChange" {networkClass} when the default network SWITCHES (Android parity:
+//  StiqTorModule.registerNetworkMonitor) so App.tsx can bounce the relay ahead of the ~90s watchdog.
 //
 //  THE ONE-START INVARIANT (see the port plan's Ruling). A second TorThread in one process re-enters
 //  tor_run_main over tor's shared C globals → SIGABRT. So tor starts AT MOST ONCE per process
@@ -67,8 +69,17 @@ class StiqTor: RCTEventEmitter {
   private static var ptController: IPtProxyController?
   #endif
 
+  // Persistent default-network monitor (Android parity: registerNetworkMonitor / the
+  // StiqTorNetworkChange nudge). Armed once alongside the one-start daemon, never torn down —
+  // process-lifetime, like the daemon itself. `lastNetSignature` is only touched on
+  // `netMonitorQueue`, so it needs no lock.
+  private var netMonitor: NWPathMonitor?
+  private let netMonitorQueue = DispatchQueue(label: "stiq.tor.netmonitor")
+  private var lastNetSignature: String?
+  private var sawPathLoss = false
+
   override static func requiresMainQueueSetup() -> Bool { false }
-  override func supportedEvents() -> [String]! { ["StiqTorStatus"] }
+  override func supportedEvents() -> [String]! { ["StiqTorStatus", "StiqTorNetworkChange"] }
   override func startObserving() { hasListeners = true; os_log("startObserving (JS subscribed)", log: Self.logHandle, type: .info) }
   override func stopObserving() { hasListeners = false }
 
@@ -173,6 +184,9 @@ class StiqTor: RCTEventEmitter {
                           socksPortReq: Int,
                           resolve: @escaping RCTPromiseResolveBlock,
                           reject: @escaping RCTPromiseRejectBlock) {
+    // Arm the default-network monitor alongside the (one) daemon start. Idempotent — the guard
+    // inside keeps a retried/aborted first start from doubling it.
+    startNetworkMonitor()
     do {
       // App-private state directory (tor refuses group/other-accessible dirs).
       let dataDir: URL
@@ -543,8 +557,11 @@ class StiqTor: RCTEventEmitter {
       let (ok, lines) = controlSync(controller, "ONION_CLIENT_AUTH_ADD",
                                     [host, "x25519:\(b64)"], timeout: 8)
       let reply = lines.joined(separator: " ")
-      // A non-250 that says the credential is already present is success (idempotent re-entry).
-      if ok || reply.range(of: "already", options: .caseInsensitive) != nil {
+      // A non-250 that says the credential is already present ("already") or was superseded
+      // ("Client for onion existed and replaced", 251/252-style) is success — the credential IS
+      // registered either way (idempotent re-entry; observed live on the 2026-07-18 sim run).
+      if ok || reply.range(of: "already", options: .caseInsensitive) != nil
+            || reply.range(of: "existed", options: .caseInsensitive) != nil {
         os_log("onion-auth: registered %{public}@", log: Self.logHandle, type: .info, host)
       } else {
         os_log("onion-auth: failed %{public}@ reply=%{public}@", log: Self.logHandle, type: .error, host, reply)
@@ -620,16 +637,21 @@ class StiqTor: RCTEventEmitter {
     return support.appendingPathComponent("tor", isDirectory: true)
   }
 
+  /// Coarse transport class of an NWPath — the value set shared with Android's
+  /// currentNetworkClass() and normalized JS-side (nativeBackend.ts NetworkClass).
+  private static func classify(_ path: NWPath) -> String {
+    if path.usesInterfaceType(.wifi) { return "wifi" }
+    if path.usesInterfaceType(.cellular) { return "cellular" }
+    if path.usesInterfaceType(.wiredEthernet) { return "ethernet" }
+    return path.status == .satisfied ? "other" : "unknown"
+  }
+
   private func currentNetworkClass() -> String {
     let monitor = NWPathMonitor()
     let sem = DispatchSemaphore(value: 0)
     var result = "unknown"
     monitor.pathUpdateHandler = { path in
-      if path.usesInterfaceType(.wifi) { result = "wifi" }
-      else if path.usesInterfaceType(.cellular) { result = "cellular" }
-      else if path.usesInterfaceType(.wiredEthernet) { result = "ethernet" }
-      else if path.status == .satisfied { result = "other" }
-      else { result = "unknown" }
+      result = Self.classify(path)
       sem.signal()
     }
     let q = DispatchQueue(label: "stiq.tor.netclass")
@@ -637,6 +659,62 @@ class StiqTor: RCTEventEmitter {
     _ = sem.wait(timeout: .now() + 2)
     monitor.cancel()
     return result
+  }
+
+  // ── Default-network monitor ──────────────────────────────────────────────────────────────────
+
+  /// Watch the device's default network and nudge JS when it SWITCHES (Wi-Fi↔cellular, roaming).
+  /// On a switch the live Tor circuits + relay socket are dead, but a blocking read won't notice
+  /// for up to the ~90s relay watchdog — the nudge lets App.tsx's StiqTorNetworkChange listener
+  /// bounce the relay within seconds. Mirrors StiqTorModule.kt's ConnectivityManager
+  /// default-network callback semantics: the first SATISFIED path is the baseline (no emit), and
+  /// only a genuine identity change of a usable path emits — never a plain loss (bouncing the
+  /// relay onto a dead network would misfire the escalation chain; losses stay watchdog-recovered,
+  /// as on Android). Best-effort: a missed nudge falls back to the watchdog, and a spurious one is
+  /// ignored JS-side unless the relay is actually live.
+  ///
+  /// SIMULATOR NOTE (verified 2026-07-18): toggling the HOST Mac's Wi-Fi delivers the baseline and
+  /// the `unsatisfied` loss update in the sim, but the sim's network stack often never delivers
+  /// the REGAIN update (Apple's guidance: restart the simulator after changing Mac network
+  /// config) — so the loss→regain emit can only be end-to-end-verified on a real device.
+  private func startNetworkMonitor() {
+    guard netMonitor == nil else { return }
+    let monitor = NWPathMonitor()
+    netMonitor = monitor
+    monitor.pathUpdateHandler = { [weak self] path in
+      guard let self = self else { return }
+      // Log EVERY update (they're rare — a handful per network transition): field evidence of
+      // whether the monitor sees a given transition at all, which the emit-only log can't give.
+      os_log("net path update: status=%{public}@ ifaces=%{public}@", log: Self.logHandle,
+             type: .info, String(describing: path.status),
+             path.availableInterfaces.map { $0.name }.joined(separator: ","))
+      guard path.status == .satisfied else {
+        // A LOSS invalidates the baseline (but never emits — bouncing the relay onto a dead
+        // network would misfire the escalation chain). Android behaves the same way structurally:
+        // onLost is silent, but the next onAvailable delivers a NEW Network token even for the
+        // SAME Wi-Fi — so a loss→regain must nudge (the circuits died with the old connection).
+        if self.lastNetSignature != nil { self.sawPathLoss = true }
+        return
+      }
+      // Identity ≈ the set of usable interfaces (en0 vs pdp_ip0 …). NWPath can't see a same-
+      // interface network swap (SSID→SSID) the way Android's Network token can, so the loss latch
+      // above covers regains; attribute-only updates (isExpensive etc.) keep the signature and are
+      // deduped, matching Android's "only a genuine change of the default network" rule.
+      let signature = path.availableInterfaces.map { "\($0.name)#\($0.type)" }.joined(separator: ",")
+      let prev = self.lastNetSignature
+      let regained = self.sawPathLoss
+      self.sawPathLoss = false
+      self.lastNetSignature = signature
+      if prev != nil, regained || prev != signature {
+        let cls = Self.classify(path)
+        os_log("default network changed → %{public}@ (regained=%{public}d hasListeners=%{public}d)",
+               log: Self.logHandle, type: .info, cls, regained ? 1 : 0, self.hasListeners ? 1 : 0)
+        if self.hasListeners {
+          self.sendEvent(withName: "StiqTorNetworkChange", body: ["networkClass": cls])
+        }
+      }
+    }
+    monitor.start(queue: netMonitorQueue)
   }
 
   // ── Pluggable transports (obfs4 / webtunnel / snowflake via IPtProxy) ────────────────────────
@@ -691,7 +769,7 @@ class StiqTor: RCTEventEmitter {
   private var hasListeners = false
 
   override static func requiresMainQueueSetup() -> Bool { false }
-  override func supportedEvents() -> [String]! { ["StiqTorStatus"] }
+  override func supportedEvents() -> [String]! { ["StiqTorStatus", "StiqTorNetworkChange"] }
   override func startObserving() { hasListeners = true }
   override func stopObserving() { hasListeners = false }
 
