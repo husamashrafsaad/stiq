@@ -52,6 +52,14 @@ export interface RelayCapabilities {
      * items). It can only turn on once a relay advertises `enforced.content_encryption: true`.
      */
     contentEncryption: boolean;
+    /**
+     * Censorable reads (#4): the organizer requires a READ-purpose token draw to prove the member's
+     * npub (a reader-auth), so it can refuse a read-revoked member. When true, {@link
+     * AppRuntime.unlockContentEpoch} attaches a member-signed reader-auth to its read-token draw. The
+     * WRITE path is never affected — posting stays blind + uncensorable. DEFAULT false → read draws
+     * stay anonymous, byte-identical to before. Meaningful only alongside `contentEncryption`.
+     */
+    readAuthRequired: boolean;
   };
   /** Fingerprints of the relay's purpose keys (base64/hex), when advertised. */
   purposeKeyFingerprints: {
@@ -179,6 +187,7 @@ export function defaultRelayCapabilities(): RelayCapabilities {
       // advertises the capability. See the field doc — this is the master gate that keeps posts
       // plaintext and the read meter dormant with today's fallback caps.
       contentEncryption: false,
+      readAuthRequired: false,
     },
     purposeKeyFingerprints: {},
     issuerKeys: {},
@@ -303,6 +312,7 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
         // Absent/malformed → the constant fallback (false) stands, so the read meter stays dark until
         // a relay explicitly advertises `enforced.content_encryption: true`.
         contentEncryption: boolOr(enforced.content_encryption, caps.enforcedFlags.contentEncryption),
+        readAuthRequired: boolOr(enforced.read_auth_required, caps.enforcedFlags.readAuthRequired),
       };
     }
 

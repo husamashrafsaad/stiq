@@ -23,7 +23,7 @@ const NOSTR_PATH = join(__dirname, 'organizer_nostr.json');
 const NT_PATH = join(__dirname, '../client/node_modules/nostr-tools/lib/esm/index.js');
 
 const nt = await import(pathToFileURL(NT_PATH).href);
-const {finalizeEvent, getPublicKey, generateSecretKey, nip19, Relay, useWebSocketImplementation} = nt;
+const {finalizeEvent, getPublicKey, generateSecretKey, nip19, verifyEvent, Relay, useWebSocketImplementation} = nt;
 
 // nostr-tools' Relay needs a WebSocket implementation. Node < 22 has no global `WebSocket`,
 // and nostr-tools 2.23 dropped `useWebSocketImplementation` (it's undefined) — so set
@@ -67,6 +67,29 @@ export function signConfig(d, tags, content) {
     {kind: 30078, created_at: Math.floor(Date.now() / 1000), tags: [['d', d], ...tags], content},
     sk,
   );
+}
+
+/**
+ * Verify a member-signed reader-auth event (censorable reads, #4). Read-token draws under read-auth
+ * enforcement carry a small event the member signs with their REAL identity key, so the organizer
+ * can identify the reader and refuse a revoked one. Returns the signer's hex pubkey when the event is
+ * a well-formed, correctly-signed reader-auth for `expectedKind` (optionally bound to `epoch`), else
+ * null. The WRITE path never calls this — posting stays blind and uncensorable.
+ */
+export function verifyReaderAuth(event, expectedKind, epoch) {
+  try {
+    if (!event || typeof event !== 'object') return null;
+    if (event.kind !== expectedKind) return null;
+    if (typeof event.pubkey !== 'string' || !/^[0-9a-f]{64}$/.test(event.pubkey)) return null;
+    if (!verifyEvent(event)) return null;
+    if (epoch !== undefined) {
+      const et = Array.isArray(event.tags) ? event.tags.find(t => t[0] === 'epoch') : null;
+      if (!et || String(et[1]) !== String(epoch)) return null;
+    }
+    return event.pubkey;
+  } catch {
+    return null;
+  }
 }
 
 /** Sign the moderator roster from a list of npubs (skips malformed entries). */

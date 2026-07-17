@@ -22,7 +22,7 @@ import {startMailbox, isOnionRelayUrl} from './mailbox.mjs';
 import {issueInviteCredential} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
-import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, fetchEvents, encodeNpub, decodeNpub} from './organizer-nostr.mjs';
+import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, fetchEvents, encodeNpub, decodeNpub, verifyReaderAuth} from './organizer-nostr.mjs';
 import {buildArchive, collectArtifactPaths} from './archive.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -218,6 +218,35 @@ const LABELS_PATH     = join(__dirname, 'labels.json');
 const POST_RULES_PATH = join(__dirname, 'post_rules.json');
 const PICTURE_RULES_PATH = join(__dirname, 'picture_rules.json');
 const AUDIO_RULES_PATH = join(__dirname, 'audio_rules.json');
+const READ_REVOKED_PATH = join(__dirname, 'read_revoked.json');
+
+// Censorable reads (#4). When read-auth is enforced (STIQ_READ_AUTH=1), a READ-purpose token draw
+// must carry a member-signed reader-auth proving their npub, and that npub must not be read-revoked.
+// This is the ONLY organizer power over reading; the WRITE path is never gated, so posting stays
+// blind + uncensorable (the most a mod can do to a poster is ban → advisory mod-log). Ships DARK:
+// off by default → read draws stay anonymous, byte-identical to before.
+const READ_AUTH = process.env.STIQ_READ_AUTH === '1' || process.env.STIQ_READ_AUTH === 'true';
+// Member-signed reader-auth kind — carried INSIDE the NIP-44 read-draw payload, never a relay event.
+const KIND_READ_AUTH = 9028;
+const READ_PURPOSES = new Set(['read', 'picture-read', 'audio-read']);
+// Accept an npub (bech32) or 64-hex pubkey; return lowercase hex, or null if malformed.
+function toHexPubkey(s) {
+  if (typeof s !== 'string') return null;
+  const t = s.trim();
+  if (/^[0-9a-f]{64}$/i.test(t)) return t.toLowerCase();
+  try { const d = decodeNpub(t); return typeof d === 'string' && /^[0-9a-f]{64}$/i.test(d) ? d.toLowerCase() : null; }
+  catch { return null; }
+}
+function loadReadRevoked() {
+  try {
+    const raw = existsSync(READ_REVOKED_PATH) ? JSON.parse(readFileSync(READ_REVOKED_PATH, 'utf8')) : {pubkeys: []};
+    return {pubkeys: Array.isArray(raw.pubkeys) ? raw.pubkeys.filter(p => /^[0-9a-f]{64}$/i.test(p)).map(p => p.toLowerCase()) : []};
+  } catch { return {pubkeys: []}; }
+}
+function saveReadRevoked(set) { writeJsonAtomic(READ_REVOKED_PATH, set); }
+function isReadRevoked(hexPubkey) {
+  return loadReadRevoked().pubkeys.includes((hexPubkey || '').toLowerCase());
+}
 const REASONS_PATH    = join(__dirname, 'reasons.json');
 const PERMISSIONS_PATH = join(__dirname, 'permissions.json');
 const MOD_LIMITS_PATH  = join(__dirname, 'mod_limits.json');
@@ -1452,6 +1481,20 @@ async function drawTokensForMember(payload) {
     // force a mined + signed error response per request.
     return {error: 'invalid membership credential', drop: mailboxPolicy.dropInvalid};
   }
+  // Censorable-reads gate (#4): a READ-purpose draw under read-auth enforcement must ALSO prove the
+  // reader's npub (a member-signed reader-auth), and that npub must not be read-revoked. This — and
+  // only this — lets the organizer stop a specific member from reading (given sealed content). The
+  // WRITE path never reaches here with a read purpose, so posting stays blind + uncensorable. Off by
+  // default (READ_AUTH false) → read draws stay anonymous, byte-identical to before.
+  if (READ_AUTH && READ_PURPOSES.has(payload.purpose)) {
+    const readerPubkey = verifyReaderAuth(payload.readerAuth, KIND_READ_AUTH);
+    if (!readerPubkey) {
+      return {error: 'read access requires member authentication', drop: mailboxPolicy.dropInvalid};
+    }
+    if (isReadRevoked(readerPubkey)) {
+      return {error: 'read access revoked by the organizer'};
+    }
+  }
   // Per-credential, per-epoch cap — the core anti-spam knob. The epoch is derived from OUR clock,
   // NEVER the client's: a request that named its own epoch could otherwise mint TOKENS_PER_EPOCH per
   // made-up value (epoch=1,2,3,…) from a single credential and defeat the cap entirely. Day-number,
@@ -2387,6 +2430,26 @@ const server = createServer(async (req, res) => {
         }
       }
       return json(res, {ok: result.ok, message: (result.message || '') + relayNote, audioRules: rules, event});
+    } catch (e) { return fail(res, e); }
+  }
+
+  // Read access (censorable reads, #4): GET the enforcement flag + revoked list, POST to revoke or
+  // reinstate a member's READING by npub. Purely organizer-side (never a signed/published event) — a
+  // revoked member simply gets no fresh read tokens, so cannot decrypt sealed content. Posting is
+  // untouched: this endpoint has no effect on the write path.
+  if (req.method === 'GET' && url.pathname === '/api/read-access') {
+    return json(res, {readAuth: READ_AUTH, revoked: loadReadRevoked().pubkeys});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/read-access') {
+    try {
+      const body = JSON.parse(await readBody(req));
+      const hex = toHexPubkey(body.npub);
+      if (!hex) return fail(res, new Error('invalid npub / pubkey'));
+      const cur = new Set(loadReadRevoked().pubkeys);
+      if (body.revoked === false) cur.delete(hex); else cur.add(hex);
+      const next = {pubkeys: [...cur]};
+      saveReadRevoked(next);
+      return json(res, {ok: true, readAuth: READ_AUTH, revoked: next.pubkeys});
     } catch (e) { return fail(res, e); }
   }
 

@@ -174,6 +174,21 @@ type Config struct {
 	// SHIPS DARK: enabling it REQUIRES clients to implement NIP-42 AUTH, or their private-group reads
 	// break — a deliberate, coordinated clients-first flip (see the cross-layer note for finding #38).
 	PrivateGroupReadAuth bool `json:"private_group_read_auth"`
+	// ContentEncryption advertises the content-encryption read meter (#4): community posts may be
+	// sealed under a rotating content-epoch key and unlocked via the blind read-token meter. The relay
+	// itself only ADVERTISES this — it stores opaque sealed bytes and never sees plaintext or keys; the
+	// meter lives entirely at the organizer. It is the single master switch the client gates the whole
+	// read-meter subsystem on. SHIPS DARK: false (default) → posts publish PLAINTEXT and the meter is
+	// dormant, byte-identical to before. Enabling it is a coordinated clients-first flip (older clients
+	// can't decrypt sealed bodies), exactly like BlindRequired/HolderProofRequired above.
+	ContentEncryption bool `json:"content_encryption"`
+	// ReadAuthRequired advertises censorable reads (#4): the organizer requires a READ-purpose token
+	// draw to prove the member's npub (a reader-auth), so it can refuse a read-REVOKED member. The
+	// relay only ADVERTISES this so clients attach the proof; it never touches read tokens itself
+	// (enforcement is organizer-side). The WRITE path is never affected, so posting stays blind and
+	// uncensorable (the most a mod can do to a poster is ban → advisory mod-log). Off by default →
+	// read draws stay anonymous, byte-identical to before. Meaningful only alongside ContentEncryption.
+	ReadAuthRequired bool `json:"read_auth_required"`
 	// SafeBrowsingAPIKey enables the relay-proxied Google Safe Browsing reputation endpoint
 	// (POST /safebrowsing). Empty disables it. Clients send only 4-byte URL-hash prefixes; the
 	// relay forwards them to Google over Tor's SOCKS port (STIQ_TOR_SOCKS, default

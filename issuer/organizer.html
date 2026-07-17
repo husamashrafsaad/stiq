@@ -81,6 +81,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('postrules')">Post Rules</button>
   <button onclick="switchTab('pictures')">Pictures</button>
   <button onclick="switchTab('audio')">Audio</button>
+  <button onclick="switchTab('readaccess')">Read access</button>
   <button onclick="switchTab('reasons')">Reasons</button>
   <button onclick="switchTab('perms')">Permissions</button>
   <button onclick="switchTab('modlimits')">Mod Limits</button>
@@ -482,6 +483,18 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="audio-err" class="err" style="display:none"></div>
   <div id="audio-pub" class="ok" style="display:none"></div>
+</section>
+
+<section id="tab-readaccess">
+  <h2>Read access</h2>
+  <p class="sub">Stop a specific member from <strong>reading</strong>. When read-auth enforcement is on (<code>STIQ_READ_AUTH=1</code>) and content is sealed, a revoked member gets no fresh read tokens, so cannot decrypt new posts. <strong>Posting is never affected</strong> — the most a mod can do to a poster is ban, which only moves their posts to the mod log. Revoking is purely organizer-side (nothing is published); reinstating restores reading. Identify the member by their npub (visible in the app / mod console).</p>
+  <div id="readaccess-status" class="sub" style="margin-bottom:12px"></div>
+  <div class="row">
+    <input type="text" id="readaccess-npub" placeholder="npub1… or 64-hex pubkey" style="flex:1;height:36px;padding:0 11px;font-size:13px">
+    <button class="btn" id="readaccess-revoke-btn" onclick="revokeRead()">Revoke reading</button>
+  </div>
+  <div id="readaccess-list" style="margin-top:16px"></div>
+  <div id="readaccess-err" class="err" style="display:none;margin-top:10px"></div>
 </section>
 
 <!-- REASONS -->

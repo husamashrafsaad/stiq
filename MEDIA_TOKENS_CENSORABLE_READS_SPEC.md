@@ -101,14 +101,24 @@ Add four domains: `picture-write`, `picture-read`, `audio-write`, `audio-read`.
 
 ## Phase 5 — per-member read credential + content sealing (the censorable-reads flip)
 
-### 5a. Per-member read credential (identifiable)
-- Enrollment issues a **second** credential that is NOT blind: minted against a per-member organizer
-  record (`readers.json`: `readerId -> {status, issuedAt, domainEpochQuota}`). The `readerId` is a
-  stable per-member handle (e.g. derived from the invite + a server nonce) the organizer keeps.
-- Read-token draws (all read domains) present this read credential; the organizer refuses the draw
-  when `readers[readerId].status === 'revoked'`. Contrast: the write credential stays blind and the
-  write draw is unchanged (uncensorable).
-- Dashboard "Readers" tab: list readers, revoke/reinstate (writes `readers.json`).
+### 5a. Read-revocation gate — **DELIVERED** (dark by default)
+Implemented as npub-identified read draws, unifying with the ban model rather than a separate
+enrollment credential (simpler, no join-code change, and reuses the npub the organizer already knows):
+- A READ-purpose token draw carries a **member-signed reader-auth** (kind 9028, rides inside the
+  NIP-44 draw payload — never published). `issuer/organizer-nostr.mjs verifyReaderAuth` returns the
+  signer's real pubkey; impersonation is impossible (a member can only authenticate as themselves —
+  pinned by `issuer/readers_revocation_test.mjs`).
+- `drawTokensForMember` (issuer) refuses a read draw whose npub is in `read_revoked.json`, gated by
+  `STIQ_READ_AUTH` (off → read draws stay anonymous, byte-identical). The WRITE path never reaches
+  this, so posting stays blind + uncensorable.
+- Dashboard **"Read access" tab** + `GET/POST /api/read-access` revoke/reinstate reading by npub.
+- Client: `drawExchange.ts` carries `readerAuth`; `AppRuntime.unlockContentEpoch` signs it with the
+  identity key when `caps.enforcedFlags.readAuthRequired`. Relay advertises `content_encryption` +
+  `read_auth_required` (config flags, default off). tsc + jest 284 suites green; relay build+tests
+  green; issuer suite green.
+- REMAINING for the live flip: seal-on-write must actually run (needs an unlocked epoch — 5b), the
+  locked-body tap UI, organizer epoch-drive, and the coordinated migration (§6). Until then the gate
+  is real but dormant (nothing is sealed, so there is nothing a revoked member is kept from yet).
 
 ### 5b. Content sealing activation
 - Relay advertises the `content_encryption` capability (add `config.ContentEncryption` +

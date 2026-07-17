@@ -3,7 +3,7 @@ var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
 var mirrors = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'audio', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays', 'guidelines'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'audio', 'readaccess', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays', 'guidelines'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -20,6 +20,7 @@ function switchTab(name) {
   if (name === 'postrules') loadPostRules();
   if (name === 'pictures') loadPictureRules();
   if (name === 'audio') loadAudioRules();
+  if (name === 'readaccess') loadReadAccess();
   if (name === 'reasons') loadReasons();
   if (name === 'perms') loadPermissions();
   if (name === 'modlimits') loadModLimits();
@@ -1253,6 +1254,44 @@ function publishAudioRules() {
   return publishConfig('/api/audio-rules', body, 'pub-audio-btn', 'audio-pub', 'audio-err');
 }
 
+// Read access (censorable reads): revoke/reinstate a member's READING by npub. Purely organizer-side.
+async function loadReadAccess() {
+  var errEl = document.getElementById('readaccess-err'); if (errEl) errEl.style.display = 'none';
+  var r = await fetch('/api/read-access');
+  var d = await r.json();
+  document.getElementById('readaccess-status').textContent = d.readAuth
+    ? '● Read-auth enforcement is ON — revoked members cannot draw read tokens.'
+    : '○ Read-auth enforcement is OFF (set STIQ_READ_AUTH=1 to enable). Revocations are saved and take effect once enabled + content is sealed.';
+  var list = document.getElementById('readaccess-list');
+  var revoked = d.revoked || [];
+  if (!revoked.length) { list.innerHTML = '<span class="sub">No members are read-revoked.</span>'; return; }
+  list.innerHTML = revoked.map(function(pk) {
+    return '<div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">'
+      + '<code style="font-size:11px;word-break:break-all">' + pk + '</code>'
+      + '<button class="btn" onclick="reinstateRead(\'' + pk + '\')">Reinstate</button></div>';
+  }).join('');
+}
+function revokeRead() {
+  var npub = document.getElementById('readaccess-npub').value.trim();
+  if (npub) postReadAccess(npub, true);
+}
+function reinstateRead(pk) { postReadAccess(pk, false); }
+async function postReadAccess(npub, revoked) {
+  var errEl = document.getElementById('readaccess-err');
+  try {
+    var r = await fetch('/api/read-access', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({npub: npub, revoked: revoked}),
+    });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'request failed');
+    document.getElementById('readaccess-npub').value = '';
+    loadReadAccess();
+  } catch (e) {
+    if (errEl) { errEl.textContent = String(e.message || e); errEl.style.display = 'block'; }
+  }
+}
+
 // Reason buckets
 var reasonDefs = [];
 
@@ -1726,6 +1765,7 @@ loadLabels();
 loadPostRules();
 loadPictureRules();
 loadAudioRules();
+loadReadAccess();
 loadReasons();
 loadModLimits();
 loadGov();

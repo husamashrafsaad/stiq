@@ -20,7 +20,7 @@ describe('parseRelayCapabilities', () => {
         schema_version: 3,
         enroll_pow: 16,
         dm_pow: 22,
-        enforced: {blind_required: true, private_group_read_auth: true, bytes_per_token: 256, content_encryption: true},
+        enforced: {blind_required: true, private_group_read_auth: true, bytes_per_token: 256, content_encryption: true, read_auth_required: true},
         purpose_key_fingerprints: {posting: 'aaa', binding: 'bbb', read: 'ccc'},
         allowed_kinds: [1, 7, 1111],
       },
@@ -34,6 +34,7 @@ describe('parseRelayCapabilities', () => {
       privateGroupReadAuth: true,
       bytesPerToken: 256,
       contentEncryption: true,
+      readAuthRequired: true,
     });
     expect(caps.purposeKeyFingerprints).toEqual({posting: 'aaa', binding: 'bbb', read: 'ccc'});
     expect(caps.issuerKeys).toEqual({});

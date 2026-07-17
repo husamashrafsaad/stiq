@@ -61,6 +61,14 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 			"bytes_per_token":         cfg.BytesPerToken,
 			"private_group_read_auth": cfg.PrivateGroupReadAuth,
 			"holder_proof_required":   cfg.HolderProofRequired,
+			// Content-encryption read meter (#4): posts may be sealed under a rotating content-epoch
+			// key and read via the blind read-token meter. The single master switch the client gates
+			// the whole read-meter subsystem on. Off by default → posts stay plaintext, meter dormant.
+			"content_encryption": cfg.ContentEncryption,
+			// Censorable reads (#4): the organizer requires a READ-purpose token draw to prove the
+			// member's npub, so it can refuse a read-revoked member. The relay only ADVERTISES this;
+			// enforcement is organizer-side (it never touches read tokens). Off by default.
+			"read_auth_required": cfg.ReadAuthRequired,
 		},
 		"pow": map[string]any{
 			"enroll": enrollPoW,

@@ -2232,6 +2232,20 @@ export class AppRuntime {
       const credential = await this.identity.credential();
       if (!credential) return {ok: false, error: 'no membership credential'};
       const drawEpoch = currentEpoch();
+      // Censorable reads (#4): under read-auth enforcement, prove our npub on the read draw so the
+      // organizer can refuse a read-REVOKED member. A member-signed reader-auth (kind 9028) that rides
+      // INSIDE the NIP-44 draw payload — it is NEVER published to the relay. The posting draw
+      // (drawTokens) never signs one, so posting stays blind + uncensorable — the most a mod can do to
+      // a poster is ban (→ advisory mod-log). Absent under today's caps (flag false) → read draws stay
+      // anonymous, byte-identical to before.
+      const readerAuth = this._relayCaps.enforcedFlags.readAuthRequired
+        ? await this.identity.sign({
+            kind: 9028, // KIND_READ_AUTH — must match the organizer (issuer/organizer-server.mjs)
+            created_at: Math.floor(Date.now() / 1000),
+            tags: [['epoch', String(drawEpoch)]],
+            content: '',
+          })
+        : undefined;
       const drawn = await runTokenDraw({
         connect,
         // Read-token draw: blinds under K_read (readIssuerPublicKey) when the community carries it,
@@ -2246,6 +2260,7 @@ export class AppRuntime {
           readIssuerPublicKey: active.readIssuerPublicKey,
         },
         purpose: 'read',
+        readerAuth,
         // C5 read-gate: fail cleanly if the relay advertises a read fingerprint but this invite has no
         // `rk` (would otherwise mis-blind under the enroll/posting key). Absent → no gate (dark path).
         readFingerprint: this._relayCaps.purposeKeyFingerprints.read,

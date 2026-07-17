@@ -108,6 +108,13 @@ export interface DrawOptions {
    * fallback, or a posting draw) → no gate, byte-identical to before.
    */
   readFingerprint?: string;
+  /**
+   * Member-signed reader-auth event (censorable reads, #4). Supplied ONLY for a `purpose:'read'` draw
+   * when the community enforces read-auth (`caps.enforcedFlags.readAuthRequired`): it proves the
+   * drawer's npub so the organizer can refuse a read-revoked member. A posting draw NEVER carries it —
+   * writing stays blind + uncensorable. Absent → the read draw stays anonymous, unchanged.
+   */
+  readerAuth?: Event;
   /** The client blind-RSA (blind/finalize). */
   blindRsa: BlindRsaClient;
   /** The member's enrollment credential (proves membership without revealing the npub). */
@@ -147,6 +154,10 @@ interface DrawRequestPayload {
   // 'read' → K_read, anything else (incl. absent) → K_post. Older organizers ignore this field and
   // sign with the single issuer key, matching the client's fallback blinding.
   purpose?: 'post' | 'read';
+  // Member-signed reader-auth (censorable reads, #4) — present only on a read-purpose draw under
+  // read-auth enforcement. The organizer verifies it + checks the read-revocation list. Absent on
+  // posting draws (stay blind) and whenever read-auth is off, so the payload is unchanged otherwise.
+  readerAuth?: Event;
 }
 
 interface DrawResponsePayload {
@@ -259,6 +270,8 @@ async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promi
     blinded: items.map(it => bytesToBase64(it.blinded)),
     replyPubkey,
     purpose,
+    // Only a read draw under read-auth enforcement supplies this; posting draws never do.
+    ...(purpose === 'read' && opts.readerAuth ? {readerAuth: opts.readerAuth} : {}),
   };
   const reqConvKey = nip44.utils.getConversationKey(reqSk, organizerPubkey);
   const now = Math.floor(Date.now() / 1000);
