@@ -15,6 +15,7 @@ import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace} from 
 import {npubFor, shortNpub} from './format';
 import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../../spaceEmbed';
 import {parseInviteLink} from '../../invite';
+import {spaceCtaFor} from '../../spaceCta';
 
 /** Prefix of a `stiq://channel/<id>` navigate-only invite link. */
 const INVITE_LINK_PREFIX = 'stiq://channel/';
@@ -88,6 +89,10 @@ export function ReferencedCard({
     if (!spaceRef) return null;
     const view = embedFromSpaceRef(spaceRef);
     const tappable = !!onOpenRef;
+    // Membership CTA (private spaces only): "View & request access ›" flips to "⏳ Requested ·
+    // pending ›" once the viewer has an outstanding request; a member sees no line. Tapping always
+    // opens the locked preview via onOpenRef.
+    const cta = spaceCtaFor(spaceRef.identifier, spaceRef.private || spaceRef.kind === 39000);
     return (
       <Pressable
         style={s.card}
@@ -108,6 +113,7 @@ export function ReferencedCard({
           <GradientAvatar gradient={view.gradient} seed={view.seed} size={ctAvatar.refAuthor} shape={view.shape} />
           <Text style={s.author} numberOfLines={1}>{view.name}</Text>
         </View>
+        {cta ? <Text style={s.cta}>{cta}</Text> : null}
       </Pressable>
     );
   }
@@ -191,4 +197,5 @@ const s = StyleSheet.create({
   },
   authorRow: {flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8},
   author: {color: colors.textMuted, fontSize: ctType.refAuthor.fontSize},
+  cta: {color: colors.accent, fontSize: 12.5, fontWeight: '600', marginTop: 9},
 });

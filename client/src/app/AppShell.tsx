@@ -153,9 +153,8 @@ export interface AppShellProps {
   /** Post a signed comment on a channel broadcast message. */
   onPostChannelComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
-  onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
-  onGetAnnouncement?: () => {text: string; until?: number} | null;
-  onGetFeatured?: () => readonly import('../channels/featured').FeaturedRow[];
+  /** The Log tab's organizer-controlled hearth (kind-30078 stiq:log-page, resolved live). */
+  onGetLogPage?: () => import('../channels/logPage').LogHearthData | null;
   onGetModLog?: () => import('../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
@@ -294,6 +293,32 @@ export interface AppShellProps {
   onSetSpaceSettings?: (spaceId: string, settings: import('../channels/spaceRules').SpaceSettings) => void;
   onApproveJoin?: (groupId: string, pubkey: string) => void;
   onDenyJoin?: (groupId: string, pubkey: string) => void;
+  // ── Membership handoff (locked preview / review queue / accept-first invites) ──
+  onRequestToJoin?: (groupId: string, note?: string) => void;
+  onWithdrawJoinRequest?: (groupId: string) => void;
+  onGetJoinState?: (groupId: string) => 'member' | 'pending' | 'none';
+  onPreviewSpace?: (groupId: string) => void;
+  onGetSpacePreview?: (groupId: string) => {
+    name: string;
+    about?: string;
+    kindWord: 'Private channel' | 'Group chat';
+    memberCount: number;
+    adminCount: number;
+    gradient?: import('../media/gradient').GradientSpec;
+  } | null;
+  onGetJoinRequestQueue?: (groupId: string) => {
+    pubkey: string;
+    at?: number;
+    name?: string;
+    note?: string;
+    invited: boolean;
+  }[];
+  onInvitePeople?: (groupId: string, pubkeys: string[]) => void;
+  onRevokeInvite?: (groupId: string, pubkey: string) => void;
+  onGetInvited?: (groupId: string) => {p: string; by: string; at: number}[];
+  spaceInvites?: import('./AppRuntime').IncomingSpaceInvite[];
+  onAcceptSpaceInvite?: (groupId: string) => void;
+  onDismissSpaceInvite?: (groupId: string) => void;
   onDeleteGroup?: (groupId: string) => void;
   onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
   /** Admin: open/close comments & reactions on a broadcast-group post. */
@@ -303,8 +328,6 @@ export interface AppShellProps {
   /** Read the interaction state of a broadcast-group post. */
   getGroupPostInteractions?: (groupId: string, messageId: string) => import('../channels/interactions').PostInteractions;
   onPostToGroup?: (groupId: string, content: string, replyTo?: string) => void;
-  /** Admin action: invite a specific user to a private group (DMs them the join link). */
-  onInviteToGroup?: (groupId: string, pubkey: string) => void;
   /** Author edit of one of your private/broadcast-channel posts. */
   onEditGroupMessage?: (groupId: string, messageId: string, content: string) => void;
   onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
@@ -416,9 +439,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSetPinnedComment={props.onSetPinnedComment}
           onGetProfile={props.onGetProfile}
           onGetPinnedHistory={props.onGetPinnedHistory}
-          onGetGuide={props.onGetGuide}
-          onGetAnnouncement={props.onGetAnnouncement}
-          onGetFeatured={props.onGetFeatured}
+          onGetLogPage={props.onGetLogPage}
           onGetModLog={props.onGetModLog}
           onGetLogPost={props.onGetLogPost}
           onGetPostItem={props.onGetPostItem}
@@ -500,13 +521,24 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onSetSpaceSettings={props.onSetSpaceSettings}
           onApproveJoin={props.onApproveJoin}
           onDenyJoin={props.onDenyJoin}
+          onRequestToJoin={props.onRequestToJoin}
+          onWithdrawJoinRequest={props.onWithdrawJoinRequest}
+          onGetJoinState={props.onGetJoinState}
+          onPreviewSpace={props.onPreviewSpace}
+          onGetSpacePreview={props.onGetSpacePreview}
+          onGetJoinRequestQueue={props.onGetJoinRequestQueue}
+          onInvitePeople={props.onInvitePeople}
+          onRevokeInvite={props.onRevokeInvite}
+          onGetInvited={props.onGetInvited}
+          spaceInvites={props.spaceInvites}
+          onAcceptSpaceInvite={props.onAcceptSpaceInvite}
+          onDismissSpaceInvite={props.onDismissSpaceInvite}
           onDeleteGroup={props.onDeleteGroup}
           onTransferGroupOwner={props.onTransferGroupOwner}
           onSetGroupInteractions={props.onSetGroupInteractions}
           onReactToGroupMessage={props.onReactToGroupMessage}
           getGroupPostInteractions={props.getGroupPostInteractions}
           onPostToGroup={props.onPostToGroup}
-          onInviteToGroup={props.onInviteToGroup}
           onEditGroupMessage={props.onEditGroupMessage}
           onReplyToGroup={props.onReplyToGroup}
           onGetGroupState={props.onGetGroupState}

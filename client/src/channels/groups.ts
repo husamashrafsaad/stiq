@@ -168,8 +168,17 @@ export function buildGroupEditMetadata(groupId: string, meta: GroupMeta): Unsign
   };
 }
 
-export function buildGroupJoinRequest(groupId: string): UnsignedEvent {
-  return {kind: GroupKind.JoinRequest, created_at: nowSec(), tags: [['h', groupId]], content: ''};
+/**
+ * A kind-9021 join request. The relay's state machine ignores both extras but STORES the event:
+ *  - `content` may carry the sealed intro-note envelope (see channels/membership.ts) — admins
+ *    fetch the raw 9021 back on a group-scoped sub and unseal their copy for the review queue;
+ *  - `invited` marks an ACCEPT of a DM invite (`['invite']` tag) — any online admin's client
+ *    auto-approves a pending pubkey that is also in the space's folded invited set.
+ */
+export function buildGroupJoinRequest(groupId: string, content = '', invited = false): UnsignedEvent {
+  const tags: string[][] = [['h', groupId]];
+  if (invited) tags.push(['invite']);
+  return {kind: GroupKind.JoinRequest, created_at: nowSec(), tags, content};
 }
 
 export function buildGroupLeaveRequest(groupId: string): UnsignedEvent {

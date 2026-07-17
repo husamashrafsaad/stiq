@@ -223,6 +223,7 @@ const MOD_LIMITS_PATH  = join(__dirname, 'mod_limits.json');
 const GOV_PATH         = join(__dirname, 'gov.json');
 const COMMUNITY_CFG_PATH = join(__dirname, 'community.json');
 const FEATURED_PATH      = join(__dirname, 'featured.json');
+const LOG_PAGE_PATH      = join(__dirname, 'log-page.json');
 const RANKING_PATH       = join(__dirname, 'ranking.json');
 const STORAGE_PATH       = join(__dirname, 'storage.json');
 const BRIDGES_PATH       = join(__dirname, 'bridges.json');
@@ -798,6 +799,162 @@ function loadFeatured() {
   catch { return {v: 1, items: []}; }
 }
 function saveFeatured(f) { writeJsonAtomic(FEATURED_PATH, f); }
+
+// ── Log page — the hearth (kind-30078 stiq:log-page) ────────────────────────────
+// ONE doc carries everything the organizer controls on the app's Log tab: the owner's note (with
+// the version that keys members' tuck-away dismissals), the standing rules, the picked channels
+// (with per-pick blurbs), the people rail (with roles), and every piece of hearth copy. The
+// moderation log itself is NOT here — it is the append-only record, never organizer-editable.
+// The stored file IS the compact wire (published verbatim); caps mirror the client parser in
+// client/src/moderation/organizerConfig.ts currentLogPage() — keep the two in lockstep.
+const MAX_LOG_PICKS = 8;
+const MAX_LOG_PEOPLE = 12;
+const MAX_LOG_NOTE_BODY = 2000;
+const MAX_LOG_RULES_BODY = 8000;
+const MAX_LOG_BLURB = 140;
+const MAX_LOG_ROLE = 40;
+const MAX_LOG_TEXT = 160;
+
+function logText(v, max) {
+  const t = typeof v === 'string' ? v.trim() : '';
+  return t ? t.slice(0, max || MAX_LOG_TEXT) : '';
+}
+
+/**
+ * Sanitize a dashboard POST into the wire doc. `prev` is the previously saved doc: the note
+ * VERSION is managed here — it bumps ONLY when the note's text/signature actually changes, so an
+ * unrelated edit (a blurb, a header) can never re-expand every member's tucked-away note; and
+ * `rules.at` bumps only when the rules text changes, so the app's "updated Xd ago" stays honest.
+ */
+function sanitizeLogPage(body, prev) {
+  const now = Math.floor(Date.now() / 1000);
+  const doc = {v: 1};
+
+  // Owner's note — absent body ⇒ no note (the app hides the card AND the strip).
+  const noteB = typeof body?.note?.b === 'string' ? body.note.b.trim().slice(0, MAX_LOG_NOTE_BODY) : '';
+  if (noteB) {
+    const sig = logText(body?.note?.sig, 80);
+    const prevB = typeof prev?.note?.b === 'string' ? prev.note.b : '';
+    const prevSig = typeof prev?.note?.sig === 'string' ? prev.note.sig : '';
+    let ver = logText(prev?.note?.ver, 64);
+    if (!ver || noteB !== prevB || sig !== prevSig) ver = 'n' + now;
+    const note = {ver, b: noteB};
+    const t = logText(body?.note?.t); if (t) note.t = t;
+    const s = logText(body?.note?.s); if (s) note.s = s;
+    if (sig) note.sig = sig;
+    // The note's own avatar gradient (encodeGradient wire form) — purely cosmetic, so it is
+    // deliberately NOT part of the `ver` comparison above: changing only the gradient must never
+    // bump the version and re-expand every member's tucked-away note.
+    const gRaw = typeof body?.note?.g === 'string' ? body.note.g.trim() : '';
+    if (/^[LR]\d{0,3}:[0-9a-fA-F]{3,6}(,[0-9a-fA-F]{3,6}){1,2}$/.test(gRaw)) note.g = gRaw.slice(0, MAX_FEATURED_GRADIENT);
+    doc.note = note;
+  }
+
+  // Standing rules — absent body ⇒ no rules (the note's toggle row hides).
+  const rulesB = typeof body?.rules?.b === 'string' ? body.rules.b.trim().slice(0, MAX_LOG_RULES_BODY) : '';
+  if (rulesB) {
+    const prevRulesB = typeof prev?.rules?.b === 'string' ? prev.rules.b : '';
+    const prevAt = Number.isFinite(prev?.rules?.at) ? prev.rules.at : 0;
+    const rules = {b: rulesB, at: rulesB !== prevRulesB || !prevAt ? now : prevAt};
+    const e = logText(body?.rules?.e); if (e) rules.e = e;
+    const m = logText(body?.rules?.m); if (m) rules.m = m;
+    if (body?.rules?.x === true) rules.x = true;
+    doc.rules = rules;
+  }
+
+  // Picked channels/groups — validated like the featured rail (share links → coordinates).
+  const picks = [];
+  const seenPicks = new Set();
+  for (const it of Array.isArray(body?.picks) ? body.picks : []) {
+    if (!it || typeof it !== 'object') continue;
+    let a = typeof it.a === 'string' ? it.a.trim() : '';
+    if (!a) continue;
+    let t = it.t;
+    let n = typeof it.n === 'string' ? it.n : '';
+    let g = typeof it.g === 'string' ? it.g : '';
+    if (a.startsWith(SPACE_EMBED_PREFIX)) {
+      const dec = decodeSpaceLink(a);
+      if (!dec) continue;
+      a = dec.a; t = dec.t;
+      if (dec.n) n = dec.n;
+      if (dec.g) g = dec.g;
+    }
+    if (t !== 'channel' && t !== 'group') continue;
+    if (seenPicks.has(a)) continue;
+    seenPicks.add(a);
+    const pick = {a, t};
+    const bl = logText(it.bl, MAX_LOG_BLURB); if (bl) pick.bl = bl;
+    const c = logText(it.c, 24); if (c) pick.c = c;
+    if (n) pick.n = n.slice(0, 80);
+    if (g) pick.g = g.slice(0, MAX_FEATURED_GRADIENT);
+    picks.push(pick);
+    if (picks.length >= MAX_LOG_PICKS) break;
+  }
+  doc.picks = picks;
+
+  // People worth knowing — hex pubkeys only (a malformed ref would dead-end the profile route).
+  const people = [];
+  const seenPeople = new Set();
+  for (const it of Array.isArray(body?.people) ? body.people : []) {
+    if (!it || typeof it !== 'object') continue;
+    const p = typeof it.p === 'string' ? it.p.trim().toLowerCase() : '';
+    if (!HEX64.test(p) || seenPeople.has(p)) continue;
+    seenPeople.add(p);
+    const person = {p};
+    const r = logText(it.r, MAX_LOG_ROLE); if (r) person.r = r;
+    const n = typeof it.n === 'string' && it.n.trim() ? it.n.trim().slice(0, 80) : '';
+    if (n) person.n = n;
+    people.push(person);
+    if (people.length >= MAX_LOG_PEOPLE) break;
+  }
+  doc.people = people;
+
+  // Copy overrides — only non-empty slots are carried; the app falls back to the design copy.
+  const copyKeys = ['ph', 'pph', 'dt', 'ds', 'mo', 'rs', 'rh', 'tk', 'ro'];
+  const copy = {};
+  for (const k of copyKeys) {
+    const v = logText(body?.copy?.[k]);
+    if (v) copy[k] = v;
+  }
+  doc.copy = copy;
+
+  // Tweaks — both default ON.
+  doc.sp = body?.sp !== false;
+  doc.au = body?.au !== false;
+  return doc;
+}
+
+/**
+ * Load the saved log-page doc. When none exists yet, SEED it from the legacy guide + featured
+ * docs (guide → standing rules; featured channels/groups → picks with the label as the blurb;
+ * featured users → people with the label as the role) — the same fallback the client applies —
+ * so the panel opens pre-filled and one publish promotes the legacy config into the new page.
+ */
+function loadLogPage() {
+  try {
+    if (existsSync(LOG_PAGE_PATH)) return JSON.parse(readFileSync(LOG_PAGE_PATH, 'utf8'));
+  } catch { /* fall through to the seed */ }
+  const guide = loadGuide();
+  const featured = loadFeatured();
+  const doc = {v: 1, picks: [], people: [], copy: {}, sp: true, au: true, seeded: true};
+  if (guide.content) doc.rules = {b: guide.content};
+  for (const it of featured.items || []) {
+    if (it.t === 'user') {
+      const person = {p: it.a};
+      if (it.l) person.r = it.l;
+      if (it.n) person.n = it.n;
+      doc.people.push(person);
+    } else if (it.t === 'channel' || it.t === 'group') {
+      const pick = {a: it.a, t: it.t};
+      if (it.l) pick.bl = it.l;
+      if (it.n) pick.n = it.n;
+      if (it.g) pick.g = it.g;
+      doc.picks.push(pick);
+    }
+  }
+  return doc;
+}
+function saveLogPage(doc) { writeJsonAtomic(LOG_PAGE_PATH, doc); }
 
 // ── Rising ranking (kind-30078 stiq:ranking) — tunes the feed's Rising sort ──────
 // This file stores the COMPACT WIRE shape directly (the route publishes it verbatim), so these keys
@@ -2128,14 +2285,36 @@ const server = createServer(async (req, res) => {
     } catch (e) { return fail(res, e); }
   }
 
+  // Log page (the hearth): GET current draft (seeded from guide+featured when never saved),
+  // POST to save + sign + publish kind-30078 stiq:log-page. The note VERSION is server-managed:
+  // it bumps only when the note text changes (sanitizeLogPage), which is what auto-reopens a
+  // member's tucked-away card — an unrelated edit never does.
+  if (req.method === 'GET' && url.pathname === '/api/log-page') {
+    return json(res, loadLogPage());
+  }
+  if (req.method === 'POST' && url.pathname === '/api/log-page') {
+    try {
+      const prevSaved = existsSync(LOG_PAGE_PATH) ? loadLogPage() : null;
+      const doc = sanitizeLogPage(JSON.parse(await readBody(req)), prevSaved);
+      saveLogPage(doc);
+      const event  = signConfig('stiq:log-page', [], JSON.stringify(doc));
+      const result = await publish(event, RELAY_WS);
+      return json(res, {ok: result.ok, message: result.message, logPage: doc, event});
+    } catch (e) { return fail(res, e); }
+  }
+
   // Featured-space PICKER source: read the community's featureable entities off the relay so the
   // organizer clicks to add instead of hand-typing a `30311:…` coordinate or a hex pubkey.
   //   - channels: kind-30311 rides the firehose, so an unscoped REQ is allowed (latest-per-coord).
-  //   - users:    pubkeys the relay CAN tie to a public identity — channel owners/admins + the
-  //               moderator roster — enriched with a SCOPED (by-author, therefore allowed) kind-0
-  //               name lookup. A blind community hides authorship, so there is no "list all members".
-  //   - groups:   NIP-29 metadata (39000) is anti-enumeration-gated by the relay, so groups stay a
-  //               manual paste in the dashboard (the "featuring a group leaks its name" edge case).
+  //   - users:    pubkeys the relay CAN tie to a public identity — channel owners/admins + group
+  //               owners + the moderator roster — enriched with a SCOPED (by-author, therefore
+  //               allowed) kind-0 name lookup. A blind community hides authorship, so there is no
+  //               "list all members".
+  //   - groups:   NIP-29 metadata (39000) is anti-enumeration-gated by the relay and only answers a
+  //               SCOPED request (a `#d` tag filter qualifies), so groups are no longer a manual
+  //               paste: kind-9007 group-create rides the firehose UNSCOPED, so its `h` tags give us
+  //               every group id in play, and THOSE ids are what scope the 39000 lookup. A deleted
+  //               group has no 39000 (the relay purges it), so it drops out naturally.
   if (req.method === 'GET' && url.pathname === '/api/discover') {
     try {
       const chEvents = await fetchEvents([{kinds: [30311], limit: 300}], {relayWs: RELAY_WS, timeoutMs: 4500});
@@ -2171,6 +2350,44 @@ const server = createServer(async (req, res) => {
       }
       channels.sort((a, b) => a.name.localeCompare(b.name));
 
+      // Groups: kind-9007 group-create rides the firehose UNSCOPED, so its `h` tags give us every
+      // group id in play; kind-39000 metadata only answers a SCOPED (`#d` tag) request, so those ids
+      // are what scope the lookup. Isolated in its own try/catch — a relay hiccup here must never
+      // break channels/users. noteUser calls happen HERE, before `pks` is captured below, so group
+      // owners get a scoped kind-0 name lookup like channel owners/admins do.
+      let groups = [];
+      try {
+        const creates = await fetchEvents([{kinds: [9007], limit: 500}], {relayWs: RELAY_WS, timeoutMs: 4000});
+        const ids = [...new Set(creates.map(ev => evTag(ev, 'h')).filter(Boolean))];
+        if (ids.length) {
+          const metas = await fetchEvents([{kinds: [39000], '#d': ids}], {relayWs: RELAY_WS, timeoutMs: 4500});
+          // 39000 is addressable — keep the latest event per d-tag (same pattern as latestByCoord).
+          const latestByD = new Map();
+          for (const ev of metas) {
+            const d = evTag(ev, 'd');
+            if (!d) continue;
+            const prev = latestByD.get(d);
+            if (!prev || ev.created_at > prev.created_at) latestByD.set(d, ev);
+          }
+          const list = [];
+          for (const ev of latestByD.values()) {
+            noteUser(evTag(ev, 'owner'), 'Group owner');
+            list.push({
+              ref: evTag(ev, 'd'),
+              name: evTag(ev, 'name') || 'group',
+              gradient: evTag(ev, 'gradient') || '',
+              // Flavor flags are single-element tags whose NAME is the value; 'open'/'public' are
+              // the absent-flag defaults, so there is nothing to read for those.
+              closed: ev.tags.some(t => t[0] === 'closed'),
+              private: ev.tags.some(t => t[0] === 'private'),
+              broadcast: ev.tags.some(t => t[0] === 'broadcast'),
+            });
+          }
+          list.sort((a, b) => a.name.localeCompare(b.name));
+          groups = list;
+        }
+      } catch { /* best-effort — an unreachable relay just leaves groups empty */ }
+
       // Scoped kind-0 lookup for any names those pubkeys published (latest per author).
       const pks = [...hints.keys()];
       const names = new Map();
@@ -2196,7 +2413,7 @@ const server = createServer(async (req, res) => {
         hint: hints.get(pk) || '',
       })).sort((a, b) => (a.name || a.hint).localeCompare(b.name || b.hint));
 
-      return json(res, {channels, users});
+      return json(res, {channels, users, groups});
     } catch (e) { return fail(res, e); }
   }
 

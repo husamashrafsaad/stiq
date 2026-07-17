@@ -85,10 +85,9 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('modlimits')">Mod Limits</button>
   <button onclick="switchTab('gov')">Governance</button>
   <button onclick="switchTab('community-cfg')">Community</button>
-  <button onclick="switchTab('featured')">Featured</button>
+  <button onclick="switchTab('logpage')">Log Page</button>
   <button onclick="switchTab('ranking')">Rising</button>
   <button onclick="switchTab('storage')">Storage</button>
-  <button onclick="switchTab('guide')">Guide</button>
   <button onclick="switchTab('safebrowsing')">Safe Browsing</button>
   <button onclick="switchTab('relays')">Relays</button>
 </nav>
@@ -601,7 +600,7 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div class="divider"></div>
   <label style="margin-top:0">Announcement banner</label>
-  <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">A short notice pinned to the top of the <strong>Log</strong> tab. Leave blank for none.</span>
+  <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">⚠ Shown only by <strong>older app builds</strong> — the redesigned Log tab replaced this banner with the <strong>Log Page</strong> note (edit the note there; a changed note re-opens itself for every member). Keep this filled only while members are still on old builds. Leave blank for none.</span>
   <textarea id="cc-ann-t" rows="2" placeholder="e.g. Welcome! Read the guide before posting." style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
   <label>Auto-hide the banner (optional)</label>
   <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">Pick a date &amp; time to hide it automatically, or leave blank to keep it up until you clear the text above.</span>
@@ -613,34 +612,126 @@ input.lim:focus{border-color:var(--acc)}
   <div id="community-pub" class="ok" style="display:none"></div>
 </section>
 
-<!-- FEATURED SPACES -->
-<section id="tab-featured">
-  <h2>Featured</h2>
-  <p class="sub">Channels, groups and people you want members to find first, shown as a rail at the top of the <strong>Log</strong> tab — under the announcement banner, above the standing rules. <strong>The order here is the order members see</strong>; use ↑/↓ to rank and ✕ to remove. Publishing signs a kind-30078 stiq:featured event your members receive live.</p>
-  <p class="sub"><strong>You choose what to feature, not its name.</strong> Each row shows the live name its owner set (a channel's title, a person's display name), so a rename follows automatically. The <em>Label</em> is yours — a short chip beside the name ("Start here", "Ask me anything"). The <em>Fallback name</em> is only ever used if a member's app can't see the real one yet.</p>
+<!-- LOG PAGE (the hearth: replaces the old Featured + Guide tabs) -->
+<section id="tab-logpage">
+  <h2>Log Page</h2>
+  <p class="sub">This panel controls <strong>everything</strong> members see on the <strong>Log</strong> tab's front room — every piece of text below is yours. The moderation log itself (the append-only record behind the doorway) is <strong>not editable by anyone, you included</strong>. Publishing signs one kind-30078 <strong>stiq:log-page</strong> event your members receive live.</p>
+  <div id="lp-seeded-note" class="info" style="display:none">This form was pre-filled from your old <strong>Guide</strong> + <strong>Featured</strong> settings. Publishing once migrates them into the new Log Page — nothing changes for members until you do.</div>
 
-  <!-- PICKER: load the community's channels + featureable people from the relay, click to add. -->
+  <h3 style="font-size:13px;margin:18px 0 0">🖊 A note from you</h3>
+  <p class="sub" style="margin-top:4px">A warm, first-person letter shown in serif at the top of the Log tab. Members can tuck it away — it only re-opens for everyone when you change its <strong>text</strong> (the server bumps its version then; edits elsewhere on this page never do). Leave the body empty to show no note at all.</p>
+  <label style="margin-top:0">Title <span style="color:var(--mu);font-size:11px">— blank uses "A note from &lt;your display name&gt;"</span></label>
+  <input type="text" id="lp-note-title" placeholder="A note from your display name" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Sub-line <span style="color:var(--mu);font-size:11px">— blank uses "started this community · npub…"</span></label>
+  <input type="text" id="lp-note-sub" placeholder="started this community · npub…" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Note body <span style="color:var(--mu);font-size:11px">— empty = no note shown at all</span></label>
+  <textarea id="lp-note-body" rows="7" placeholder="Welcome. This space is yours as much as it is ours…" style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
+  <label>Signature</label>
+  <input type="text" id="lp-note-sig" placeholder="— Mara ✦" style="width:260px;height:36px;padding:0 11px;font-size:13px">
+
+  <label style="margin-top:16px">Note avatar gradient</label>
+  <div class="info">The little gradient circle at the note's top-left. Off = the app shows your live profile gradient.</div>
+  <label style="display:flex;align-items:center;gap:8px;margin-top:10px">
+    <input type="checkbox" id="lp-grad-on" onchange="lpGradControlsEnabled(); updateLpGradPreview()" style="width:16px;height:16px;accent-color:var(--acc)">
+    Pick a custom gradient
+  </label>
+  <div class="row" style="align-items:center;gap:10px">
+    <select id="lp-grad-type" onchange="updateLpGradPreview()" style="height:34px;padding:0 10px;font-size:13px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;outline:none">
+      <option value="linear">Linear</option>
+      <option value="radial">Radial</option>
+    </select>
+    <input type="number" id="lp-grad-angle" min="0" max="359" value="135" oninput="updateLpGradPreview()" style="width:70px;height:34px;padding:0 8px;font-size:13px">
+    <input type="color" id="lp-grad-c1" value="#f472b6" oninput="updateLpGradPreview()" style="width:44px;height:34px;padding:0;border:1px solid var(--bdr);border-radius:6px;background:none;cursor:pointer">
+    <input type="color" id="lp-grad-c2" value="#7cb2ff" oninput="updateLpGradPreview()" style="width:44px;height:34px;padding:0;border:1px solid var(--bdr);border-radius:6px;background:none;cursor:pointer">
+    <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--mu);margin-top:0">
+      <input type="checkbox" id="lp-grad-c3-on" onchange="updateLpGradPreview()" style="width:16px;height:16px;accent-color:var(--acc)">
+      3rd stop
+    </label>
+    <input type="color" id="lp-grad-c3" value="#b89aff" oninput="updateLpGradPreview()" style="width:44px;height:34px;padding:0;border:1px solid var(--bdr);border-radius:6px;background:none;cursor:pointer">
+    <span id="lp-grad-preview" style="width:42px;height:42px;border-radius:50%;display:inline-block;vertical-align:middle;border:1px solid var(--bdr)"></span>
+  </div>
+
+  <h3 style="font-size:13px;margin:26px 0 0">📜 Standing rules <span style="color:var(--mu);font-weight:normal;font-size:11px">— shown inside the note, behind a toggle</span></h3>
+  <p class="sub" style="margin-top:4px">Empty body = no rules, and the note's rules toggle disappears for members.</p>
+  <label style="margin-top:0">Eyebrow <span style="color:var(--mu);font-size:11px">— blank uses "Standing rules"</span></label>
+  <input type="text" id="lp-rules-eyebrow" placeholder="Standing rules" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Rules body (Markdown supported)</label>
+  <textarea id="lp-rules-body" rows="10" placeholder="1. Be kind.&#10;2. …" style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
+  <label>Meta-line override <span style="color:var(--mu);font-size:11px">— blank derives "Set by the organizers · updated 2d ago"</span></label>
+  <input type="text" id="lp-rules-meta" placeholder="Set by the organizers · updated 2d ago" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label style="display:flex;align-items:center;gap:8px;margin-top:14px">
+    <input type="checkbox" id="lp-rules-x" style="width:16px;height:16px;accent-color:var(--acc)">
+    Start expanded inside the note
+  </label>
+
+  <h3 style="font-size:13px;margin:26px 0 0">📌 Picked by the organizers</h3>
+  <p class="sub" style="margin-top:4px">Channels and groups you want members to find first. <strong>The order here is the order members see</strong>; use ↑/↓ to rank and ✕ to remove. <strong>You choose what to pick, not its name</strong> — a channel's live title always wins; the <em>Fallback name</em> below is only ever used if a member's app can't see it yet.</p>
+
+  <!-- PICKER: load the community's channels + groups + featureable people from the relay, click to add. -->
   <div style="border:1px solid var(--bdr);border-radius:10px;padding:12px;margin-top:14px">
     <div class="row" style="align-items:center;gap:10px">
-      <button class="btn secondary sm" id="featured-load-btn" onclick="loadDiscover()">🔄 Load from relay</button>
-      <input type="text" id="featured-search" placeholder="Filter by name…" oninput="renderPicker()"
+      <button class="btn secondary sm" id="lp-load-btn" onclick="loadLpDiscover()">🔄 Load from relay</button>
+      <input type="text" id="lp-search" placeholder="Filter by name…" oninput="renderLpPicker()"
              style="flex:1;min-width:140px;height:34px;padding:0 11px;font-size:13px">
     </div>
-    <p class="sub" style="margin:8px 0 0">Channels ride the firehose so they all appear here. People are your moderators plus channel owners/admins. <strong>Groups</strong> can't be listed (they're private by design) — add one below with its group id.</p>
-    <div id="featured-picker" style="margin-top:10px"></div>
+    <p class="sub" style="margin:8px 0 0">Channels ride the firehose so they all appear here and add to your <strong>picks</strong>. Groups are found from their create events and add to your <strong>picks</strong> too. People are your moderators plus channel/group owners/admins, and add to <strong>people worth knowing</strong> below.</p>
+    <div id="lp-picker" style="margin-top:10px"></div>
   </div>
 
-  <label style="margin-top:16px;display:block">Featured, in order</label>
-  <div id="featured-rows" style="margin-top:8px"></div>
+  <label style="margin-top:16px;display:block">Picks, in order</label>
+  <div id="lp-pick-rows" style="margin-top:8px"></div>
   <div class="row">
-    <button class="btn secondary" onclick="addFeatured()">+ Add manually (group id / advanced)</button>
-    <button class="btn" id="pub-featured-btn" onclick="publishFeatured()">⇪ Save &amp; publish featured</button>
+    <button class="btn secondary" onclick="addLpPick()">+ Add manually</button>
   </div>
-  <div id="featured-err" class="err" style="display:none"></div>
-  <div id="featured-pub" class="ok" style="display:none"></div>
+
+  <h3 style="font-size:13px;margin:26px 0 0">👥 People worth knowing</h3>
+  <p class="sub" style="margin-top:4px">Moderators, hosts, anyone you want to introduce. The <em>role</em> is your one-line description; the <em>fallback name</em> is only used if a member's app can't yet see this person's own display name.</p>
+  <div id="lp-people-rows" style="margin-top:8px"></div>
+  <div class="row">
+    <button class="btn secondary" onclick="addLpPerson()">+ Add person</button>
+  </div>
+  <label style="display:flex;align-items:center;gap:8px;margin-top:14px">
+    <input type="checkbox" id="lp-sp" checked style="width:16px;height:16px;accent-color:var(--acc)">
+    Show the people rail
+  </label>
+
+  <h3 style="font-size:13px;margin:26px 0 0">🕯 Doorway &amp; copy</h3>
+  <p class="sub" style="margin-top:4px">The wording around the doorway into the moderation log, and the headers above your picks/people. Leave any field blank to use the app's built-in copy (shown as its placeholder below).</p>
+  <label style="margin-top:0">Doorway title</label>
+  <input type="text" id="lp-dt" placeholder="Open the community log" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Doorway sub <span style="color:var(--mu);font-size:11px">— <code>{n}</code> = live action count, <code>{m}</code> = distinct moderators; the app fills them in</span></label>
+  <input type="text" id="lp-ds" placeholder="{n} actions · {m} moderators · every one explained" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Motto</label>
+  <input type="text" id="lp-mo" placeholder="✦ nothing here ever disappears quietly ✦" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Picks header</label>
+  <input type="text" id="lp-ph" placeholder="Picked by the organizers" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>People header</label>
+  <input type="text" id="lp-pph" placeholder="People worth knowing" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+
+  <details style="margin-top:16px">
+    <summary style="cursor:pointer;color:var(--mu);font-size:12px">Advanced labels</summary>
+    <label>Rules — show label</label>
+    <input type="text" id="lp-rs" placeholder="Read the standing rules" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+    <label>Rules — hide label</label>
+    <input type="text" id="lp-rh" placeholder="Hide the standing rules" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+    <label>Tuck-away label</label>
+    <input type="text" id="lp-tk" placeholder="Tuck away" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+    <label>Reopen label</label>
+    <input type="text" id="lp-ro" placeholder="reopen" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  </details>
+
+  <label style="display:flex;align-items:center;gap:8px;margin-top:16px">
+    <input type="checkbox" id="lp-au" checked style="width:16px;height:16px;accent-color:var(--acc)">
+    Aurora wash behind the page
+  </label>
+
+  <div class="row">
+    <button class="btn" id="pub-lp-btn" onclick="publishLogPage()">⇪ Save &amp; publish log page</button>
+  </div>
+  <div id="lp-err" class="err" style="display:none"></div>
+  <div id="lp-pub" class="ok" style="display:none"></div>
 </section>
 
-<!-- GUIDE -->
 <!-- RISING -->
 <section id="tab-ranking">
   <h2>Rising Algorithm</h2>
@@ -722,21 +813,6 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="storage-err" class="err" style="display:none"></div>
   <div id="storage-pub" class="ok" style="display:none"></div>
-</section>
-
-<!-- GUIDE -->
-<section id="tab-guide">
-  <h2>Community Guide</h2>
-  <p class="sub">A welcome / rules page shown at the top of every member's <strong>Log</strong> tab (it spans ~3/4 of the view and expands on "Continue reading"). The searchable moderation log sits beneath it in the app. Publishing signs an organizer-config event with your organizer key — edits replace the previous guide for everyone, no app rebuild.</p>
-  <label>Title</label>
-  <input type="text" id="guide-title" placeholder="Community Guide" style="width:100%;height:36px;padding:0 11px;font-size:13px">
-  <label style="margin-top:14px">Guide text (Markdown supported)</label>
-  <textarea id="guide-body" rows="14" placeholder="Welcome to the community…&#10;&#10;## Rules&#10;1. Be kind.&#10;2. …" style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
-  <div class="row">
-    <button class="btn" id="pub-guide-btn" onclick="publishGuide()">⇪ Publish guide</button>
-  </div>
-  <div id="guide-err" class="err" style="display:none"></div>
-  <div id="guide-pub" class="ok" style="display:none"></div>
 </section>
 
 <section id="tab-safebrowsing">

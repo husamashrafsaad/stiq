@@ -20,9 +20,7 @@ import {
   View,
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import {buildInviteLink} from '../invite';
 import type {Event} from 'nostr-tools/pure';
-import * as nip19 from 'nostr-tools/nip19';
 import type {GroupMeta} from '../groups';
 import type {PostInteractions} from '../interactions';
 import type {SendStatus} from '../../nostr/outbox';
@@ -35,6 +33,7 @@ import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, shortNpub, referencedLabel} from './primitives';
 import {shortenNpub} from '../../util/npub';
+import {relTimeShort} from '../../ui/relTime';
 import type {Contact} from './NewMessageScreen';
 import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
@@ -89,10 +88,24 @@ export interface GroupViewProps {
   onJoin: () => void;
   onLeave: () => void;
   onKick: (pubkey: string) => void;
+  /**
+   * ROLE CHANGES on existing members only (promote asAdmin=true / demote asAdmin=false). There is
+   * deliberately NO direct-add UI any more (membership handoff): new people are only ever INVITED
+   * (accept-first, via onInvitePeople) or approved off the request queue.
+   */
   onAddMember?: (pubkey: string, asAdmin: boolean) => void;
-  /** Admin action: invite a specific user (private channels) — DMs them the join link to accept. */
-  onInviteMember?: (pubkey: string) => void;
   onEditGroup?: (meta: GroupMeta) => void;
+  // ── Membership handoff (Manage page: review queue + invited strip + add people) ──
+  /** Review queue: relay pending pubkeys joined with their unsealed intro notes. */
+  joinQueue?: {pubkey: string; at?: number; name?: string; note?: string; invited: boolean}[];
+  /** Outstanding accept-first invites (the Invited strip). */
+  invited?: {p: string; by: string; at: number}[];
+  /** Send accept-first invites to the selected people (DM frame + shared invited-set doc). */
+  onInvitePeople?: (pubkeys: string[]) => void;
+  /** Revoke an outstanding invite (any admin may revoke any inviter's). */
+  onRevokeInvite?: (pubkey: string) => void;
+  /** Precomputed `stiq:space:` share token for this space (quick sheet's Share row copies it). */
+  shareToken?: string;
   /** Admin-pinned message id for this space (from the shared space-settings doc). */
   pinnedMessageId?: string;
   /** Admin action: pin/unpin a broadcast post (null = unpin). Parity with channels. */
@@ -169,124 +182,35 @@ function short(pubkey: string): string {
   return shortenNpub(pubkey, {lead: 8, tail: 4});
 }
 
-// ── Add-member modal ────────────────────────────────────────────────────────────────────────
-function AddMemberModal({
-  visible,
-  onClose,
-  onAdd,
+// ── Add people (membership handoff) — full-page phonebook MULTI-SELECT, invite-to-accept ──────
+// Replaces the old direct "Add member by npub" modal + single-pick contact sheet: there is no
+// direct add any more. Each selected person gets an accept-first DM invite; already-invited
+// contacts render dimmed with the INVITED tag and are not selectable.
+function AddPeopleScreen({
+  spaceName,
   onGetPhonebook,
   existingMembers,
+  invitedPubkeys,
+  onSend,
+  onBack,
 }: {
-  visible: boolean;
-  onClose: () => void;
-  onAdd: (pubkey: string, asAdmin: boolean) => void;
-  /** Resolve the phone book (contacts) for the pick-from-contacts picker; omit to hide the ✏️ button. */
+  spaceName: string;
   onGetPhonebook?: () => Contact[];
-  /** Pubkeys already in the group — excluded from the picker (you're already excluded by the source). */
-  existingMembers?: string[];
-}): React.JSX.Element {
-  const [pubkey, setPubkey] = useState('');
-  const [asAdmin, setAsAdmin] = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const submit = (): void => {
-    const raw = pubkey.trim();
-    if (!raw) return;
-    let hex: string | null = null;
-    try {
-      if (raw.startsWith('npub1')) { const d = nip19.decode(raw); if (d.type === 'npub') hex = d.data; }
-      else if (/^[0-9a-f]{64}$/i.test(raw)) hex = raw.toLowerCase();
-    } catch { /* invalid encoding */ }
-    if (!hex) { Alert.alert('Enter a valid npub'); return; }
-    onAdd(hex, asAdmin);
-    setPubkey('');
-    setAsAdmin(false);
-    onClose();
-  };
-  return (
-    <>
-      <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-        <Pressable style={s.overlay} onPress={onClose}>
-          <Pressable style={s.sheet} onPress={e => e.stopPropagation()}>
-            <Text style={s.sheetTitle}>Add member</Text>
-            {/* npub field + optional ✏️ "pick from contacts" button (right end). Manual paste is
-                unchanged — the picker only fills this field; the user still confirms with Add. */}
-            <View style={s.sheetInputRow}>
-              <TextInput
-                style={[s.sheetInput, s.sheetInputFlex]}
-                value={pubkey}
-                onChangeText={setPubkey}
-                placeholder="Hex pubkey or npub…"
-                placeholderTextColor={colors.textMuted}
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-              {onGetPhonebook && (
-                <Pressable
-                  style={s.pickBtn}
-                  onPress={() => setPickerOpen(true)}
-                  hitSlop={8}
-                  accessibilityLabel="pick-contact">
-                  <Icon name="✏️" size={18} />
-                </Pressable>
-              )}
-            </View>
-            <View style={s.switchRow}>
-              <Text style={s.switchLabel}>Promote to admin</Text>
-              <Switch value={asAdmin} onValueChange={setAsAdmin} />
-            </View>
-            <View style={s.sheetBtns}>
-              <Pressable style={s.sheetCancel} onPress={onClose}>
-                <Text style={s.sheetCancelText}>Cancel</Text>
-              </Pressable>
-              <Pressable style={s.sheetConfirm} onPress={submit}>
-                <Text style={s.sheetConfirmText}>Add</Text>
-              </Pressable>
-            </View>
-          </Pressable>
-        </Pressable>
-      </Modal>
-      {onGetPhonebook && (
-        <ContactPickerSheet
-          visible={pickerOpen}
-          onClose={() => setPickerOpen(false)}
-          onGetPhonebook={onGetPhonebook}
-          existingMembers={existingMembers}
-          onPick={hex => { setPubkey(hex); setPickerOpen(false); }}
-        />
-      )}
-    </>
-  );
-}
-
-// ── Contact picker (phone book) — opened from AddMemberModal's ✏️ button ───────────────────────
-// Reuses the modal/sheet chrome + the GradientAvatar/name/short-npub row idiom from
-// NewMessageScreen. Selecting a contact FILLS the npub field (64-char lowercase hex) and closes —
-// it never auto-adds; the user confirms with the existing Add button + admin toggle.
-function ContactPickerSheet({
-  visible,
-  onClose,
-  onGetPhonebook,
-  existingMembers,
-  onPick,
-}: {
-  visible: boolean;
-  onClose: () => void;
-  onGetPhonebook: () => Contact[];
-  existingMembers?: string[];
-  onPick: (hex: string) => void;
+  /** Pubkeys already in the space — excluded from the list entirely. */
+  existingMembers: string[];
+  /** Pubkeys with an outstanding invite — rendered dimmed + INVITED, unselectable. */
+  invitedPubkeys: string[];
+  onSend: (pubkeys: string[]) => void;
+  onBack: () => void;
 }): React.JSX.Element {
   const [query, setQuery] = useState('');
-  const [contacts, setContacts] = useState<Contact[]>([]);
-  // Load the phone book ONLY when the picker actually opens (on-demand — never on every render).
-  // Contacts already in the group are excluded here; self is already excluded by the source data.
-  useEffect(() => {
-    if (!visible) return;
-    const exclude = new Set(existingMembers ?? []);
-    setContacts(onGetPhonebook().filter(c => !exclude.has(c.pubkey)));
-    setQuery('');
-    // Intentionally keyed on `visible` only — we snapshot the book once per open.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible]);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  // Snapshot the phone book once per mount (the screen is short-lived).
+  const [contacts] = useState<Contact[]>(() => {
+    const exclude = new Set(existingMembers);
+    return (onGetPhonebook?.() ?? []).filter(c => !exclude.has(c.pubkey));
+  });
+  const invitedSet = useMemo(() => new Set(invitedPubkeys), [invitedPubkeys]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return contacts;
@@ -294,51 +218,91 @@ function ContactPickerSheet({
       c => (c.name?.toLowerCase().includes(q) ?? false) || c.npub.toLowerCase().includes(q),
     );
   }, [contacts, query]);
+  const picked = Object.keys(selected).filter(pk => selected[pk]);
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
-      <Pressable style={s.overlay} onPress={onClose}>
-        <Pressable style={s.sheet} onPress={e => e.stopPropagation()}>
-          <Text style={s.sheetTitle}>Add from contacts</Text>
-          <View style={s.pickSearch}>
-            <Text style={s.pickSearchIcon}>🔍</Text>
-            <TextInput
-              style={s.pickSearchInput}
-              value={query}
-              onChangeText={setQuery}
-              placeholder="Search names or npubs…"
-              placeholderTextColor={colors.textMuted}
-              autoCapitalize="none"
-              autoCorrect={false}
-              accessibilityLabel="contact-picker-search"
-            />
-          </View>
-          <FlatList
-            style={s.pickList}
-            data={filtered}
-            keyExtractor={c => c.pubkey}
-            keyboardShouldPersistTaps="handled"
-            ListEmptyComponent={<Text style={s.pickEmpty}>No contacts to add.</Text>}
-            renderItem={({item}) => (
-              <Pressable
-                style={s.pickRow}
-                onPress={() => onPick(item.pubkey)}
-                accessibilityLabel={`pick-contact-${item.pubkey}`}>
-                <GradientAvatar gradient={item.gradient} seed={item.npub} size={34} shape="circle" />
+    <View style={s.root}>
+      <View style={s.apHeaderRow}>
+        <Pressable onPress={onBack} hitSlop={8} accessibilityLabel="addpeople-back">
+          <Text style={s.apBack}>‹ Manage</Text>
+        </Pressable>
+      </View>
+      <View style={s.apIntro}>
+        <Text style={s.apTitle}>Add people</Text>
+        <Text style={s.apSub}>
+          {`Each person gets an invite to ${spaceName} — nobody joins until they accept.`}
+        </Text>
+        <View style={s.apSearch}>
+          <Text style={s.apSearchIcon}>🔍</Text>
+          <TextInput
+            style={s.apSearchInput}
+            value={query}
+            onChangeText={setQuery}
+            placeholder="Search names or npubs…"
+            placeholderTextColor={colors.textMuted}
+            autoCapitalize="none"
+            autoCorrect={false}
+            accessibilityLabel="add-people-search"
+          />
+        </View>
+      </View>
+      <Text style={s.apListLabel}>PHONE BOOK</Text>
+      <FlatList
+        style={s.apList}
+        data={filtered}
+        keyExtractor={c => c.pubkey}
+        keyboardShouldPersistTaps="handled"
+        ListEmptyComponent={<Text style={s.pickEmpty}>No contacts match your search.</Text>}
+        renderItem={({item}) => {
+          const isInvited = invitedSet.has(item.pubkey);
+          if (isInvited) {
+            return (
+              <View style={[s.apRow, s.apRowInvited]}>
+                <View style={s.apCheckSpacer} />
+                <GradientAvatar gradient={item.gradient} seed={item.npub} size={36} shape="circle" />
                 <View style={s.pickRowBody}>
                   <Text style={s.pickName} numberOfLines={1}>{item.name?.trim() || shortNpub(item.npub)}</Text>
-                  <Text style={s.pickNpub} numberOfLines={1}>{shortNpub(item.npub)}</Text>
                 </View>
-              </Pressable>
-            )}
-          />
-          <View style={s.sheetBtns}>
-            <Pressable style={s.sheetCancel} onPress={onClose}>
-              <Text style={s.sheetCancelText}>Cancel</Text>
+                <Text style={s.invitedTag}>INVITED</Text>
+              </View>
+            );
+          }
+          const isSel = !!selected[item.pubkey];
+          return (
+            <Pressable
+              style={s.apRow}
+              onPress={() => setSelected(sel => ({...sel, [item.pubkey]: !sel[item.pubkey]}))}
+              accessibilityLabel={`invite-pick-${item.pubkey}`}>
+              {isSel ? (
+                <View style={s.apCheckOn}><Text style={s.apCheckOnText}>✓</Text></View>
+              ) : (
+                <View style={s.apCheckOff} />
+              )}
+              <GradientAvatar gradient={item.gradient} seed={item.npub} size={36} shape="circle" />
+              <View style={s.pickRowBody}>
+                <Text style={s.pickName} numberOfLines={1}>{item.name?.trim() || shortNpub(item.npub)}</Text>
+                <Text style={s.pickNpub} numberOfLines={1}>{shortNpub(item.npub)}</Text>
+              </View>
             </Pressable>
+          );
+        }}
+      />
+      <View style={s.apFooter}>
+        {picked.length > 0 ? (
+          <Pressable
+            style={s.apSendBtn}
+            onPress={() => { onSend(picked); onBack(); }}
+            accessibilityLabel="send-invites">
+            <Text style={s.apSendBtnText}>
+              {`Send ${picked.length} ${picked.length === 1 ? 'invite' : 'invites'}`}
+            </Text>
+          </Pressable>
+        ) : (
+          <View style={s.apSendDisabled}>
+            <Text style={s.apSendDisabledText}>Select people to invite</Text>
           </View>
-        </Pressable>
-      </Pressable>
-    </Modal>
+        )}
+      </View>
+    </View>
   );
 }
 
@@ -591,7 +555,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const {
     groupId, name, about, closed, isPrivate, gradient, broadcast = false, members, admins,
     pending = [], messages, currentUserPubkey, isMember, isAdmin, isOwner,
-    onJoin, onLeave, onKick, onAddMember, onInviteMember, onEditGroup, onApprove, onDeny, onDelete, onTransfer,
+    onJoin, onLeave, onKick, onAddMember, onEditGroup, onApprove, onDeny, onDelete, onTransfer,
+    joinQueue, invited = [], onInvitePeople, onRevokeInvite, shareToken,
     onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
@@ -699,22 +664,17 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const [infoOpen, setInfoOpen] = useState(false);
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [reactorsSheet, setReactorsSheet] = useState<EmojiTally[] | null>(null);
-  const [inviteNpub, setInviteNpub] = useState('');
-  const [inviteLinkCopied, setInviteLinkCopied] = useState(false);
-  const [addMemberOpen, setAddMemberOpen] = useState(false);
-  const sendInvite = (): void => {
-    const raw = inviteNpub.trim();
-    if (!raw) return;
-    let hex: string | null = null;
-    try {
-      if (raw.startsWith('npub1')) { const d = nip19.decode(raw); if (d.type === 'npub') hex = d.data; }
-      else if (/^[0-9a-f]{64}$/i.test(raw)) hex = raw.toLowerCase();
-    } catch { /* invalid encoding */ }
-    if (!hex) { Alert.alert('Enter a valid npub'); return; }
-    onInviteMember?.(hex);
-    setInviteNpub('');
-    Alert.alert('Invite sent', 'They’ll get a private message with a link to join.');
-  };
+  // Membership handoff screens: the quick sheet's ⚙️ Manage row opens the full Manage page; its
+  // "+ Add people" chip opens the invite multi-select. Plain view state, chat renders underneath.
+  const [screen, setScreen] = useState<'chat' | 'manage' | 'addpeople'>('chat');
+  // Resolved request cards stay visible for the session after the live pending entry vanishes
+  // ("✓ Approved — added to members" / "Declined quietly…"), exactly like the prototype. Keyed by
+  // pubkey; also drives the members list's NEW tag (approved this session).
+  const [resolvedReqs, setResolvedReqs] = useState<
+    Record<string, {state: 'approved' | 'declined'; name?: string; note?: string; at?: number}>
+  >({});
+  const [shareCopied, setShareCopied] = useState(false);
+  const [membersExpanded, setMembersExpanded] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
   // Saved embeds (composer's 🔖 picker) — the same self-contained module ChannelView uses, so
   // groups/broadcasts get the identical "save to embed later" + reference-insert affordance.
@@ -1006,6 +966,242 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     ],
   );
 
+  // ── Membership handoff: derived review-queue / invited-strip / manage-page values ────────────
+  // Queue = live pending entries (invited accepts route to the strip + auto-approve, not the
+  // visible queue) plus this session's resolved cards, which outlive their pending entry.
+  const queueSource: {pubkey: string; at?: number; name?: string; note?: string; invited: boolean}[] =
+    joinQueue ?? pending.map(pk => ({pubkey: pk, invited: false}));
+  const liveQueue = queueSource.filter(rq => !rq.invited && !resolvedReqs[rq.pubkey]);
+  const resolvedCards = Object.entries(resolvedReqs).map(([pk, r]) => ({pubkey: pk, ...r}));
+  const pendingReqCount = liveQueue.length;
+  // Requests exist only for CLOSED spaces; reviewing needs relay admin rights (a non-admin's 9000
+  // would be rejected), so the section renders for admins only.
+  const showRequests = isAdmin && !!closed;
+  // Design: admins can add people; in a group chat (non-broadcast) anyone can.
+  const canAdd = (isAdmin || !broadcast) && !!onInvitePeople;
+  const canManage = isAdmin || !broadcast;
+  const manageLabel = isAdmin ? (broadcast ? 'Manage channel' : 'Manage group') : 'Members & settings';
+  const resolveReq = (rq: {pubkey: string; at?: number; name?: string; note?: string}, state: 'approved' | 'declined'): void => {
+    setResolvedReqs(r => ({...r, [rq.pubkey]: {state, name: rq.name, note: rq.note, at: rq.at}}));
+    if (state === 'approved') onApprove?.(rq.pubkey);
+    else onDeny?.(rq.pubkey);
+  };
+  // Members list: freshly-approved (this session) members sort first and carry the NEW tag.
+  const approvedNow = new Set(resolvedCards.filter(r => r.state === 'approved').map(r => r.pubkey));
+  const orderedMembers = [...members].sort((a, b) => Number(approvedNow.has(b)) - Number(approvedNow.has(a)));
+  const MEMBER_PREVIEW_COUNT = 8;
+  const visibleMembers = membersExpanded ? orderedMembers : orderedMembers.slice(0, MEMBER_PREVIEW_COUNT);
+  const hiddenMemberCount = orderedMembers.length - visibleMembers.length;
+  const requestCard = (rq: {pubkey: string; at?: number; name?: string; note?: string}, resolved?: 'approved' | 'declined'): React.JSX.Element => (
+    <View key={rq.pubkey} style={s.reqCard}>
+      <View style={s.reqHead}>
+        <GradientAvatar seed={npubFor(rq.pubkey)} size={34} radius={17} />
+        <View style={s.reqHeadText}>
+          <Text style={s.reqName} numberOfLines={1}>{rq.name?.trim() || memberName(rq.pubkey)}</Text>
+          <Text style={s.reqNpub} numberOfLines={1}>{npubShort(rq.pubkey)}</Text>
+        </View>
+        {rq.at ? <Text style={s.reqWhen}>{relTimeShort(rq.at)}</Text> : null}
+      </View>
+      {rq.note ? <Text style={s.reqNote}>{rq.note}</Text> : null}
+      {!resolved ? (
+        <View style={s.reqActions}>
+          <Pressable style={s.reqApprove} onPress={() => resolveReq(rq, 'approved')} accessibilityLabel={`approve-${rq.pubkey}`}>
+            <Text style={s.reqApproveText}>Approve</Text>
+          </Pressable>
+          <Pressable style={s.reqDecline} onPress={() => resolveReq(rq, 'declined')} accessibilityLabel={`deny-${rq.pubkey}`}>
+            <Text style={s.reqDeclineText}>Decline</Text>
+          </Pressable>
+        </View>
+      ) : resolved === 'approved' ? (
+        <Text style={s.reqApproved}>✓ Approved — added to members</Text>
+      ) : (
+        <Text style={s.reqDeclined}>Declined quietly — they'll keep seeing "pending".</Text>
+      )}
+    </View>
+  );
+
+  // ── ADD PEOPLE (full page, multi-select, invite-to-accept) ───────────────────────────────────
+  if (screen === 'addpeople') {
+    return (
+      <AddPeopleScreen
+        spaceName={name}
+        onGetPhonebook={onGetPhonebook}
+        existingMembers={[...members, ...(currentUserPubkey ? [currentUserPubkey] : [])]}
+        invitedPubkeys={invited.map(i => i.p)}
+        onSend={pks => onInvitePeople?.(pks)}
+        onBack={() => setScreen('manage')}
+      />
+    );
+  }
+
+  // ── MANAGE (full page: join requests → members incl. invited strip → edit → leave) ──────────
+  if (screen === 'manage') {
+    return (
+      <View style={s.root}>
+        <View style={s.apHeaderRow}>
+          <Pressable onPress={() => setScreen('chat')} hitSlop={8} accessibilityLabel="manage-back">
+            <Text style={s.apBack}>‹ {name}</Text>
+          </Pressable>
+        </View>
+        <ScrollView contentContainerStyle={s.mgScroll} keyboardShouldPersistTaps="handled">
+          <View style={s.mgHead}>
+            <GradientAvatar gradient={gradient} seed={groupId} size={46} shape={avatarShape} />
+            <View style={s.mgHeadText}>
+              <Text style={s.mgName} numberOfLines={1}>{name}</Text>
+              <Text style={s.mgSub}>{spaceLabel} · {members.length} member{members.length === 1 ? '' : 's'}</Text>
+            </View>
+          </View>
+
+          {showRequests && (
+            <>
+              <View style={s.mgLabelRow}>
+                <Text style={s.mgLabel}>JOIN REQUESTS</Text>
+                {pendingReqCount > 0 && (
+                  <View style={s.reqBadge}><Text style={s.reqBadgeText}>{pendingReqCount}</Text></View>
+                )}
+              </View>
+              {liveQueue.length === 0 && resolvedCards.length === 0 ? (
+                <View style={s.reqEmpty}><Text style={s.reqEmptyText}>No pending requests.</Text></View>
+              ) : (
+                <>
+                  {liveQueue.map(rq => requestCard(rq))}
+                  {resolvedCards.map(rq => requestCard(rq, rq.state))}
+                  <Text style={s.reqFooter}>
+                    Any admin can approve. Declining is silent — the requester is never shown a rejection.
+                  </Text>
+                </>
+              )}
+            </>
+          )}
+
+          <View style={s.mgLabelRow}>
+            <Text style={s.mgLabel}>MEMBERS · {members.length}</Text>
+            <View style={s.mgLabelSpacer} />
+            {canAdd && (
+              <Pressable style={s.addPeopleChip} onPress={() => setScreen('addpeople')} accessibilityLabel="add-people">
+                <Text style={s.addPeopleChipText}>+ Add people</Text>
+              </Pressable>
+            )}
+          </View>
+          <View style={s.memberCard}>
+            {canAdd && invited.length > 0 && (
+              <View style={s.invitedStrip}>
+                {invited.map(iv => (
+                  <View key={iv.p} style={s.invitedRow}>
+                    <View style={s.invitedAvatar}>
+                      <GradientAvatar seed={npubFor(iv.p)} size={32} radius={16} />
+                    </View>
+                    <View style={s.memberText}>
+                      <Text style={s.invitedName} numberOfLines={1}>{memberName(iv.p)}</Text>
+                      <Text style={s.invitedNpub} numberOfLines={1}>{npubShort(iv.p)}</Text>
+                    </View>
+                    <Text style={s.invitedTag}>INVITED</Text>
+                    {onRevokeInvite && (
+                      <Pressable onPress={() => onRevokeInvite(iv.p)} hitSlop={8} accessibilityLabel={`revoke-invite-${iv.p}`}>
+                        <Text style={s.invitedRevoke}>✕</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                ))}
+                <Text style={s.invitedCaption}>Waiting for them to accept — they're not in the space yet.</Text>
+              </View>
+            )}
+            {visibleMembers.map(pk => {
+              const isThisAdmin = adminSet.has(pk);
+              const isThisOwner = false; // owner pk isn't threaded today; ADMIN covers the tag
+              const isMe = pk === currentUserPubkey;
+              return (
+                <Pressable
+                  key={pk}
+                  style={s.memberRow2}
+                  disabled={!onOpenMember || isMe}
+                  onPress={() => onOpenMember?.(pk)}
+                  accessibilityLabel={`member-${pk}`}>
+                  <GradientAvatar seed={npubFor(pk)} size={32} radius={16} />
+                  <View style={s.memberText}>
+                    <Text style={s.memberName} numberOfLines={1}>{memberName(pk)}</Text>
+                    <Text style={s.memberNpub} numberOfLines={1}>{npubShort(pk)}</Text>
+                  </View>
+                  {isMe && <Text style={s.memberYou}>you</Text>}
+                  {approvedNow.has(pk) && <Text style={s.memberNew}>NEW</Text>}
+                  {(isThisAdmin || isThisOwner) && <Text style={s.memberAdmin}>ADMIN</Text>}
+                  {isAdmin && !isMe && (
+                    <View style={s.memberActions}>
+                      {!isThisAdmin && onAddMember && (
+                        <Pressable style={s.promoteBtn} onPress={() => onAddMember(pk, true)} accessibilityLabel={`promote-${pk}`}>
+                          <Text style={s.promoteTxt}>Promote</Text>
+                        </Pressable>
+                      )}
+                      {isThisAdmin && onAddMember && (
+                        <Pressable style={s.demoteBtn} onPress={() => onAddMember(pk, false)} accessibilityLabel={`demote-${pk}`}>
+                          <Text style={s.demoteTxt}>Demote</Text>
+                        </Pressable>
+                      )}
+                      {isOwner && onTransfer && (
+                        <Pressable style={s.transferBtn} onPress={() => onTransfer(pk)} accessibilityLabel={`transfer-${pk}`}>
+                          <Text style={s.transferTxt}>Owner</Text>
+                        </Pressable>
+                      )}
+                      <Pressable style={s.kickBtn} onPress={() => onKick(pk)} accessibilityLabel={`kick-${pk}`}>
+                        <Text style={s.kickText}>Kick</Text>
+                      </Pressable>
+                    </View>
+                  )}
+                </Pressable>
+              );
+            })}
+            {members.length === 0 && <Text style={s.empty}>No members loaded yet.</Text>}
+            {hiddenMemberCount > 0 && (
+              <Pressable style={s.moreMembers} onPress={() => setMembersExpanded(true)} accessibilityLabel="more-members">
+                <Text style={s.moreMembersText}>+ {hiddenMemberCount} more member{hiddenMemberCount === 1 ? '' : 's'}</Text>
+              </Pressable>
+            )}
+          </View>
+
+          {isAdmin && onEditGroup && (
+            <Pressable style={s.sheetEditBtn} onPress={() => setEditOpen(true)} accessibilityLabel="edit-group">
+              <Text style={s.sheetEditText}>Edit {broadcast ? 'channel' : 'group'}</Text>
+            </Pressable>
+          )}
+          {isOwner && onDelete ? (
+            <Pressable style={s.leaveBtn} onPress={onDelete}>
+              <Text style={s.leaveBtnText}>Delete {broadcast ? 'channel' : 'group'}</Text>
+            </Pressable>
+          ) : isMember ? (
+            <Pressable style={s.leaveBtn} onPress={() => { setScreen('chat'); onLeave(); }}>
+              <Text style={s.leaveBtnText}>Leave {broadcast ? 'channel' : 'group'}</Text>
+            </Pressable>
+          ) : null}
+        </ScrollView>
+        {onEditGroup && (
+          <EditChannelModal
+            visible={editOpen}
+            variant="group"
+            noun={broadcast ? 'channel' : 'group'}
+            showReactions={broadcast}
+            initial={{name, about, closed, isPrivate, gradient, reactions: configuredReactions, seed: groupId}}
+            isOwner={isOwner}
+            onClose={() => setEditOpen(false)}
+            onSave={v => {
+              // Type/privacy are immutable — preserve the created closed/private/broadcast flags.
+              onEditGroup({
+                name: v.name,
+                about: v.about,
+                closed: v.closed,
+                private: v.private,
+                gradient: v.gradient,
+                broadcast,
+              });
+              // Private-channel reactions ride the client settings doc (the relay drops them from 9002).
+              if (broadcast) onSaveReactions?.(v.reactions);
+            }}
+            onDelete={onDelete}
+          />
+        )}
+      </View>
+    );
+  }
+
   return (
     <View style={s.root}>
       {/* Header */}
@@ -1047,28 +1243,12 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         </View>
       )}
 
-      {/* Pending join requests (admin only) */}
-      {isAdmin && pending.length > 0 && (
-        <View style={s.pendingPanel}>
-          <Text style={s.pendingTitle}>Join requests ({pending.length})</Text>
-          {pending.map(pk => (
-            <View key={pk} style={s.memberRow}>
-              <GradientAvatar seed={npubFor(pk)} size={24} style={s.avatar} />
-              <Text style={s.memberId} numberOfLines={1}>{short(pk)}</Text>
-              <View style={s.memberActions}>
-                <Pressable style={s.approveBtn} onPress={() => onApprove?.(pk)} accessibilityLabel={`approve-${pk}`}>
-                  <Text style={s.approveText}>Approve</Text>
-                </Pressable>
-                <Pressable style={s.denyBtn} onPress={() => onDeny?.(pk)} accessibilityLabel={`deny-${pk}`}>
-                  <Text style={s.denyText}>Deny</Text>
-                </Pressable>
-              </View>
-            </View>
-          ))}
-        </View>
-      )}
+      {/* Join requests live on the MANAGE page now (quick sheet → ⚙️ Manage, badge = pending
+          count) — the old inline approve/deny panel is gone (membership handoff). */}
 
-      {/* Group info bottom sheet (tap header) — members, mute, leave. */}
+      {/* QUICK-ACTIONS sheet (tap header) — membership handoff: quick actions ONLY. Members,
+          requests, invites and editing all live on the full Manage page (⚙️ row below, which
+          carries the pending-request count badge). */}
       <Modal visible={infoOpen} transparent animationType="slide" onRequestClose={() => setInfoOpen(false)}>
         <Pressable style={s.sheetBackdrop} onPress={() => setInfoOpen(false)} />
         <View style={s.infoSheet}>
@@ -1083,106 +1263,48 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               {about ? <Text style={s.sheetAbout}>{about}</Text> : null}
             </View>
 
-            <View style={s.memberCard}>
-              <Text style={s.memberCardLabel}>MEMBERS · {members.length}</Text>
-              {members.map(pk => {
-                const isThisAdmin = adminSet.has(pk);
-                const isMe = pk === currentUserPubkey;
-                return (
-                  <Pressable
-                    key={pk}
-                    style={s.memberRow2}
-                    disabled={!onOpenMember || isMe}
-                    onPress={() => onOpenMember?.(pk)}
-                    accessibilityLabel={`member-${pk}`}>
-                    <GradientAvatar seed={npubFor(pk)} size={40} radius={20} />
-                    <View style={s.memberText}>
-                      <Text style={s.memberName} numberOfLines={1}>{memberName(pk)}</Text>
-                      <Text style={s.memberNpub} numberOfLines={1}>{npubShort(pk)}</Text>
-                    </View>
-                    {isThisAdmin && <Text style={s.memberAdmin}>ADMIN</Text>}
-                    {isMe && <Text style={s.memberYou}>you</Text>}
-                    {isAdmin && !isMe && (
-                      <View style={s.memberActions}>
-                        {!isThisAdmin && onAddMember && (
-                          <Pressable style={s.promoteBtn} onPress={() => onAddMember(pk, true)} accessibilityLabel={`promote-${pk}`}>
-                            <Text style={s.promoteTxt}>Promote</Text>
-                          </Pressable>
-                        )}
-                        {isThisAdmin && onAddMember && (
-                          <Pressable style={s.demoteBtn} onPress={() => onAddMember(pk, false)} accessibilityLabel={`demote-${pk}`}>
-                            <Text style={s.demoteTxt}>Demote</Text>
-                          </Pressable>
-                        )}
-                        {isOwner && onTransfer && (
-                          <Pressable style={s.transferBtn} onPress={() => onTransfer(pk)} accessibilityLabel={`transfer-${pk}`}>
-                            <Text style={s.transferTxt}>Owner</Text>
-                          </Pressable>
-                        )}
-                        <Pressable style={s.kickBtn} onPress={() => onKick(pk)} accessibilityLabel={`kick-${pk}`}>
-                          <Text style={s.kickText}>Kick</Text>
-                        </Pressable>
-                      </View>
-                    )}
-                  </Pressable>
-                );
-              })}
-              {members.length === 0 && <Text style={s.empty}>No members loaded yet.</Text>}
-              {isAdmin && onAddMember && (
-                <Pressable style={s.addMemberBtn} onPress={() => { setInfoOpen(false); setAddMemberOpen(true); }} accessibilityLabel="add-member">
-                  <Text style={s.addMemberText}>+ Add member by pubkey</Text>
-                </Pressable>
-              )}
-            </View>
-
-            {/* Invite a member (private channels): a unique, targeted invite the recipient must accept. */}
-            {onInviteMember && isAdmin && (isPrivate || closed) && (
-              <View style={s.memberCard}>
-                <Text style={s.memberCardLabel}>INVITE A MEMBER</Text>
-                <Text style={s.inviteHint}>Send a private invite by npub. They choose to join to get in.</Text>
-                <View style={s.inviteRow}>
-                  <TextInput
-                    style={s.inviteInput}
-                    value={inviteNpub}
-                    onChangeText={setInviteNpub}
-                    placeholder="npub1…"
-                    placeholderTextColor={colors.textMuted}
-                    autoCapitalize="none"
-                    autoCorrect={false}
-                    accessibilityLabel="invite-npub"
-                  />
-                  <Pressable style={s.inviteBtn} onPress={sendInvite} accessibilityLabel="send-invite">
-                    <Text style={s.inviteBtnText}>Send invite</Text>
-                  </Pressable>
-                </View>
-                <Pressable
-                  style={s.copyInviteBtn}
-                  onPress={() => {
-                    Clipboard.setString(buildInviteLink(groupId));
-                    setInviteLinkCopied(true);
-                    setTimeout(() => setInviteLinkCopied(false), 2000);
-                  }}
-                  accessibilityLabel="copy-invite-link">
-                  <Text style={s.copyInviteText}>{inviteLinkCopied ? 'Copied ✓' : '🔗 Copy invite link'}</Text>
-                </Pressable>
-              </View>
+            {canManage && (
+              <Pressable
+                style={s.quickRow}
+                onPress={() => { setInfoOpen(false); setScreen('manage'); }}
+                accessibilityLabel="open-manage">
+                <Text style={s.quickRowText}>⚙️ {manageLabel}</Text>
+                <View style={s.quickRowSpacer} />
+                {showRequests && pendingReqCount > 0 && (
+                  <View style={s.reqBadge} accessibilityLabel="pending-requests-badge">
+                    <Text style={s.reqBadgeText}>{pendingReqCount}</Text>
+                  </View>
+                )}
+                <Text style={s.quickRowChevron}>›</Text>
+              </Pressable>
             )}
-
+            {shareToken ? (
+              <Pressable
+                style={s.quickRow}
+                onPress={() => {
+                  Clipboard.setString(shareToken);
+                  setShareCopied(true);
+                  setTimeout(() => setShareCopied(false), 1800);
+                }}
+                accessibilityLabel="share-space">
+                <Text style={s.quickRowText}>
+                  {shareCopied ? '✓ Link copied — paste it in any chat or post' : `🔗 Share ${broadcast ? 'channel' : 'group'}`}
+                </Text>
+              </Pressable>
+            ) : null}
             <Pressable style={s.muteRow} onPress={handleMuteToggle}>
               <Text style={s.muteLabel}>🔕 Mute notifications</Text>
               <Switch value={muted} onValueChange={handleMuteToggle} trackColor={{true: colors.accent, false: colors.borderLight}} thumbColor={colors.onAccent} />
             </Pressable>
-
-            {isAdmin && onEditGroup && (
-              <Pressable style={s.sheetEditBtn} onPress={() => { setInfoOpen(false); setEditOpen(true); }} accessibilityLabel="edit-group">
-                <Text style={s.sheetEditText}>Edit group</Text>
+            {isOwner && onDelete ? (
+              <Pressable style={s.leaveBtn} onPress={() => { setInfoOpen(false); onDelete(); }}>
+                <Text style={s.leaveBtnText}>Delete {broadcast ? 'channel' : 'group'}</Text>
               </Pressable>
-            )}
-            {isMember && (
+            ) : isMember ? (
               <Pressable style={s.leaveBtn} onPress={() => { setInfoOpen(false); onLeave(); }}>
-                <Text style={s.leaveBtnText}>Leave group</Text>
+                <Text style={s.leaveBtnText}>Leave {broadcast ? 'channel' : 'group'}</Text>
               </Pressable>
-            )}
+            ) : null}
           </ScrollView>
         </View>
       </Modal>
@@ -1282,7 +1404,6 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       )}
 
       {/* Modals */}
-      <AddMemberModal visible={addMemberOpen} onClose={() => setAddMemberOpen(false)} onAdd={(pk, a) => onAddMember?.(pk, a)} onGetPhonebook={onGetPhonebook} existingMembers={members} />
       {onEditGroup && (
         <EditChannelModal
           visible={editOpen}
@@ -1451,8 +1572,74 @@ const s = StyleSheet.create({
   memberText: {flex: 1, minWidth: 0},
   memberName: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
   memberNpub: {color: colors.link, fontSize: typeScale.caption, fontFamily: 'monospace', marginTop: 1},
-  memberAdmin: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
+  memberAdmin: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold, backgroundColor: colors.accentSoft, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, overflow: 'hidden'},
   memberYou: {color: colors.textMuted, fontSize: typeScale.caption},
+  memberNew: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold, backgroundColor: colors.accentSoft, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, overflow: 'hidden'},
+  // ── Membership handoff: quick sheet rows / Manage page / Add people ──
+  quickRow: {flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: radius.md, paddingHorizontal: 14, paddingVertical: 12, gap: 8},
+  quickRowText: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold, flexShrink: 1},
+  quickRowSpacer: {flex: 1},
+  quickRowChevron: {color: colors.textMuted, fontSize: typeScale.body},
+  reqBadge: {backgroundColor: colors.accent, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 2, minWidth: 20, alignItems: 'center'},
+  reqBadgeText: {color: colors.onAccent, fontSize: 11, fontWeight: weight.bold},
+  apHeaderRow: {borderBottomWidth: 1, borderBottomColor: colors.border},
+  apBack: {color: colors.accent, fontSize: 14, fontWeight: weight.semibold, paddingHorizontal: 12, paddingVertical: 9},
+  apIntro: {paddingHorizontal: 14, paddingTop: 12, paddingBottom: 8},
+  apTitle: {color: colors.textPrimary, fontSize: 19, fontWeight: weight.bold},
+  apSub: {color: colors.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 4},
+  apSearch: {flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 10, paddingHorizontal: 12, marginTop: 11},
+  apSearchIcon: {fontSize: 14, opacity: 0.7},
+  apSearchInput: {flex: 1, color: colors.textPrimary, fontSize: 14, paddingVertical: 9},
+  apListLabel: {color: colors.textMuted, fontSize: 11, fontWeight: weight.bold, letterSpacing: 0.8, paddingHorizontal: 16, paddingTop: 6, paddingBottom: 4},
+  apList: {flex: 1},
+  apRow: {flexDirection: 'row', alignItems: 'center', gap: 11, paddingHorizontal: 16, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: colors.border},
+  apRowInvited: {opacity: 0.6},
+  apCheckSpacer: {width: 22, height: 22},
+  apCheckOn: {width: 22, height: 22, borderRadius: 11, backgroundColor: colors.accent, alignItems: 'center', justifyContent: 'center'},
+  apCheckOnText: {color: colors.onAccent, fontSize: 12, fontWeight: weight.bold},
+  apCheckOff: {width: 22, height: 22, borderRadius: 11, borderWidth: 1.5, borderColor: colors.borderLight},
+  apFooter: {padding: 10, borderTopWidth: 1, borderTopColor: colors.border},
+  apSendBtn: {backgroundColor: colors.accent, borderRadius: 999, paddingVertical: 13, alignItems: 'center'},
+  apSendBtnText: {color: colors.onAccent, fontSize: 15, fontWeight: weight.semibold},
+  apSendDisabled: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 999, paddingVertical: 13, alignItems: 'center'},
+  apSendDisabledText: {color: colors.textMuted, fontSize: 15, fontWeight: weight.semibold},
+  mgScroll: {padding: 16, paddingBottom: space.xl, gap: 0},
+  mgHead: {flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 18},
+  mgHeadText: {flex: 1, minWidth: 0},
+  mgName: {color: colors.textPrimary, fontSize: 19, fontWeight: weight.bold},
+  mgSub: {color: colors.textMuted, fontSize: 12.5, marginTop: 2},
+  mgLabelRow: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8, marginTop: 4},
+  mgLabel: {color: colors.textMuted, fontSize: 11, fontWeight: weight.bold, letterSpacing: 0.8},
+  mgLabelSpacer: {flex: 1},
+  addPeopleChip: {backgroundColor: colors.tagBg, borderRadius: 999, paddingHorizontal: 12, paddingVertical: 6},
+  addPeopleChipText: {color: colors.accent, fontSize: 12.5, fontWeight: weight.semibold},
+  reqCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 12, paddingHorizontal: 13, paddingVertical: 12, marginBottom: 8},
+  reqHead: {flexDirection: 'row', alignItems: 'center', gap: 10},
+  reqHeadText: {flex: 1, minWidth: 0},
+  reqName: {color: colors.textPrimary, fontSize: 14.5, fontWeight: weight.semibold},
+  reqNpub: {color: colors.link, fontSize: 11, fontFamily: 'monospace', marginTop: 1},
+  reqWhen: {color: colors.textMuted, fontSize: 11.5},
+  reqNote: {backgroundColor: colors.surfaceAlt, borderLeftWidth: 2, borderLeftColor: colors.borderLight, borderTopRightRadius: 8, borderBottomRightRadius: 8, paddingHorizontal: 11, paddingVertical: 8, color: colors.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 9},
+  reqActions: {flexDirection: 'row', gap: 8, marginTop: 11},
+  reqApprove: {flex: 1, backgroundColor: colors.accent, borderRadius: 999, paddingVertical: 8, alignItems: 'center'},
+  reqApproveText: {color: colors.onAccent, fontSize: 13, fontWeight: weight.semibold},
+  reqDecline: {flex: 1, borderWidth: 1, borderColor: colors.borderLight, borderRadius: 999, paddingVertical: 8, alignItems: 'center'},
+  reqDeclineText: {color: colors.textSecondary, fontSize: 13, fontWeight: weight.semibold},
+  reqApproved: {color: colors.accent, fontSize: 13, fontWeight: weight.semibold, marginTop: 10},
+  reqDeclined: {color: colors.textMuted, fontSize: 12.5, marginTop: 10},
+  reqFooter: {color: colors.textMuted, fontSize: 11.5, lineHeight: 17, marginBottom: 18},
+  reqEmpty: {backgroundColor: colors.surface, borderWidth: 1, borderStyle: 'dashed', borderColor: colors.borderLight, borderRadius: 12, padding: 14, alignItems: 'center', marginBottom: 18},
+  reqEmptyText: {color: colors.textMuted, fontSize: 13},
+  invitedStrip: {paddingBottom: 12, marginBottom: 12, borderBottomWidth: 1, borderBottomColor: colors.border, gap: 11},
+  invitedRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
+  invitedAvatar: {opacity: 0.65},
+  invitedName: {color: colors.textSecondary, fontSize: typeScale.body, fontWeight: weight.semibold},
+  invitedNpub: {color: colors.textMuted, fontSize: typeScale.caption, fontFamily: 'monospace', marginTop: 1},
+  invitedTag: {color: colors.textMuted, fontSize: typeScale.micro, fontWeight: weight.bold, letterSpacing: 0.4, borderWidth: 1, borderColor: colors.borderLight, paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, overflow: 'hidden'},
+  invitedRevoke: {color: colors.textMuted, fontSize: 13, paddingHorizontal: 4},
+  invitedCaption: {color: colors.textMuted, fontSize: 11.5, lineHeight: 16},
+  moreMembers: {marginTop: 12, paddingTop: 11, borderTopWidth: 1, borderTopColor: colors.border},
+  moreMembersText: {color: colors.accent, fontSize: 13, fontWeight: weight.semibold},
   muteRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: colors.surface, borderRadius: radius.md, paddingHorizontal: 14, paddingVertical: 12},
   muteLabel: {color: colors.textPrimary, fontSize: typeScale.body},
   sheetEditBtn: {backgroundColor: colors.surface, borderRadius: radius.md, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.border},

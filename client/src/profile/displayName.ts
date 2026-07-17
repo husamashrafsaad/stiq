@@ -38,11 +38,17 @@ const SOH = String.fromCharCode(1);
 /** Max length of the gradient wire payload, to keep the header small and unbreakable. */
 const MAX_GRADIENT_WIRE = 64;
 
-// Two leading control-delimited headers may precede a body, in either order:
+// Leading control-delimited headers may precede a body, in any order:
 //   SOH 'n' <name> SOH      — the author's display name
 //   SOH 'g' <wire> SOH      — the author's gradient identity (opaque compact form)
+//   SOH 'i' <wire> SOH      — a space-invite payload (base64url; see channels/membership.ts).
+//                             Parsed here ONLY so every renderer strips it like the identity
+//                             headers — the invite semantics live entirely in membership.ts.
 const NAME_RE = new RegExp(`^${SOH}n([^${SOH}\\n]{0,${MAX_DISPLAY_NAME}})${SOH}`);
 const GRAD_RE = new RegExp(`^${SOH}g([^${SOH}\\n]{0,${MAX_GRADIENT_WIRE}})${SOH}`);
+/** Max length of an invite frame's wire (matches membership.ts MAX_INVITE_WIRE). */
+const MAX_INVITE_WIRE = 600;
+const INVITE_RE = new RegExp(`^${SOH}i([A-Za-z0-9_-]{0,${MAX_INVITE_WIRE}})${SOH}`);
 
 /** Strip control characters and clamp length so a name can't break the header framing. */
 export function sanitizeName(name: string): string {
@@ -62,11 +68,12 @@ function sanitizeWire(wire: string): string {
   return out.slice(0, MAX_GRADIENT_WIRE);
 }
 
-/** Consume any leading identity headers (name and/or gradient, any order) off `body`. */
-function parseHeaders(body: string): {name?: string; gradient?: string; text: string} {
+/** Consume any leading identity/invite headers (any order) off `body`. */
+function parseHeaders(body: string): {name?: string; gradient?: string; invite?: string; text: string} {
   let rest = body;
   let name: string | undefined;
   let gradient: string | undefined;
+  let invite: string | undefined;
   for (;;) {
     const nm = NAME_RE.exec(rest);
     if (nm) {
@@ -80,9 +87,15 @@ function parseHeaders(body: string): {name?: string; gradient?: string; text: st
       rest = rest.slice(gm[0].length);
       continue;
     }
+    const im = INVITE_RE.exec(rest);
+    if (im) {
+      invite = im[1] ?? '';
+      rest = rest.slice(im[0].length);
+      continue;
+    }
     break;
   }
-  return {name, gradient, text: rest};
+  return {name, gradient, invite, text: rest};
 }
 
 /** Prefix an outgoing body with the sender's display-name header (no-op if name is empty). */
@@ -108,6 +121,21 @@ export function encodeIdentityHeader(text: string, myName: string, gradientWire:
 /** The author's claimed gradient wire (if any), from any plaintext authored body. */
 export function decodeGradientHeader(body: string): string | undefined {
   return parseHeaders(body).gradient || undefined;
+}
+
+/** Prefix an outgoing body with a space-invite frame (opaque base64url wire; see membership.ts). */
+export function encodeInviteHeader(text: string, inviteWire: string): string {
+  // The wire is producer-controlled base64url so it can never collide with the SOH framing; the
+  // length guard mirrors INVITE_RE so an oversized frame is dropped rather than half-framed.
+  if (!inviteWire || inviteWire.length > MAX_INVITE_WIRE || !/^[A-Za-z0-9_-]+$/.test(inviteWire)) {
+    return text;
+  }
+  return `${SOH}i${inviteWire}${SOH}${text}`;
+}
+
+/** The space-invite wire (if any) framed at the head of a received body. */
+export function decodeInviteHeader(body: string): string | undefined {
+  return parseHeaders(body).invite || undefined;
 }
 
 /** Split a received body into the author's claimed name (if any) and the visible text. Strips the

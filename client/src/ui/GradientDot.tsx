@@ -4,7 +4,7 @@ import type {GradientSpec} from '../media/gradient';
 
 /**
  * A small circular gradient avatar used as a timeline/list bullet. Shared by the
- * Log tab views (previously a local `Dot` in GuideAndLog and LogPostView).
+ * Log tab views (previously a local `Dot` in the Log tab and LogPostView).
  */
 export function GradientDot({
   size,

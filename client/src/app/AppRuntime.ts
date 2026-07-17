@@ -144,8 +144,10 @@ import {DraftStore} from '../feed/drafts';
 import {
   DisplayNameStore,
   encodeIdentityHeader,
+  encodeInviteHeader,
   decodeNameHeader,
   decodeGradientHeader,
+  decodeInviteHeader,
 } from '../profile/displayName';
 import {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
@@ -199,13 +201,16 @@ import {
   groupSummariesForIds,
   groupMembers as groupMembersOf,
   groupAdmins as groupAdminsOf,
+  isGroupAdmin as isGroupAdminOf,
   isGroupOwner as isGroupOwnerOf,
   groupPending as groupPendingOf,
   groupState as groupStateOf,
   groupChatMessages as groupChatMessagesOf,
   groupRepliesByParent,
+  isGroupMember as isGroupMemberOf,
   messageEpoch,
   eventGroupId,
+  stateGroupId,
   newGroupId,
   type GroupMeta,
   type GroupSummary,
@@ -221,13 +226,39 @@ import {
 import {spaceAutoHidden, type SpaceAutoModConfig} from '../moderation/spaceAutoModeration';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {
+  encodeJoinNotePayload,
+  parseJoinNotePayload,
+  encodeJoinNoteContent,
+  parseJoinNoteContent,
+  latestJoinRequests,
+  isInviteAccept,
+  encodeInvitePayload,
+  parseInvitePayload,
+  spaceInvitesDTag,
+  encodeInvitesDoc,
+  parseInvitesDoc,
+  foldInvites,
+  loadMyJoinRequests,
+  saveMyJoinRequests,
+  loadDismissedInvites,
+  saveDismissedInvites,
+  KIND_SPACE_INVITES,
+  type InvitePayload,
+  type JoinNotePayload,
+  type SpaceInvite,
+  type MyJoinRequest,
+  type SpaceInvitesDoc,
+} from '../channels/membership';
+import {encodeSpaceEmbed} from '../channels/spaceEmbed';
+import {
   loadEncryptedSpaces,
   addEncryptedSpace,
   isEncryptedSpace,
 } from '../channels/encryptedSpaces';
-import {buildInviteLink, parseInviteLink} from '../channels/invite';
+import {parseInviteLink} from '../channels/invite';
 import {
   decryptForSpace,
+  encryptForSpace,
   mintGroupKey,
   parseKeyDelivery,
   setSpaceKeyStorage,
@@ -247,12 +278,14 @@ import {
   currentModerators,
   currentLimits,
   currentPermissions,
+  organizerHex,
   scopesFor,
   currentModLimits,
   currentCommunityConfig,
   currentFeaturedSpaces,
   currentGuide,
   currentGovernance,
+  currentLogPage,
   currentStoragePolicy,
   currentSeededBridges,
   toRetentionPolicy,
@@ -264,7 +297,7 @@ import {
   type Limits,
   type Permissions,
 } from '../moderation/organizerConfig';
-import {resolveFeatured, type FeaturedRow} from '../channels/featured';
+import {resolveLogPage, legacyLogPageDoc, type LogHearthData} from '../channels/logPage';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
 import {SessionManager} from '../onboarding/session';
 import type {Session} from '../onboarding/enrollment';
@@ -373,6 +406,7 @@ import {
   allCommentsMuteId,
   type NotifItem,
 } from '../notifications/notifications';
+import {setLogPagePrefsSlot, ensureLogPagePrefsLoaded} from './logPagePrefs';
 import {
   ensurePrefsLoaded,
   getPrefs,
@@ -395,6 +429,7 @@ const EMPTY_IDS: string[] = [];
 const EMPTY_CONVERSATIONS: Conversation[] = [];
 const EMPTY_CHANNELS: Channel[] = [];
 const EMPTY_GROUPS: GroupSummary[] = [];
+const EMPTY_SPACE_INVITES: IncomingSpaceInvite[] = [];
 const EMPTY_SCOPES: readonly ModScope[] = [];
 
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
@@ -551,6 +586,23 @@ export interface AppRuntimeDeps {
   requestRelayReconnect?: () => void;
 }
 
+/**
+ * One incoming space invitation (membership handoff): lifted off an invite DM's SOH-i frame and
+ * rendered as the accept-first consent card at the top of the Channels inbox. Nothing is shared
+ * with the space until the user accepts.
+ */
+export interface IncomingSpaceInvite {
+  groupId: string;
+  /** Space name snapshot carried by the invite (render offline; live 39000 may correct it later). */
+  name?: string;
+  kindWord: 'Private channel' | 'Group chat';
+  memberCount?: number;
+  /** The inviter's pubkey (the DM sender). */
+  inviter: string;
+  /** Invite DM timestamp (newest invite per space wins). */
+  at: number;
+}
+
 export interface AppSnapshot {
   enrolled: boolean;
   lock: LockState;
@@ -563,6 +615,11 @@ export interface AppSnapshot {
   subscribedChannelIds: string[];
   /** NIP-29 managed groups the user is a member of (from cached relay state). */
   groups: GroupSummary[];
+  /**
+   * Incoming space invitations (accept-first consent cards atop the Channels inbox). Sourced from
+   * DM-delivered invite frames; dismissed / already-member / already-accepted entries filtered.
+   */
+  spaceInvites: IncomingSpaceInvite[];
   /** Hex pubkey of the enrolled user, or null before enrollment. */
   currentUserPubkey: string | null;
   /** Whether the current user is a configured moderator. */
@@ -957,6 +1014,32 @@ export class AppRuntime {
    * what makes a created/joined group appear and survive a restart. Loaded in init().
    */
   private joinedGroups = new Set<string>();
+  /**
+   * My OUTSTANDING join requests (membership handoff), keyed by group id — the requester side of
+   * the silent-decline contract: the relay's Pending set is the ADMINS' view; this local record is
+   * what keeps the requester rendering "pending" even after a silent decline cleared them there.
+   * Cleared only by withdraw (9022) or by actually becoming a member (39002 lists me). Persisted
+   * per identity slot (a 9021 is signed by one npub). Loaded in loadWorkspaceState.
+   */
+  private myJoinRequests: Record<string, MyJoinRequest> = {};
+  /** Space ids whose incoming invite was dismissed with "Not now" (local-only; per slot). */
+  private dismissedInvites = new Set<string>();
+  /**
+   * Incoming space invites lifted off decrypted DM bodies (the SOH-i frame; see ingestDecrypted),
+   * newest per space. Session-lived — rebuilt from the decrypted-wrap cache each run, exactly like
+   * the inbox itself. Never persisted (derives from DMs which are themselves never persisted
+   * decrypted).
+   */
+  private readonly incomingInvites = new Map<string, {payload: InvitePayload; inviter: string; at: number}>();
+  /** Decrypted join-request intro notes, keyed by 9021 event id (null = undecryptable-for-me). */
+  private readonly _joinNoteCache = new Map<string, JoinNotePayload | null>();
+  /** 9021 ids currently being unsealed, so the async decrypt kicks once per event. */
+  private readonly _joinNoteInflight = new Set<string>();
+  /** `<groupId>:<pubkey>` pairs this session already auto-approved (invited accepts) — guards the
+   *  approve → 39004 re-emit → handleIncomingEvent loop from double-firing. */
+  private readonly _autoApproved = new Set<string>();
+  /** Group ids whose 39000/39001/39002 preview fetch was already requested this session. */
+  private readonly _previewFetched = new Set<string>();
   /**
    * Channel coordinates whose view is CURRENTLY on screen and therefore holds a scoped kind-1311
    * subscription (config's SCOPED_CHANNEL_SYNC). Deliberately NOT persisted and not a membership
@@ -1734,6 +1817,11 @@ export class AppRuntime {
     // reload it, so two identities on one device never share notification state (finding D1). Runs on
     // init AND on every switch (activateWorkspace → loadWorkspaceState), mirroring drafts.reload(slotId).
     await setNotificationAccount(slotId);
+    // Log-tab member prefs (the tucked-note dismissals + mod-log layout) switch and eagerly load
+    // here too — the runtime owns per-account state switching, and the eager load is what lets the
+    // Log tab read the tucked state synchronously on its very first paint (no flash — STATES §2).
+    setLogPagePrefsSlot(slotId);
+    await ensureLogPagePrefsLoaded();
     // The remaining ~11 hydrations read disjoint keystore keys into disjoint in-memory fields, so run
     // them concurrently instead of as a serial await chain (the splash is held for this whole block via
     // init()'s first emit()). Two real ordering constraints are preserved:
@@ -1763,6 +1851,9 @@ export class AppRuntime {
       this.hydratePerSlotSecureReads(),
       // Joined groups are per-ACCOUNT (slot) namespaced (security-audit siloing), not per-community.
       loadJoinedGroups(slotId).then(g => { this.joinedGroups = new Set(g); }),
+      // My outstanding join requests + dismissed invites (membership handoff) — same slot siloing.
+      loadMyJoinRequests(slotId).then(m => { this.myJoinRequests = m; }),
+      loadDismissedInvites(slotId).then(ids => { this.dismissedInvites = new Set(ids); }),
       // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
       // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
       loadEncryptedSpaces(slotId),
@@ -3223,24 +3314,46 @@ export class AppRuntime {
   }
 
   /**
-   * The organizer's curated featured-space rail for the Log tab, resolved against live metadata.
+   * The Log tab's hearth — the organizer's stiq:log-page doc resolved against live metadata
+   * (channels/logPage.ts). Falls back to a doc synthesized from the LEGACY guide + featured docs
+   * when the organizer hasn't published the new page yet, so an existing community still renders
+   * its rules and curated rail. Null only when there is nothing at all to show.
    *
    * Groups are looked up individually via groupStateOf rather than from the snapshot's `groups`
-   * list: that list holds only the groups this member has JOINED, but the organizer may feature a
-   * group the member hasn't joined yet — which is the whole point of featuring it. A ref with no
+   * list: that list holds only the groups this member has JOINED, but the organizer may pick a
+   * group the member hasn't joined yet — which is the whole point of picking it. A ref with no
    * cached metadata still yields a row (marked unreachable), never a silent drop.
    */
-  getFeaturedSpaces(): FeaturedRow[] {
-    const featured = currentFeaturedSpaces(this.deps.store, this.organizerNpub());
-    if (!featured || featured.length === 0) return [];
-    const groups = featured
-      .filter(f => f.type === 'group')
-      .map(f => groupStateOf(this.deps.store, f.ref))
+  getLogPage(): LogHearthData | null {
+    const org = this.organizerNpub();
+    const doc =
+      currentLogPage(this.deps.store, org) ??
+      legacyLogPageDoc(
+        currentGuide(this.deps.store, org),
+        currentFeaturedSpaces(this.deps.store, org),
+      );
+    const groups = doc.picks
+      .filter(p => p.type === 'group')
+      .map(p => groupStateOf(this.deps.store, p.ref))
       .filter((g): g is GroupState => !!g);
-    // A featured user renders the viewer's own learned identity (display name + gradient), so a
-    // rename/regradient the viewer has seen follows here too — exactly as a channel follows its
-    // owner's title. getIdentity is the cheap name+gradient lookup (no Profile build).
-    return resolveFeatured(featured, this.listChannels(), groups, pk => this.getIdentity(pk));
+    const orgHex = organizerHex(org);
+    const orgIdentity = orgHex ? this.getIdentity(orgHex) : undefined;
+    return resolveLogPage(doc, {
+      channels: this.listChannels(),
+      groups,
+      userInfo: pk => this.getIdentity(pk),
+      organizer: orgHex
+        ? {pubkey: orgHex, name: orgIdentity?.name, gradient: orgIdentity?.gradient ?? null}
+        : undefined,
+      // Member counts exist only where membership is visible: a NIP-29 group's member list. A
+      // NIP-53 channel is blind by design — no subscriber roster — so its line stays absent.
+      memberCountOf: (ref, type) => {
+        if (type !== 'group') return undefined;
+        const n = groupMembersOf(this.deps.store, ref).length;
+        return n > 0 ? n : undefined;
+      },
+      nowMs: Date.now(),
+    });
   }
 
   /** Governance knobs (newcomer window + channel-create rule). */
@@ -3314,8 +3427,9 @@ export class AppRuntime {
       // (_summaryCacheByStore WeakMap keyed on the store, myPubkey, idsKey, and versionOf).
       // No double-caching needed here — the call is already O(1) on a cache hit.
       groups: this.enrolled
-        ? groupSummariesForIds(this.deps.store, this.joinedGroups, this.myPubkey)
+        ? groupSummariesForIds(this.deps.store, this.inboxGroupIds(), this.myPubkey)
         : [],
+      spaceInvites: this.enrolled ? this.getIncomingInvites() : [],
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator:
         this.enrolled && this.myPubkey
@@ -3373,6 +3487,7 @@ export class AppRuntime {
       channels: EMPTY_CHANNELS,
       subscribedChannelIds: EMPTY_IDS,
       groups: EMPTY_GROUPS,
+      spaceInvites: EMPTY_SPACE_INVITES,
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator: false,
       modScopes: EMPTY_SCOPES,
@@ -4875,14 +4990,6 @@ export class AppRuntime {
     return loadPinnedHistory(this.deps.store, postId, postAuthor);
   }
 
-  /**
-   * The organizer's community guide (kind-30078 d="stiq:guide"), or null. Organizer-signed config,
-   * not a member article — see currentGuide()'s note on why the blind-token gate forced this.
-   */
-  getGuide(): {title: string; content: string; updatedAt?: number} | null {
-    return currentGuide(this.deps.store, this.organizerNpub()) ?? null;
-  }
-
   private listChannels(): Channel[] {
     // Fast path: return the cached result if the LiveActivity bucket hasn't changed.
     // Mirror the versionOf runtime-narrowing pattern from channels/groups.ts:327+.
@@ -5567,9 +5674,7 @@ export class AppRuntime {
    * URL that could be logged, screenshotted, or forwarded outside the DM.
    */
   async inviteToGroup(groupId: string, recipientPubkey: string): Promise<void> {
-    const name = groupStateOf(this.deps.store, groupId)?.name ?? 'a private channel';
-    const link = buildInviteLink(groupId);
-    await this.sendDM(recipientPubkey, `You're invited to join "${name}" on Stiq.\n${link}`);
+    await this.inviteToSpace(groupId, [recipientPubkey]);
   }
 
   /**
@@ -5588,6 +5693,385 @@ export class AppRuntime {
     }
     await this.joinGroup(parsed.spaceId);
     return parsed.spaceId;
+  }
+
+  // ── Membership handoff: sealed-note join requests + accept-first invites ─────────────────────
+  // (design_handoff_membership; MEMBERSHIP_HANDOFF_PLAN.md. Relay untouched — 9021/9022/9000/9001
+  // already do everything; every new behaviour here is client-side.)
+
+  /**
+   * The group ids the Channels inbox lists: the joined set MINUS spaces where my join request is
+   * still outstanding and I'm not yet a member. A requested space is tracked (subscribed) so its
+   * state streams in, but the design keeps its pending life on the locked preview / embed CTA —
+   * it only becomes an inbox row once an admin lets me in (or immediately, for an open group,
+   * which records no request). Cheap: the extra membership check runs only for the (rare) ids
+   * with an outstanding request.
+   */
+  private inboxGroupIds(): string[] {
+    const ids = [...this.joinedGroups];
+    const pendingIds = Object.keys(this.myJoinRequests);
+    if (pendingIds.length === 0 || !this.myPubkey) return ids;
+    const me = this.myPubkey;
+    return ids.filter(
+      id => !this.myJoinRequests[id] || isGroupMemberOf(this.deps.store, id, me),
+    );
+  }
+
+  /**
+   * The viewer's relationship to a space, for the locked preview / embed CTA:
+   * 'member' | 'pending' | 'none'. A silent DECLINE never surfaces — the relay clears the admins'
+   * Pending entry but the local record keeps this reading 'pending', by design.
+   */
+  joinRequestStateFor(groupId: string): 'member' | 'pending' | 'none' {
+    if (this.myPubkey && isGroupMemberOf(this.deps.store, groupId, this.myPubkey)) return 'member';
+    return this.myJoinRequests[groupId] ? 'pending' : 'none';
+  }
+
+  /**
+   * One-shot scoped fetch hydrating a locked preview for a space the viewer is NOT in: 39000
+   * metadata (name/about/flags) + 39001/39002 (admin/member counts). Allowed for non-members —
+   * the relay's private-group read gate ships dark; the spec's visibility contract ("non-members
+   * see name/about/type/counts only") is what this feeds. Events land via the normal ingest gate.
+   */
+  previewSpace(groupId: string): void {
+    if (this._previewFetched.has(groupId)) return;
+    this._previewFetched.add(groupId);
+    this.deps.fetchByFilter?.([
+      {kinds: [GroupKind.Metadata, GroupKind.Admins, GroupKind.Members], '#d': [groupId]},
+    ]);
+  }
+
+  /** What the locked preview renders (from cached state; call previewSpace() to hydrate). */
+  getSpacePreview(groupId: string): {
+    name: string;
+    about?: string;
+    kindWord: 'Private channel' | 'Group chat';
+    memberCount: number;
+    adminCount: number;
+    gradient?: GradientSpec;
+  } | null {
+    const st = groupStateOf(this.deps.store, groupId);
+    if (!st) return null;
+    return {
+      name: st.name,
+      about: st.about,
+      kindWord: st.broadcast ? 'Private channel' : 'Group chat',
+      memberCount: groupMembersOf(this.deps.store, groupId).length,
+      adminCount: groupAdminsOf(this.deps.store, groupId).length,
+      gradient: st.gradient,
+    };
+  }
+
+  /**
+   * Request to join a space, with the optional "introduce yourself" note. The note (+ the
+   * requester's display name) is NIP-44-sealed PER ADMIN into the 9021's content — 9021 is not a
+   * scope-forced kind, so plaintext would be readable by any community member, and the spec
+   * promises "only the admins see this". No admins resolvable and no note → bare 9021 (unchanged
+   * wire). Records the local pending state that survives a silent decline.
+   */
+  async requestToJoin(groupId: string, note?: string): Promise<void> {
+    if (!this.identity) return;
+    const content = await this.sealJoinNoteFor(groupId, note?.trim() || undefined);
+    const event = await this.identity.sign(buildGroupJoinRequest(groupId, content));
+    await this.publishOptimistic(event);
+    await this.trackGroup(groupId);
+    this.myJoinRequests[groupId] = {sentAt: Math.floor(Date.now() / 1000)};
+    await saveMyJoinRequests(this.myJoinRequests, this.activeSlotId);
+    this.emit();
+  }
+
+  /** Withdraw an outstanding request (9022 clears the relay's Pending entry) — back to 'none'. */
+  async withdrawJoinRequest(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupLeaveRequest(groupId));
+    await this.publishOptimistic(event);
+    delete this.myJoinRequests[groupId];
+    await saveMyJoinRequests(this.myJoinRequests, this.activeSlotId);
+    await this.untrackGroup(groupId);
+    this.emit();
+  }
+
+  /** Seal `{name, note}` to each current admin (+ owner). '' when there is nothing to carry. */
+  private async sealJoinNoteFor(groupId: string, note?: string): Promise<string> {
+    if (!this.identity) return '';
+    const myName = this.displayNames.getMyName();
+    if (!note && !myName) return '';
+    const recipients = new Set(groupAdminsOf(this.deps.store, groupId));
+    const owner = groupStateOf(this.deps.store, groupId)?.owner;
+    if (owner) recipients.add(owner);
+    recipients.delete(this.myPubkey ?? '');
+    if (recipients.size === 0) return '';
+    const payload = encodeJoinNotePayload({n: myName || undefined, t: note});
+    const seals: Record<string, string> = {};
+    for (const pk of recipients) {
+      try {
+        seals[pk] = await this.identity.sealForPeer(pk, payload);
+      } catch {
+        // one unsealable admin (malformed pk) must not block the request
+      }
+    }
+    return encodeJoinNoteContent(seals);
+  }
+
+  /**
+   * The admin review queue for a space: the relay's authoritative 39004 pending set joined against
+   * the latest raw 9021 per requester (sealed note + request time). Entries whose pubkey is in the
+   * folded INVITED set are flagged so the UI routes them to the invited strip / auto-approve, not
+   * the visible queue. Kicks async unsealing of any not-yet-decrypted notes (emit() on arrival).
+   */
+  getJoinRequestQueue(groupId: string): {
+    pubkey: string;
+    at?: number;
+    name?: string;
+    note?: string;
+    invited: boolean;
+  }[] {
+    const pending = groupPendingOf(this.deps.store, groupId);
+    if (pending.length === 0) return [];
+    const raw = latestJoinRequests(this.deps.store, groupId);
+    const invited = new Set(this.getSpaceInvited(groupId).map(i => i.p));
+    return pending.map(pk => {
+      const ev = raw.get(pk);
+      const unsealed = ev ? this.unsealJoinNote(ev) : undefined;
+      return {
+        pubkey: pk,
+        at: ev?.created_at,
+        name: unsealed?.n ?? this.displayNames.nameFor(pk) ?? undefined,
+        note: unsealed?.t,
+        invited: invited.has(pk) || (ev ? isInviteAccept(ev) : false),
+      };
+    });
+  }
+
+  /** My seal off a 9021, decrypted once per event id (async; emit() re-renders on completion). */
+  private unsealJoinNote(ev: Event): JoinNotePayload | undefined {
+    const cached = this._joinNoteCache.get(ev.id);
+    if (cached !== undefined) return cached ?? undefined;
+    const seals = parseJoinNoteContent(ev.content);
+    const mine = this.myPubkey ? seals?.[this.myPubkey] : undefined;
+    if (!seals || !mine || !this.identity) {
+      this._joinNoteCache.set(ev.id, null);
+      return undefined;
+    }
+    if (!this._joinNoteInflight.has(ev.id)) {
+      this._joinNoteInflight.add(ev.id);
+      void this.identity
+        .openFromPeer(ev.pubkey, mine)
+        .then(plain => this._joinNoteCache.set(ev.id, parseJoinNotePayload(plain)))
+        .catch(() => this._joinNoteCache.set(ev.id, null))
+        .finally(() => {
+          this._joinNoteInflight.delete(ev.id);
+          this.emit();
+        });
+    }
+    return undefined;
+  }
+
+  /**
+   * Invite people to a space — accept-first, never a direct add. Each recipient gets a normal
+   * encrypted DM carrying the SOH-i invite frame (lifted into their inbox invitation card) plus a
+   * readable fallback line + the self-contained space embed card; membership changes ONLY when
+   * they accept (9021 an admin auto-approves). The outstanding invites are recorded in my
+   * per-author `space-invites:` doc so every admin sees the Invited strip and can revoke.
+   */
+  async inviteToSpace(groupId: string, pubkeys: string[]): Promise<void> {
+    if (!this.identity || pubkeys.length === 0) return;
+    const st = groupStateOf(this.deps.store, groupId);
+    const name = st?.name ?? 'a private space';
+    const memberCount = groupMembersOf(this.deps.store, groupId).length;
+    const wire = encodeInvitePayload({
+      g: groupId,
+      n: st?.name,
+      k: st?.broadcast ? 'channel' : 'group',
+      m: memberCount || undefined,
+    });
+    const embed = encodeSpaceEmbed({
+      kind: 39000,
+      owner: st?.owner ?? this.myPubkey ?? '',
+      identifier: groupId,
+      name: st?.name,
+      private: true,
+      gradient: st?.gradient,
+    });
+    const at = Math.floor(Date.now() / 1000);
+    for (const pk of pubkeys) {
+      if (pk === this.myPubkey) continue;
+      await this.sendDM(pk, `You're invited to join "${name}" on Stiq.\n${embed}`, undefined, wire);
+    }
+    await this.publishMyInvitesDoc(groupId, doc => {
+      const fresh = pubkeys.filter(pk => pk !== this.myPubkey);
+      const rest = doc.inv.filter(i => !fresh.includes(i.p));
+      return {
+        inv: [...rest, ...fresh.map(p => ({p, by: this.myPubkey ?? '', at}))],
+        rev: doc.rev.filter(r => !fresh.includes(r.p)), // a re-invite supersedes my old revoke
+      };
+    });
+  }
+
+  /** Revoke an outstanding invite (any admin may revoke any inviter's) — strip row's ✕. */
+  async revokeSpaceInvite(groupId: string, pubkey: string): Promise<void> {
+    await this.publishMyInvitesDoc(groupId, doc => ({
+      inv: doc.inv.filter(i => i.p !== pubkey),
+      rev: [...doc.rev.filter(r => r.p !== pubkey), {p: pubkey, at: Math.floor(Date.now() / 1000)}],
+    }));
+  }
+
+  /**
+   * The space's folded outstanding-invite set (the Invited strip): union of authorized authors'
+   * docs, latest add per target minus newer revokes minus current members. Authorized = admins +
+   * owner, plus every member for a non-broadcast group chat (the design's "anyone in a group chat
+   * can add people").
+   */
+  getSpaceInvited(groupId: string): SpaceInvite[] {
+    const docs: {author: string; doc: SpaceInvitesDoc}[] = [];
+    const dTag = spaceInvitesDTag(groupId);
+    const latestByAuthor = new Map<string, Event>();
+    for (const ev of this.deps.store.query({kinds: [KIND_SPACE_INVITES]})) {
+      if (!ev.tags.some(t => t[0] === 'd' && t[1] === dTag)) continue;
+      const cur = latestByAuthor.get(ev.pubkey);
+      if (!cur || ev.created_at > cur.created_at) latestByAuthor.set(ev.pubkey, ev);
+    }
+    for (const [author, ev] of latestByAuthor) {
+      const plain = this.openInvitesDoc(groupId, ev);
+      if (!plain) continue;
+      const doc = parseInvitesDoc(plain);
+      if (doc) docs.push({author, doc});
+    }
+    if (docs.length === 0) return [];
+    const st = groupStateOf(this.deps.store, groupId);
+    const members = groupMembersOf(this.deps.store, groupId);
+    const authorized = new Set(groupAdminsOf(this.deps.store, groupId));
+    if (st?.owner) authorized.add(st.owner);
+    if (st && !st.broadcast) for (const m of members) authorized.add(m);
+    return foldInvites(docs, authorized, members);
+  }
+
+  /** Decrypt (or pass through) one author's invites doc content. Null when unreadable. */
+  private openInvitesDoc(groupId: string, ev: Event): string | null {
+    const epoch = messageEpoch(ev);
+    if (epoch === null) return ev.content || null;
+    const key = this._spaceKeyCache.get(`${groupId}:${epoch}`);
+    if (!key) return null;
+    const cached = this._spacePlaintextCache.get(ev.id);
+    if (cached !== undefined) return cached;
+    try {
+      const plain = decryptForSpace(ev.content, key);
+      this._spacePlaintextCache.set(ev.id, plain);
+      return plain;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Read-modify-publish MY per-author invites doc, sealed under the space's current epoch key
+   *  when we hold one (members-only readable; the relay and non-members see ciphertext). */
+  private async publishMyInvitesDoc(
+    groupId: string,
+    mutate: (doc: SpaceInvitesDoc) => SpaceInvitesDoc,
+  ): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    let current: SpaceInvitesDoc = {inv: [], rev: []};
+    const dTag = spaceInvitesDTag(groupId);
+    let latest: Event | undefined;
+    for (const ev of this.deps.store.query({kinds: [KIND_SPACE_INVITES]})) {
+      if (ev.pubkey !== this.myPubkey) continue;
+      if (!ev.tags.some(t => t[0] === 'd' && t[1] === dTag)) continue;
+      if (!latest || ev.created_at > latest.created_at) latest = ev;
+    }
+    if (latest) {
+      const plain = this.openInvitesDoc(groupId, latest);
+      const parsed = plain ? parseInvitesDoc(plain) : null;
+      if (parsed) current = parsed;
+    }
+    const next = mutate(current);
+    const json = encodeInvitesDoc(next);
+    // Same fail-closed rule as messages: a private space with no key must not publish the invitee
+    // list in plaintext. (An admin always holds the key, so this only trips in broken states.)
+    const {enc, blocked} = this.outgoingSeal(groupId);
+    if (blocked) return;
+    const event = await this.identity.sign({
+      kind: KIND_SPACE_INVITES,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [
+        ['d', dTag],
+        ...(enc ? [['encrypted', 'nip44'], ['ke', String(enc.epoch)]] : []),
+      ],
+      content: enc ? encryptForSpace(json, enc.key) : json,
+    });
+    await this.publishOptimistic(event);
+    this.emit();
+  }
+
+  /** Incoming invitation cards for the Channels inbox (dismissed + already-member filtered). */
+  getIncomingInvites(): IncomingSpaceInvite[] {
+    const out: IncomingSpaceInvite[] = [];
+    for (const [gid, inv] of this.incomingInvites) {
+      if (this.dismissedInvites.has(gid)) continue;
+      if (this.myPubkey && isGroupMemberOf(this.deps.store, gid, this.myPubkey)) continue;
+      if (this.myJoinRequests[gid]) continue; // accepted already — pending an admin's auto-approve
+      out.push({
+        groupId: gid,
+        name: inv.payload.n,
+        kindWord: inv.payload.k === 'channel' ? 'Private channel' : 'Group chat',
+        memberCount: inv.payload.m,
+        inviter: inv.inviter,
+        at: inv.at,
+      });
+    }
+    return out.sort((a, b) => b.at - a.at);
+  }
+
+  /**
+   * Accept an incoming invite: a 9021 marked `['invite']` (+ track the group). Any online admin's
+   * client auto-approves it against the folded invited set; membership lands with the relay's
+   * 39002 + the kind-30079 key delivery. Nothing was shared with the space before this moment.
+   */
+  async acceptSpaceInvite(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildGroupJoinRequest(groupId, '', true));
+    await this.publishOptimistic(event);
+    await this.trackGroup(groupId);
+    this.myJoinRequests[groupId] = {sentAt: Math.floor(Date.now() / 1000)};
+    await saveMyJoinRequests(this.myJoinRequests, this.activeSlotId);
+    this.emit();
+  }
+
+  /** "Not now": local-only dismissal — the space is never told, the DM stays in the thread. */
+  async dismissSpaceInvite(groupId: string): Promise<void> {
+    this.dismissedInvites.add(groupId);
+    await saveDismissedInvites([...this.dismissedInvites], this.activeSlotId);
+    this.emit();
+  }
+
+  /**
+   * Auto-approve invited accepts: for a space I administer, approve any pending pubkey that is in
+   * the folded invited set. Runs off 39004/9021 arrivals (handleIncomingEvent). The `_autoApproved`
+   * guard stops the approve → 39004 re-emit → re-entry loop; approve itself is idempotent
+   * relay-side, so two admins racing is harmless.
+   */
+  private autoApproveInvited(groupId: string): void {
+    if (!this.myPubkey || !isGroupAdminOf(this.deps.store, groupId, this.myPubkey)) return;
+    const pending = groupPendingOf(this.deps.store, groupId);
+    if (pending.length === 0) return;
+    const invited = new Set(this.getSpaceInvited(groupId).map(i => i.p));
+    if (invited.size === 0) return;
+    for (const pk of pending) {
+      if (!invited.has(pk)) continue;
+      const guard = `${groupId}:${pk}`;
+      if (this._autoApproved.has(guard)) continue;
+      this._autoApproved.add(guard);
+      void this.approveJoin(groupId, pk);
+    }
+  }
+
+  /** A 39002 arrival that lists ME fulfils my outstanding request for that space. */
+  private reconcileMyJoinRequests(membersEvent: Event): void {
+    const gid = stateGroupId(membersEvent);
+    if (!gid || !this.myJoinRequests[gid] || !this.myPubkey) return;
+    if (!isGroupMemberOf(this.deps.store, gid, this.myPubkey)) return;
+    delete this.myJoinRequests[gid];
+    void saveMyJoinRequests(this.myJoinRequests, this.activeSlotId);
+    this.emit();
   }
 
   /** Send a chat message into a group (relay accepts it only from members). `replyTo` quotes a parent. */
@@ -5827,6 +6311,19 @@ export class AppRuntime {
     for (const m of messages) {
       if (this.decryptedWraps.has(m.id)) continue;
       const wire = decodeGradientHeader(m.text);
+      // Space-invite frame (membership handoff): lift the payload BEFORE decodeNameHeader strips
+      // every leading frame off m.text below. Newest invite per space wins; the DM itself keeps
+      // rendering as normal text + embed card in the thread.
+      const inviteWire = decodeInviteHeader(m.text);
+      if (inviteWire && m.sender !== this.myPubkey) {
+        const inv = parseInvitePayload(inviteWire);
+        if (inv) {
+          const cur = this.incomingInvites.get(inv.g);
+          if (!cur || m.createdAt > cur.at) {
+            this.incomingInvites.set(inv.g, {payload: inv, inviter: m.sender, at: m.createdAt});
+          }
+        }
+      }
       const {name, text} = decodeNameHeader(m.text);
       const prevGrad = wire ? this.gradients.gradientFor(m.sender) : undefined;
       const prevName = name ? this.displayNames.nameFor(m.sender) : undefined;
@@ -5973,7 +6470,7 @@ export class AppRuntime {
    * queued (·) — NOT failed — while the relay is still offline (auto-resending on reconnect), and
    * only shows 'failed' (✕) on a genuine relay rejection or a sealing error.
    */
-  async sendDM(peerPubkey: string, text: string, replyTo?: string): Promise<void> {
+  async sendDM(peerPubkey: string, text: string, replyTo?: string, inviteWire?: string): Promise<void> {
     if (!this.identity) {
       return;
     }
@@ -5999,7 +6496,11 @@ export class AppRuntime {
     let wrap: Event;
     try {
       // Embed our identity (display name + gradient, if set) inside the encrypted DM — relay-blind.
-      const body = encodeIdentityHeader(text, this.displayNames.getMyName(), this.gradients.myWire());
+      // A space invite additionally leads with its SOH-i frame (membership handoff): the recipient's
+      // client lifts it into the inbox invitation card; every text renderer strips it like the
+      // identity headers, so the visible message is just `text` (fallback line + embed card).
+      const framed = inviteWire ? encodeInviteHeader(text, inviteWire) : text;
+      const body = encodeIdentityHeader(framed, this.displayNames.getMyName(), this.gradients.myWire());
       // Capability-driven DM PoW (C4): mine to the relay's advertised dm_pow (caps fallback = DM_POW_DIFFICULTY).
       const sealed = await this.identity.sealDM(peerPubkey, body, replyTo, this._relayCaps.dmPow); // mines PoW (can take a while)
       wrap = sealed.wrap;
@@ -6334,6 +6835,15 @@ export class AppRuntime {
     this.myDmReactions.length = 0;
     this.decryptedWraps.clear();
     this.seenWrapIds.clear();
+    // Membership-handoff per-slot state: requests/dismissals are re-hydrated for the new slot by
+    // loadWorkspaceState; the derived/secret-adjacent caches must never survive a switch.
+    this.myJoinRequests = {};
+    this.dismissedInvites = new Set();
+    this.incomingInvites.clear();
+    this._joinNoteCache.clear();
+    this._joinNoteInflight.clear();
+    this._autoApproved.clear();
+    this._previewFetched.clear();
     // Per-identity DM caches: dropped here, then re-seeded for the new slot by loadWorkspaceState
     // (loadFailedWraps + a fresh conversation-key cache). Never let one identity's keys/negative-set
     // survive into another.
@@ -7237,6 +7747,17 @@ export class AppRuntime {
     if (event.kind === GroupKind.Metadata || event.kind === GroupKind.Admins) {
       const sid = event.tags.find(t => t[0] === 'd')?.[1];
       if (sid) this.reprocessPendingKeyDeliveries(sid);
+    }
+
+    // Membership handoff: a 39002 listing ME fulfils my outstanding join request (the space then
+    // surfaces as a normal inbox row); a 39004/9021 arrival triggers the invited-accept
+    // auto-approve sweep for spaces I administer.
+    if (event.kind === GroupKind.Members) {
+      this.reconcileMyJoinRequests(event);
+    }
+    if (event.kind === GroupKind.Pending || event.kind === GroupKind.JoinRequest) {
+      const gid = event.kind === GroupKind.Pending ? stateGroupId(event) : eventGroupId(event);
+      if (gid) this.autoApproveInvited(gid);
     }
 
     // A moderator's mute list (kind-10000) may newly remove a DM peer → auto-block. Regroup the

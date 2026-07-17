@@ -90,11 +90,20 @@ it('renders group name, chat, and a member-count header', () => {
   expect(text).toContain('member'); // "2 member(s)" header
 });
 
-it('an admin sees Kick for other members but not for themselves', () => {
-  const tree = render(base());
+/** Member management moved to the full MANAGE page (membership handoff): open the quick sheet,
+ *  then its ⚙️ Manage row. */
+function openManage(tree: renderer.ReactTestRenderer): void {
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'open-manage')[0]!.props.onPress();
+  });
+}
+
+it('an admin sees Kick for other members but not for themselves (Manage page)', () => {
+  const tree = render(base());
+  openManage(tree);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `kick-${BOB}`).length).toBeGreaterThan(0);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `kick-${ME}`)).toHaveLength(0);
 });
@@ -102,9 +111,7 @@ it('an admin sees Kick for other members but not for themselves', () => {
 it('kicking a member invokes onKick with their pubkey', () => {
   const props = base();
   const tree = render(props);
-  act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
-  });
+  openManage(tree);
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === `kick-${BOB}`)[0]!.props.onPress();
   });
@@ -112,11 +119,11 @@ it('kicking a member invokes onKick with their pubkey', () => {
 });
 
 it('a non-admin member sees no Kick controls', () => {
+  // A group-chat member still reaches "Members & settings" (they may invite) but gets no
+  // moderation controls there.
   const props = {...base(), isAdmin: false, admins: []};
   const tree = render(props);
-  act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
-  });
+  openManage(tree);
   expect(tree.root.findAll(n => String(n.props.accessibilityLabel).startsWith('kick-'))).toHaveLength(0);
 });
 
@@ -144,9 +151,7 @@ it('an admin sees Promote for non-admin members and Demote for admins', () => {
   // ME is admin, BOB is plain member, CAROL is also admin.
   const props = {...base(), members: [ME, BOB, CAROL], admins: [ME, CAROL]};
   const tree = render(props);
-  act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
-  });
+  openManage(tree);
   // Promote shown for BOB (non-admin).
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `promote-${BOB}`).length).toBeGreaterThan(0);
   // Demote shown for CAROL (admin, not self).
@@ -159,33 +164,85 @@ it('an admin sees Promote for non-admin members and Demote for admins', () => {
 it('pressing Promote calls onAddMember(pubkey, true)', () => {
   const props = base(); // BOB is plain member
   const tree = render(props);
-  act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
-  });
+  openManage(tree);
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === `promote-${BOB}`)[0]!.props.onPress();
   });
   expect(props.onAddMember).toHaveBeenCalledWith(BOB, true);
 });
 
-it('the Edit button is shown for admins and hidden for non-admins', () => {
-  // Edit now lives in the group-info sheet — open it first.
+it('the Edit button is shown for admins and hidden for non-admins (Manage page)', () => {
   const adminTree = render(base());
-  adminTree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
+  openManage(adminTree);
   expect(adminTree.root.findAll(n => n.props.accessibilityLabel === 'edit-group').length).toBeGreaterThan(0);
   const memberTree = render({...base(), isAdmin: false});
-  memberTree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
+  openManage(memberTree);
   expect(memberTree.root.findAll(n => n.props.accessibilityLabel === 'edit-group')).toHaveLength(0);
 });
 
-it('an admin sees pending join requests with Approve/Deny', () => {
-  const props = {...base(), pending: [CAROL]};
+it('an admin reviews join requests on the Manage page: note + Approve; Decline is silent', () => {
+  const props = {
+    ...base(),
+    closed: true,
+    pending: [CAROL],
+    joinQueue: [{pubkey: CAROL, at: 1234, name: 'Mara V.', note: 'Robin said the Thursday coordination happens here.', invited: false}],
+  };
   const tree = render(props);
-  expect(tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`).length).toBeGreaterThan(0);
+  // The quick sheet's Manage row carries the pending-count badge.
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
+  });
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === 'pending-requests-badge').length).toBeGreaterThan(0);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'open-manage')[0]!.props.onPress();
+  });
+  // The request card shows the unsealed intro note.
+  expect(allText(tree)).toContain('Robin said the Thursday coordination happens here.');
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`)[0]!.props.onPress();
   });
   expect(props.onApprove).toHaveBeenCalledWith(CAROL);
+  // The resolved card replaces the actions and persists for the session.
+  expect(allText(tree)).toContain('Approved — added to members');
+});
+
+it('declining shows the quiet-resolution card and never a rejection word', () => {
+  const props = {...base(), closed: true, pending: [CAROL], joinQueue: [{pubkey: CAROL, invited: false}]};
+  const tree = render(props);
+  openManage(tree);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === `deny-${CAROL}`)[0]!.props.onPress();
+  });
+  expect(props.onDeny).toHaveBeenCalledWith(CAROL);
+  expect(allText(tree)).toContain('Declined quietly');
+  expect(allText(tree)).toContain('never shown a rejection');
+});
+
+it('an invited accept never renders in the visible queue (it lives on the invited strip)', () => {
+  const props = {
+    ...base(),
+    closed: true,
+    pending: [CAROL],
+    joinQueue: [{pubkey: CAROL, invited: true}],
+    invited: [{p: CAROL, by: ME, at: 1}],
+    onInvitePeople: jest.fn(),
+  };
+  const tree = render(props);
+  openManage(tree);
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`)).toHaveLength(0);
+  expect(allText(tree)).toContain('INVITED');
+  expect(allText(tree)).toContain('Waiting for them to accept');
+});
+
+it('the invited strip revoke ✕ calls onRevokeInvite', () => {
+  const onRevokeInvite = jest.fn();
+  const props = {...base(), invited: [{p: CAROL, by: ME, at: 1}], onInvitePeople: jest.fn(), onRevokeInvite};
+  const tree = render(props);
+  openManage(tree);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === `revoke-invite-${CAROL}`)[0]!.props.onPress();
+  });
+  expect(onRevokeInvite).toHaveBeenCalledWith(CAROL);
 });
 
 it('copies a nostr:-prefixed link from a plain group-chat bubble\'s ⋯ menu (B12)', () => {
@@ -202,18 +259,18 @@ it('copies a nostr:-prefixed link from a plain group-chat bubble\'s ⋯ menu (B1
   expect(Clipboard.setString).toHaveBeenCalledWith(expect.stringMatching(/^nostr:/));
 });
 
-it('copies a stiq://channel/ invite link from the INVITE A MEMBER card', () => {
-  const props = {...base(), isPrivate: true, onInviteMember: jest.fn()};
+it('the quick sheet Share row copies the stiq:space share token', () => {
+  const props = {...base(), isPrivate: true, shareToken: 'stiq:space:AbCd123'};
   const tree = render(props);
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
   });
   act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'copy-invite-link')[0]!.props.onPress();
+    tree.root.findAll(n => n.props.accessibilityLabel === 'share-space')[0]!.props.onPress();
   });
-  expect(Clipboard.setString).toHaveBeenCalledWith(expect.stringMatching(/^stiq:\/\/channel\/g1$/));
-  // The button schedules a 2s "Copied ✓" reset timer; unmount so it can't fire against a torn-down
-  // tree once this test is done (a leaked real timer otherwise crashes the runner — see PostCard.test.tsx).
+  expect(Clipboard.setString).toHaveBeenCalledWith('stiq:space:AbCd123');
+  // The row schedules a 1.8s "Link copied" reset timer; unmount so it can't fire against a
+  // torn-down tree once this test is done (a leaked real timer otherwise crashes the runner).
   act(() => { tree.unmount(); });
 });
 
@@ -244,59 +301,68 @@ it('isolates composer keystrokes — typing a message does NOT re-render the mem
   spy.mockRestore();
 });
 
-it('the Add member button is shown inside the member panel for admins', () => {
-  const tree = render(base());
-  act(() => {
-    tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
-  });
-  expect(tree.root.findAll(n => n.props.accessibilityLabel === 'add-member').length).toBeGreaterThan(0);
-});
-
-describe('add-member contact picker (phone book)', () => {
-  // Open the group-info sheet, then the Add-member modal.
-  function openAddMember(tree: renderer.ReactTestRenderer): void {
+describe('Add people (invite-only multi-select — no direct add exists any more)', () => {
+  const DANA = 'd'.repeat(64);
+  function openAddPeople(tree: renderer.ReactTestRenderer): void {
+    openManage(tree);
     act(() => {
-      tree.root.findAll(n => n.props.accessibilityLabel === 'group-info')[0]!.props.onPress();
-    });
-    act(() => {
-      tree.root.findAll(n => n.props.accessibilityLabel === 'add-member')[0]!.props.onPress();
+      tree.root.findAll(n => n.props.accessibilityLabel === 'add-people')[0]!.props.onPress();
     });
   }
-  // The npub TextInput (distinguished from the picker's search box by its placeholder).
-  const npubInput = (tree: renderer.ReactTestRenderer) =>
-    tree.root.findAll(n => n.props.placeholder === 'Hex pubkey or npub…')[0]!;
 
-  it('shows no ✏️ pick-contact button when onGetPhonebook is not provided', () => {
-    const tree = render(base());
-    openAddMember(tree);
-    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'pick-contact')).toHaveLength(0);
+  it('there is no direct add-member entry point anywhere', () => {
+    const tree = render({...base(), onInvitePeople: jest.fn()});
+    openManage(tree);
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'add-member')).toHaveLength(0);
+    expect(tree.root.findAll(n => n.props.placeholder === 'Hex pubkey or npub…')).toHaveLength(0);
   });
 
-  it('picking a contact fills the npub field with its hex, excludes existing members, and does NOT auto-add', () => {
-    // Phone book offers CAROL (not a member) and BOB (already a member → must be excluded).
+  it('multi-selects from the phone book (members excluded) and sends invites — never onAddMember', () => {
+    // Phone book offers CAROL + DANA (not members) and BOB (already a member → excluded).
     const onGetPhonebook = jest.fn(() => [
       {pubkey: CAROL, npub: 'npub1carol', name: 'Carol', gradient: null},
+      {pubkey: DANA, npub: 'npub1dana', name: 'Dana', gradient: null},
       {pubkey: BOB, npub: 'npub1bob', name: 'Bob', gradient: null},
     ]);
-    const props = {...base(), onGetPhonebook}; // members: [ME, BOB]
+    const onInvitePeople = jest.fn();
+    const props = {...base(), onGetPhonebook, onInvitePeople}; // members: [ME, BOB]
     const tree = render(props);
-    openAddMember(tree);
+    openAddPeople(tree);
 
-    // Open the picker — the phone book is fetched on-demand, exactly once.
+    // BOB (already a member) is filtered out entirely.
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === `invite-pick-${BOB}`)).toHaveLength(0);
+    // No selection yet → the footer is the disabled hint, not a send button.
+    expect(allText(tree)).toContain('Select people to invite');
+
     act(() => {
-      tree.root.findAll(n => n.props.accessibilityLabel === 'pick-contact')[0]!.props.onPress();
+      tree.root.findAll(n => n.props.accessibilityLabel === `invite-pick-${CAROL}`)[0]!.props.onPress();
     });
-    expect(onGetPhonebook).toHaveBeenCalledTimes(1);
-
-    // BOB (already a member) is filtered out; CAROL is offered.
-    expect(tree.root.findAll(n => n.props.accessibilityLabel === `pick-contact-${BOB}`)).toHaveLength(0);
     act(() => {
-      tree.root.findAll(n => n.props.accessibilityLabel === `pick-contact-${CAROL}`)[0]!.props.onPress();
+      tree.root.findAll(n => n.props.accessibilityLabel === `invite-pick-${DANA}`)[0]!.props.onPress();
     });
-
-    // The npub field now holds CAROL's 64-char lowercase hex; nothing was added (fill-only).
-    expect(npubInput(tree).props.value).toBe(CAROL);
+    expect(allText(tree)).toContain('Send 2 invites');
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'send-invites')[0]!.props.onPress();
+    });
+    expect(onInvitePeople).toHaveBeenCalledWith(expect.arrayContaining([CAROL, DANA]));
     expect(props.onAddMember).not.toHaveBeenCalled();
+  });
+
+  it('an already-invited contact renders dimmed with the INVITED tag and is not selectable', () => {
+    const onGetPhonebook = jest.fn(() => [
+      {pubkey: CAROL, npub: 'npub1carol', name: 'Carol', gradient: null},
+    ]);
+    const props = {
+      ...base(),
+      onGetPhonebook,
+      onInvitePeople: jest.fn(),
+      invited: [{p: CAROL, by: ME, at: 1}],
+    };
+    const tree = render(props);
+    openAddPeople(tree);
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === `invite-pick-${CAROL}`)).toHaveLength(0);
+    expect(allText(tree)).toContain('INVITED');
+    expect(allText(tree)).toContain('Select people to invite');
   });
 });
 

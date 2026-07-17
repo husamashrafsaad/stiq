@@ -220,6 +220,28 @@ export class Identity {
   }
 
   /**
+   * NIP-44-encrypt `plaintext` to a specific peer (raw ciphertext, no event framing) — the
+   * primitive behind the join-request intro note's per-admin seals (channels/membership.ts).
+   * The secret key is transient + scrubbed (mirrors sealDM / wrapSpaceKeyFor).
+   */
+  sealForPeer(peerPubkey: string, plaintext: string): Promise<string> {
+    return this.store.useSecretKey(sk =>
+      nip44.encrypt(plaintext, nip44.utils.getConversationKey(sk, peerPubkey)),
+    );
+  }
+
+  /**
+   * Decrypt a NIP-44 ciphertext a peer sealed for us (the admin side of {@link sealForPeer} —
+   * the peer here is the event's SIGNER, e.g. a join request's requester). Throws on a wrong
+   * key / tampered ciphertext — callers try/catch and skip. Transient key, scrubbed.
+   */
+  openFromPeer(peerPubkey: string, ciphertext: string): Promise<string> {
+    return this.store.useSecretKey(sk =>
+      nip44.decrypt(ciphertext, nip44.utils.getConversationKey(sk, peerPubkey)),
+    );
+  }
+
+  /**
    * Build a SIGNED encrypted self-profile event (kind-30078, d="identity-enc"): `plaintext`
    * NIP-44-encrypted to our OWN key so only our own devices can read it — the relay stores only
    * ciphertext. The secret key is used transiently to derive the self conversation key (ECDH of the

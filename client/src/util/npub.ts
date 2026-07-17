@@ -38,7 +38,7 @@ export interface ShortenNpubOptions {
  *   {lead:10, tail:4}            — ReferencedCard, CommentThread, feed CommentItem author fallback.
  *   {lead:10, tail:8, minLen:24} — ProfileScreen npub chip.
  *   {lead:11, tail:3}            — GroupView `npubShort` member list.
- *   {lead:12, tail:4}            — ChannelPostView, ChannelDetail, GuideAndLog, ModeratorConsole (minLen:16), InboxList (minLen:24).
+ *   {lead:12, tail:4}            — ChannelPostView, ChannelDetail, LogScreen, ModeratorConsole (minLen:16), InboxList (minLen:24).
  *   {lead:10, tail:0}           — RefEmbed avatar seed; {lead:20, tail:0} — SettingsScreen hero npub.
  *
  * Input is an already-encoded `npub…` (or any string). Hex pubkeys should be encoded first via

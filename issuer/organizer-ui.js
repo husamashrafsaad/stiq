@@ -3,7 +3,7 @@ var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
 var mirrors = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'featured', 'ranking', 'storage', 'guide', 'safebrowsing', 'relays'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -24,10 +24,9 @@ function switchTab(name) {
   if (name === 'modlimits') loadModLimits();
   if (name === 'gov') loadGov();
   if (name === 'community-cfg') loadCommunity();
-  if (name === 'featured') loadFeatured();
+  if (name === 'logpage') loadLogPage();
   if (name === 'ranking') loadRanking();
   if (name === 'storage') loadStorage();
-  if (name === 'guide') loadGuide();
   if (name === 'safebrowsing') loadSafeBrowsing();
   if (name === 'relays') loadMirrors();
 }
@@ -620,43 +619,6 @@ async function publishLimits() {
   }
 }
 
-// ── Community guide (kind-30023, shown atop the app's Guide & Mod-Log screen) ────
-
-async function loadGuide() {
-  var r = await fetch('/api/guide');
-  var d = await r.json();
-  document.getElementById('guide-title').value = d.title || 'Community Guide';
-  document.getElementById('guide-body').value = d.content || '';
-}
-
-async function publishGuide() {
-  var btn = document.getElementById('pub-guide-btn');
-  var out = document.getElementById('guide-pub');
-  var err = document.getElementById('guide-err');
-  err.style.display = 'none';
-  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Publishing…';
-  try {
-    var r = await fetch('/api/guide', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title: document.getElementById('guide-title').value,
-        content: document.getElementById('guide-body').value
-      })
-    });
-    var d = await r.json();
-    if (d.error) throw new Error(d.error);
-    out.className = d.ok ? 'ok' : 'err';
-    out.textContent = (d.ok ? '✓ ' : '⚠ ') + (d.message || 'saved')
-      + ' — event id ' + (d.event ? d.event.id.slice(0, 12) + '…' : '?');
-    out.style.display = 'block';
-  } catch (e) {
-    err.textContent = e.message; err.style.display = 'block';
-  } finally {
-    btn.disabled = false; btn.innerHTML = '⇪ Publish guide';
-  }
-}
-
 // ── Post config: labels / post rules / reason buckets (kind-30078) ──────────────
 
 // Shared publish for the additive config tabs: POST the body, then render the signed event id.
@@ -761,42 +723,66 @@ function publishLabels() {
   return publishConfig('/api/labels', { labels: labelDefs }, 'pub-labels-btn', 'labels-pub', 'labels-err');
 }
 
-// ── Featured spaces ─────────────────────────────────────────────────────────────
-// The organizer's ordered rail atop the Log tab. Rows reuse the same ↑/↓/✕ reorder-and-remove
-// shape as labels/reasons — the array order IS the published order.
+// ── Log page — the hearth (kind-30078 stiq:log-page) ────────────────────────────
+// ONE panel now controls everything the app's Log tab shows: the owner's note, the standing
+// rules, the picked channels/groups, and the people rail. Pick/person rows reuse the same ↑/↓/✕
+// reorder-and-remove shape as labels/reasons/the old featured rail — the array order IS the
+// published order.
 //
-// Every value rendered here (a space name, a ref) is MEMBER-controlled: a channel's name comes from
-// whoever created it. So rows are built with createElement + textContent/value only — never innerHTML
-// and never an inline onclick with an interpolated value, which is exactly how a crafted channel name
-// would become stored DOM XSS in this dashboard (see the removeMod note above).
-var featuredDefs = [];
+// Every value rendered here (a channel/group name, a display name, a ref/pubkey) is
+// MEMBER-controlled: a channel's name comes from whoever created it. So rows are built with
+// createElement + textContent/value only — never innerHTML and never an inline onclick with an
+// interpolated value, which is exactly how a crafted channel name would become stored DOM XSS in
+// this dashboard (see the removeMod note above).
+var lpPicks = [];
+var lpPeople = [];
+// Caps mirror the server + client (MAX_LOG_PICKS / MAX_LOG_PEOPLE) — named once so the four
+// add-paths below can't drift from each other.
+var LP_MAX_PICKS = 8;
+var LP_MAX_PEOPLE = 12;
 
-var FEATURED_TYPE_OPTS = [['channel', '📢 Channel'], ['group', '👥 Group'], ['user', '👤 User']];
+var LOG_PICK_TYPE_OPTS = [['channel', '📢 Channel'], ['group', '👥 Group']];
 
-function featuredRow(arr, i, rerender) {
+function logPickRow(arr, i, rerender) {
   var d = arr[i];
   var row = document.createElement('div');
-  row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px';
+  row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap';
 
   var type = document.createElement('select');
-  type.title = 'Type — a channel by its 30311 coordinate, a group by its id, a user by hex pubkey';
+  type.title = 'Type — a channel by its 30311 coordinate, a group by its id';
   type.style.cssText = 'height:38px;padding:0 8px;font-size:12px;border:1px solid var(--bdr);border-radius:8px;background:var(--surf);color:var(--tx);cursor:pointer';
-  for (var k = 0; k < FEATURED_TYPE_OPTS.length; k++) {
+  for (var k = 0; k < LOG_PICK_TYPE_OPTS.length; k++) {
     var o = document.createElement('option');
-    o.value = FEATURED_TYPE_OPTS[k][0];
-    o.textContent = FEATURED_TYPE_OPTS[k][1];
-    if ((d.t || 'channel') === FEATURED_TYPE_OPTS[k][0]) o.selected = true;
+    o.value = LOG_PICK_TYPE_OPTS[k][0];
+    o.textContent = LOG_PICK_TYPE_OPTS[k][1];
+    if ((d.t || 'channel') === LOG_PICK_TYPE_OPTS[k][0]) o.selected = true;
     type.appendChild(o);
   }
   type.onchange = function () { d.t = type.value; rerender(); };
 
   var ref = document.createElement('input');
   ref.type = 'text'; ref.value = d.a || '';
-  ref.placeholder = d.t === 'group' ? 'group id' : d.t === 'user' ? 'hex pubkey (64 chars)' : '30311:<owner-pubkey>:<d> or a stiq:space:… share link';
+  ref.placeholder = d.t === 'group' ? 'group id' : '30311:<owner-pubkey>:<d> or a stiq:space:… share link';
   ref.title = 'The reference members’ apps resolve. Use the picker above, or paste a channel/group '
     + '“share link” (stiq:space:…) copied from the app — it is decoded to a coordinate on publish.';
   ref.style.cssText = 'flex:1;min-width:150px;height:38px;padding:0 11px;font-size:12px;font-family:ui-monospace,monospace';
   ref.oninput = function () { d.a = ref.value.trim(); };
+
+  var blurb = document.createElement('input');
+  blurb.type = 'text'; blurb.value = d.bl || '';
+  blurb.placeholder = '“Everything important lands here first…”';
+  blurb.maxLength = 140;
+  blurb.title = 'Shown italic, in quotes, under the pick in the app.';
+  blurb.style.cssText = 'flex:2;min-width:180px;height:38px;padding:0 11px;font-size:13px;font-style:italic';
+  blurb.oninput = function () { d.bl = blurb.value; };
+
+  var chip = document.createElement('input');
+  chip.type = 'text'; chip.value = d.c || '';
+  chip.placeholder = 'Broadcast / Open / Group / Private — blank = automatic';
+  chip.maxLength = 24;
+  chip.title = 'Override the kind chip shown beside the pick. Leave blank to let the app infer it.';
+  chip.style.cssText = 'width:160px;height:38px;padding:0 11px;font-size:12px';
+  chip.oninput = function () { d.c = chip.value; };
 
   var name = document.createElement('input');
   name.type = 'text'; name.value = d.n || '';
@@ -806,30 +792,22 @@ function featuredRow(arr, i, rerender) {
   name.style.cssText = 'width:130px;height:38px;padding:0 11px;font-size:13px';
   name.oninput = function () { d.n = name.value; };
 
-  var label = document.createElement('input');
-  label.type = 'text'; label.value = d.l || '';
-  label.placeholder = 'Label';
-  label.maxLength = 24;
-  label.title = 'Your chip beside the name, e.g. “Start here”. Yours to control — unlike the name.';
-  label.style.cssText = 'width:110px;height:38px;padding:0 11px;font-size:13px';
-  label.oninput = function () { d.l = label.value; };
-
   var up = mkSmallBtn('↑', function () { if (i > 0) { var t = arr[i-1]; arr[i-1] = arr[i]; arr[i] = t; rerender(); } });
   var down = mkSmallBtn('↓', function () { if (i < arr.length-1) { var t = arr[i+1]; arr[i+1] = arr[i]; arr[i] = t; rerender(); } });
   var del = mkSmallBtn('✕', function () { arr.splice(i, 1); rerender(); });
   del.style.color = '#e0867a';
 
-  row.appendChild(type); row.appendChild(ref); row.appendChild(name); row.appendChild(label);
+  row.appendChild(type); row.appendChild(ref); row.appendChild(blurb); row.appendChild(chip); row.appendChild(name);
   row.appendChild(up); row.appendChild(down); row.appendChild(del);
 
-  // A featured GROUP is the one combination that can leak: a group's name/existence is normally
-  // visible only to its members, and this rail is published to everyone. Warn on the row itself
-  // rather than blocking — the organizer may well be featuring a deliberately public group.
+  // A picked GROUP is the one combination that can leak: a group's name/existence is normally
+  // visible only to its members, and this page is published to everyone. Warn on the row itself
+  // rather than blocking — the organizer may well be picking a deliberately public group.
   if (d.t === 'group') {
     var warn = document.createElement('div');
-    warn.textContent = '⚠ Groups are members-only by default. Featuring one publishes its name '
-      + 'to every member, and non-members will see it greyed out until they join.';
-    warn.style.cssText = 'font-size:11px;color:#d9a441;margin:-4px 0 10px 2px;line-height:1.5';
+    warn.textContent = '⚠ Groups are members-only by default. Picking one publishes its name '
+      + 'to every member. Non-members see its card and can ask to join from it.';
+    warn.style.cssText = 'font-size:11px;color:#d9a441;margin:-4px 0 10px 2px;line-height:1.5;width:100%';
     var wrap = document.createElement('div');
     wrap.appendChild(row); wrap.appendChild(warn);
     return wrap;
@@ -837,56 +815,239 @@ function featuredRow(arr, i, rerender) {
   return row;
 }
 
-function renderFeaturedRows() {
-  var box = document.getElementById('featured-rows');
+function renderLpPicks() {
+  var box = document.getElementById('lp-pick-rows');
   box.innerHTML = '';
-  if (featuredDefs.length === 0) {
-    box.innerHTML = '<span style="color:var(--mu);font-size:13px">No featured spaces — the rail is hidden in the app.</span>';
+  if (lpPicks.length === 0) {
+    box.innerHTML = '<span style="color:var(--mu);font-size:13px">No picks — this rail is hidden in the app.</span>';
     return;
   }
-  for (var i = 0; i < featuredDefs.length; i++) box.appendChild(featuredRow(featuredDefs, i, renderFeaturedRows));
+  for (var i = 0; i < lpPicks.length; i++) box.appendChild(logPickRow(lpPicks, i, renderLpPicks));
 }
 
-function addFeatured() {
-  if (featuredDefs.length >= 12) return;
-  featuredDefs.push({a: '', t: 'channel', l: '', n: ''});
-  renderFeaturedRows();
+function addLpPick() {
+  if (lpPicks.length >= LP_MAX_PICKS) return;
+  lpPicks.push({a: '', t: 'group', bl: '', c: '', n: ''});
+  renderLpPicks();
 }
 
-async function loadFeatured() {
-  var r = await fetch('/api/featured');
+function logPersonRow(arr, i, rerender) {
+  var d = arr[i];
+  var row = document.createElement('div');
+  row.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap';
+
+  var pk = document.createElement('input');
+  pk.type = 'text'; pk.value = d.p || '';
+  pk.placeholder = 'hex pubkey (64 chars)';
+  pk.title = 'The 64-character hex pubkey members’ apps resolve to a live profile.';
+  pk.style.cssText = 'flex:1;min-width:200px;height:38px;padding:0 11px;font-size:12px;font-family:ui-monospace,monospace';
+  pk.oninput = function () { d.p = pk.value.trim(); };
+
+  var role = document.createElement('input');
+  role.type = 'text'; role.value = d.r || '';
+  role.placeholder = 'keeps the peace';
+  role.maxLength = 40;
+  role.title = 'Your one-line description of this person’s role, shown beside their name.';
+  role.style.cssText = 'width:170px;height:38px;padding:0 11px;font-size:13px';
+  role.oninput = function () { d.r = role.value; };
+
+  var name = document.createElement('input');
+  name.type = 'text'; name.value = d.n || '';
+  name.placeholder = 'Fallback name';
+  name.title = 'Shown ONLY if a member’s app cannot see this person’s own display name yet. '
+    + 'Otherwise their live name always wins.';
+  name.style.cssText = 'width:130px;height:38px;padding:0 11px;font-size:13px';
+  name.oninput = function () { d.n = name.value; };
+
+  var up = mkSmallBtn('↑', function () { if (i > 0) { var t = arr[i-1]; arr[i-1] = arr[i]; arr[i] = t; rerender(); } });
+  var down = mkSmallBtn('↓', function () { if (i < arr.length-1) { var t = arr[i+1]; arr[i+1] = arr[i]; arr[i] = t; rerender(); } });
+  var del = mkSmallBtn('✕', function () { arr.splice(i, 1); rerender(); });
+  del.style.color = '#e0867a';
+
+  row.appendChild(pk); row.appendChild(role); row.appendChild(name);
+  row.appendChild(up); row.appendChild(down); row.appendChild(del);
+  return row;
+}
+
+function renderLpPeople() {
+  var box = document.getElementById('lp-people-rows');
+  box.innerHTML = '';
+  if (lpPeople.length === 0) {
+    box.innerHTML = '<span style="color:var(--mu);font-size:13px">No one listed — the people rail is hidden in the app.</span>';
+    return;
+  }
+  for (var i = 0; i < lpPeople.length; i++) box.appendChild(logPersonRow(lpPeople, i, renderLpPeople));
+}
+
+function addLpPerson() {
+  if (lpPeople.length >= LP_MAX_PEOPLE) return;
+  lpPeople.push({p: '', r: '', n: ''});
+  renderLpPeople();
+}
+
+// ── Note avatar gradient controls (lp-grad-*) ────────────────────────────────────
+// Compact wire form matches client/src/media/gradient.ts encodeGradient/decodeGradient exactly:
+// `<L|R><angle>:<hex>,<hex>[,<hex>]`, angle 0-359 (0 = up, clockwise), 2-3 lowercase hex stops with
+// no '#'. Purely cosmetic (like note.g on the server) — never touches the note's `ver`.
+
+/** Enable/disable the type/angle/color controls together, keyed off the "custom gradient" toggle. */
+function lpGradControlsEnabled() {
+  var on = document.getElementById('lp-grad-on').checked;
+  var ids = ['lp-grad-type', 'lp-grad-angle', 'lp-grad-c1', 'lp-grad-c2', 'lp-grad-c3-on', 'lp-grad-c3'];
+  for (var i = 0; i < ids.length; i++) document.getElementById(ids[i]).disabled = !on;
+}
+
+/** Read the controls into the compact wire form, or '' when "Pick a custom gradient" is unchecked
+ *  (⇒ the app falls back to the organizer's live profile gradient). */
+function lpGradFromControls() {
+  if (!document.getElementById('lp-grad-on').checked) return '';
+  var type = document.getElementById('lp-grad-type').value === 'radial' ? 'R' : 'L';
+  var angle = Math.max(0, Math.min(359, Math.round(Number(document.getElementById('lp-grad-angle').value)) || 0));
+  var stops = [document.getElementById('lp-grad-c1').value, document.getElementById('lp-grad-c2').value];
+  if (document.getElementById('lp-grad-c3-on').checked) stops.push(document.getElementById('lp-grad-c3').value);
+  stops = stops.map(function (h) { return (h || '').replace('#', '').toLowerCase(); });
+  return type + angle + ':' + stops.join(',');
+}
+
+/** Parse a saved wire-form gradient back into the controls (loadLogPage), or turn the toggle off
+ *  when it's absent/malformed. */
+function lpGradToControls(wire) {
+  var m = /^([LR])(\d{0,3}):([0-9a-fA-F]{3,6}(?:,[0-9a-fA-F]{3,6}){1,2})$/.exec(wire || '');
+  if (m) {
+    document.getElementById('lp-grad-on').checked = true;
+    var isRadial = m[1] === 'R';
+    document.getElementById('lp-grad-type').value = isRadial ? 'radial' : 'linear';
+    document.getElementById('lp-grad-angle').value = m[2] ? parseInt(m[2], 10) : (isRadial ? 315 : 135);
+    var stops = m[3].split(',');
+    // A 3-char hex ("f0a") is legacy shorthand — pad it to 6 by doubling each digit so it's a valid
+    // #rrggbb the <input type=color> controls can display.
+    var toHex6 = function (h) { return h.length === 3 ? h[0] + h[0] + h[1] + h[1] + h[2] + h[2] : h; };
+    document.getElementById('lp-grad-c1').value = '#' + toHex6(stops[0]).toLowerCase();
+    document.getElementById('lp-grad-c2').value = '#' + toHex6(stops[1]).toLowerCase();
+    var hasC3 = stops.length > 2;
+    document.getElementById('lp-grad-c3-on').checked = hasC3;
+    if (hasC3) document.getElementById('lp-grad-c3').value = '#' + toHex6(stops[2]).toLowerCase();
+  } else {
+    document.getElementById('lp-grad-on').checked = false;
+  }
+  lpGradControlsEnabled();
+  updateLpGradPreview();
+}
+
+/** Paint the 42px preview circle from the controls' current values — linear/radial, matching the
+ *  same angle convention (0 = up, clockwise) and radial-focus math the app itself renders with
+ *  (client/src/media/gradient.ts radialFocus). */
+function updateLpGradPreview() {
+  var preview = document.getElementById('lp-grad-preview');
+  var angle = parseInt(document.getElementById('lp-grad-angle').value, 10) || 0;
+  var stops = [document.getElementById('lp-grad-c1').value, document.getElementById('lp-grad-c2').value];
+  if (document.getElementById('lp-grad-c3-on').checked) stops.push(document.getElementById('lp-grad-c3').value);
+  if (document.getElementById('lp-grad-type').value === 'radial') {
+    var x = (50 + 30 * Math.sin(angle * Math.PI / 180)).toFixed(1);
+    var y = (50 - 30 * Math.cos(angle * Math.PI / 180)).toFixed(1);
+    preview.style.background = 'radial-gradient(circle at ' + x + '% ' + y + '%, ' + stops.join(', ') + ')';
+  } else {
+    preview.style.background = 'linear-gradient(' + angle + 'deg, ' + stops.join(', ') + ')';
+  }
+}
+
+async function loadLogPage() {
+  var r = await fetch('/api/log-page');
   var d = await r.json();
-  featuredDefs = (d.items || []).map(function (it) {
-    return {a: it.a || '', t: it.t || 'channel', l: it.l || '', n: it.n || '', g: it.g || ''};
+
+  document.getElementById('lp-seeded-note').style.display = d.seeded ? 'block' : 'none';
+
+  var note = d.note || {};
+  document.getElementById('lp-note-title').value = note.t || '';
+  document.getElementById('lp-note-sub').value = note.s || '';
+  document.getElementById('lp-note-body').value = note.b || '';
+  document.getElementById('lp-note-sig').value = note.sig || '';
+  lpGradToControls(note.g || '');
+
+  var rules = d.rules || {};
+  document.getElementById('lp-rules-eyebrow').value = rules.e || '';
+  document.getElementById('lp-rules-body').value = rules.b || '';
+  document.getElementById('lp-rules-meta').value = rules.m || '';
+  document.getElementById('lp-rules-x').checked = rules.x === true;
+
+  lpPicks = (d.picks || []).map(function (it) {
+    return {a: it.a || '', t: it.t || 'channel', bl: it.bl || '', c: it.c || '', n: it.n || '', g: it.g || ''};
   });
-  renderFeaturedRows();
-  renderPicker(); // show the "Load from relay" prompt (discover is fetched on demand, not eagerly)
+  lpPeople = (d.people || []).map(function (it) {
+    return {p: it.p || '', r: it.r || '', n: it.n || ''};
+  });
+  renderLpPicks();
+  renderLpPeople();
+  renderLpPicker(); // show the "Load from relay" prompt (discover is fetched on demand, not eagerly)
+
+  var copy = d.copy || {};
+  document.getElementById('lp-ph').value = copy.ph || '';
+  document.getElementById('lp-pph').value = copy.pph || '';
+  document.getElementById('lp-dt').value = copy.dt || '';
+  document.getElementById('lp-ds').value = copy.ds || '';
+  document.getElementById('lp-mo').value = copy.mo || '';
+  document.getElementById('lp-rs').value = copy.rs || '';
+  document.getElementById('lp-rh').value = copy.rh || '';
+  document.getElementById('lp-tk').value = copy.tk || '';
+  document.getElementById('lp-ro').value = copy.ro || '';
+
+  document.getElementById('lp-sp').checked = d.sp !== false;
+  document.getElementById('lp-au').checked = d.au !== false;
 }
 
-function publishFeatured() {
-  // Drop blank rows the organizer added but never filled in, so an empty row can't silently
-  // become a dead entry in the published rail.
-  var items = featuredDefs.filter(function (d) { return d.a; });
-  return publishConfig('/api/featured', {items: items}, 'pub-featured-btn', 'featured-pub', 'featured-err');
+function publishLogPage() {
+  var body = {
+    note: {
+      t: document.getElementById('lp-note-title').value,
+      s: document.getElementById('lp-note-sub').value,
+      b: document.getElementById('lp-note-body').value,
+      sig: document.getElementById('lp-note-sig').value,
+      g: lpGradFromControls(),
+    },
+    rules: {
+      b: document.getElementById('lp-rules-body').value,
+      e: document.getElementById('lp-rules-eyebrow').value,
+      m: document.getElementById('lp-rules-meta').value,
+      x: document.getElementById('lp-rules-x').checked,
+    },
+    // Drop blank rows the organizer added but never filled in, so an empty row can't silently
+    // become a dead entry in the published page.
+    picks: lpPicks.filter(function (d) { return d.a; }),
+    people: lpPeople.filter(function (d) { return d.p; }),
+    copy: {
+      ph: document.getElementById('lp-ph').value,
+      pph: document.getElementById('lp-pph').value,
+      dt: document.getElementById('lp-dt').value,
+      ds: document.getElementById('lp-ds').value,
+      mo: document.getElementById('lp-mo').value,
+      rs: document.getElementById('lp-rs').value,
+      rh: document.getElementById('lp-rh').value,
+      tk: document.getElementById('lp-tk').value,
+      ro: document.getElementById('lp-ro').value,
+    },
+    sp: document.getElementById('lp-sp').checked,
+    au: document.getElementById('lp-au').checked,
+  };
+  return publishConfig('/api/log-page', body, 'pub-lp-btn', 'lp-pub', 'lp-err');
 }
 
-// ── Featured picker: pull the community's channels + featureable people off the relay ───────────
+// ── Log page picker: pull the community's channels + featureable people off the relay ───────────
 // Everything rendered here (channel titles, display names) is MEMBER-controlled, so rows are built
 // with createElement + textContent only — never innerHTML — the same stored-DOM-XSS guard used by
-// the featured/label rows above. Only the fixed, developer-authored strings use innerHTML.
-var discoverData = null; // {channels:[{ref,name,owner,open}], users:[{ref,npub,name,hint}]} or null
+// the pick/person rows above. Only the fixed, developer-authored strings use innerHTML.
+var lpDiscoverData = null; // {channels:[{ref,name,owner,open}], users:[{ref,npub,name,hint}], groups:[{ref,name,gradient,closed,private,broadcast}]} or null
 
-async function loadDiscover() {
-  var btn = document.getElementById('featured-load-btn');
-  var box = document.getElementById('featured-picker');
+async function loadLpDiscover() {
+  var btn = document.getElementById('lp-load-btn');
+  var box = document.getElementById('lp-picker');
   var prev = btn.innerHTML;
   btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Loading…';
   try {
     var r = await fetch('/api/discover');
     var d = await r.json();
     if (d.error) throw new Error(d.error);
-    discoverData = {channels: d.channels || [], users: d.users || []};
-    renderPicker();
+    lpDiscoverData = {channels: d.channels || [], users: d.users || [], groups: d.groups || []};
+    renderLpPicker();
   } catch (e) {
     box.textContent = 'Could not load from the relay: ' + e.message;
     box.style.color = '#e0867a';
@@ -914,32 +1075,50 @@ function pickerItem(glyph, name, sub, alreadyAdded, onAdd) {
   return row;
 }
 
-function renderPicker() {
-  var box = document.getElementById('featured-picker');
+function renderLpPicker() {
+  var box = document.getElementById('lp-picker');
   box.style.color = '';
   box.innerHTML = '';
-  if (!discoverData) {
-    box.innerHTML = '<span style="color:var(--mu);font-size:13px">Click “Load from relay” to list your channels and people.</span>';
+  if (!lpDiscoverData) {
+    box.innerHTML = '<span style="color:var(--mu);font-size:13px">Click “Load from relay” to list your channels, groups, and people.</span>';
     return;
   }
-  var q = (document.getElementById('featured-search').value || '').trim().toLowerCase();
-  var have = {}; featuredDefs.forEach(function (d) { have[d.a] = true; });
+  var q = (document.getElementById('lp-search').value || '').trim().toLowerCase();
+  var havePicks = {}; lpPicks.forEach(function (d) { havePicks[d.a] = true; });
+  var havePeople = {}; lpPeople.forEach(function (d) { havePeople[d.p] = true; });
   var matches = function (s) { return !q || String(s || '').toLowerCase().indexOf(q) >= 0; };
   var any = false;
 
-  var channels = discoverData.channels.filter(function (c) { return matches(c.name) || matches(c.ref); });
+  var channels = lpDiscoverData.channels.filter(function (c) { return matches(c.name) || matches(c.ref); });
   if (channels.length) {
     any = true;
     var h1 = document.createElement('div'); h1.textContent = 'CHANNELS';
     h1.style.cssText = 'font-size:11px;letter-spacing:.06em;color:var(--mu);margin:6px 0 2px';
     box.appendChild(h1);
     channels.forEach(function (c) {
-      box.appendChild(pickerItem(c.open ? '🌐' : '📢', c.name, c.ref, !!have[c.ref],
-        function () { addFeaturedFromPicker('channel', c.ref, c.name, c.gradient); }));
+      box.appendChild(pickerItem(c.open ? '🌐' : '📢', c.name, c.ref, !!havePicks[c.ref],
+        function () { addLpPickFromPicker(c.ref, c.name, c.gradient); }));
     });
   }
 
-  var users = discoverData.users.filter(function (u) { return matches(u.name) || matches(u.hint) || matches(u.npub); });
+  var groups = lpDiscoverData.groups.filter(function (g) { return matches(g.name) || matches(g.ref); });
+  if (groups.length) {
+    any = true;
+    var hg = document.createElement('div'); hg.textContent = 'GROUPS';
+    hg.style.cssText = 'font-size:11px;letter-spacing:.06em;color:var(--mu);margin:10px 0 2px';
+    box.appendChild(hg);
+    groups.forEach(function (g) {
+      // Precedence private > closed > broadcast, else a plain open group — matches the chip the
+      // app itself would derive live, so a picked-but-unsynced group still shows the right label.
+      var flavorLabel = g.private ? 'Private' : g.closed ? 'Closed' : g.broadcast ? 'Broadcast' : 'Open';
+      var glyph = g.private ? '🕶️' : g.closed ? '🔒' : g.broadcast ? '📣' : '👥';
+      var chip = flavorLabel === 'Open' ? '' : flavorLabel;
+      box.appendChild(pickerItem(glyph, g.name, flavorLabel + ' group · ' + g.ref, !!havePicks[g.ref],
+        function () { addLpGroupFromPicker(g.ref, g.name, g.gradient, chip); }));
+    });
+  }
+
+  var users = lpDiscoverData.users.filter(function (u) { return matches(u.name) || matches(u.hint) || matches(u.npub); });
   if (users.length) {
     any = true;
     var h2 = document.createElement('div'); h2.textContent = 'PEOPLE';
@@ -948,22 +1127,43 @@ function renderPicker() {
     users.forEach(function (u) {
       var label = u.name || (u.npub ? u.npub.slice(0, 16) + '…' : u.ref.slice(0, 12));
       var sub = (u.hint ? u.hint + ' · ' : '') + (u.npub || u.ref);
-      box.appendChild(pickerItem('👤', label, sub, !!have[u.ref],
-        function () { addFeaturedFromPicker('user', u.ref, u.name); }));
+      box.appendChild(pickerItem('👤', label, sub, !!havePeople[u.ref],
+        function () { addLpPersonFromPicker(u.ref, u.name); }));
     });
   }
 
   if (!any) box.innerHTML = '<span style="color:var(--mu);font-size:13px">Nothing matches your filter.</span>';
 }
 
-function addFeaturedFromPicker(t, a, n, g) {
+function addLpPickFromPicker(a, n, g) {
   if (!a) return;
-  if (featuredDefs.some(function (d) { return d.a === a; })) return; // already featured
-  if (featuredDefs.length >= 12) return; // cap mirrors the server + client
-  // Carry the channel's gradient so a picked-but-unsynced channel paints its real gradient in-app.
-  featuredDefs.push({a: a, t: t, l: '', n: n || '', g: g || ''});
-  renderFeaturedRows();
-  renderPicker(); // reflect the new "✓ Added" state
+  if (lpPicks.some(function (d) { return d.a === a; })) return; // already picked
+  if (lpPicks.length >= LP_MAX_PICKS) return; // cap mirrors the server + client
+  // Carry the channel's name + gradient so a picked-but-unsynced channel still paints its real
+  // name/gradient in the app before the member's own copy of it arrives.
+  lpPicks.push({a: a, t: 'channel', bl: '', c: '', n: n || '', g: g || ''});
+  renderLpPicks();
+  renderLpPicker(); // reflect the new "✓ Added" state
+}
+
+function addLpGroupFromPicker(a, n, g, c) {
+  if (!a) return;
+  if (lpPicks.some(function (d) { return d.a === a; })) return; // already picked
+  if (lpPicks.length >= LP_MAX_PICKS) return; // cap mirrors the server + client
+  // The chip `c` is what labels the pick correctly on NON-member devices, which cannot resolve a
+  // private group's flavor live — so we bake in the flavor we just read off the scoped 39000 lookup.
+  lpPicks.push({a: a, t: 'group', bl: '', c: c || '', n: n || '', g: g || ''});
+  renderLpPicks();
+  renderLpPicker(); // reflect the new "✓ Added" state
+}
+
+function addLpPersonFromPicker(p, n) {
+  if (!p) return;
+  if (lpPeople.some(function (d) { return d.p === p; })) return; // already listed
+  if (lpPeople.length >= LP_MAX_PEOPLE) return; // cap mirrors the server + client
+  lpPeople.push({p: p, r: '', n: n || ''});
+  renderLpPeople();
+  renderLpPicker(); // reflect the new "✓ Added" state
 }
 
 // Per-post-type rules
@@ -1504,7 +1704,6 @@ loadCommunity();
 loadRanking();
 wireRankPreview();
 loadStorage();
-loadGuide();
 loadSafeBrowsing();
 
 // ── Safe Browsing (relay secret; writes the relay config, NOT a Nostr event) ──────

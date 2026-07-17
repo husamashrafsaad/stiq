@@ -19,7 +19,7 @@
  *   'log'          "now" / "5m" / "3h" / "2d"            — like 'short-days' but rounds minutes and
  *                                                          clamps negative ages to 0 (moderation log
  *                                                          boundaries differ: 30s → "now", 40s → "1m").
- *                                                          Callers: GuideAndLog, ModeratorConsole.
+ *                                                          Callers: LogScreen, ModeratorConsole.
  *
  * The floor-based styles ('short'/'short-days'/'ago') and the round-based style ('log') genuinely
  * disagree at sub-minute boundaries — that difference is intentional and preserved.

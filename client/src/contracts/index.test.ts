@@ -134,8 +134,11 @@ describe('contract kind lists — pinned membership (feed REQ + ingest gate + st
     expect(SUBSCRIBED_KINDS.length).toBe(FEED_KINDS.length + 3);
   });
 
-  it('GROUP_KINDS is exactly the pre-consolidation group ingest allow-list', () => {
-    expect(GROUP_KINDS).toEqual([9, 11, 12, 39000, 39001, 39002, 39003, 39004, 7, 9009, 39005]);
+  it('GROUP_KINDS is exactly the pre-consolidation group ingest allow-list + raw 9021', () => {
+    // 9021 (join request) joined the ingest allow-list with the membership handoff: 39004 carries
+    // pending PUBKEYS only, so the sealed intro note + request time must arrive on the raw 9021
+    // pulled back by subscribeGroup's `#h`-scoped filter.
+    expect(GROUP_KINDS).toEqual([9, 11, 12, 39000, 39001, 39002, 39003, 39004, 9021, 7, 9009, 39005]);
   });
 
   it('FEED_STORE_READ_KINDS === AppRuntime.FEED_KINDS old literal (C9 store-read set, unchanged)', () => {
