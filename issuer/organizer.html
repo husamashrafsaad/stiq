@@ -603,8 +603,9 @@ input.lim:focus{border-color:var(--acc)}
   <label style="margin-top:0">Announcement banner</label>
   <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">A short notice pinned to the top of the <strong>Log</strong> tab. Leave blank for none.</span>
   <textarea id="cc-ann-t" rows="2" placeholder="e.g. Welcome! Read the guide before posting." style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
-  <label>Banner expires (Unix seconds, 0 = never)</label>
-  <input type="text" id="cc-ann-u" value="0" style="width:140px;height:34px;padding:0 11px;font-size:13px">
+  <label>Auto-hide the banner (optional)</label>
+  <span style="display:block;color:var(--mu);font-size:12px;margin-bottom:6px">Pick a date &amp; time to hide it automatically, or leave blank to keep it up until you clear the text above.</span>
+  <input type="datetime-local" id="cc-ann-u" style="width:220px;height:34px;padding:0 11px;font-size:13px">
   <div class="row">
     <button class="btn" id="pub-community-btn" onclick="publishCommunity()">⇪ Save &amp; publish community</button>
   </div>

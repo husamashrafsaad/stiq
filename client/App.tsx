@@ -3326,6 +3326,8 @@ function App(): React.JSX.Element {
       onGetAnnouncement={() => {
         const ann = runtimeRef.current?.getCommunityConfig()?.announcement;
         if (!ann) return null;
+        // `until`, when present, is already a sanitized real expiry (currentCommunityConfig drops
+        // mis-entered tiny values), so this only hides a banner whose genuine deadline has passed.
         if (ann.until && ann.until <= Math.floor(Date.now() / 1000)) return null;
         return ann;
       }}

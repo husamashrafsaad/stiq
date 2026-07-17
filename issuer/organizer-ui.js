@@ -1197,7 +1197,24 @@ async function loadCommunity() {
   document.getElementById('cc-ad').checked = d.ad !== false;
   var ann = d.ann || {};
   document.getElementById('cc-ann-t').value = ann.t || '';
-  document.getElementById('cc-ann-u').value = ann.u || 0;
+  document.getElementById('cc-ann-u').value = unixToLocalInput(ann.u);
+}
+
+// The announcement banner's optional auto-hide is stored as unix SECONDS (0 = never). The dashboard
+// edits it with a <input type="datetime-local"> so an organizer can't accidentally enter a raw 1970
+// timestamp (a tiny number like "3") that would bury the banner forever.
+function localInputToUnix(v) {
+  if (!v) return 0;                                    // blank ⇒ never expire
+  var ms = new Date(v).getTime();                      // datetime-local has no tz ⇒ parsed as LOCAL
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : 0;
+}
+function unixToLocalInput(sec) {
+  var n = Number(sec) || 0;
+  if (n < 1000000000) return '';                       // 0 or a legacy mis-entry ⇒ show blank (never)
+  var d = new Date(n * 1000);
+  if (!Number.isFinite(d.getTime())) return '';
+  var local = new Date(d.getTime() - d.getTimezoneOffset() * 60000); // shift so the ISO slice is LOCAL
+  return local.toISOString().slice(0, 16);             // "YYYY-MM-DDTHH:MM"
 }
 
 function publishCommunity() {
@@ -1212,7 +1229,7 @@ function publishCommunity() {
     ad: document.getElementById('cc-ad').checked,
     ann: {
       t: document.getElementById('cc-ann-t').value,
-      u: numOr0(document.getElementById('cc-ann-u').value),
+      u: localInputToUnix(document.getElementById('cc-ann-u').value),
     },
   };
   return publishConfig('/api/community', body, 'pub-community-btn', 'community-pub', 'community-err');
