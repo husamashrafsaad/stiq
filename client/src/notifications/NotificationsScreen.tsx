@@ -23,7 +23,7 @@
  * (truncated) label — never the full identity string.
  */
 import React, {useCallback, useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, SectionList, StyleSheet, Switch, Text, View} from 'react-native';
+import {Modal, Pressable, SafeAreaView, ScrollView, SectionList, StyleSheet, Switch, Text, View} from 'react-native';
 import {colors, radius, space, type as typeScale, weight, type Palette} from '../ui/theme';
 import {relTimeShort} from '../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../util/npub';
@@ -243,7 +243,10 @@ export function NotificationsScreen({
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={goBack}>
-      <View style={[s.page, {backgroundColor: c.bg}]}>
+      {/* SafeAreaView, not View: a Modal renders in its own native view controller OUTSIDE the
+          app's root SafeAreaView, so it must re-apply the top inset itself. Without this the header
+          sits up in the status-bar row, flanking the Dynamic Island instead of below it. */}
+      <SafeAreaView style={[s.page, {backgroundColor: c.bg}]}>
         <View style={[s.header, {borderBottomColor: c.border}]}>
           <Pressable
             accessibilityRole="button"
@@ -400,7 +403,7 @@ export function NotificationsScreen({
             </ScrollView>
           </>
         )}
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 }
@@ -727,7 +730,9 @@ const s = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingTop: space.lg,
+    // The SafeAreaView wrapper now supplies the top inset (status bar / Dynamic Island), so this is
+    // just the header's own breathing room — not a hand-rolled status-bar offset as before.
+    paddingTop: space.sm,
     paddingHorizontal: 10,
     paddingBottom: 10,
     borderBottomWidth: 1,
