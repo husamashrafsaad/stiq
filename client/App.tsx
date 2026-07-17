@@ -449,6 +449,14 @@ function App(): React.JSX.Element {
         const code = getQueryParam(url, 'c');
         if (code && code.length <= MAX_JOIN_CODE_LEN) {
           setIncomingJoinCode(code);
+          // On first run (!enrolled) the OnboardingScreen is already on-screen and consumes
+          // incomingJoinCode directly. But once you're in the app (an anonymous identity is created
+          // on first launch, so `enrolled` is effectively always true), the onboarding screen is not
+          // routed to — so a join deep-link would otherwise do nothing. Open the "add community"
+          // flow (the same onboarding code screen, in add mode) with the code prefilled.
+          if (enrolledRef.current) {
+            setAddCommunityMode(true);
+          }
         }
       } else if (host === 'channel') {
         // A private-space invite link: stiq://channel/<id>#k=<key>&e=<epoch>. Pass the RAW url so

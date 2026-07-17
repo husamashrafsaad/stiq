@@ -100,7 +100,7 @@ class StiqTor: RCTEventEmitter {
     DispatchQueue.global(qos: .userInitiated).async {
       if alreadyStarted {
         // ONE-START re-entry: reconfigure the LIVE daemon; never spawn a second thread.
-        self.reconfigureLive(transport: transport, bridgeLines: bridgeLines,
+        self.reconfigureLive(config: config, transport: transport, bridgeLines: bridgeLines,
                              resolve: resolve, reject: reject)
         return
       }
@@ -314,6 +314,10 @@ class StiqTor: RCTEventEmitter {
       lifecycleLock.lock()
       torController = controller
       lifecycleLock.unlock()
+      // Belt-and-suspenders alongside the boot-time file/ClientOnionAuthDir path above: a
+      // post-enrollment COLD launch carries onionAuth in config, so register it at runtime too
+      // (keeps parity with the reconfigureLive enrollment path; the file write above is retained).
+      registerOnionAuth(controller, config)
       observeBootstrap(controller)
     } catch {
       emit(["kind": "error", "message": error.localizedDescription])
@@ -326,7 +330,7 @@ class StiqTor: RCTEventEmitter {
 
   // ── Live reconfigure (one-start re-entry: transport switch without a new thread) ─────────────
 
-  private func reconfigureLive(transport: String, bridgeLines: [String],
+  private func reconfigureLive(config: NSDictionary, transport: String, bridgeLines: [String],
                                resolve: @escaping RCTPromiseResolveBlock,
                                reject: @escaping RCTPromiseRejectBlock) {
     lifecycleLock.lock()
@@ -338,6 +342,12 @@ class StiqTor: RCTEventEmitter {
       // Started flag set but no controller (mid-first-start). Just resolve; the first start drives events.
       resolve(nil); return
     }
+
+    // CRITICAL enrollment path: the members-only relay needs v3 onion client-auth, and enrollment
+    // arrives here (JS disconnect()+re-startTor with config.onionAuth set). The boot-time file path
+    // never re-runs under one-start, so register the auth LIVE over the control port before we toggle
+    // the network — otherwise the auth-gated relay stays unreachable and enrollment fails.
+    registerOnionAuth(c, config)
 
     _ = controlSync(c, "SIGNAL", ["ACTIVE"], timeout: 5)
 
@@ -515,6 +525,69 @@ class StiqTor: RCTEventEmitter {
     }
     if sem.wait(timeout: .now() + timeout) == .timedOut { return (false, out) }
     return (ok, out)
+  }
+
+  /// v3 onion client-auth at RUNTIME (one-start-safe). The file/ClientOnionAuthDir path in firstStart
+  /// only takes effect at boot; reconfigureLive never re-boots, so the enrollment cascade
+  /// (JS disconnect()+re-startTor with onionAuth set) would leave the auth-gated relay unreachable.
+  /// `ONION_CLIENT_AUTH_ADD <host> x25519:<b64>` registers it live (tor >=0.4.3; bundled 0.4.9.x).
+  /// The join code carries the x25519 private key as UNPADDED UPPERCASE BASE32 (52 chars) but the
+  /// control command wants the raw 32 bytes BASE64-encoded — so we base32-decode → base64 here.
+  /// `<host>` is the bare 56-char onion host WITHOUT `.onion`. Best-effort, idempotent, never throws.
+  private func registerOnionAuth(_ controller: TorController, _ config: NSDictionary) {
+    func addOne(_ host: String, _ keyBase32: String) {
+      guard !host.isEmpty, let b64 = Self.base32DecodeToBase64(keyBase32) else {
+        os_log("onion-auth: skipping %{public}@ (bad host/key)", log: Self.logHandle, type: .error, host)
+        return
+      }
+      let (ok, lines) = controlSync(controller, "ONION_CLIENT_AUTH_ADD",
+                                    [host, "x25519:\(b64)"], timeout: 8)
+      let reply = lines.joined(separator: " ")
+      // A non-250 that says the credential is already present is success (idempotent re-entry).
+      if ok || reply.range(of: "already", options: .caseInsensitive) != nil {
+        os_log("onion-auth: registered %{public}@", log: Self.logHandle, type: .info, host)
+      } else {
+        os_log("onion-auth: failed %{public}@ reply=%{public}@", log: Self.logHandle, type: .error, host, reply)
+      }
+    }
+    if let auth = config["onionAuth"] as? NSDictionary,
+       let host = auth["onionHost"] as? String, let key = auth["privKeyBase32"] as? String {
+      addOne(host, key)
+    }
+    if let extra = config["onionAuthExtra"] as? [NSDictionary] {
+      for e in extra {
+        if let host = e["onionHost"] as? String, let key = e["privKeyBase32"] as? String {
+          addOne(host, key)
+        }
+      }
+    }
+  }
+
+  /// RFC4648 base32-decode an UNPADDED UPPERCASE base32 string (A-Z2-7) to raw bytes, returned as a
+  /// base64 string. Pads to a multiple of 8 with '=' first. Returns nil on any invalid character.
+  private static func base32DecodeToBase64(_ s: String) -> String? {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+    var map = [Character: UInt8]()
+    for (i, c) in alphabet.enumerated() { map[c] = UInt8(i) }
+    // Pad the input to a multiple of 8 characters with '=' (RFC4648 block size).
+    var padded = s
+    let rem = padded.count % 8
+    if rem != 0 { padded += String(repeating: "=", count: 8 - rem) }
+
+    var out = [UInt8]()
+    var buffer: UInt32 = 0
+    var bitsLeft = 0
+    for c in padded {
+      if c == "=" { break }                 // padding — trailing, nothing follows
+      guard let v = map[c] else { return nil }  // invalid character
+      buffer = (buffer << 5) | UInt32(v)
+      bitsLeft += 5
+      if bitsLeft >= 8 {
+        bitsLeft -= 8
+        out.append(UInt8((buffer >> UInt32(bitsLeft)) & 0xFF))
+      }
+    }
+    return Data(out).base64EncodedString()
   }
 
   /// Fire a SIGNAL over the live control connection. Best-effort, never throws.
