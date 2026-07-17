@@ -339,7 +339,7 @@ function FeaturedRail({
   return (
     <View style={s.featuredWrap}>
       <View style={s.featuredSection}>
-        <Text style={s.featuredHeading}>⭐ FEATURED</Text>
+        <Text style={s.featuredHeading}>FEATURED</Text>
       </View>
       {spaces.map(sp => (
         <Pressable

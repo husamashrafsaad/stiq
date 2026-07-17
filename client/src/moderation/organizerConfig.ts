@@ -395,6 +395,14 @@ export function currentGovernance(
   };
 }
 
+/**
+ * Floor for a REAL announcement-expiry timestamp (≈ 2001-09-09 in unix seconds). Any `ann.u` below
+ * this is not a deadline the organizer meant — it is a mis-entry (0 = "never", or a value like "3"
+ * typed into the dashboard's raw-seconds field) — so it is ignored rather than hiding the banner as
+ * though it expired in 1970. A genuine expiry an organizer sets is always far above this.
+ */
+export const MIN_ANNOUNCEMENT_EPOCH = 1_000_000_000;
+
 /** Community identity + app defaults + the mod-log announcement banner. */
 export interface CommunityConfig {
   name?: string;
@@ -426,6 +434,12 @@ export function currentCommunityConfig(
   const dv = raw.dv === 'topics' || raw.dv === 'conversation' || raw.dv === 'list' ? raw.dv : undefined;
   const annRaw = raw.ann && typeof raw.ann === 'object' ? (raw.ann as Record<string, unknown>) : undefined;
   const annText = annRaw ? str(annRaw.t) : undefined;
+  // `until` is an OPTIONAL auto-expiry in unix SECONDS. Only a plausible real timestamp counts as a
+  // deadline: 0 means "never", and a tiny value — an organizer typing "3" into the dashboard's raw
+  // seconds field — is a mis-entry, a 1970 date that would silently bury the banner forever. Anything
+  // below MIN_ANNOUNCEMENT_EPOCH is treated as "no expiry", so the banner shows until it is cleared.
+  const annUntil = annRaw ? num(annRaw.u) : undefined;
+  const until = annUntil !== undefined && annUntil >= MIN_ANNOUNCEMENT_EPOCH ? annUntil : undefined;
   return {
     name: str(raw.nm),
     description: str(raw.desc),
@@ -435,7 +449,7 @@ export function currentCommunityConfig(
     editWindowSec: num(raw.ew),
     allowEdit: raw.ae === true,
     allowDelete: raw.ad === true,
-    announcement: annText ? {text: annText, until: num((annRaw as Record<string, unknown>).u)} : undefined,
+    announcement: annText ? {text: annText, until} : undefined,
   };
 }
 

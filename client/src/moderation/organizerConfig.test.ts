@@ -272,12 +272,35 @@ describe('organizerConfig — community (announcement banner)', () => {
     ann: {t: 'Welcome! Read the guide before posting.', u: 0},
   });
 
-  it('parses the announcement out of the organizer server wire', () => {
+  it('parses the announcement out of the organizer server wire (u:0 ⇒ no expiry)', () => {
     const store = new InMemoryEventStore();
     store.save(appData(ORGANIZER_HEX, ORGANIZER_D_COMMUNITY, [], SERVER_WIRE));
+    // u:0 is the "never expires" sentinel — it must NOT surface as `until: 0`, which reads as a 1970
+    // deadline downstream. The banner carries no expiry at all.
     expect(currentCommunityConfig(store, ORGANIZER_NPUB)?.announcement).toEqual({
       text: 'Welcome! Read the guide before posting.',
-      until: 0,
+    });
+  });
+
+  it('treats a mis-entered tiny `until` (e.g. "3") as no expiry — the banner still shows', () => {
+    const store = new InMemoryEventStore();
+    // Reproduces the field footgun: an organizer typed "3" into the raw unix-seconds box, which is a
+    // 1970 timestamp. Left unguarded it would bury the banner forever; instead it means "no expiry".
+    const wire = JSON.stringify({nm: 'X', ann: {t: 'Welcome! Go to the log :)', u: 3}});
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_COMMUNITY, [], wire));
+    expect(currentCommunityConfig(store, ORGANIZER_NPUB)?.announcement).toEqual({
+      text: 'Welcome! Go to the log :)',
+    });
+  });
+
+  it('keeps a real future `until` timestamp as a genuine expiry', () => {
+    const store = new InMemoryEventStore();
+    const until = 4102444800; // 2100-01-01 — a plausible expiry the organizer actually set
+    const wire = JSON.stringify({nm: 'X', ann: {t: 'Sale ends soon', u: until}});
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_COMMUNITY, [], wire));
+    expect(currentCommunityConfig(store, ORGANIZER_NPUB)?.announcement).toEqual({
+      text: 'Sale ends soon',
+      until,
     });
   });
 
