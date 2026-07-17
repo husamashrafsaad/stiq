@@ -339,6 +339,10 @@ export const GROUP_KINDS: number[] = [
   GroupKind.Members,
   GroupKind.Roles,
   GroupKind.Pending,
+  // Raw join requests (9021): the relay's 39004 carries pending PUBKEYS only — the sealed intro
+  // note + request timestamp live on the stored 9021 itself, which admins pull back on the same
+  // group-scoped sub (`#h`). Without this entry ingestEvent drops them at the door.
+  GroupKind.JoinRequest,
   Kind.Reaction,
   Kind.SetInteractions,
   PostState,

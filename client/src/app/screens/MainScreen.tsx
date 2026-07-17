@@ -68,7 +68,7 @@ import {ChannelPostView} from '../../channels/components/ChannelPostView';
 import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {CreateChannel} from '../../channels/components/CreateChannel';
 import {GroupView} from '../../channels/components/GroupView';
-import {parseSpaceEmbed} from '../../channels/spaceEmbed';
+import {parseSpaceEmbed, encodeSpaceEmbed} from '../../channels/spaceEmbed';
 import {saveChannelEmbed, saveSpaceEmbed} from '../../channels/savedEmbeds';
 import {NewMessageScreen, type Contact} from '../../channels/components/NewMessageScreen';
 import type {GroupSummary, GroupState} from '../../channels/groups';
@@ -91,7 +91,7 @@ import {
 import {decodeNameHeader} from '../../profile/displayName';
 import {labelInlineMedia, inlineMediaSummary} from '../../feed/inlineMedia';
 import {decodeGradient, type GradientSpec} from '../../media/gradient';
-import {GuideAndLog, type LogPostOpenInfo} from './GuideAndLog';
+import {LogScreen, type LogPostOpenInfo} from './LogScreen';
 import {LogPostView} from './LogPostView';
 import {ModeratorConsole} from '../../moderation/components/ModeratorConsole';
 import {ErrorBoundary} from '../ErrorBoundary';
@@ -207,11 +207,8 @@ export interface MainScreenProps {
   /** Look up a learned display name for a peer's hex pubkey (federation notifications path). */
   onGetDisplayName?: (pubkey: string) => string | undefined;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
-  onGetGuide?: () => {title: string; content: string; updatedAt?: number} | null;
-  /** Organizer announcement banner for the Log tab (kind-30078 stiq:community). */
-  onGetAnnouncement?: () => {text: string; until?: number} | null;
-  /** Organizer-curated featured spaces for the Log tab (kind-30078 stiq:featured). */
-  onGetFeatured?: () => readonly import('../../channels/featured').FeaturedRow[];
+  /** The Log tab's organizer-controlled hearth (kind-30078 stiq:log-page, resolved live). */
+  onGetLogPage?: () => import('../../channels/logPage').LogHearthData | null;
   onGetModLog?: () => import('../../moderation/modlog').ModLogEntry[];
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../../feed/feed').FeedItem | null; thread: CommentNode[]};
@@ -326,10 +323,8 @@ export interface MainScreenProps {
   onAcceptInviteLink?: (url: string) => void;
   onLeaveGroup?: (groupId: string) => void;
   onKickGroupMember?: (groupId: string, pubkey: string) => void;
-  /** Admin action: add a user by pubkey, or promote an existing member (asAdmin=true). */
+  /** Role changes on existing members (promote/demote); direct adds are gone — invites only. */
   onAddGroupMember?: (groupId: string, pubkey: string, asAdmin: boolean) => void;
-  /** Admin action: invite a specific user to a private group (DMs them the join link). */
-  onInviteToGroup?: (groupId: string, pubkey: string) => void;
   /** Admin action: edit a group's name/about/access (kind 9002). */
   onEditGroup?: (groupId: string, meta: import('../../channels/groups').GroupMeta) => void;
   /** Read a space's settings doc (rules + reactions/pinned) — used for group pinned + rules. */
@@ -342,6 +337,45 @@ export interface MainScreenProps {
   /** Admin: approve / deny a pending join request. */
   onApproveJoin?: (groupId: string, pubkey: string) => void;
   onDenyJoin?: (groupId: string, pubkey: string) => void;
+
+  // ── Membership handoff (locked preview / review queue / accept-first invites) ──
+  /** Request to join a private space, with the optional sealed intro note. */
+  onRequestToJoin?: (groupId: string, note?: string) => void;
+  /** Withdraw an outstanding join request (back to 'none'; relay Pending entry cleared). */
+  onWithdrawJoinRequest?: (groupId: string) => void;
+  /** The viewer's relationship to a space ('member' | 'pending' | 'none'). Decline is invisible. */
+  onGetJoinState?: (groupId: string) => 'member' | 'pending' | 'none';
+  /** Fire the one-shot 39000/39001/39002 fetch that hydrates a locked preview. */
+  onPreviewSpace?: (groupId: string) => void;
+  /** Cached locked-preview data (name/about/kind/counts/gradient), or null until fetched. */
+  onGetSpacePreview?: (groupId: string) => {
+    name: string;
+    about?: string;
+    kindWord: 'Private channel' | 'Group chat';
+    memberCount: number;
+    adminCount: number;
+    gradient?: GradientSpec;
+  } | null;
+  /** Admin review queue: pending pubkeys joined with their unsealed intro notes. */
+  onGetJoinRequestQueue?: (groupId: string) => {
+    pubkey: string;
+    at?: number;
+    name?: string;
+    note?: string;
+    invited: boolean;
+  }[];
+  /** Send accept-first invites (DM frame + shared invited-set doc) — never a direct add. */
+  onInvitePeople?: (groupId: string, pubkeys: string[]) => void;
+  /** Revoke an outstanding invite (any admin may revoke any inviter's). */
+  onRevokeInvite?: (groupId: string, pubkey: string) => void;
+  /** The space's folded outstanding-invite set (the Invited strip). */
+  onGetInvited?: (groupId: string) => {p: string; by: string; at: number}[];
+  /** Incoming invitation cards for the top of the Channels inbox. */
+  spaceInvites?: import('../AppRuntime').IncomingSpaceInvite[];
+  /** Accept an incoming invite (consent moment — membership only lands on the admin's approve). */
+  onAcceptSpaceInvite?: (groupId: string) => void;
+  /** "Not now" — local dismissal; the space is never told. */
+  onDismissSpaceInvite?: (groupId: string) => void;
   /** Owner: delete the group / transfer ownership. */
   onDeleteGroup?: (groupId: string) => void;
   onTransferGroupOwner?: (groupId: string, pubkey: string) => void;
@@ -476,9 +510,7 @@ export function MainScreen({
   onGetProfile,
   onGetDisplayName,
   onGetPinnedHistory,
-  onGetGuide,
-  onGetAnnouncement,
-  onGetFeatured,
+  onGetLogPage,
   onGetModLog,
   onGetLogPost,
   onGetPostItem,
@@ -543,13 +575,24 @@ export function MainScreen({
   onSetSpaceSettings,
   onApproveJoin,
   onDenyJoin,
+  onRequestToJoin,
+  onWithdrawJoinRequest,
+  onGetJoinState,
+  onPreviewSpace,
+  onGetSpacePreview,
+  onGetJoinRequestQueue,
+  onInvitePeople,
+  onRevokeInvite,
+  onGetInvited,
+  spaceInvites = [],
+  onAcceptSpaceInvite,
+  onDismissSpaceInvite,
   onDeleteGroup,
   onTransferGroupOwner,
   onSetGroupInteractions,
   onReactToGroupMessage,
   getGroupPostInteractions,
   onPostToGroup,
-  onInviteToGroup,
   onReplyToGroup,
   onGetGroupState,
   onGetGroupMembers,
@@ -658,6 +701,18 @@ export function MainScreen({
   const [replyTarget, setReplyTarget] = useState<CommentNode | null>(null);
   /** The mod-log entry whose full-post view (Overlay B) is open, or null. */
   const [logPostInfo, setLogPostInfo] = useState<LogPostOpenInfo | null>(null);
+  /** Whether the Log tab's full-screen community-log view is open (hides the chrome like any
+   *  sub-screen; the hearth is the tab's base). */
+  const [communityLogOpen, setCommunityLogOpen] = useState(false);
+  /** The open mod-log detail-sheet entry key. Lifted here so the full-post modal can orchestrate
+   *  with the sheet (author taps close both; closing the post returns to the still-open sheet). */
+  const [openLogEntryKey, setOpenLogEntryKey] = useState<string | null>(null);
+  /** The channel/group ref opened from a Log-tab hearth pick, when that view is still the one on
+   *  screen. Closing it (back) returns to the Log tab instead of stranding the reader on the
+   *  Channels tab; ANY other navigation away (a tab press, a different space, a non-log open)
+   *  clears it — see the watcher effect by the back handler. A ref, not state: it must never
+   *  re-render anything, only steer the close path. */
+  const logReturnRef = useRef<string | null>(null);
   /** Whether the moderator console (reports queue + bans) is open — moderators only. */
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
   /** The live-derived notification center (bell). Items are snapshotted at open time. */
@@ -789,11 +844,14 @@ export function MainScreen({
   const [showCreateChannel, setShowCreateChannel] = useState(false);
   const [showNewMessage, setShowNewMessage] = useState(false);
   const [channelFilter, setChannelFilter] = useState<'all' | 'dms' | 'public' | 'private' | 'group'>('all');
-  // Compact request-to-join dialog for a `stiq:space:…` (kind 39000) token pointing at a private
-  // group the viewer isn't a member of yet — carries only what the token itself carries (the
-  // group's h/d id + its display name), never a key/invite code.
-  const [joinReq, setJoinReq] = useState<{groupId: string; name?: string} | null>(null);
+  // LOCKED PREVIEW (membership handoff) for a `stiq:space:…` (kind 39000) token pointing at a
+  // private group the viewer isn't a member of yet — full-screen: metadata + optional intro note +
+  // "Request to join" / withdrawable pending card. Seeds from what the token itself carries (id,
+  // name, gradient — never a key); onPreviewSpace() hydrates real counts/about from the relay.
+  const [joinReq, setJoinReq] = useState<{groupId: string; name?: string; gradient?: GradientSpec} | null>(null);
+  // Fallback sent-state for hosts that wire no onGetJoinState (tests / legacy callers).
   const [joinReqSent, setJoinReqSent] = useState(false);
+  const [joinNote, setJoinNote] = useState('');
   // Unread badges: bump to force the channel list to recompute counts after a source is opened.
   const [readVersion, setReadVersion] = useState(0);
   useEffect(() => { void ensureReadStateLoaded().then(() => setReadVersion(v => v + 1)); }, []);
@@ -921,6 +979,8 @@ export function MainScreen({
   embedGetChannelMessagesRef.current = onGetChannelMessages;
   const embedGetGroupMessagesRef = useRef(onGetGroupMessages);
   embedGetGroupMessagesRef.current = onGetGroupMessages;
+  const embedPreviewSpaceRef = useRef(onPreviewSpace);
+  embedPreviewSpaceRef.current = onPreviewSpace;
   const openEmbedTarget = useCallback((id: string) => {
     const feed = embedFeedRef.current;
     const channels = embedChannelsRef.current;
@@ -967,7 +1027,9 @@ export function MainScreen({
         setOpenGroupId(spaceRef.identifier);
       } else {
         setJoinReqSent(false);
-        setJoinReq({groupId: spaceRef.identifier, name: spaceRef.name});
+        setJoinNote('');
+        embedPreviewSpaceRef.current?.(spaceRef.identifier);
+        setJoinReq({groupId: spaceRef.identifier, name: spaceRef.name, gradient: spaceRef.gradient});
       }
       return;
     }
@@ -1161,6 +1223,19 @@ export function MainScreen({
     () => (openGroupId ? onGetSpaceSettings?.(openGroupId, 'group')?.settings : undefined),
     [openGroupId, storeVersions.groups],
   );
+  // Self-contained share token for the open group (quick sheet's Share row) — same codec every
+  // share-embed surface parses. Needs the owner from relay state; undefined until 39000 arrives.
+  const openGroupShareToken = useMemo(() => {
+    if (!openGroupId || !openGroupState?.owner) return undefined;
+    return encodeSpaceEmbed({
+      kind: 39000,
+      owner: openGroupState.owner,
+      identifier: openGroupId,
+      name: openGroupState.name,
+      private: !!openGroupState.private,
+      gradient: openGroupState.gradient,
+    });
+  }, [openGroupId, openGroupState]);
   const openGroupMembers = useMemo(
     () => (openGroupId ? onGetGroupMembers?.(openGroupId) ?? [] : []),
     [openGroupId, storeVersions.groups],
@@ -1220,23 +1295,14 @@ export function MainScreen({
     () => (openPost && onGetPinnedHistory ? onGetPinnedHistory(openPost.id, openPost.authorPubkey) : null),
     [openPost, feed],
   );
-  // Guide + announcement come from organizer-signed docs (kind-30023 / kind-30078), NOT from the
-  // feed cache — a config-only write never moves `feed`, so keying these on it left a freshly
-  // published banner invisible until some unrelated post happened to rebuild the feed. Key on the
-  // scoped config signal instead (#6, same fix as channelMsgs/openGroup*).
+  // The hearth comes from the organizer's signed stiq:log-page doc resolved against live space +
+  // identity metadata, NOT from the feed cache — a config-only write never moves `feed`, so keying
+  // on the scoped signals keeps a freshly published note/pick visible immediately (#6): config (the
+  // doc itself), channels/groups (a space renaming itself), identity (a person's learned name).
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const guide = useMemo(() => (tab === 'log' ? onGetGuide?.() ?? null : null), [tab, storeVersions.config]);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const announcement = useMemo(
-    () => (tab === 'log' ? onGetAnnouncement?.() ?? null : null),
-    [tab, storeVersions.config],
-  );
-  // Featured spaces resolve the organizer's list against live channel/group metadata, so they move
-  // on a config write (the list itself) OR on a channels/groups write (an owner renaming a space).
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const featuredSpaces = useMemo(
-    () => (tab === 'log' ? onGetFeatured?.() ?? [] : []),
-    [tab, storeVersions.config, storeVersions.channels, storeVersions.groups],
+  const logHearth = useMemo(
+    () => (tab === 'log' ? onGetLogPage?.() ?? null : null),
+    [tab, storeVersions.config, storeVersions.channels, storeVersions.groups, storeVersions.identity],
   );
   // Mod log is a full store scan — compute only while the Log tab is open, once per snapshot.
   const modLog = useMemo(() => (tab === 'log' ? onGetModLog?.() ?? [] : []), [tab, feed]);
@@ -1254,11 +1320,33 @@ export function MainScreen({
     () => (tab === 'log' ? onGetLoggedAuthors?.() ?? [] : []),
     [tab, feed],
   );
-  // The original post + thread behind the open mod-log entry (Overlay B). Resolved lazily.
+  // The original post + thread behind the open mod-log entry (Overlay B). Resolved lazily and
+  // ONLY while the modal is actually open — keyed on `logPostInfo`, so a closed modal costs
+  // nothing per feed snapshot. `lastLogPostInfo` + the value ref retain the LAST RESOLVED content
+  // through the modal's fade-out (the always-mount rule) without recomputing it.
+  const [lastLogPostInfo, setLastLogPostInfo] = useState<LogPostOpenInfo | null>(null);
+  useEffect(() => {
+    if (logPostInfo) setLastLogPostInfo(logPostInfo);
+  }, [logPostInfo]);
+  const shownLogPostInfo = logPostInfo ?? lastLogPostInfo;
   const logPost = useMemo(
     () => (logPostInfo && onGetLogPost ? onGetLogPost(logPostInfo.targetId) : null),
     [logPostInfo, feed],
   );
+  const lastLogPostRef = useRef<ReturnType<NonNullable<typeof onGetLogPost>> | null>(null);
+  if (logPost) lastLogPostRef.current = logPost;
+  const shownLogPost = logPost ?? lastLogPostRef.current;
+  // Leaving the Log tab (a notification route, a pick that jumps to Channels) closes the record's
+  // stacked views so returning to the tab lands on the hearth, not a stale drill-in — and drops
+  // the retained post payload so nothing keeps resolving (or holding a thread) for a dead modal.
+  useEffect(() => {
+    if (tab === 'log') return;
+    setCommunityLogOpen(false);
+    setOpenLogEntryKey(null);
+    setLogPostInfo(null);
+    setLastLogPostInfo(null);
+    lastLogPostRef.current = null;
+  }, [tab]);
   // The viewer's own identity. The full buildProfile() is an expensive per-snapshot store scan, but
   // the feed chrome (compose bar + header avatar + composer) needs ONLY the crafted gradient — which
   // is already resolved cheaply (and cached via the gradients identity module) onto any feed item the
@@ -1401,14 +1489,19 @@ export function MainScreen({
   const logContent = useMemo(() => {
     if (tab !== 'log') return null;
     return (
-      <GuideAndLog
+      <LogScreen
         isModerator={isModerator}
-        guideText={guide?.content}
-        guideTitle={guide?.title}
-        guideUpdatedAt={guide?.updatedAt}
-        announcementText={announcement?.text}
-        featuredSpaces={featuredSpaces}
-        onOpenFeatured={(ref, type) => {
+        hearth={logHearth}
+        logOpen={communityLogOpen}
+        onSetLogOpen={open => {
+          setCommunityLogOpen(open);
+          // Leaving the record clears its stacked views, exactly like the design's closeLog.
+          if (!open) {
+            setOpenLogEntryKey(null);
+            setLogPostInfo(null);
+          }
+        }}
+        onOpenPick={(ref, type, name) => {
           cancelSearch();
           if (type === 'channel') {
             // `ref` is a native `30311:<owner>:<d>` coordinate (a `stiq:space:` link was already
@@ -1430,26 +1523,44 @@ export function MainScreen({
             }
             markSourceSeen(chSeenId(ref), onGetChannelMessages(ref));
             setChannelDetailOpen(false);
+            // The rail lives on the Log tab, but the channel view only renders under the Channels tab —
+            // switch tabs or the tap sets openChannelId against nothing on screen (a dead tap).
+            setTab('channels');
             setOpenChannelId(ref);
+            logReturnRef.current = ref;
           } else if (type === 'user') {
             // A featured person opens as their profile — the same route as tapping any post author.
+            // The profile overlay renders above any tab, so no tab switch is needed here.
             if (onGetProfile) setOpenProfile(onGetProfile(ref));
-          } else {
+          } else if (groups.some(g => g.id === ref)) {
+            // A joined group renders under the Channels tab — switch or it's a dead tap.
+            setTab('channels');
             setOpenGroupId(ref);
+            logReturnRef.current = ref;
+          } else {
+            // Not (yet) a member — the organizer may feature private/closed groups too. Offer the
+            // same locked preview a stiq:space embed opens; the pick's carried name labels it
+            // until onPreviewSpace hydrates the real metadata.
+            setJoinReqSent(false);
+            setJoinNote('');
+            onPreviewSpace?.(ref);
+            setJoinReq({groupId: ref, name});
           }
         }}
         entries={modLog}
         getProfile={onGetProfile}
+        openEntryKey={openLogEntryKey}
+        onOpenEntry={setOpenLogEntryKey}
         onOpenLogPost={info => setLogPostInfo(info)}
         onRestore={onModerationRestore}
         onOpenModTools={isModerator ? () => setModConsoleOpen(true) : undefined}
         pendingReportCount={pendingReports.length}
       />
     );
-    // `announcement`/`featuredSpaces` are load-bearing deps, not decoration: both come from
-    // organizer config docs that move independently of the feed, so omitting them left a freshly
-    // published banner computed-but-never-rendered until some unrelated log change rebuilt this.
-  }, [tab, isModerator, guide, announcement, featuredSpaces, modLog, pendingReports.length]);
+    // `logHearth` is a load-bearing dep, not decoration: it comes from an organizer config doc
+    // that moves independently of the feed, so omitting it would leave a freshly published
+    // note/pick computed-but-never-rendered until some unrelated log change rebuilt this.
+  }, [tab, isModerator, logHearth, communityLogOpen, openLogEntryKey, modLog, pendingReports.length]);
   /* eslint-enable react-hooks/exhaustive-deps */
 
   // Feed chrome (compose bar + sort/tag filters) lives INSIDE the feed list as its header,
@@ -1599,6 +1710,9 @@ export function MainScreen({
   // the Feed/Channels/Log tabs) shows ONLY on an inbox. On any sub-screen (a channel, DM, post detail,
   // create, new-message) it's hidden to reclaim ~85px of vertical space; each sub-screen carries its
   // own back control in its header row.
+  // The Log tab's community-log view is deliberately absent: it renders as a full-screen Modal
+  // that COVERS the chrome (the design's inset:0 overlay), so hiding the chrome underneath would
+  // only cause a layout jump seen through the overlay's slide-in.
   const onSubScreen =
     openProfile !== null ||
     (tab === 'feed' && openPost !== null) ||
@@ -1615,16 +1729,51 @@ export function MainScreen({
   // a mode embedded in the base view, so it closes just before the view it filters. When nothing is
   // open we return false and the OS default runs (the app backgrounds). The closure is rebuilt every
   // render and reached through a ref, so the listener registers exactly once yet never goes stale.
+  // Closing a channel/group that was opened FROM a Log-tab hearth pick returns to the Log tab —
+  // back should unwind to where the reader actually came from, not strand them on the Channels
+  // tab. Used by BOTH close paths (the in-view ‹ back and the hardware back branch below).
+  const closeOpenChannelView = (): void => {
+    const cameFromLog = logReturnRef.current !== null && logReturnRef.current === openChannelId;
+    setOpenChannelId(null);
+    if (cameFromLog) {
+      logReturnRef.current = null;
+      setTab('log');
+    }
+  };
+  const closeOpenGroupView = (): void => {
+    const cameFromLog = logReturnRef.current !== null && logReturnRef.current === openGroupId;
+    setOpenGroupId(null);
+    if (cameFromLog) {
+      logReturnRef.current = null;
+      setTab('log');
+    }
+  };
+  // The return-to-log promise only survives while the picked space stays the view on screen.
+  // Anything else — a tab press, opening a different space, closing through a path that isn't
+  // the helpers above — forfeits it, so a later unrelated close can never teleport to the Log
+  // tab off a stale flag. (The helpers clear the flag synchronously before this effect runs.)
+  useEffect(() => {
+    if (!logReturnRef.current) return;
+    if (tab !== 'channels' || (openChannelId ?? openGroupId) !== logReturnRef.current) {
+      logReturnRef.current = null;
+    }
+  }, [tab, openChannelId, openGroupId]);
+
   const closeInnermostOverlay = (): boolean => {
     if (notifOpen) { setNotifOpen(false); return true; }
     if (openProfile !== null) { setOpenProfile(null); return true; }
-    if (logPostInfo !== null) { setLogPostInfo(null); return true; }
+    // The log full-post view + detail sheet are Modals — normally they consume BACK themselves
+    // via onRequestClose — but keep the one-level-per-press ordering here too as a net, so a
+    // platform that routes BACK to JS first still peels the stack innermost-first.
+    if (tab === 'log' && logPostInfo !== null) { setLogPostInfo(null); return true; }
+    if (tab === 'log' && openLogEntryKey !== null) { setOpenLogEntryKey(null); return true; }
+    if (tab === 'log' && communityLogOpen) { setCommunityLogOpen(false); return true; }
     if (openPeer !== null) { setOpenPeer(null); return true; }
     if (tab === 'channels' && openChannelPostId !== null) { setOpenChannelPostId(null); return true; }
     if (tab === 'feed' && openPost !== null) { setOpenPost(null); setReplyTarget(null); return true; }
     if (searchActive) { cancelSearch(); return true; }
-    if (tab === 'channels' && openChannelId !== null) { setOpenChannelId(null); return true; }
-    if (tab === 'channels' && openGroupId !== null) { setOpenGroupId(null); return true; }
+    if (tab === 'channels' && openChannelId !== null) { closeOpenChannelView(); return true; }
+    if (tab === 'channels' && openGroupId !== null) { closeOpenGroupView(); return true; }
     if (tab === 'channels' && showNewMessage) { setShowNewMessage(false); return true; }
     if (tab === 'channels' && showCreateChannel) { setShowCreateChannel(false); return true; }
     return false;
@@ -2427,6 +2576,44 @@ export function MainScreen({
               filters live by channel / group / person name below it. */}
 
           {/* Unified channel+DM list */}
+          {/* INVITATION cards (membership handoff): accept-first consent atop the inbox. Nothing
+              is shared with the space until Accept; "Not now" is a local-only dismissal. */}
+          {spaceInvites.map(inv => {
+            const inviterName = onGetProfile?.(inv.inviter)?.name?.trim()
+              || shortenNpub(safeNpubEncode(inv.inviter) ?? inv.inviter, {lead: 10, tail: 4});
+            const sub = `${inv.kindWord}${inv.memberCount ? ` · ${inv.memberCount} member${inv.memberCount === 1 ? '' : 's'}` : ''} · invited by ${inviterName}`;
+            return (
+              <View key={inv.groupId} style={styles.invCard}>
+                <Text style={styles.invLabel}>✉️ INVITATION</Text>
+                <View style={styles.invHead}>
+                  <GradientAvatar
+                    seed={inv.groupId}
+                    size={40}
+                    shape={inv.kindWord === 'Group chat' ? 'hexagon' : 'diamond'}
+                  />
+                  <View style={styles.invHeadText}>
+                    <Text style={styles.invName} numberOfLines={1}>{inv.name ?? 'Private space'}</Text>
+                    <Text style={styles.invSub} numberOfLines={1}>{sub}</Text>
+                  </View>
+                </View>
+                <View style={styles.invActions}>
+                  <Pressable
+                    style={styles.invAccept}
+                    onPress={() => onAcceptSpaceInvite?.(inv.groupId)}
+                    accessibilityLabel={`accept-invite-${inv.groupId}`}>
+                    <Text style={styles.invAcceptText}>Accept</Text>
+                  </Pressable>
+                  <Pressable
+                    style={styles.invDecline}
+                    onPress={() => onDismissSpaceInvite?.(inv.groupId)}
+                    accessibilityLabel={`dismiss-invite-${inv.groupId}`}>
+                    <Text style={styles.invDeclineText}>Not now</Text>
+                  </Pressable>
+                </View>
+                <Text style={styles.invCaption}>Nothing is shared with the space until you accept.</Text>
+              </View>
+            );
+          })}
           <ChannelList
             channels={searchActive ? channels.filter(c => listMatches([c.name, c.about])) : channels}
             groups={searchActive ? groups.filter(g => listMatches([g.name])) : groups}
@@ -2520,7 +2707,11 @@ export function MainScreen({
           onLeave={() => { onLeaveGroup?.(openGroupId); setOpenGroupId(null); }}
           onKick={pubkey => onKickGroupMember?.(openGroupId, pubkey)}
           onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
-          onInviteMember={onInviteToGroup ? pk => onInviteToGroup(openGroupId, pk) : undefined}
+          joinQueue={onGetJoinRequestQueue?.(openGroupId)}
+          invited={onGetInvited?.(openGroupId)}
+          onInvitePeople={onInvitePeople ? pks => onInvitePeople(openGroupId, pks) : undefined}
+          onRevokeInvite={onRevokeInvite ? pk => onRevokeInvite(openGroupId, pk) : undefined}
+          shareToken={openGroupShareToken}
           onEditGroup={onEditGroup ? meta => onEditGroup(openGroupId, meta) : undefined}
           pinnedMessageId={openGroupSettings?.pinnedMessageId}
           onSetPinned={onSetSpaceSettings ? mid => {
@@ -2573,7 +2764,7 @@ export function MainScreen({
             const oldest = openGroupMsgs.reduce((min, m) => Math.min(min, m.created_at), Infinity);
             if (Number.isFinite(oldest)) onLoadOlderGroupPage(openGroupId, oldest);
           } : undefined}
-          onBack={() => setOpenGroupId(null)}
+          onBack={closeOpenGroupView}
           />
         </View>
         </ErrorBoundary>
@@ -2626,7 +2817,7 @@ export function MainScreen({
       {tab === 'channels' && openChannelId && !openChannel && !showCreateChannel && !showNewMessage && (
         <View style={styles.flex}>
           <View style={styles.channelHeader}>
-            <BackButton label="Channels" onPress={() => setOpenChannelId(null)} size="sm" />
+            <BackButton label="Back" onPress={closeOpenChannelView} size="sm" />
           </View>
           <View style={styles.channelLoadingWrap}>
             <Text style={styles.channelLoadingText}>Opening channel…</Text>
@@ -2639,7 +2830,7 @@ export function MainScreen({
           {searchActive && renderSearchBar('Search messages…')}
           <ChannelView
             key={openChannel.id}
-            onBack={() => setOpenChannelId(null)}
+            onBack={closeOpenChannelView}
             channel={openChannel}
             onEnableReplies={startEnableReplies}
             onOpenPromoted={openPromotedFeed}
@@ -2794,88 +2985,185 @@ export function MainScreen({
       {/* ── Moderation / guide log tab ── */}
       {logContent}
 
-      {/* ── Log full-post view (Overlay B): the original post behind a mod-log entry ── */}
-      {logPostInfo && (() => {
-        const item = logPost?.item ?? null;
-        const npub = item?.author ?? '';
-        const shortNpub = npub ? shortenNpub(npub, {lead: 12, tail: 4}) : '';
-        const authorName =
-          (item && onGetProfile?.(item.authorPubkey)?.name?.trim()) || item?.authorName || shortNpub || 'Unknown';
-        return (
-          <LogPostView
-            kindLabel={logPostInfo.kindLabel}
-            onClose={() => setLogPostInfo(null)}
-            banner={{tone: logPostInfo.bannerTone, text: logPostInfo.bannerText, reason: logPostInfo.bannerReason}}
-            label={item?.label}
-            labels={labels}
-            title={item?.title}
-            authorName={authorName}
-            authorNpub={shortNpub}
-            authorGradient={item ? onGetProfile?.(item.authorPubkey)?.gradient : undefined}
-            authorSeed={npub || logPostInfo.targetId}
-            at={item ? logRelAge(item.createdAt) : ''}
-            body={item?.content ?? ''}
-            score={item?.score ?? 0}
-            commentCount={item?.commentCount ?? logPost?.thread.length ?? 0}
-            threadNodes={logPost?.thread ?? []}
-            getAuthorName={ev => {
-              // Bug #7: mirrors ThreadView's own fix above — resolve a blind comment's real author.
-              const a = resolveAuthor(ev);
-              return a.name ?? onGetProfile?.(a.pubkey)?.name ?? null;
-            }}
-            getAuthorGradient={ev => {
-              const a = resolveAuthor(ev);
-              return (a.gradient ? decodeGradient(a.gradient) : undefined) ?? onGetProfile?.(a.pubkey)?.gradient;
-            }}
-            onAuthorPress={onGetProfile ? pubkey => { setLogPostInfo(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
-            composer={
-              logPostInfo.composerClosed || !item || !onComment
-                ? {mode: 'closed', text: logPostInfo.closedText}
-                : {
-                    mode: 'open',
-                    onSubmit: text =>
-                      onComment(text, item.id, item.authorPubkey, item.kind, item.id, item.authorPubkey, item.kind),
-                    allowVoice,
-                    pictureRules,
-                    picturesSpentBytes,
-                  }
-            }
-            saved={item ? bookmarkedSet.has(item.id) : false}
-            onToggleSave={item && onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
-          />
-        );
-      })()}
+      {/* ── Log full-post view (Overlay B): the original post behind a mod-log entry.
+          A Modal (always-mounted, visible-toggled per the Android rule) so it stacks ABOVE the
+          detail sheet's Modal — the design's z-order (log view → sheet → post): the sheet stays
+          open beneath, and closing the post returns straight to it. ── */}
+      <Modal
+        visible={!!logPostInfo}
+        animationType="fade"
+        onRequestClose={() => setLogPostInfo(null)}>
+        <SafeAreaView style={styles.logPostModalRoot}>
+          {shownLogPostInfo && (() => {
+            const info = shownLogPostInfo;
+            const item = shownLogPost?.item ?? null;
+            const npub = item?.author ?? '';
+            const shortNpub = npub ? shortenNpub(npub, {lead: 12, tail: 4}) : '';
+            const authorName =
+              (item && onGetProfile?.(item.authorPubkey)?.name?.trim()) || item?.authorName || shortNpub || 'Unknown';
+            return (
+              <LogPostView
+                kindLabel={info.kindLabel}
+                onClose={() => setLogPostInfo(null)}
+                banner={{tone: info.bannerTone, text: info.bannerText, reason: info.bannerReason}}
+                label={item?.label}
+                labels={labels}
+                title={item?.title}
+                authorName={authorName}
+                authorNpub={shortNpub}
+                authorGradient={item ? onGetProfile?.(item.authorPubkey)?.gradient : undefined}
+                authorSeed={npub || info.targetId}
+                at={item ? logRelAge(item.createdAt) : ''}
+                body={item?.content ?? ''}
+                score={item?.score ?? 0}
+                commentCount={item?.commentCount ?? shownLogPost?.thread.length ?? 0}
+                threadNodes={shownLogPost?.thread ?? []}
+                getAuthorName={ev => {
+                  // Bug #7: mirrors ThreadView's own fix above — resolve a blind comment's real author.
+                  const a = resolveAuthor(ev);
+                  return a.name ?? onGetProfile?.(a.pubkey)?.name ?? null;
+                }}
+                getAuthorGradient={ev => {
+                  const a = resolveAuthor(ev);
+                  return (a.gradient ? decodeGradient(a.gradient) : undefined) ?? onGetProfile?.(a.pubkey)?.gradient;
+                }}
+                onAuthorPress={onGetProfile ? pubkey => {
+                  // A profile is an INLINE overlay (modals cover it) — close the whole modal
+                  // stack, sheet included, before opening it.
+                  setLogPostInfo(null);
+                  setOpenLogEntryKey(null);
+                  setOpenProfile(onGetProfile(pubkey));
+                } : undefined}
+                composer={
+                  info.composerClosed || !item || !onComment
+                    ? {mode: 'closed', text: info.closedText}
+                    : {
+                        mode: 'open',
+                        onSubmit: text =>
+                          onComment(text, item.id, item.authorPubkey, item.kind, item.id, item.authorPubkey, item.kind),
+                        allowVoice,
+                        pictureRules,
+                        picturesSpentBytes,
+                      }
+                }
+                saved={item ? bookmarkedSet.has(item.id) : false}
+                onToggleSave={item && onToggleBookmark ? () => onToggleBookmark(item.id) : undefined}
+              />
+            );
+          })()}
+        </SafeAreaView>
+      </Modal>
 
-      {/* ── Compact request-to-join dialog: a stiq:space: token for a private group the viewer
-          isn't a member of yet. Always-mounted (visible toggled) per the Android Modal rule —
-          it can be triggered from ANY surface (feed, DM, channel, group) via openEmbedTarget. ── */}
+      {/* ── LOCKED PREVIEW (membership handoff): full-screen request-to-join for a private space
+          the viewer isn't in. Metadata only + optional intro note; after sending, a withdrawable
+          "Request sent" card. A silent decline never renders — the card just stays pending.
+          Always-mounted (visible toggled) per the Android Modal rule — it can be triggered from
+          ANY surface (feed, DM, channel, group, Log) via openEmbedTarget. ── */}
       <Modal
         visible={!!joinReq}
-        transparent
-        animationType="fade"
+        animationType="slide"
         onRequestClose={() => setJoinReq(null)}>
-        <Pressable style={styles.joinReqOverlay} onPress={() => setJoinReq(null)}>
-          <Pressable style={styles.joinReqCard} onPress={() => {}}>
-            <Text style={styles.joinReqTitle} numberOfLines={2}>{joinReq?.name ?? 'this private space'}</Text>
-            {joinReqSent ? (
+        <SafeAreaView style={styles.pvRoot}>
+          {(() => {
+            if (!joinReq) return null;
+            const preview = onGetSpacePreview?.(joinReq.groupId) ?? null;
+            const name = preview?.name ?? joinReq.name ?? 'Private space';
+            const kindWord = preview?.kindWord ?? 'Private channel';
+            const shape: AvatarShape = kindWord === 'Group chat' ? 'hexagon' : 'diamond';
+            const sub = preview
+              ? `${kindWord} · ${preview.memberCount} member${preview.memberCount === 1 ? '' : 's'} · ${preview.adminCount} admin${preview.adminCount === 1 ? '' : 's'}`
+              : 'Invite-only space';
+            const state =
+              onGetJoinState?.(joinReq.groupId) ?? (joinReqSent ? 'pending' : 'none');
+            return (
               <>
-                <Text style={styles.joinReqBody}>Requested — an admin will approve you.</Text>
-                <Pressable style={styles.joinReqClose} onPress={() => setJoinReq(null)}>
-                  <Text style={styles.joinReqCloseText}>Close</Text>
-                </Pressable>
+                <View style={styles.pvHeader}>
+                  <Pressable onPress={() => setJoinReq(null)} hitSlop={8} accessibilityLabel="preview-back">
+                    <Text style={styles.pvBack}>‹ Back</Text>
+                  </Pressable>
+                </View>
+                <ScrollView contentContainerStyle={styles.pvScroll} keyboardShouldPersistTaps="handled">
+                  <View style={styles.pvHead}>
+                    <GradientAvatar
+                      gradient={preview?.gradient ?? joinReq.gradient}
+                      seed={joinReq.groupId}
+                      size={76}
+                      shape={shape}
+                    />
+                    <Text style={styles.pvName}>{name}</Text>
+                    <Text style={styles.pvSub}>{sub}</Text>
+                    {preview?.about ? <Text style={styles.pvAbout}>{preview.about}</Text> : null}
+                  </View>
+                  <View style={styles.pvLockCard}>
+                    <Text style={styles.pvLockIcon}>🔐</Text>
+                    <Text style={styles.pvLockText}>
+                      Invite-only space. You can't see members or messages until an admin lets you in.
+                    </Text>
+                  </View>
+                  {state === 'none' ? (
+                    <>
+                      <Text style={styles.pvNoteLabel}>INTRODUCE YOURSELF · OPTIONAL</Text>
+                      <TextInput
+                        style={styles.pvNoteInput}
+                        value={joinNote}
+                        onChangeText={setJoinNote}
+                        placeholder="A line about who you are — only the admins see this."
+                        placeholderTextColor={colors.textMuted}
+                        multiline
+                        numberOfLines={3}
+                        maxLength={500}
+                        accessibilityLabel="join-note"
+                      />
+                      <Pressable
+                        style={styles.pvRequestBtn}
+                        accessibilityLabel="request-to-join"
+                        onPress={() => {
+                          const note = joinNote.trim() || undefined;
+                          if (onRequestToJoin) onRequestToJoin(joinReq.groupId, note);
+                          else onJoinGroup?.(joinReq.groupId);
+                          setJoinReqSent(true);
+                        }}>
+                        <Text style={styles.pvRequestBtnText}>Request to join</Text>
+                      </Pressable>
+                      <Text style={styles.pvCaption}>
+                        Your display name and npub go with the request — nothing else.
+                      </Text>
+                    </>
+                  ) : state === 'pending' ? (
+                    <View style={styles.pvPendingCard}>
+                      <Text style={styles.pvPendingTitle}>⏳ Request sent</Text>
+                      <Text style={styles.pvPendingBody}>
+                        An admin has to approve you. You'll be notified here when you're in.
+                      </Text>
+                      <Pressable
+                        accessibilityLabel="withdraw-request"
+                        onPress={() => {
+                          onWithdrawJoinRequest?.(joinReq.groupId);
+                          setJoinReqSent(false);
+                        }}>
+                        <Text style={styles.pvWithdraw}>Withdraw request</Text>
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <Pressable
+                      style={styles.pvRequestBtn}
+                      accessibilityLabel="open-space"
+                      onPress={() => {
+                        const gid = joinReq.groupId;
+                        setJoinReq(null);
+                        setTab('channels');
+                        setOpenChannelId(null);
+                        setChannelDetailOpen(false);
+                        setOpenGroupId(gid);
+                      }}>
+                      <Text style={styles.pvRequestBtnText}>You're in — open it</Text>
+                    </Pressable>
+                  )}
+                </ScrollView>
               </>
-            ) : (
-              <Pressable
-                style={styles.joinReqButton}
-                onPress={() => {
-                  if (joinReq) onJoinGroup?.(joinReq.groupId);
-                  setJoinReqSent(true);
-                }}>
-                <Text style={styles.joinReqButtonText}>Request to join</Text>
-              </Pressable>
-            )}
-          </Pressable>
-        </Pressable>
+            );
+          })()}
+        </SafeAreaView>
       </Modal>
     </SafeAreaView>
   );
@@ -3301,6 +3589,9 @@ const styles = StyleSheet.create({
   tabTextActive: {color: colors.textPrimary, fontWeight: '600'},
   dmOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 15},
 
+  // Log full-post modal (Overlay B) — fills the window; LogPostView's absolute fill sits inside.
+  logPostModalRoot: {flex: 1, backgroundColor: colors.bg},
+
   // Animated chrome wrapper
   chromeWrapper: {overflow: 'hidden'},
 
@@ -3686,29 +3977,98 @@ const styles = StyleSheet.create({
 
   // Compact request-to-join dialog (private-space stiq:space: token, non-member tap) — deliberately
   // tiny: a name + one primary button, no key/roster/big blob.
-  joinReqOverlay: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'center', alignItems: 'center'},
-  joinReqCard: {
+  // Invitation card (membership handoff) — accept-first consent atop the Channels inbox.
+  invCard: {
+    marginHorizontal: 12,
+    marginTop: 12,
+    marginBottom: 4,
     backgroundColor: colors.surface,
-    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    borderRadius: 14,
+    paddingVertical: 13,
+    paddingHorizontal: 14,
+  },
+  invLabel: {fontSize: 10, fontWeight: '700', letterSpacing: 0.7, color: colors.accent, marginBottom: 9},
+  invHead: {flexDirection: 'row', alignItems: 'center', gap: 11},
+  invHeadText: {flex: 1, minWidth: 0},
+  invName: {fontSize: 15, fontWeight: '700', color: colors.textPrimary},
+  invSub: {fontSize: 12, color: colors.textSecondary, marginTop: 2},
+  invActions: {flexDirection: 'row', gap: 8, marginTop: 11},
+  invAccept: {flex: 1, backgroundColor: colors.accent, borderRadius: 999, paddingVertical: 9, alignItems: 'center'},
+  invAcceptText: {color: colors.onAccent, fontSize: 13.5, fontWeight: '600'},
+  invDecline: {flex: 1, borderWidth: 1, borderColor: colors.borderLight, borderRadius: 999, paddingVertical: 9, alignItems: 'center'},
+  invDeclineText: {color: colors.textSecondary, fontSize: 13.5, fontWeight: '600'},
+  invCaption: {fontSize: 11.5, color: colors.textMuted, marginTop: 9},
+  // Locked preview (membership handoff) — redlines from design_handoff_membership/SPEC.md §1.
+  pvRoot: {flex: 1, backgroundColor: colors.bg},
+  pvHeader: {borderBottomWidth: 1, borderBottomColor: colors.border},
+  pvBack: {color: colors.accent, fontSize: 14, fontWeight: '600', paddingHorizontal: 12, paddingVertical: 9},
+  pvScroll: {paddingTop: 26, paddingHorizontal: 20, paddingBottom: 28},
+  pvHead: {alignItems: 'center'},
+  pvName: {fontSize: 22, fontWeight: '700', color: colors.textPrimary, textAlign: 'center', lineHeight: 28, marginTop: 13},
+  pvSub: {fontSize: 13, color: colors.textMuted, marginTop: 5, textAlign: 'center'},
+  pvAbout: {fontSize: 14, color: colors.textSecondary, lineHeight: 22, marginTop: 12, textAlign: 'center'},
+  pvLockCard: {
+    flexDirection: 'row',
+    gap: 9,
+    alignItems: 'flex-start',
+    backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
-    padding: space.lg,
-    width: '80%',
-    maxWidth: 320,
-    gap: space.md,
-    alignItems: 'center',
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 13,
+    marginTop: 20,
   },
-  joinReqTitle: {fontSize: typeScale.body, fontWeight: '700', color: colors.textPrimary, textAlign: 'center'},
-  joinReqBody: {fontSize: typeScale.caption, color: colors.textMuted, textAlign: 'center'},
-  joinReqButton: {
+  pvLockIcon: {fontSize: 15},
+  pvLockText: {flex: 1, fontSize: 12.5, color: colors.textSecondary, lineHeight: 19},
+  pvNoteLabel: {
+    fontSize: 11,
+    color: colors.textMuted,
+    fontWeight: '700',
+    letterSpacing: 0.9,
+    textTransform: 'uppercase',
+    marginTop: 20,
+    marginBottom: 8,
+  },
+  pvNoteInput: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 13,
+    color: colors.textPrimary,
+    fontSize: 14.5,
+    minHeight: 76,
+    textAlignVertical: 'top',
+  },
+  pvRequestBtn: {
     backgroundColor: colors.accent,
-    borderRadius: radius.md,
-    paddingHorizontal: space.lg,
-    paddingVertical: space.sm,
-    alignSelf: 'stretch',
+    borderRadius: 999,
+    paddingVertical: 13,
+    alignItems: 'center',
+    marginTop: 12,
+  },
+  pvRequestBtnText: {color: colors.onAccent, fontSize: 15, fontWeight: '600'},
+  pvCaption: {fontSize: 11.5, color: colors.textMuted, lineHeight: 17, marginTop: 9, textAlign: 'center'},
+  pvPendingCard: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    padding: 16,
+    marginTop: 20,
     alignItems: 'center',
   },
-  joinReqButtonText: {color: colors.onAccent, fontSize: typeScale.body, fontWeight: '600'},
-  joinReqClose: {paddingHorizontal: space.md, paddingVertical: space.sm},
-  joinReqCloseText: {color: colors.textSecondary, fontSize: typeScale.body, fontWeight: '400'},
+  pvPendingTitle: {fontSize: 15, fontWeight: '700', color: colors.textPrimary},
+  pvPendingBody: {fontSize: 13, color: colors.textSecondary, lineHeight: 20, marginTop: 6, textAlign: 'center'},
+  pvWithdraw: {
+    color: colors.textMuted,
+    fontSize: 12.5,
+    fontWeight: '600',
+    textDecorationLine: 'underline',
+    marginTop: 12,
+  },
 });

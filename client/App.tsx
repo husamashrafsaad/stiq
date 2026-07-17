@@ -64,6 +64,7 @@ import {recordSyncStat} from './src/nostr/syncStats';
 import {buildFeedSnapshot, saveFeedSnapshot, loadFeedSnapshot} from './src/nostr/feedSnapshot';
 import {prefetchPriorityContent} from './src/nostr/prefetch';
 import {communityId, CommunityStore} from './src/communities/communityStore';
+import {setJoinStateResolver} from './src/channels/spaceCta';
 import {toRetentionPolicy} from './src/moderation/organizerConfig';
 import {randomizedSyncPeriodMinutes, SYNC_FLEX_MINUTES} from './src/background/syncSchedule';
 import {pushEnabled, buildRegistration, registerWithWatcher, registerApp, getDistributor, getEndpoint, hasUnifiedPushModule} from './src/push/unifiedPush';
@@ -214,6 +215,7 @@ const INITIAL: AppSnapshot = {
   subscribedChannelIds: [],
   notifUnreadCount: 0,
   groups: [],
+  spaceInvites: [],
   currentUserPubkey: null,
   isModerator: false,
   modScopes: [],
@@ -1622,6 +1624,14 @@ function App(): React.JSX.Element {
             chatFilter,
             {kinds: [39000, 39001, 39002, 39003, 39004], '#d': [groupId]},
             {kinds: [39005], '#h': [groupId]},
+            // Raw join requests: 39004 above carries pending PUBKEYS only — the sealed intro note
+            // + request time ride the stored 9021s (membership handoff). Small volume, `#h`-scoped.
+            {kinds: [9021], '#h': [groupId]},
+            // The space's shared 30078 docs by `#d`: the admins' invited-set doc (space-invites)
+            // AND the admin-signed settings doc (space-settings). The settings doc previously had
+            // NO delivery path at all — the feed sub omits 30078 and org-config is organizer-scoped
+            // — so another admin's rules/reactions/pin never actually arrived until now.
+            {kinds: [30078], '#d': [`space-invites:${groupId}`, `space-settings:${groupId}`]},
           ]);
         },
         unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),
@@ -1682,6 +1692,10 @@ function App(): React.JSX.Element {
         },
       });
       runtimeRef.current = runtime;
+      // Membership CTA on every private-space embed card (ReferencedCard renders across five
+      // surfaces — DM/group/channel/comments/feed — so the state is resolved through this one
+      // registered seam instead of a prop threaded through all of them; see channels/spaceCta.ts).
+      setJoinStateResolver(gid => runtime.joinRequestStateFor(gid));
 
       // Which relay this device talks to: the active community's relay (set at enrollment),
       // falling back to the build-time default before the user has joined anything.
@@ -3259,6 +3273,18 @@ function App(): React.JSX.Element {
       onSetSpaceSettings={(spaceId, settings) => { void runtimeRef.current?.setSpaceSettings(spaceId, settings); }}
       onApproveJoin={(groupId, pubkey) => { void runtimeRef.current?.approveJoin(groupId, pubkey); }}
       onDenyJoin={(groupId, pubkey) => { void runtimeRef.current?.denyJoin(groupId, pubkey); }}
+      onRequestToJoin={(groupId, note) => { runWrite(runtimeRef.current?.requestToJoin(groupId, note)); }}
+      onWithdrawJoinRequest={groupId => { void runtimeRef.current?.withdrawJoinRequest(groupId); }}
+      onGetJoinState={groupId => runtimeRef.current?.joinRequestStateFor(groupId) ?? 'none'}
+      onPreviewSpace={groupId => { runtimeRef.current?.previewSpace(groupId); }}
+      onGetSpacePreview={groupId => runtimeRef.current?.getSpacePreview(groupId) ?? null}
+      onGetJoinRequestQueue={groupId => runtimeRef.current?.getJoinRequestQueue(groupId) ?? []}
+      onInvitePeople={(groupId, pubkeys) => { runWrite(runtimeRef.current?.inviteToSpace(groupId, pubkeys)); }}
+      onRevokeInvite={(groupId, pubkey) => { void runtimeRef.current?.revokeSpaceInvite(groupId, pubkey); }}
+      onGetInvited={groupId => runtimeRef.current?.getSpaceInvited(groupId) ?? []}
+      spaceInvites={snapshot.spaceInvites}
+      onAcceptSpaceInvite={groupId => { runWrite(runtimeRef.current?.acceptSpaceInvite(groupId)); }}
+      onDismissSpaceInvite={groupId => { void runtimeRef.current?.dismissSpaceInvite(groupId); }}
       onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}
       onTransferGroupOwner={(groupId, pubkey) => { void runtimeRef.current?.transferGroupOwner(groupId, pubkey); }}
       onSetGroupInteractions={(gid, mid, perm) => { void runtimeRef.current?.setGroupInteractions(gid, mid, perm); }}
@@ -3267,7 +3293,6 @@ function App(): React.JSX.Element {
         runtimeRef.current?.getGroupPostInteractions(gid, mid) ?? {comments: false, reactions: false}
       }
       onPostToGroup={(groupId, content, replyTo) => { runWrite(runtimeRef.current?.postToGroup(groupId, content, replyTo)); }}
-      onInviteToGroup={(groupId, pubkey) => { void runtimeRef.current?.inviteToGroup(groupId, pubkey); }}
       onEditGroupMessage={(gid, mid, content) => { void runtimeRef.current?.editGroupMessage(gid, mid, content); }}
       onReplyToGroup={(groupId, parentId, content) => { runWrite(runtimeRef.current?.replyToGroupMessage(groupId, parentId, content)); }}
       onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
@@ -3322,16 +3347,7 @@ function App(): React.JSX.Element {
       onGetPinnedHistory={(postId, postAuthor) =>
         runtimeRef.current?.getPinnedHistory(postId, postAuthor) ?? {latest: null, history: []}
       }
-      onGetGuide={() => runtimeRef.current?.getGuide() ?? null}
-      onGetAnnouncement={() => {
-        const ann = runtimeRef.current?.getCommunityConfig()?.announcement;
-        if (!ann) return null;
-        // `until`, when present, is already a sanitized real expiry (currentCommunityConfig drops
-        // mis-entered tiny values), so this only hides a banner whose genuine deadline has passed.
-        if (ann.until && ann.until <= Math.floor(Date.now() / 1000)) return null;
-        return ann;
-      }}
-      onGetFeatured={() => runtimeRef.current?.getFeaturedSpaces() ?? []}
+      onGetLogPage={() => runtimeRef.current?.getLogPage() ?? null}
       onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
       onGetLogPost={targetId => runtimeRef.current?.getLogPost(targetId) ?? {item: null, thread: []}}
       onGetPostItem={id => runtimeRef.current?.feedItemFor(id) ?? null}

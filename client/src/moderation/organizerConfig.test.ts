@@ -10,6 +10,7 @@ import {
   currentCommunityConfig,
   currentFeaturedSpaces,
   currentGuide,
+  currentLogPage,
   toRetentionPolicy,
   ORGANIZER_D_MODERATORS,
   ORGANIZER_D_LIMITS,
@@ -18,9 +19,12 @@ import {
   ORGANIZER_D_COMMUNITY,
   ORGANIZER_D_FEATURED,
   ORGANIZER_D_GUIDE,
+  ORGANIZER_D_LOG_PAGE,
   MAX_FEATURED_SPACES,
   MAX_FEATURED_LABEL,
   MAX_GUIDE_TITLE,
+  MAX_LOG_PICKS,
+  MAX_LOG_PEOPLE,
 } from './organizerConfig';
 import {REACTION_RETENTION, TIMELINE_RETENTION} from '../nostr/sqliteStore';
 import {encodeSpaceEmbed} from '../channels/spaceEmbed';
@@ -499,5 +503,179 @@ describe('organizerConfig — featured spaces', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ref: COORD, type: 'channel'});
     expect(rows[0]!.gradient).toBeTruthy();
+  });
+});
+
+describe('organizerConfig — currentLogPage (d="stiq:log-page")', () => {
+  const PK = 'e'.repeat(64);
+  const OWNER = 'd'.repeat(64);
+  const COORD = `30311:${OWNER}:general`;
+
+  it('parses the note gradient (note.g); a malformed one is dropped without losing the note', () => {
+    const store = new InMemoryEventStore();
+    const wire = JSON.stringify({note: {ver: 'v1', b: 'Hi.', g: 'L90:112233,445566'}});
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], wire, 999));
+    expect(currentLogPage(store, ORGANIZER_NPUB)!.note!.gradient).toEqual(
+      decodeGradient('L90:112233,445566'),
+    );
+
+    const bad = JSON.stringify({note: {ver: 'v2', b: 'Hi again.', g: 'nonsense'}});
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], bad, 1000));
+    const doc = currentLogPage(store, ORGANIZER_NPUB)!;
+    expect(doc.note!.gradient).toBeUndefined();
+    expect(doc.note!.body).toBe('Hi again.');
+  });
+
+  it('parses every section on a full happy-path doc', () => {
+    const store = new InMemoryEventStore();
+    const wire = JSON.stringify({
+      note: {ver: 'v1', t: 'A note from Mara', s: 'started this community', b: 'Welcome!', sig: '— Mara ✦'},
+      rules: {b: 'Be kind. No spam.', e: 'The rules', m: 'Custom meta', at: 500, x: true},
+      picks: [
+        {a: COORD, t: 'channel', bl: 'the town square', c: 'Open', n: 'General', g: 'L180:051e1f,080551'},
+      ],
+      people: [{p: PK, r: 'keeps the peace', n: 'Alice'}],
+      copy: {
+        ph: 'Picks header', pph: 'People header', dt: 'Doorway title', ds: '{n}/{m}',
+        mo: 'Motto', rs: 'Show rules', rh: 'Hide rules', tk: 'Tuck', ro: 'Reopen',
+      },
+      sp: true,
+      au: true,
+    });
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], wire, 999));
+    const doc = currentLogPage(store, ORGANIZER_NPUB)!;
+
+    expect(doc.note).toMatchObject({
+      title: 'A note from Mara',
+      subline: 'started this community',
+      body: 'Welcome!',
+      signature: '— Mara ✦',
+    });
+    // The effective version = the wire `ver` + a content hash (so a changed note can never carry a
+    // stale version, whatever published it), stable across republishes of identical text.
+    expect(doc.note!.version).toMatch(/^v1~n[0-9a-f]+$/);
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], wire, 1000));
+    expect(currentLogPage(store, ORGANIZER_NPUB)!.note!.version).toBe(doc.note!.version);
+    expect(doc.rules).toEqual({
+      body: 'Be kind. No spam.',
+      eyebrow: 'The rules',
+      meta: 'Custom meta',
+      updatedAt: 500,
+      startExpanded: true,
+    });
+    expect(doc.picks).toHaveLength(1);
+    expect(doc.picks[0]).toMatchObject({
+      ref: COORD, type: 'channel', blurb: 'the town square', chip: 'Open', name: 'General',
+    });
+    expect(doc.picks[0]!.gradient).toBeTruthy();
+    expect(doc.people).toEqual([{pubkey: PK, role: 'keeps the peace', name: 'Alice'}]);
+    expect(doc.copy).toEqual({
+      picksHeader: 'Picks header',
+      peopleHeader: 'People header',
+      doorwayTitle: 'Doorway title',
+      doorwaySub: '{n}/{m}',
+      motto: 'Motto',
+      rulesShowLabel: 'Show rules',
+      rulesHideLabel: 'Hide rules',
+      tuckLabel: 'Tuck',
+      reopenLabel: 'Reopen',
+    });
+    expect(doc.showPeople).toBe(true);
+    expect(doc.aurora).toBe(true);
+    expect(doc.updatedAt).toBe(999);
+  });
+
+  it('returns undefined with no organizer and with nothing published', () => {
+    const store = new InMemoryEventStore();
+    expect(currentLogPage(store, undefined)).toBeUndefined();
+    expect(currentLogPage(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('note is undefined when its body is absent/blank', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({note: {ver: 'v1', t: 'Title'}}), 1));
+    expect(currentLogPage(store, ORGANIZER_NPUB)?.note).toBeUndefined();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({note: {ver: 'v1', b: '   '}}), 2));
+    expect(currentLogPage(store, ORGANIZER_NPUB)?.note).toBeUndefined();
+  });
+
+  it('a note without `ver` gets a stable, non-empty fallback version keyed to its body', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({note: {b: 'Same body.'}}), 1));
+    const v1a = currentLogPage(store, ORGANIZER_NPUB)?.note?.version;
+    expect(v1a).toBeTruthy();
+
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({note: {b: 'Same body.'}}), 2));
+    const v1b = currentLogPage(store, ORGANIZER_NPUB)?.note?.version;
+    // Same body (even from a different event) → same derived version.
+    expect(v1b).toBe(v1a);
+
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({note: {b: 'Different body.'}}), 3));
+    const v2 = currentLogPage(store, ORGANIZER_NPUB)?.note?.version;
+    expect(v2).toBeTruthy();
+    expect(v2).not.toBe(v1a);
+  });
+
+  it('drops non-hex and duplicate people pubkeys, and caps at MAX_LOG_PEOPLE', () => {
+    const store = new InMemoryEventStore();
+    const hexOf = (n: number): string => n.toString(16).padStart(64, '0');
+    const people = [
+      {p: PK, r: 'a'},
+      {p: PK, r: 'dupe, dropped'}, // duplicate pubkey
+      {p: 'npub1notdecoded', r: 'not hex, dropped'},
+      {p: 'ABCDEF', r: 'too short, dropped'},
+      ...Array.from({length: 20}, (_, i) => ({p: hexOf(i), r: `p${i}`})),
+    ];
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({people})));
+    const doc = currentLogPage(store, ORGANIZER_NPUB)!;
+    expect(doc.people.length).toBeLessThanOrEqual(MAX_LOG_PEOPLE);
+    expect(doc.people.length).toBe(MAX_LOG_PEOPLE);
+    expect(doc.people.filter(p => p.pubkey === PK)).toHaveLength(1);
+  });
+
+  it('parses a bare {a,t} pick coordinate and dedupes repeated refs, capping at MAX_LOG_PICKS', () => {
+    const store = new InMemoryEventStore();
+    const many = Array.from({length: 20}, (_, i) => ({a: `30311:${OWNER}:c${i}`, t: 'channel'}));
+    const picks = [
+      {a: COORD, t: 'channel'},
+      {a: COORD, t: 'channel'}, // duplicate, dropped
+      ...many,
+    ];
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({picks})));
+    const doc = currentLogPage(store, ORGANIZER_NPUB)!;
+    expect(doc.picks.length).toBe(MAX_LOG_PICKS);
+    expect(doc.picks.filter(p => p.ref === COORD)).toHaveLength(1);
+  });
+
+  it('trims copy strings and turns empty ones into undefined', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({
+      copy: {ph: '  Custom header  ', pph: '', mo: '   '},
+    })));
+    const {copy} = currentLogPage(store, ORGANIZER_NPUB)!;
+    expect(copy.picksHeader).toBe('Custom header');
+    expect(copy.peopleHeader).toBeUndefined();
+    expect(copy.motto).toBeUndefined();
+  });
+
+  it('sp/au default to true and parse an explicit false', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], '{}', 1));
+    expect(currentLogPage(store, ORGANIZER_NPUB)).toMatchObject({showPeople: true, aurora: true});
+
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({sp: false, au: false}), 2));
+    expect(currentLogPage(store, ORGANIZER_NPUB)).toMatchObject({showPeople: false, aurora: false});
+  });
+
+  it('returns undefined for malformed JSON', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], 'not json'));
+    expect(currentLogPage(store, ORGANIZER_NPUB)).toBeUndefined();
+  });
+
+  it('ignores a stiq:log-page doc signed by a non-organizer', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(MOD_A, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({note: {b: 'Hi'}})));
+    expect(currentLogPage(store, ORGANIZER_NPUB)).toBeUndefined();
   });
 });

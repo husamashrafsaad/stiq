@@ -548,6 +548,267 @@ export interface FeaturedSpace {
   gradient?: GradientSpec | null;
 }
 
+// ── Log page (d="stiq:log-page") ─────────────────────────────────────────────
+//
+// The hearth — the organizer-authored front room of the Log tab (design_handoff_log). ONE doc
+// carries everything the organizer controls on that surface: the owner's note (with an explicit
+// VERSION that keys the member's tuck-away dismissal), the standing rules, the picked channels
+// (with per-pick blurbs), the featured people (with roles), and every piece of hearth copy
+// (section headers, doorway text, motto, control labels). The moderation log itself — the
+// append-only record behind the doorway — is deliberately NOT here: its entries come from the
+// live moderation-event stream and are never organizer-editable.
+//
+// Wire format (compact keys, organizer-signed kind-30078):
+//   {
+//     "note":  {"ver","t","s","b","sig","g"},      // version, title, subline, body, signature, gradient
+//     "rules": {"b","e","m","at","x"},             // body, eyebrow, meta override, updated-at, startExpanded
+//     "picks": [{"a","t","bl","c","n","g"}],       // ref, type, blurb, chip override, name/gradient snapshot
+//     "people":[{"p","r","n"}],                    // hex pubkey, role, name snapshot
+//     "copy":  {"ph","pph","dt","ds","mo","rs","rh","tk","ro"},
+//     "sp": true, "au": true                       // showPeople, aurora
+//   }
+
+export const ORGANIZER_D_LOG_PAGE = 'stiq:log-page';
+
+/** Hard caps — the hearth is a curated front room, not a directory or a long-form surface. */
+export const MAX_LOG_PICKS = 8;
+export const MAX_LOG_PEOPLE = 12;
+export const MAX_LOG_NOTE_BODY = 2000;
+export const MAX_LOG_RULES_BODY = 8000;
+export const MAX_LOG_BLURB = 140;
+export const MAX_LOG_ROLE = 40;
+/** Short single-line strings: titles, sublines, headers, chips, motto, control labels. */
+export const MAX_LOG_TEXT = 160;
+
+/** The owner's note. `version` is the collapse key (STATES §2): a member's "Tuck away" stores it,
+ * and ONLY a different version auto-reopens the card — so the dashboard bumps it when the note
+ * text changes, never on unrelated log-page edits. */
+export interface LogPageNote {
+  version: string;
+  /** Card title ("A note from Mara"). Absent → derived from the organizer's display name. */
+  title?: string;
+  /** Sub-line under the title. Absent → derived ("started this community · npub…"). */
+  subline?: string;
+  body: string;
+  /** Serif sign-off ("— Mara ✦"). Absent → no signature line. */
+  signature?: string;
+  /** The organizer's HAND-PICKED avatar gradient for the note card. Absent → their live
+   *  profile-identity gradient (a cosmetic slot: changing it never bumps the version). */
+  gradient?: GradientSpec | null;
+}
+
+/** The standing rules tucked inside the note card. */
+export interface LogPageRules {
+  body: string;
+  /** Uppercase eyebrow. Absent → "Standing rules". */
+  eyebrow?: string;
+  /** Full meta-line override. Absent → derived "Set by the organizers · updated Xd ago". */
+  meta?: string;
+  /** When the RULES text last changed (unix seconds) — drives the derived meta line. */
+  updatedAt?: number;
+  startExpanded: boolean;
+}
+
+/** One organizer-picked channel/group card. Ref semantics match {@link FeaturedSpace}. */
+export interface LogPagePick {
+  ref: string;
+  type: 'channel' | 'group';
+  /** The organizer's one-line quoted blurb (italic, in their voice). */
+  blurb?: string;
+  /** Kind-chip override ("Broadcast"/"Open"/…). Absent → derived from the space's live kind. */
+  chip?: string;
+  /** Snapshot name / gradient for a space whose live metadata hasn't arrived (same as featured). */
+  name?: string;
+  gradient?: GradientSpec | null;
+}
+
+/** One person on the "people worth knowing" rail. */
+export interface LogPagePerson {
+  pubkey: string;
+  /** The organizer's two-or-three-word role line ("keeps the peace"). */
+  role?: string;
+  /** Snapshot display name for a member whose identity hasn't been learned yet. */
+  name?: string;
+}
+
+/** Every organizer-editable hearth copy slot. All optional — absent falls back to the design
+ * defaults (channels/logPage.ts LOG_PAGE_COPY_DEFAULTS). */
+export interface LogPageCopyOverrides {
+  picksHeader?: string;
+  peopleHeader?: string;
+  doorwayTitle?: string;
+  /** Doorway sub-line template — `{n}` = action count, `{m}` = distinct moderators. */
+  doorwaySub?: string;
+  motto?: string;
+  rulesShowLabel?: string;
+  rulesHideLabel?: string;
+  tuckLabel?: string;
+  reopenLabel?: string;
+}
+
+export interface LogPageDoc {
+  note?: LogPageNote;
+  rules?: LogPageRules;
+  picks: LogPagePick[];
+  people: LogPagePerson[];
+  copy: LogPageCopyOverrides;
+  showPeople: boolean;
+  aurora: boolean;
+  /** The signing event's created_at — fallback for the rules meta line. */
+  updatedAt: number;
+}
+
+/** Trimmed single-line string capped at `max`, or undefined when absent/empty. */
+function shortText(v: unknown, max: number = MAX_LOG_TEXT): string | undefined {
+  if (typeof v !== 'string') return undefined;
+  const t = v.trim();
+  return t ? t.slice(0, max) : undefined;
+}
+
+/** Stable fallback note version — a tiny content hash, so the tuck-away contract still works for
+ * a hand-published doc that omitted `ver` (djb2, hex). */
+function noteVersionOf(body: string): string {
+  let h = 5381;
+  for (let i = 0; i < body.length; i++) h = ((h << 5) + h + body.charCodeAt(i)) >>> 0;
+  return `n${h.toString(16)}`;
+}
+
+/**
+ * The organizer's current log-page doc, or undefined when none is published (callers then fall
+ * back to the legacy guide + featured docs — see channels/logPage.ts legacyLogPageDoc). Tolerant
+ * of malformed JSON and partial content: every section is optional, unparseable entries are
+ * dropped, and order (picks/people) is the organizer's wire order.
+ */
+export function currentLogPage(
+  store: EventStore,
+  organizerNpub: string | undefined,
+): LogPageDoc | undefined {
+  const hex = organizerHex(organizerNpub);
+  if (!hex) return undefined;
+  const ev = latestConfig(store, hex, ORGANIZER_D_LOG_PAGE);
+  if (!ev) return undefined;
+  let raw: Record<string, unknown>;
+  try {
+    raw = JSON.parse(ev.content) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+
+  // Note — hidden entirely (card AND strip) when there's no body.
+  let note: LogPageNote | undefined;
+  const noteRaw = raw.note && typeof raw.note === 'object' ? (raw.note as Record<string, unknown>) : undefined;
+  const noteBody = typeof noteRaw?.b === 'string' ? noteRaw.b.trim().slice(0, MAX_LOG_NOTE_BODY) : '';
+  if (noteBody) {
+    const signature = shortText(noteRaw?.sig, 80);
+    // The dashboard bumps `ver` only when the note text changes — but that guarantee lives in ONE
+    // dashboard's local state. Fold a content hash into the effective version so a changed note can
+    // NEVER carry a stale version (a hand-published doc, a second dashboard instance with its own
+    // saved state), while an unchanged note keeps a stable version across unrelated republishes.
+    // `ver` still lets an organizer deliberately re-surface an identical note.
+    const wireVer = shortText(noteRaw?.ver, 64);
+    const contentVer = noteVersionOf(`${noteBody}\u0000${signature ?? ''}`);
+    note = {
+      version: wireVer ? `${wireVer}~${contentVer}` : contentVer,
+      title: shortText(noteRaw?.t),
+      subline: shortText(noteRaw?.s),
+      body: noteBody,
+      signature,
+      gradient: typeof noteRaw?.g === 'string' && noteRaw.g ? decodeGradient(noteRaw.g) : undefined,
+    };
+  }
+
+  // Rules — omitted when there's no body (the toggle row hides with it).
+  let rules: LogPageRules | undefined;
+  const rulesRaw = raw.rules && typeof raw.rules === 'object' ? (raw.rules as Record<string, unknown>) : undefined;
+  const rulesBody = typeof rulesRaw?.b === 'string' ? rulesRaw.b.trim().slice(0, MAX_LOG_RULES_BODY) : '';
+  if (rulesBody) {
+    rules = {
+      body: rulesBody,
+      eyebrow: shortText(rulesRaw?.e),
+      meta: shortText(rulesRaw?.m),
+      updatedAt: num(rulesRaw?.at),
+      startExpanded: rulesRaw?.x === true,
+    };
+  }
+
+  // Picks — channel/group refs, validated exactly like the featured rail (stiq:space: links
+  // decode to native coordinates; unroutable entries drop; dedup on the resolved ref).
+  const picks: LogPagePick[] = [];
+  const seenPicks = new Set<string>();
+  if (Array.isArray(raw.picks)) {
+    for (const it of raw.picks) {
+      if (!it || typeof it !== 'object') continue;
+      const {a, t, bl, c, n, g} = it as Record<string, unknown>;
+      if (typeof a !== 'string' || !a) continue;
+      let ref = a;
+      let type: LogPagePick['type'];
+      let name = shortText(n);
+      let gradient: GradientSpec | null | undefined = typeof g === 'string' && g ? decodeGradient(g) : undefined;
+      if (a.startsWith(SPACE_EMBED_PREFIX)) {
+        const sp = parseSpaceEmbed(a);
+        if (!sp) continue;
+        ref = sp.coordinate;
+        type = sp.kind === 30311 ? 'channel' : 'group';
+        if (sp.name) name = sp.name;
+        if (sp.gradient) gradient = sp.gradient;
+      } else if (t === 'channel' || t === 'group') {
+        type = t;
+      } else {
+        continue;
+      }
+      if (seenPicks.has(ref)) continue;
+      seenPicks.add(ref);
+      picks.push({
+        ref,
+        type,
+        blurb: shortText(bl, MAX_LOG_BLURB),
+        chip: shortText(c, 24),
+        name,
+        gradient: gradient ?? undefined,
+      });
+      if (picks.length >= MAX_LOG_PICKS) break;
+    }
+  }
+
+  // People — hex pubkeys only (a malformed ref would dead-end the profile route).
+  const people: LogPagePerson[] = [];
+  const seenPeople = new Set<string>();
+  if (Array.isArray(raw.people)) {
+    for (const it of raw.people) {
+      if (!it || typeof it !== 'object') continue;
+      const {p, r, n} = it as Record<string, unknown>;
+      if (typeof p !== 'string' || !/^[0-9a-f]{64}$/.test(p) || seenPeople.has(p)) continue;
+      seenPeople.add(p);
+      people.push({pubkey: p, role: shortText(r, MAX_LOG_ROLE), name: shortText(n)});
+      if (people.length >= MAX_LOG_PEOPLE) break;
+    }
+  }
+
+  const copyRaw = raw.copy && typeof raw.copy === 'object' ? (raw.copy as Record<string, unknown>) : {};
+  const copy: LogPageCopyOverrides = {
+    picksHeader: shortText(copyRaw.ph),
+    peopleHeader: shortText(copyRaw.pph),
+    doorwayTitle: shortText(copyRaw.dt),
+    doorwaySub: shortText(copyRaw.ds),
+    motto: shortText(copyRaw.mo),
+    rulesShowLabel: shortText(copyRaw.rs),
+    rulesHideLabel: shortText(copyRaw.rh),
+    tuckLabel: shortText(copyRaw.tk),
+    reopenLabel: shortText(copyRaw.ro),
+  };
+
+  return {
+    note,
+    rules,
+    picks,
+    people,
+    copy,
+    showPeople: raw.sp !== false,
+    aurora: raw.au !== false,
+    updatedAt: ev.created_at,
+  };
+}
+
 /**
  * The organizer's ordered featured-space list. ORDER IS THE ORGANIZER'S — it is the wire order,
  * never re-sorted here, because the whole point of the feature is that the organizer ranks them.

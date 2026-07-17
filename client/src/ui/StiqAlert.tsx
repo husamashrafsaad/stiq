@@ -79,7 +79,7 @@ export function StiqAlertHost(): React.JSX.Element {
   // Retain the last request so the fade-out still renders content after the queue drains. The Modal
   // stays mounted at ALL times and is driven by `visible`: Android presents a Modal only on a
   // `visible` false→true transition, so a conditionally-mounted `<Modal visible>` (returning null
-  // when idle) frequently never appears — the same bug fixed in GuideAndLog's detail sheet.
+  // when idle) frequently never appears — the same bug fixed in the Log tab's detail sheet.
   const [lastReq, setLastReq] = useState<AlertRequest | undefined>(req);
   useEffect(() => {
     const rerender = (): void => force(n => n + 1);

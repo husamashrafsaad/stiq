@@ -296,15 +296,16 @@ describe('openEmbedTarget — stiq:space: private group token', () => {
     });
 
     expect(onJoinGroup).toHaveBeenCalledWith('g3');
-    // Query the live instance tree directly (rather than a stringified snapshot) — the button's
-    // label is gone and the confirmed state + Close button have replaced it, in the SAME Modal.
+    // Query the live instance tree directly (rather than a stringified snapshot) — the request
+    // form is gone and the withdrawable "Request sent" pending card has replaced it, in the SAME
+    // always-mounted Modal (membership handoff locked preview).
     const textOf = (s: string): renderer.ReactTestInstance[] =>
       tree.root.findAll(n => typeof n.children?.[0] === 'string' && n.children[0] === s);
     expect(textOf('Request to join')).toHaveLength(0);
-    expect(textOf('Close')).toHaveLength(1);
+    expect(textOf('Withdraw request')).toHaveLength(1);
     expect(
       tree.root.findAll(
-        n => typeof n.children?.[0] === 'string' && (n.children![0] as string).includes('Requested'),
+        n => typeof n.children?.[0] === 'string' && (n.children![0] as string).includes('Request sent'),
       ),
     ).not.toHaveLength(0);
   });

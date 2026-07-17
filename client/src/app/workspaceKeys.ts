@@ -84,6 +84,13 @@ export const mutedAuthorsKey = (slotId: string): string => `stiq.feed.mutedAutho
 export const outboxKey = (slotId: string): string => `stiq.outbox.slot.${slotId}`;
 /** Joined NIP-29 group ids — per ACCOUNT (group membership is per-npub). */
 export const groupsJoinedKey = (slotId: string): string => `stiq.groups.joined.slot.${slotId}`;
+/** My outstanding join requests — per ACCOUNT (a 9021 is signed by one npub). A DECLINE never
+ *  clears this: the requester keeps rendering "pending" by design (silent-decline contract). */
+export const joinRequestsKey = (slotId?: string): string =>
+  slotId ? `stiq.joinreqs.slot.${slotId}` : 'stiq.joinreqs';
+/** Space invites dismissed with "Not now" — per ACCOUNT (the invite DM was addressed to one npub). */
+export const invitesDismissedKey = (slotId?: string): string =>
+  slotId ? `stiq.invites.dismissed.slot.${slotId}` : 'stiq.invites.dismissed';
 /** Encrypted-space id set — per ACCOUNT (only the account that joined a space may treat it encrypted). */
 export const spacesEncryptedKey = (slotId: string): string => `stiq.spaces.encrypted.slot.${slotId}`;
 /** Per-period picture-allowance spend — per ACCOUNT (a metered budget belongs to one npub). */

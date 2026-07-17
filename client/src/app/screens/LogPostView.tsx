@@ -21,7 +21,7 @@
  *   7. Composer footer  — 🔒 closed bar OR live CommentComposer
  *
  * Design token source: design_files/Log.dc.html lines 211-305 + README "Overlay B".
- * House-style reference: GuideAndLog.tsx (Dot pattern, color usage, StyleSheet layout).
+ * House-style reference: LogScreen.tsx (Dot pattern, color usage, StyleSheet layout).
  */
 
 import React, {useMemo} from 'react';
@@ -288,7 +288,7 @@ export function LogPostView({
 
 // ── Styles ────────────────────────────────────────────────────────────────────
 // Pixel-matched to Log.dc.html lines 211-305 + README "Overlay B" token table.
-// All colors come from `colors` (dark-canonical, same as GuideAndLog).
+// All colors come from `colors` (dark-canonical, same as LogScreen).
 
 const s = StyleSheet.create({
   // Full-screen overlay

@@ -1,4 +1,4 @@
-import {buildRows} from './GuideAndLog';
+import {buildRows} from './LogScreen';
 import type {ModLogEntry} from '../../moderation/modlog';
 import type {GradientSpec} from '../../media/gradient';
 
@@ -19,7 +19,7 @@ function entry(overrides: Partial<ModLogEntry> & Pick<ModLogEntry, 'key'>): ModL
   };
 }
 
-describe('GuideAndLog.buildRows profile memoization', () => {
+describe('LogScreen.buildRows profile memoization', () => {
   it('resolves each distinct pubkey at most once per snapshot', () => {
     const calls: string[] = [];
     const getProfile = (pubkey: string): {name?: string; gradient?: GradientSpec | null} => {
