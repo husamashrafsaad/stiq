@@ -105,6 +105,7 @@ import type {PinnedCommentHistory} from '../../feed/pinned';
 import {type DraftStoreApi, type Draft} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
+import type {PostingGuidelines} from '../../feed/postingGuidelines';
 import {NotificationsScreen} from '../../notifications/NotificationsScreen';
 import type {NavTarget, NotifItem} from '../../notifications/notifications';
 import {DEFAULT_PREFS, type NotificationPrefs} from '../../notifications/prefs';
@@ -310,6 +311,8 @@ export interface MainScreenProps {
   labels?: LabelConfig;
   /** Organizer-defined per-post-type rules (composer guardrail). */
   postRules?: PostRules;
+  /** Organizer posting guidelines (composer rules banner + covenant sheet); null/absent = none. */
+  postingGuidelines?: PostingGuidelines | null;
   /** Organizer-tuned Rising ranking parameters (feed "Rising" sort). */
   ranking?: RankingConfig;
 
@@ -563,6 +566,7 @@ export function MainScreen({
   tagPolicy,
   labels = DEFAULT_LABELS,
   postRules = DEFAULT_POST_RULES,
+  postingGuidelines = null,
   ranking = DEFAULT_RANKING,
   groups = [],
   relaySupportsNip29 = false,
@@ -2088,6 +2092,8 @@ export function MainScreen({
         tagPolicy={tagPolicy}
         labels={labels}
         postRules={postRules}
+        postingGuidelines={postingGuidelines}
+        guidelinesSeenKey={currentUserPubkey ?? 'community'}
         myGradient={myGradient}
         savedPosts={savedPosts}
         onRemoveSaved={onToggleBookmark}

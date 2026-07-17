@@ -2,7 +2,7 @@ import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
 import {Pressable} from 'react-native';
-import {RichText, groupBlocks, parseRichText} from './RichText';
+import {RichText, groupBlocks, parseRichText, previewCompactLines} from './RichText';
 import * as displayName from '../../profile/displayName';
 import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
 
@@ -226,5 +226,163 @@ describe('RichText stiq:space embed detection (chunk 2)', () => {
     expect(out).toContain('before');
     expect(out).toContain('after');
     expect(out).not.toContain('stiq:space:');
+  });
+});
+
+describe('New dialect blocks — pullquote / footer / task / details / table', () => {
+  describe('groupBlocks classification', () => {
+    it('coalesces consecutive ">> " lines into one pull block', () => {
+      const blocks = groupBlocks(['>> a', '>> b']);
+      expect(blocks).toEqual([{kind: 'pull', lines: ['a', 'b']}]);
+    });
+
+    it('checks ">> " BEFORE "> " — a pull line never falls into the quote branch', () => {
+      // QUOTE's own `>\s?` would happily eat the first ">" of ">> a" and mis-read it as "> > a".
+      const blocks = groupBlocks(['>> a']);
+      expect(blocks).toEqual([{kind: 'pull', lines: ['a']}]);
+    });
+
+    it('accepts a bare ">>" with no trailing space', () => {
+      const blocks = groupBlocks(['>>']);
+      expect(blocks).toEqual([{kind: 'pull', lines: ['']}]);
+    });
+
+    it('coalesces consecutive "-# " lines into one footer block', () => {
+      const blocks = groupBlocks(['-# a', '-# b']);
+      expect(blocks).toEqual([{kind: 'footer', lines: ['a', 'b']}]);
+    });
+
+    it('coalesces "- [ ]"/"- [x]" lines into one task block with correct checked flags', () => {
+      const blocks = groupBlocks(['- [ ] a', '- [x] b']);
+      expect(blocks).toEqual([
+        {kind: 'task', items: [{checked: false, text: 'a'}, {checked: true, text: 'b'}]},
+      ]);
+    });
+
+    it('accepts a capital X as checked', () => {
+      const blocks = groupBlocks(['- [X] done']);
+      expect(blocks).toEqual([{kind: 'task', items: [{checked: true, text: 'done'}]}]);
+    });
+
+    it('checks task BEFORE the generic bullet rule — "- [ ] a" is a task, not a "[ ] a" bullet', () => {
+      const blocks = groupBlocks(['- [ ] a']);
+      expect(blocks).toEqual([{kind: 'task', items: [{checked: false, text: 'a'}]}]);
+    });
+
+    it('groups a ":::" opener/body/closer run into a details block', () => {
+      const blocks = groupBlocks([':::summary', 'body line 1', 'body line 2', ':::']);
+      expect(blocks).toEqual([
+        {kind: 'details', summary: 'summary', body: ['body line 1', 'body line 2']},
+      ]);
+    });
+
+    it('a ":::" opener with NO closer anywhere ahead stays plain text', () => {
+      const blocks = groupBlocks([':::summary with no closer', 'more text']);
+      expect(blocks).toEqual([{kind: 'text', lines: [':::summary with no closer', 'more text']}]);
+    });
+
+    it('parses a table: header + separator + rows, "\\|" unescapes, short rows pad, long rows truncate', () => {
+      const blocks = groupBlocks([
+        '|a|b|c|',
+        '|---|---|---|',
+        '|1|2|3|',
+        '|x\\|y|z|', // an escaped pipe inside a cell
+        '|only one|', // short row → padded with ''
+        '|1|2|3|4|', // long row → truncated to 3 columns
+      ]);
+      expect(blocks).toEqual([
+        {
+          kind: 'table',
+          header: ['a', 'b', 'c'],
+          rows: [
+            ['1', '2', '3'],
+            ['x|y', 'z', ''],
+            ['only one', '', ''],
+            ['1', '2', '3'],
+          ],
+        },
+      ]);
+    });
+
+    it('a pipe line whose next line is NOT a separator stays plain text', () => {
+      const blocks = groupBlocks(['|a|b|', 'not a separator']);
+      expect(blocks).toEqual([{kind: 'text', lines: ['|a|b|', 'not a separator']}]);
+    });
+  });
+
+  describe('RichText full-mode rendering', () => {
+    it('renders a task list, showing ✓ only for the checked item', () => {
+      const text = renderBody('- [ ] todo\n- [x] done');
+      expect(text).toContain('todo');
+      expect(text).toContain('done');
+      expect(text).toContain('✓');
+    });
+
+    it('renders pullquote and footer text as visible content', () => {
+      const text = renderBody('>> a striking pull quote\n\nregular text\n\n-# small print footer');
+      expect(text).toContain('a striking pull quote');
+      expect(text).toContain('regular text');
+      expect(text).toContain('small print footer');
+    });
+
+    it('renders a table with its header and cell text', () => {
+      const text = renderBody('| Name | Age |\n|---|---|\n| Ada | 30 |');
+      expect(text).toContain('Name');
+      expect(text).toContain('Age');
+      expect(text).toContain('Ada');
+      expect(text).toContain('30');
+    });
+
+    it('details renders the summary but NOT the body text until the header is pressed (starts collapsed)', () => {
+      let tree: renderer.ReactTestRenderer | undefined;
+      act(() => {
+        tree = renderer.create(<RichText content={':::Read more\nhidden body text\n:::'} />);
+      });
+      const before = JSON.stringify(tree!.toJSON());
+      expect(before).toContain('Read more');
+      expect(before).not.toContain('hidden body text');
+
+      // Same harness the embed-card tests above use: find every Pressable and fire it (there's no
+      // testing-library fireEvent in this file's harness — react-test-renderer + direct onPress calls).
+      const pressables = tree!.root.findAllByType(Pressable);
+      act(() => {
+        pressables.forEach(p => { if (typeof p.props.onPress === 'function') p.props.onPress(); });
+      });
+      const after = JSON.stringify(tree!.toJSON());
+      expect(after).toContain('Read more');
+      expect(after).toContain('hidden body text');
+    });
+
+    it('a details block with an empty summary falls back to "Details"', () => {
+      const text = renderBody(':::\nsome body\n:::');
+      expect(text).toContain('Details');
+    });
+  });
+
+  describe('previewCompactLines (preview/teaser line transform)', () => {
+    it('maps checked/unchecked task markers to ☑/☐', () => {
+      expect(previewCompactLines('- [x] done\n- [ ] todo')).toBe('☑ done\n☐ todo');
+    });
+
+    it('drops the ">> " pullquote marker, keeping the content', () => {
+      expect(previewCompactLines('>> a quote')).toBe('a quote');
+    });
+
+    it('drops the "-# " footer marker, keeping the content', () => {
+      expect(previewCompactLines('-# small print')).toBe('small print');
+    });
+
+    it('maps a ":::" opener to "▸ summary" and drops a bare ":::" line entirely', () => {
+      expect(previewCompactLines(':::Read more\nbody\n:::')).toBe('▸ Read more\nbody');
+    });
+
+    it('collapses a WHOLE table run (header + separator + every row) into one "▦ Table" line', () => {
+      const input = 'before\n| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\nafter';
+      expect(previewCompactLines(input)).toBe('before\n▦ Table\nafter');
+    });
+
+    it('leaves a pipe line with no separator underneath untouched', () => {
+      expect(previewCompactLines('|a|b|\nnot a separator')).toBe('|a|b|\nnot a separator');
+    });
   });
 });

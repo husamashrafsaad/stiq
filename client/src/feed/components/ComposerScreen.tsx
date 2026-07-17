@@ -55,7 +55,10 @@ import {
   type WriteState,
 } from '../editorRules';
 import {normalizeTagPolicy, type TagPolicy} from '../tagPolicy';
-import {RichEditor, type RichEditorHandle} from './RichEditor';
+import {RichEditor, type RichEditorHandle, type RichEditorBlock, type RichEditorCommand} from './RichEditor';
+import type {PostingGuidelines} from '../postingGuidelines';
+import {guidelinesSeenVersion, markGuidelinesSeen} from '../guidelinesSeen';
+import {fonts} from '../../ui/typography';
 import {VoiceComposer} from './VoiceComposer';
 import {encodeInlineVoice} from '../voice';
 import {PictureComposer} from './PictureComposer';
@@ -91,6 +94,13 @@ export interface ComposerScreenProps {
   labels?: LabelConfig;
   /** Organizer-defined per-post-type length/label rules — the source of the meter's size rules. */
   postRules?: PostRules;
+  /**
+   * Organizer posting guidelines — powers the collapsible rules banner (auto-open once per covenant
+   * version) + the ⓘ byline button + the full covenant sheet. null/absent hides all three.
+   */
+  postingGuidelines?: PostingGuidelines | null;
+  /** Stable per-community key for the banner's local seen-state (the member's per-community pubkey). */
+  guidelinesSeenKey?: string;
   /** The viewer's gradient identity, for the "Posting to the community" byline. */
   myGradient?: GradientSpec | null;
   /** Saved (bookmarked) posts the author can embed as a reference via the 🔖 Embed button. */
@@ -171,6 +181,14 @@ function previewText(md: string): string {
     .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice clip')
     .replace(/\[\[pic:[^\]]+\]\]/g, '🖼 picture')
     .replace(/nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/gi, '🔗 referenced post')
+    // v2 blocks reduce to compact teaser lines (checked before the generic quote/bullet strips).
+    .replace(/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/gm, '')
+    .replace(/^\|(.*)\|\s*$/gm, (_m, inner: string) => inner.replace(/\s*\|\s*/g, ' · ').trim())
+    .replace(/^:::\s?(.*)$/gm, (_m, sum: string) => (sum.trim() ? `▸ ${sum.trim()}` : ''))
+    .replace(/^>>\s?/gm, '')
+    .replace(/^-#\s?/gm, '')
+    .replace(/^-\s+\[[xX]\]\s?/gm, '☑ ')
+    .replace(/^-\s+\[ \]\s?/gm, '☐ ')
     .replace(/^#{1,3}\s+/gm, '')
     .replace(/^>\s?/gm, '')
     .replace(/^[-*]\s+/gm, '• ')
@@ -190,6 +208,41 @@ const METER_TRACK: Record<WriteState, string> = {
   long: colors.warning,
 };
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** "Jun 30" — the covenant stamp format (no locale machinery; Hermes intl is unreliable). */
+function shortDate(unixSec: number): string {
+  const d = new Date(unixSec * 1000);
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+}
+
+/**
+ * The block-style sheet's rows (design_handoff_post_editor_v2 #blockSheet): Heading/Subheading are
+ * H2/H3 FOLDED into this sheet — they are no longer standalone bubble buttons. `cmd` is what the
+ * editor page runs; `block` is the page-reported state that marks the row current.
+ */
+interface BlockRowDef {
+  cmd: RichEditorCommand;
+  block: RichEditorBlock;
+  glyph: string;
+  label: string;
+  note?: string;
+  serifGlyph?: boolean;
+}
+const BLOCK_ROWS_TEXT: BlockRowDef[] = [
+  {cmd: 'body', block: 'body', glyph: 'Aa', label: 'Body'},
+  {cmd: 'h2', block: 'h2', glyph: 'H2', label: 'Heading'},
+  {cmd: 'h3', block: 'h3', glyph: 'H3', label: 'Subheading'},
+  {cmd: 'quote', block: 'quote', glyph: '❝', label: 'Blockquote', serifGlyph: true},
+  {cmd: 'pull', block: 'pull', glyph: '❞', label: 'Pullquote', serifGlyph: true},
+  {cmd: 'footer', block: 'footer', glyph: '﹏', label: 'Footer', note: 'small print'},
+];
+const BLOCK_ROWS_LIST: BlockRowDef[] = [
+  {cmd: 'bullet', block: 'ul', glyph: '•', label: 'Bullet list'},
+  {cmd: 'number', block: 'ol', glyph: '1.', label: 'Numbered list'},
+  {cmd: 'task', block: 'task', glyph: '☑', label: 'Task list'},
+  {cmd: 'details', block: 'details', glyph: '▸', label: 'Details', note: 'collapsible'},
+];
+
 export function ComposerScreen({
   visible,
   onClose,
@@ -199,6 +252,8 @@ export function ComposerScreen({
   tagPolicy: tagPolicyProp,
   labels: labelsProp,
   postRules = DEFAULT_POST_RULES,
+  postingGuidelines = null,
+  guidelinesSeenKey = 'community',
   myGradient,
   savedPosts = [],
   onRemoveSaved,
@@ -236,6 +291,12 @@ export function ComposerScreen({
   // There is no publish OVERLAY any more — publishing closes the composer instead of narrating an
   // outcome it doesn't wait for (see doPublish).
   const [publishing, setPublishing] = useState(false);
+  // v2: the block-style sheet (opened by the bar's Aa chip or the bubble's Aa button), the block the
+  // caret sits in (page-reported, marks the sheet's current row), and the organizer rules surfaces.
+  const [blockSheetOpen, setBlockSheetOpen] = useState(false);
+  const [curBlock, setCurBlock] = useState<RichEditorBlock>('body');
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [covenantOpen, setCovenantOpen] = useState(false);
 
   const edRef = useRef<RichEditorHandle>(null);
   const draftId = useRef(initialDraft?.id ?? newDraftId());
@@ -282,8 +343,22 @@ export function ComposerScreen({
       setCwText('');
       draftId.current = newDraftId();
     }
+    setBlockSheetOpen(false);
+    setCovenantOpen(false);
+    setRulesOpen(false);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [visible]);
+
+  // Auto-open the rules banner exactly once per covenant version (first visit to the space, or the
+  // organizer bumped the version) — thereafter it lives behind the byline's ⓘ button.
+  useEffect(() => {
+    if (!visible || !postingGuidelines) return;
+    let alive = true;
+    void guidelinesSeenVersion(guidelinesSeenKey).then(seen => {
+      if (alive && postingGuidelines.version > seen) setRulesOpen(true);
+    });
+    return () => { alive = false; };
+  }, [visible, postingGuidelines, guidelinesSeenKey]);
 
   useEffect(
     () => () => {
@@ -640,6 +715,29 @@ export function ComposerScreen({
     ]);
   };
 
+  // ── organizer rules banner + block sheet ────────────────────────────────────
+  // Collapsing the banner (via ⓘ) records the covenant version as seen, so it stays tucked until
+  // the organizer publishes a new version (the community_rules "first visit" contract).
+  const toggleRules = (): void => {
+    if (rulesOpen && postingGuidelines) markGuidelinesSeen(guidelinesSeenKey, postingGuidelines.version);
+    setRulesOpen(!rulesOpen);
+  };
+  const pickBlock = (cmd: RichEditorCommand): void => {
+    setBlockSheetOpen(false);
+    edRef.current?.cmd(cmd);
+  };
+  const renderBlockRow = (row: BlockRowDef): React.JSX.Element => {
+    const current = curBlock === row.block;
+    return (
+      <Pressable key={row.block} style={s.blockRow} onPress={() => pickBlock(row.cmd)} accessibilityLabel={row.label}>
+        <Text style={[s.blockGlyph, row.serifGlyph && s.blockGlyphSerif, current && s.blockGlyphOn]}>{row.glyph}</Text>
+        <Text style={[s.blockLabel, current && s.blockLabelOn]}>{row.label}</Text>
+        {row.note ? <Text style={s.blockNote}>{row.note}</Text> : null}
+        {current ? <Text style={s.blockCheck}>✓</Text> : null}
+      </Pressable>
+    );
+  };
+
   const titleDir = paragraphAlign(title);
   const rightEnabled = step === 1 ? write.ok && media.ok : details.ok && !publishing;
 
@@ -672,6 +770,16 @@ export function ComposerScreen({
             Posting to <Text style={s.bylineStrong}>the community</Text> · anonymously
           </Text>
           <View style={s.flex} />
+          {postingGuidelines && (
+            <Pressable
+              onPress={toggleRules}
+              hitSlop={12}
+              accessibilityLabel="Community rules"
+              accessibilityRole="button"
+              style={[s.rulesInfo, rulesOpen && s.rulesInfoOn]}>
+              <Text style={[s.rulesInfoGlyph, rulesOpen && s.rulesInfoGlyphOn]}>i</Text>
+            </Pressable>
+          )}
           {onOpenDrafts && draftStore && (
             <Pressable onPress={onOpenDrafts} hitSlop={8} accessibilityLabel="view drafts">
               <Text style={s.draftsLink}>Drafts</Text>
@@ -701,6 +809,37 @@ export function ComposerScreen({
                   style={s.flex}
                   contentContainerStyle={s.writeScroll}
                   keyboardShouldPersistTaps="handled">
+                  {/* Organizer rules banner — auto-open on first visit / new covenant version, then
+                      tucked behind the byline's ⓘ. Content is the organizer-signed guidelines doc. */}
+                  {postingGuidelines && rulesOpen && (
+                    <View style={s.rulesCard}>
+                      <View style={s.rulesHead}>
+                        <Text style={s.rulesHeadTitle}>RULES OF THIS SPACE</Text>
+                        <Text style={s.rulesHeadVer}>
+                          covenant v{postingGuidelines.version} · {shortDate(postingGuidelines.updatedAt)}
+                        </Text>
+                      </View>
+                      {(postingGuidelines.blurb.length > 0
+                        ? postingGuidelines.blurb
+                        : postingGuidelines.sections[0]?.items ?? []
+                      ).map((line, i) => (
+                        <View key={i} style={s.rulesItem}>
+                          <Text style={s.rulesDot}>·</Text>
+                          <Text style={s.rulesItemText}>{line}</Text>
+                        </View>
+                      ))}
+                      <View style={s.rulesFoot}>
+                        {postingGuidelines.sections.length > 0 ? (
+                          <Pressable onPress={() => setCovenantOpen(true)} hitSlop={8} accessibilityLabel="Read the full covenant">
+                            <Text style={s.rulesLink}>Read the full covenant ›</Text>
+                          </Pressable>
+                        ) : (
+                          <View />
+                        )}
+                        <Text style={s.rulesBy}>set by the organizers</Text>
+                      </View>
+                    </View>
+                  )}
                   <TextInput
                     style={[s.titleInput, titleDir]}
                     placeholder="Title"
@@ -722,6 +861,8 @@ export function ComposerScreen({
                     minHeight={220}
                     maxHeight={Math.round(Dimensions.get('window').height * 0.5)}
                     onRequestLink={openLinkDialog}
+                    onRequestBlockSheet={() => setBlockSheetOpen(true)}
+                    onBlockState={setCurBlock}
                     // Chromeless body (no box) with the text aligned to the title's gutter — the
                     // ScrollView already provides the 16px left inset, so the editor pads 0 on X.
                     bordered={false}
@@ -756,39 +897,60 @@ export function ComposerScreen({
                   </Text>
                 </Animated.View>
 
-                {/* Insert bar — ICON-ONLY chips (Link · Embed · Paste · Audio · Picture) so the
-                    options stay clear and all fit one row without wrapping off-screen. Paste reads the
-                    OS clipboard and drops it in at the caret (the selection bubble still has
-                    Copy/Cut/Paste too, but that needs an existing selection — this works any time). */}
+                {/* Insert bar (v2) — a row of equal icon chips + a right-anchored undo/redo history
+                    group behind a hairline rule. Tools live HERE, never in the nav bar. Aa opens the
+                    block-style sheet (Heading/Subheading/quote + the v2 blocks fold there); Paste
+                    stays (reads the OS clipboard at the caret — the bubble's Paste needs a
+                    selection, this works any time); audio/picture keep their organizer gating. Our
+                    icon language: emoji via <Icon>, text symbols (Aa ▦ ↺ ↻) as plain <Text>. */}
                 <View style={s.insertBar}>
-                  <Text style={s.insertLabel}>Insert</Text>
-                  <Pressable style={s.insertChip} accessibilityLabel="Insert link" onPress={openLinkDialog}>
-                    <Icon name="🔗" size={19} />
-                  </Pressable>
-                  <Pressable style={s.insertChip} accessibilityLabel="Embed a saved post" onPress={() => setSavedPickerOpen(true)}>
-                    <Icon name="🔖" size={19} />
-                  </Pressable>
-                  <Pressable style={s.insertChip} accessibilityLabel="Paste from clipboard" onPress={() => edRef.current?.paste()}>
-                    <Icon name="📋" size={19} />
-                  </Pressable>
-                  {allowVoice && (
-                    <Pressable
-                      style={[s.insertChip, atMediaCap && s.insertChipDisabled]}
-                      accessibilityLabel="Record audio"
-                      disabled={atMediaCap}
-                      onPress={() => setVoiceOpen(true)}>
-                      <Icon name="🎙️" size={19} />
+                  <ScrollView
+                    horizontal
+                    showsHorizontalScrollIndicator={false}
+                    keyboardShouldPersistTaps="always"
+                    contentContainerStyle={s.insertScroll}>
+                    <Pressable style={s.insertChip} accessibilityLabel="Text style" onPress={() => setBlockSheetOpen(true)}>
+                      <Text style={s.insertAa}>Aa</Text>
                     </Pressable>
-                  )}
-                  {pictureRules.allow && (
-                    <Pressable
-                      style={[s.insertChip, atMediaCap && s.insertChipDisabled]}
-                      accessibilityLabel="Add picture"
-                      disabled={atMediaCap}
-                      onPress={() => setPictureOpen(true)}>
-                      <Icon name="🖼️" size={19} />
+                    <Pressable style={s.insertChip} accessibilityLabel="Insert link" onPress={openLinkDialog}>
+                      <Icon name="🔗" size={19} />
                     </Pressable>
-                  )}
+                    <Pressable style={s.insertChip} accessibilityLabel="Embed a saved post" onPress={() => setSavedPickerOpen(true)}>
+                      <Icon name="🔖" size={19} />
+                    </Pressable>
+                    {pictureRules.allow && (
+                      <Pressable
+                        style={[s.insertChip, atMediaCap && s.insertChipDisabled]}
+                        accessibilityLabel="Add picture"
+                        disabled={atMediaCap}
+                        onPress={() => setPictureOpen(true)}>
+                        <Icon name="🖼️" size={19} />
+                      </Pressable>
+                    )}
+                    {allowVoice && (
+                      <Pressable
+                        style={[s.insertChip, atMediaCap && s.insertChipDisabled]}
+                        accessibilityLabel="Record audio"
+                        disabled={atMediaCap}
+                        onPress={() => setVoiceOpen(true)}>
+                        <Icon name="🎙️" size={19} />
+                      </Pressable>
+                    )}
+                    <Pressable style={s.insertChip} accessibilityLabel="Insert table" onPress={() => edRef.current?.cmd('table')}>
+                      <Text style={s.insertGlyph}>▦</Text>
+                    </Pressable>
+                    <Pressable style={s.insertChip} accessibilityLabel="Paste from clipboard" onPress={() => edRef.current?.paste()}>
+                      <Icon name="📋" size={19} />
+                    </Pressable>
+                  </ScrollView>
+                  <View style={s.insertHist}>
+                    <Pressable style={s.insertChip} accessibilityLabel="Undo" onPress={() => edRef.current?.cmd('undo')}>
+                      <Text style={s.histGlyph}>↺</Text>
+                    </Pressable>
+                    <Pressable style={s.insertChip} accessibilityLabel="Redo" onPress={() => edRef.current?.cmd('redo')}>
+                      <Text style={s.histGlyph}>↻</Text>
+                    </Pressable>
+                  </View>
                 </View>
                 {/* Media-cap hint: pictures/voice don't count toward the length meter, but a post
                     carries at most `media.max` of them (1 per note, the organizer's number per
@@ -972,6 +1134,73 @@ export function ComposerScreen({
           />
         )}
 
+        {/* ── Block-style sheet — opened by Aa (insert-bar chip or the bubble's style button).
+            TEXT: Body / Heading(H2) / Subheading(H3) / Blockquote / Pullquote / Footer;
+            LISTS: Bullet / Numbered / Task / Details. The caret's block carries a ✓. ── */}
+        <Modal visible={blockSheetOpen} transparent animationType="fade" onRequestClose={() => setBlockSheetOpen(false)}>
+          <Pressable style={s.savedBack} onPress={() => setBlockSheetOpen(false)}>
+            <Pressable style={s.blockSheet} onPress={() => {}}>
+              <View style={s.blockGrab} />
+              <Text style={s.blockSheetTitle}>Block style</Text>
+              <Text style={s.blockGroup}>TEXT</Text>
+              {BLOCK_ROWS_TEXT.map(renderBlockRow)}
+              <Text style={s.blockGroup}>LISTS</Text>
+              {BLOCK_ROWS_LIST.map(renderBlockRow)}
+              <Pressable style={s.blockCancel} onPress={() => setBlockSheetOpen(false)}>
+                <Text style={s.blockCancelText}>Cancel</Text>
+              </Pressable>
+            </Pressable>
+          </Pressable>
+        </Modal>
+
+        {/* ── Community covenant sheet — versioned, human-readable, with the last-change diff. ── */}
+        {postingGuidelines && (
+          <Modal visible={covenantOpen} transparent animationType="slide" onRequestClose={() => setCovenantOpen(false)}>
+            <Pressable style={s.savedBack} onPress={() => setCovenantOpen(false)}>
+              <Pressable style={s.covSheet} onPress={() => {}}>
+                <View style={s.blockGrab} />
+                <Text style={s.blockSheetTitle}>Community covenant</Text>
+                <View style={s.covMeta}>
+                  <Text style={s.covVer}>v{postingGuidelines.version}</Text>
+                  <Text style={s.covDate}>updated {shortDate(postingGuidelines.updatedAt)} by the organizers</Text>
+                </View>
+                <ScrollView style={s.covScroll}>
+                  {postingGuidelines.sections.map((sec, si) => (
+                    <View key={si} style={s.covSec}>
+                      <Text style={s.covSecH}>{sec.heading.toUpperCase()}</Text>
+                      {sec.items.map((item, ii) => (
+                        <View key={ii} style={s.rulesItem}>
+                          <Text style={s.rulesDot}>·</Text>
+                          <Text style={s.covItemText}>{item}</Text>
+                        </View>
+                      ))}
+                    </View>
+                  ))}
+                  {postingGuidelines.diff && (
+                    <View style={s.covSec}>
+                      <Text style={s.covSecH}>WHAT CHANGED IN V{postingGuidelines.version}</Text>
+                      <View style={s.covDiff}>
+                        <Text style={s.covDiffHead}>
+                          v{postingGuidelines.diff.from} → v{postingGuidelines.version} · {shortDate(postingGuidelines.updatedAt)} · announced to all members
+                        </Text>
+                        {postingGuidelines.diff.rows.map((row, ri) => (
+                          <View key={ri} style={s.covDiffRow}>
+                            <Text style={[s.covDiffSign, row.sign === '+' ? s.covDiffAdd : s.covDiffChg]}>{row.sign}</Text>
+                            <Text style={s.covDiffText}>{row.text}</Text>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+                  )}
+                </ScrollView>
+                <Pressable style={s.blockCancel} onPress={() => setCovenantOpen(false)}>
+                  <Text style={s.blockCancelText}>Close</Text>
+                </Pressable>
+              </Pressable>
+            </Pressable>
+          </Modal>
+        )}
+
         {/* ── Embed picker — tap a saved post to insert it as a reference ── */}
         <Modal visible={savedPickerOpen} transparent animationType="fade" onRequestClose={() => setSavedPickerOpen(false)}>
           <Pressable style={s.savedBack} onPress={() => setSavedPickerOpen(false)}>
@@ -1129,8 +1358,9 @@ const s = StyleSheet.create({
     borderTopColor: colors.border,
     backgroundColor: colors.surface,
   },
-  insertLabel: {fontSize: 10, fontWeight: '700', letterSpacing: 0.9, color: colors.textMuted, marginRight: 2},
-  // Icon-only chips: square-ish, centered, comfortable 36px touch target.
+  // Icon-only chips: square-ish, centered, comfortable 36px touch target. The left group scrolls
+  // when narrow; the history group is flex-none behind a hairline so undo/redo never scroll away.
+  insertScroll: {flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 8},
   insertChip: {
     minWidth: 44,
     height: 36,
@@ -1143,7 +1373,62 @@ const s = StyleSheet.create({
     borderColor: colors.border,
   },
   insertChipDisabled: {opacity: 0.35},
+  insertAa: {fontSize: 15, fontWeight: '700', color: colors.textPrimary, letterSpacing: -0.3},
+  insertGlyph: {fontSize: 17, color: colors.textPrimary, lineHeight: 20},
+  insertHist: {flexDirection: 'row', alignItems: 'center', gap: 6, paddingLeft: 8, borderLeftWidth: 1, borderLeftColor: colors.border},
+  histGlyph: {fontSize: 18, color: colors.textSecondary, lineHeight: 21},
   mediaHint: {fontSize: 11, color: colors.textMuted, paddingHorizontal: 16, paddingTop: 6},
+
+  // ⓘ community-rules button (byline) — 22px circle, italic serif glyph; ≥44px hit area via hitSlop.
+  rulesInfo: {width: 22, height: 22, borderRadius: 11, borderWidth: 1.5, borderColor: colors.textMuted, alignItems: 'center', justifyContent: 'center'},
+  rulesInfoOn: {borderColor: colors.accent, backgroundColor: colors.accentSoft},
+  rulesInfoGlyph: {fontFamily: fonts.serif, fontStyle: 'italic', fontWeight: '700', fontSize: 12, color: colors.textMuted, lineHeight: 15},
+  rulesInfoGlyphOn: {color: colors.link},
+
+  // Rules banner card (the organizer's blurb) — first child of the write scroll.
+  rulesCard: {borderWidth: 1, borderColor: colors.border, borderRadius: 14, backgroundColor: colors.surfaceAlt, padding: 13, marginTop: 6, marginBottom: 8},
+  rulesHead: {flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 8},
+  rulesHeadTitle: {fontSize: 11, fontWeight: '700', letterSpacing: 0.8, color: colors.textSecondary},
+  rulesHeadVer: {fontFamily: fonts.mono, fontSize: 10.5, color: colors.textMuted},
+  rulesItem: {flexDirection: 'row', gap: 8, marginBottom: 5},
+  rulesDot: {color: colors.accent, fontWeight: '700', lineHeight: 19},
+  rulesItemText: {flex: 1, fontSize: 13, lineHeight: 19, color: colors.textSecondary},
+  rulesFoot: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginTop: 4},
+  rulesLink: {fontSize: 12.5, fontWeight: '600', color: colors.link},
+  rulesBy: {fontSize: 11, color: colors.textMuted},
+
+  // Block-style sheet (Aa) — the folded block vocabulary.
+  blockSheet: {backgroundColor: colors.surface, borderTopLeftRadius: 22, borderTopRightRadius: 22, borderWidth: 1, borderColor: colors.borderLight, paddingHorizontal: 12, paddingBottom: 16},
+  blockGrab: {width: 38, height: 4, borderRadius: 2, backgroundColor: colors.borderLight, alignSelf: 'center', marginTop: 9, marginBottom: 4},
+  blockSheetTitle: {textAlign: 'center', fontSize: 15, fontWeight: '600', color: colors.textPrimary, paddingTop: 4, paddingBottom: 12},
+  blockGroup: {fontSize: 10, fontWeight: '700', letterSpacing: 0.8, color: colors.textMuted, paddingHorizontal: 11, paddingTop: 10, paddingBottom: 7},
+  blockRow: {flexDirection: 'row', alignItems: 'center', gap: 13, paddingVertical: 9, paddingHorizontal: 11, borderRadius: 10},
+  blockGlyph: {width: 24, textAlign: 'center', color: colors.textMuted, fontSize: 14},
+  blockGlyphSerif: {fontFamily: fonts.serif, fontSize: 16},
+  blockGlyphOn: {color: colors.accent},
+  blockLabel: {flex: 1, fontSize: 15, color: colors.textPrimary},
+  blockLabelOn: {fontWeight: '600'},
+  blockNote: {fontSize: 11.5, color: colors.textMuted},
+  blockCheck: {color: colors.accent, fontSize: 13},
+  blockCancel: {marginTop: 12, paddingVertical: 13, borderRadius: 13, backgroundColor: colors.surfaceAlt, alignItems: 'center'},
+  blockCancelText: {fontSize: 15, fontWeight: '600', color: colors.textPrimary},
+
+  // Covenant sheet.
+  covSheet: {backgroundColor: colors.surface, borderTopLeftRadius: 22, borderTopRightRadius: 22, borderWidth: 1, borderColor: colors.borderLight, paddingHorizontal: 12, paddingBottom: 16, maxHeight: '78%'},
+  covMeta: {flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingBottom: 12},
+  covVer: {fontFamily: fonts.mono, fontSize: 11, color: colors.textSecondary, backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border, borderRadius: 6, paddingHorizontal: 7, paddingVertical: 3},
+  covDate: {fontSize: 12, color: colors.textMuted},
+  covScroll: {paddingHorizontal: 6},
+  covSec: {paddingVertical: 12, paddingHorizontal: 2, borderTopWidth: 1, borderTopColor: colors.border},
+  covSecH: {fontSize: 11, fontWeight: '700', letterSpacing: 0.8, color: colors.textSecondary, marginBottom: 8},
+  covItemText: {flex: 1, fontSize: 13.5, lineHeight: 21, color: colors.textSecondary},
+  covDiff: {marginTop: 9, borderWidth: 1, borderColor: colors.border, borderRadius: 10, backgroundColor: colors.surfaceAlt, paddingHorizontal: 12, paddingVertical: 10},
+  covDiffHead: {fontFamily: fonts.mono, fontSize: 10.5, color: colors.textMuted, marginBottom: 6},
+  covDiffRow: {flexDirection: 'row', gap: 8, marginBottom: 3},
+  covDiffSign: {fontFamily: fonts.mono, fontWeight: '700', fontSize: 12.5},
+  covDiffAdd: {color: colors.success},
+  covDiffChg: {color: colors.warning},
+  covDiffText: {flex: 1, fontSize: 12.5, lineHeight: 19, color: colors.textSecondary},
 
   // Details step
   detailsScroll: {paddingHorizontal: 16, paddingTop: 12, paddingBottom: 48},

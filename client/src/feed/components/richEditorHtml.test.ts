@@ -20,19 +20,21 @@ const THEME: RichEditorTheme = {
 describe('richEditorHtml', () => {
   const html = richEditorHtml(THEME);
 
-  it('is a single compact icon row: clipboard · B I U · Clear · H2 H3 quote (no PRE/strike/lists)', () => {
-    // Inline marks + Clear.
+  it('is a single compact icon row: clipboard · B I U link · Clear · Aa style (folded blocks, v2)', () => {
+    // Inline marks + link + Clear.
     expect(html).toContain('data-cmd="bold"');
     expect(html).toContain('data-cmd="italic"');
     expect(html).toContain('data-cmd="underline"');
+    expect(html).toContain('data-cmd="link"');
     expect(html).toContain('data-cmd="clear"');
-    // Block toggles are DIRECT icon buttons now (H2 / H3 / quote) — no Body▾ dropdown, no lists.
-    expect(html).toContain('data-block="h2"');
-    expect(html).toContain('data-block="h3"');
-    expect(html).toContain('data-block="quote"');
-    expect(html).not.toContain('data-block="bullet"');
-    expect(html).not.toContain('data-block="number"');
-    // The old two-row / Body▾ scaffolding is gone.
+    // v2: the block styles are FOLDED behind the Aa style button (label + chevron → the RN block
+    // sheet). No standalone H2/H3/quote buttons in the bubble any more.
+    expect(html).toContain('data-cmd="style"');
+    expect(html).toContain('id="styLabel"');
+    expect(html).not.toContain('data-block="h2"');
+    expect(html).not.toContain('data-block="h3"');
+    expect(html).not.toContain('data-block="quote"');
+    // The pre-rework two-row / Body▾ scaffolding stays gone.
     expect(html).not.toContain('id="styleBtn"');
     expect(html).not.toContain('id="clipRow"');
     expect(html).not.toContain('id="fmtRow"');
@@ -40,6 +42,32 @@ describe('richEditorHtml', () => {
     // Strikethrough stays absent (the dialect has no ~~); the editor never emits a PRE code block.
     expect(html).not.toContain('data-cmd="strike"');
     expect(html).not.toContain('&lt;pre&gt;');
+  });
+
+  it('v2 rich blocks: page carries the block vocabulary, sheet bridge, and undo/redo commands', () => {
+    // The serializer + parser speak the v2 line syntax (pull '>>', footer '-#', task '- [ ]',
+    // details ':::' fences, GFM pipe tables) via these page functions.
+    expect(html).toContain('function detailsToMd');
+    expect(html).toContain('function tableToMd');
+    expect(html).toContain('function splitTableRow');
+    expect(html).toContain('function tableRowsToHtml');
+    expect(html).toContain('function toggleDetailsBlock');
+    expect(html).toContain('function setListBlock');
+    expect(html).toContain('function insertTable');
+    expect(html).toContain('function escapeIsland');
+    // Block classes (shared vocabulary with RichText.tsx renders).
+    expect(html).toContain('np-task');
+    expect(html).toContain('np-details');
+    expect(html).toContain('np-tablewrap');
+    expect(html).toContain('np-footer');
+    expect(html).toContain('blockquote.pull');
+    // The bubble's Aa button asks RN to open the native block sheet; the page reports the caret's
+    // block back as a 'state' message so the sheet can mark the current row.
+    expect(html).toContain("post({ type: 'blockSheet' })");
+    expect(html).toContain("post({ type: 'state', block: b })");
+    // Undo/redo ride the dock's history group as host commands.
+    expect(html).toContain("case 'undo':");
+    expect(html).toContain("case 'redo':");
   });
 
   it('labels the inline picture chip with the framed-image emoji, not the retired ▦ glyph', () => {

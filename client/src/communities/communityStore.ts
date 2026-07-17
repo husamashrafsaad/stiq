@@ -21,6 +21,7 @@ import {walletKeyFingerprint} from '../blind/wallet';
 import {normalizeTagPolicy, type TagPolicy} from '../feed/tagPolicy';
 import {normalizeLabels, type LabelConfig} from '../feed/labels';
 import type {PostRules} from '../feed/postRules';
+import type {PostingGuidelines} from '../feed/postingGuidelines';
 import {normalizePictureRules, type PictureRules} from '../feed/pictureRules';
 import type {ReasonsConfig} from '../moderation/reasons';
 import type {StoragePolicy} from '../moderation/organizerConfig';
@@ -112,6 +113,9 @@ export interface EnrolledCommunity {
   postRules?: PostRules;
   /** created_at of the active post-rules doc (auto-moderation retroactivity boundary). */
   postRulesAt?: number;
+  /** Organizer posting guidelines — the composer's rules banner + covenant sheet (updated live via
+   *  kind-30078 d=stiq:posting-guidelines). null = organizer cleared them; absent = never set. */
+  postingGuidelines?: PostingGuidelines | null;
   /** Organizer picture limits (updated live via kind-30078 d=stiq:picture-limits). */
   pictureRules?: PictureRules;
   /** Organizer-defined moderation reason buckets (updated live via kind-30078 d=stiq:reasons). */

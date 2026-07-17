@@ -146,7 +146,11 @@ describe('ComposerScreen publish — closes immediately, claims nothing', () => 
     } finally {
       jest.useRealTimers();
     }
-  });
+    // 20s budget: this is the suite's FIRST test, so it pays the cold module require + first mount
+    // of the whole composer tree; that broke jest's default 5s on a loaded machine even BEFORE the
+    // v2 editor work (verified by running this suite against the pre-change component). The budget
+    // is about logic, not perf — the same flow re-runs warm in <200ms in the tests below.
+  }, 20_000);
 
   it('keeps the composer, its text and its draft when the write is REFUSED before it starts', async () => {
     const onClose = jest.fn();

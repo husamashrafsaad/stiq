@@ -224,6 +224,7 @@ const GOV_PATH         = join(__dirname, 'gov.json');
 const COMMUNITY_CFG_PATH = join(__dirname, 'community.json');
 const FEATURED_PATH      = join(__dirname, 'featured.json');
 const LOG_PAGE_PATH      = join(__dirname, 'log-page.json');
+const POSTING_GUIDELINES_PATH = join(__dirname, 'posting-guidelines.json');
 const RANKING_PATH       = join(__dirname, 'ranking.json');
 const STORAGE_PATH       = join(__dirname, 'storage.json');
 const BRIDGES_PATH       = join(__dirname, 'bridges.json');
@@ -955,6 +956,118 @@ function loadLogPage() {
   return doc;
 }
 function saveLogPage(doc) { writeJsonAtomic(LOG_PAGE_PATH, doc); }
+
+// ── Posting guidelines (kind-30078 stiq:posting-guidelines) ─────────────────────
+// The organizer's "rules at the point of posting" doc: a short blurb shown in the composer's rules
+// banner, plus the full, versioned covenant (sections + a "what changed" diff of the last revision).
+// The stored file IS the compact wire (published verbatim) — v/ver/at/b/sec/df match the client
+// parser exactly (client/src/feed/postingGuidelines.ts), keep the two in lockstep. `ver`/`at` are
+// SERVER-managed (never trust the client's copy): `ver` bumps ONLY when the sanitized CONTENT
+// (b + sections + the diff's rows) actually changes vs. what's already saved — the same
+// don't-re-open-everyone's-dismissal-for-an-unrelated-edit discipline as the log-page note version.
+const MAX_GL_BLURB_ITEMS = 4;
+const MAX_GL_BLURB_CHARS = 200;
+const MAX_GL_SECTIONS = 8;
+const MAX_GL_SECTION_HEADING_CHARS = 80;
+const MAX_GL_SECTION_ITEMS = 10;
+const MAX_GL_SECTION_ITEM_CHARS = 300;
+const MAX_GL_DIFF_ROWS = 6;
+const MAX_GL_DIFF_ROW_CHARS = 220;
+
+function glCleanLine(v, max) {
+  return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, max) : '';
+}
+function glSplitLines(raw) {
+  return typeof raw === 'string' ? raw.split(/\r?\n/) : [];
+}
+
+function sanitizeGuidelinesBlurb(raw) {
+  return glSplitLines(raw)
+    .map(l => glCleanLine(l, MAX_GL_BLURB_CHARS))
+    .filter(l => l !== '')
+    .slice(0, MAX_GL_BLURB_ITEMS);
+}
+
+function sanitizeGuidelinesSections(raw) {
+  const out = [];
+  for (const s of Array.isArray(raw) ? raw : []) {
+    if (!s || typeof s !== 'object') continue;
+    const h = glCleanLine(s.h, MAX_GL_SECTION_HEADING_CHARS);
+    const it = glSplitLines(s.it)
+      .map(l => glCleanLine(l, MAX_GL_SECTION_ITEM_CHARS))
+      .filter(l => l !== '')
+      .slice(0, MAX_GL_SECTION_ITEMS);
+    // Mirrors the client parser: a heading with no items (or an item list with no heading) is not a
+    // valid section, so it is dropped here rather than published malformed.
+    if (h && it.length > 0) out.push({h, it});
+    if (out.length >= MAX_GL_SECTIONS) break;
+  }
+  return out;
+}
+
+// Parses free-form "~ text" / "+ text" lines into wire rows `[sign, text]`; any other line (blank,
+// unprefixed, unknown sign) is silently dropped, per the UI's help text.
+function sanitizeGuidelinesDiffRows(raw) {
+  const rows = [];
+  for (const rawLine of glSplitLines(raw)) {
+    const line = typeof rawLine === 'string' ? rawLine.trim() : '';
+    if (!line) continue;
+    const sign = line[0] === '~' || line[0] === '+' ? line[0] : null;
+    if (!sign) continue;
+    const text = glCleanLine(line.slice(1), MAX_GL_DIFF_ROW_CHARS);
+    if (!text) continue;
+    rows.push([sign, text]);
+    if (rows.length >= MAX_GL_DIFF_ROWS) break;
+  }
+  return rows;
+}
+
+/**
+ * Sanitize a dashboard POST into the wire doc. `prev` is the previously saved doc, or null when
+ * nothing has ever been published. Only the CONTENT fields (b/sec/df) are read from `body` — `ver`
+ * and `at` are always computed here. If the sanitized content is identical to what's already saved,
+ * the republish is idempotent (ver/at carry over unchanged, including the diff's own `f`). Otherwise
+ * ver = prev.ver + 1 (or 1 when nothing was ever saved) and at = now. An empty doc (no blurb lines,
+ * no sections) is valid — the client parses it to `null` and hides the banner + covenant entirely.
+ */
+function sanitizePostingGuidelines(body, prev) {
+  const now = Math.floor(Date.now() / 1000);
+  const b = sanitizeGuidelinesBlurb(body?.b);
+  const sec = sanitizeGuidelinesSections(body?.sec);
+  const dfRows = sanitizeGuidelinesDiffRows(body?.df);
+
+  const prevB = Array.isArray(prev?.b) ? prev.b : [];
+  const prevSec = Array.isArray(prev?.sec) ? prev.sec : [];
+  const prevDfRows = Array.isArray(prev?.df?.rows) ? prev.df.rows : [];
+
+  const unchanged = !!prev
+    && JSON.stringify(b) === JSON.stringify(prevB)
+    && JSON.stringify(sec) === JSON.stringify(prevSec)
+    && JSON.stringify(dfRows) === JSON.stringify(prevDfRows);
+
+  let ver, at, df;
+  if (unchanged) {
+    ver = Number.isFinite(prev.ver) && prev.ver >= 1 ? prev.ver : 1;
+    at = Number.isFinite(prev.at) && prev.at >= 1 ? prev.at : now;
+    df = dfRows.length > 0 ? prev.df : null; // carried over verbatim, including its own `f`
+  } else {
+    const prevVer = prev && Number.isFinite(prev.ver) ? prev.ver : 0;
+    ver = prevVer + 1;
+    at = now;
+    df = dfRows.length > 0 ? {f: prevVer, rows: dfRows} : null;
+  }
+
+  const doc = {v: 1, ver, at, b, sec};
+  if (df) doc.df = df;
+  return doc;
+}
+
+const DEFAULT_POSTING_GUIDELINES_DOC = {v: 1, ver: 0, at: 0, b: [], sec: []};
+function loadPostingGuidelines() {
+  try { return existsSync(POSTING_GUIDELINES_PATH) ? JSON.parse(readFileSync(POSTING_GUIDELINES_PATH, 'utf8')) : {...DEFAULT_POSTING_GUIDELINES_DOC}; }
+  catch { return {...DEFAULT_POSTING_GUIDELINES_DOC}; }
+}
+function savePostingGuidelines(doc) { writeJsonAtomic(POSTING_GUIDELINES_PATH, doc); }
 
 // ── Rising ranking (kind-30078 stiq:ranking) — tunes the feed's Rising sort ──────
 // This file stores the COMPACT WIRE shape directly (the route publishes it verbatim), so these keys
@@ -2154,6 +2267,26 @@ const server = createServer(async (req, res) => {
         }
       }
       return json(res, {ok: result.ok, message: (result.message || '') + relayNote, pictureRules: rules, event});
+    } catch (e) { return fail(res, e); }
+  }
+
+  // Posting guidelines: GET the saved doc (ver 0 + empty b/sec when never published) so the UI can
+  // pre-fill and show the status line, POST to save + sign + publish kind-30078
+  // stiq:posting-guidelines. ver/at are server-managed — see sanitizePostingGuidelines.
+  if (req.method === 'GET' && url.pathname === '/api/posting-guidelines') {
+    return json(res, {postingGuidelines: loadPostingGuidelines()});
+  }
+  if (req.method === 'POST' && url.pathname === '/api/posting-guidelines') {
+    try {
+      const prevSaved = existsSync(POSTING_GUIDELINES_PATH) ? loadPostingGuidelines() : null;
+      const doc = sanitizePostingGuidelines(JSON.parse(await readBody(req)), prevSaved);
+      savePostingGuidelines(doc);
+      const event = signConfig('stiq:posting-guidelines', [], JSON.stringify(doc));
+      const result = await publish(event, RELAY_WS);
+      const empty = doc.b.length === 0 && doc.sec.length === 0;
+      const message = (result.message || 'saved')
+        + (empty ? ' — published EMPTY: the banner and covenant sheet are hidden for members until you add content.' : '');
+      return json(res, {ok: result.ok, message, postingGuidelines: doc, event});
     } catch (e) { return fail(res, e); }
   }
 

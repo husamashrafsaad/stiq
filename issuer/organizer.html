@@ -90,6 +90,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('storage')">Storage</button>
   <button onclick="switchTab('safebrowsing')">Safe Browsing</button>
   <button onclick="switchTab('relays')">Relays</button>
+  <button onclick="switchTab('guidelines')">Guidelines</button>
 </nav>
 
 <main>
@@ -850,6 +851,33 @@ input.lim:focus{border-color:var(--acc)}
     <button class="btn" id="pub-mirrors-btn" onclick="publishMirrors()">⇪ Publish relay list</button>
   </div>
   <div id="mirrors-pub" class="ok" style="display:none"></div>
+</section>
+
+<!-- POSTING GUIDELINES -->
+<section id="tab-guidelines">
+  <h2>Guidelines <span class="badge" id="gl-status">—</span></h2>
+  <p class="sub">Powers the rules banner members see at the top of the post composer, and the full covenant sheet behind <strong>"Read the full covenant ›"</strong>. The version bumps only when the content actually changes — members see the banner re-open once per new version. Publishing signs a kind-30078 stiq:posting-guidelines event.</p>
+
+  <label style="margin-top:0">Rules blurb <span style="color:var(--mu);font-size:11px">— one rule per line, up to 4 lines, shown in the composer banner</span></label>
+  <textarea id="gl-blurb" rows="4" placeholder="Be kind.&#10;No spam.&#10;Credit your sources.&#10;Stay on topic." style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
+
+  <div class="divider"></div>
+
+  <h3 style="font-size:13px;margin:0 0 4px">Covenant sections <span style="color:var(--mu);font-weight:normal;font-size:11px">— the full covenant sheet, up to 8 sections</span></h3>
+  <p class="sub" style="margin-top:4px">Each section is a heading plus a list of items — one per line, up to 10 items, 300 characters each.</p>
+  <div id="gl-sections"></div>
+  <button class="btn sm" onclick="addGuidelinesSection()">+ Add section</button>
+
+  <div class="divider"></div>
+
+  <label style="margin-top:0">What changed <span style="color:var(--mu);font-size:11px">— one row per line: <code>~</code> a change, <code>+</code> an addition (other lines ignored), up to 6 rows</span></label>
+  <textarea id="gl-diff" rows="4" placeholder="~ Clarified the media rule&#10;+ Added a section on sourcing" style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
+
+  <div class="row">
+    <button class="btn" id="pub-guidelines-btn" onclick="publishGuidelines()">⇪ Save &amp; publish guidelines</button>
+  </div>
+  <div id="guidelines-err" class="err" style="display:none"></div>
+  <div id="guidelines-pub" class="ok" style="display:none"></div>
 </section>
 
 </main>
