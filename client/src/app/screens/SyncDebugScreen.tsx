@@ -13,7 +13,7 @@
  * subscribeSyncStats / clearSyncStats returning/consuming ReconcileStats). See the T10-S3 signatures.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {clearSyncStats, getSyncStats, subscribeSyncStats} from '../../nostr/syncStats';
 
@@ -50,7 +50,9 @@ export function SyncDebugScreen({visible, onClose, c}: SyncDebugScreenProps): Re
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
-      <View style={[s.root, {backgroundColor: c.bg}]}>
+      {/* SafeAreaView (not View): a Modal renders outside the app's root SafeAreaView, so it
+          re-applies the top inset — otherwise the header flanks the Dynamic Island. */}
+      <SafeAreaView style={[s.root, {backgroundColor: c.bg}]}>
         <View style={[s.header, {borderBottomColor: c.border}]}>
           <Pressable onPress={onClose} hitSlop={10} style={s.back}>
             <Text style={[s.backText, {color: c.textSecondary}]}>‹</Text>
@@ -95,7 +97,7 @@ export function SyncDebugScreen({visible, onClose, c}: SyncDebugScreenProps): Re
             ))}
           </ScrollView>
         )}
-      </View>
+      </SafeAreaView>
     </Modal>
   );
 }
