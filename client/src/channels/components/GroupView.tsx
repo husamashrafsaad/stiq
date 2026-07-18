@@ -727,6 +727,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const [resolvedReqs, setResolvedReqs] = useState<
     Record<string, {state: 'approved' | 'declined'; name?: string; note?: string; at?: number}>
   >({});
+  /** Which member's row ⋯ menu is open on the Manage page (null = none) — one shared bottom sheet
+   *  rather than up to 4 inline per-row buttons. */
+  const [memberMenuFor, setMemberMenuFor] = useState<string | null>(null);
   const [shareCopied, setShareCopied] = useState(false);
   const [membersExpanded, setMembersExpanded] = useState(false);
   const [editOpen, setEditOpen] = useState(false);
@@ -1111,6 +1114,22 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     </View>
   );
 
+  // Member ⋯ menu (Manage page): every action closes the sheet first, then runs — mirrors the
+  // `act()` close-then-run idiom the message-row ⋯ menus use (BroadcastCard / MessageItem above).
+  const closeMemberMenu = (fn: () => void) => () => { setMemberMenuFor(null); fn(); };
+  // Ownership transfer is irreversible (and NOT optimistic, unlike promote/demote/kick) — confirm
+  // before firing onTransfer. Only the confirm button's onPress reaches onTransfer.
+  const confirmTransfer = (pk: string): void => {
+    Alert.alert(
+      'Transfer ownership?',
+      `${memberName(pk)} becomes the owner — this can't be undone by you.`,
+      [
+        {text: 'Cancel', style: 'cancel'},
+        {text: 'Transfer', style: 'destructive', onPress: () => onTransfer?.(pk)},
+      ],
+    );
+  };
+
   // ── ADD PEOPLE (full page, multi-select, invite-to-accept) ───────────────────────────────────
   if (screen === 'addpeople') {
     return (
@@ -1217,26 +1236,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                   {approvedNow.has(pk) && <Text style={s.memberNew}>NEW</Text>}
                   {(isThisAdmin || isThisOwner) && <Text style={s.memberAdmin}>ADMIN</Text>}
                   {isAdmin && !isMe && (
-                    <View style={s.memberActions}>
-                      {!isThisAdmin && onAddMember && (
-                        <Pressable style={s.promoteBtn} onPress={() => onAddMember(pk, true)} accessibilityLabel={`promote-${pk}`}>
-                          <Text style={s.promoteTxt}>Promote</Text>
-                        </Pressable>
-                      )}
-                      {isThisAdmin && onAddMember && (
-                        <Pressable style={s.demoteBtn} onPress={() => onAddMember(pk, false)} accessibilityLabel={`demote-${pk}`}>
-                          <Text style={s.demoteTxt}>Demote</Text>
-                        </Pressable>
-                      )}
-                      {isOwner && onTransfer && (
-                        <Pressable style={s.transferBtn} onPress={() => onTransfer(pk)} accessibilityLabel={`transfer-${pk}`}>
-                          <Text style={s.transferTxt}>Owner</Text>
-                        </Pressable>
-                      )}
-                      <Pressable style={s.kickBtn} onPress={() => onKick(pk)} accessibilityLabel={`kick-${pk}`}>
-                        <Text style={s.kickText}>Kick</Text>
-                      </Pressable>
-                    </View>
+                    <Pressable hitSlop={8} onPress={() => setMemberMenuFor(pk)} accessibilityLabel={`member-menu-${pk}`}>
+                      <Text style={s.memberMenuDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
+                    </Pressable>
                   )}
                 </Pressable>
               );
@@ -1264,6 +1266,57 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             </Pressable>
           ) : null}
         </ScrollView>
+
+        {/* Member ⋯ menu — one shared bottom sheet for the row Promote/Demote/Transfer/Kick actions
+            (replaces up to 4 inline per-row buttons). Gated per role; Kick is always offered (matches
+            today's optimistic+revertable behavior) and Transfer is owner-only + confirmed (irreversible,
+            not optimistic). */}
+        <Modal transparent animationType="fade" visible={!!memberMenuFor} onRequestClose={() => setMemberMenuFor(null)}>
+          <Pressable style={s.actionBackdrop} onPress={() => setMemberMenuFor(null)} />
+          <View style={s.actionWrap}>
+            <View style={s.actionCard}>
+              <Text style={s.memberMenuTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                {memberMenuFor ? memberName(memberMenuFor) : ''}
+              </Text>
+              {memberMenuFor && !adminSet.has(memberMenuFor) && onAddMember && (
+                <Pressable
+                  style={s.actionRow}
+                  onPress={closeMemberMenu(() => onAddMember(memberMenuFor, true))}
+                  accessibilityLabel={`promote-${memberMenuFor}`}>
+                  <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Promote to admin</Text>
+                </Pressable>
+              )}
+              {memberMenuFor && adminSet.has(memberMenuFor) && onAddMember && (
+                <Pressable
+                  style={s.actionRow}
+                  onPress={closeMemberMenu(() => onAddMember(memberMenuFor, false))}
+                  accessibilityLabel={`demote-${memberMenuFor}`}>
+                  <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Demote to member</Text>
+                </Pressable>
+              )}
+              {memberMenuFor && isOwner && onTransfer && (
+                <Pressable
+                  style={s.actionRow}
+                  onPress={closeMemberMenu(() => confirmTransfer(memberMenuFor))}
+                  accessibilityLabel={`transfer-${memberMenuFor}`}>
+                  <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Transfer ownership</Text>
+                </Pressable>
+              )}
+              {memberMenuFor && (
+                <Pressable
+                  style={[s.actionRow, s.actionRowLast]}
+                  onPress={closeMemberMenu(() => onKick(memberMenuFor))}
+                  accessibilityLabel={`kick-${memberMenuFor}`}>
+                  <Text style={[s.actionLabel, s.actionLabelDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Kick</Text>
+                </Pressable>
+              )}
+            </View>
+            <Pressable style={s.actionCancel} onPress={() => setMemberMenuFor(null)} accessibilityLabel="member-menu-cancel">
+              <Text style={s.actionCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
+            </Pressable>
+          </View>
+        </Modal>
+
         {onEditGroup && (
           <EditChannelModal
             visible={editOpen}
@@ -1617,15 +1670,8 @@ const s = StyleSheet.create({
   avatar: {width: 24, height: 24, borderRadius: 12, flexShrink: 0},
   avatarXs: {width: 14, height: 14, borderRadius: 7, flexShrink: 0},
   memberId: {color: colors.textPrimary, fontSize: typeScale.label, flex: 1},
-  memberActions: {flexDirection: 'row', gap: 4, flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end'},
-  promoteBtn: {backgroundColor: '#1a3a6b', borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 3},
-  promoteTxt: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
-  demoteBtn: {backgroundColor: '#2a2a2a', borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 3},
-  demoteTxt: {color: colors.textSecondary, fontSize: typeScale.micro, fontWeight: weight.bold},
-  transferBtn: {backgroundColor: '#3a2a5a', borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 3},
-  transferTxt: {color: '#c4b5fd', fontSize: typeScale.micro, fontWeight: weight.bold},
-  kickBtn: {backgroundColor: colors.danger, borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 3},
-  kickText: {color: '#fff', fontSize: typeScale.micro, fontWeight: weight.bold},
+  // Per-row ⋯ trigger (Manage page member rows) — mirrors MessageFooter's menuDots.
+  memberMenuDots: {fontSize: 18, color: colors.textMuted},
   approveBtn: {backgroundColor: colors.success, borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 3},
   approveText: {color: '#fff', fontSize: typeScale.micro, fontWeight: weight.bold},
   denyBtn: {backgroundColor: '#2a2a2a', borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 3},
@@ -1772,8 +1818,11 @@ const s = StyleSheet.create({
   actionRowLast: {borderBottomWidth: 0},
   actionIcon: {fontSize: 16, width: 22, textAlign: 'center'},
   actionLabel: {fontSize: 16, color: colors.textPrimary},
+  actionLabelDanger: {color: colors.danger},
   actionCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
   actionCancelText: {fontSize: 16, color: colors.accent, fontWeight: weight.semibold},
+  // Member ⋯ menu title (Manage page) — the tapped member's display name atop the sheet's rows.
+  memberMenuTitle: {fontSize: 11, fontWeight: weight.bold, color: colors.textMuted, letterSpacing: 0.6, paddingHorizontal: 18, paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: colors.border},
   reactBtn: {alignSelf: 'flex-start', marginTop: 6, paddingHorizontal: space.sm, paddingVertical: 3, borderRadius: radius.sm, backgroundColor: colors.surfaceHover},
   reactText: {color: colors.textSecondary, fontSize: typeScale.micro, fontWeight: weight.semibold},
   empty: {color: colors.textMuted, fontSize: typeScale.label, textAlign: 'center', padding: space.lg},

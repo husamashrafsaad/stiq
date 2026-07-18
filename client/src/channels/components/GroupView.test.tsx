@@ -25,6 +25,7 @@ jest.mock('./primitives', () => {
 
 import 'react-native';
 import React from 'react';
+import {Alert} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {GroupView, type GroupViewProps} from './GroupView';
@@ -111,10 +112,21 @@ function openManage(tree: renderer.ReactTestRenderer): void {
   });
 }
 
+/** Member actions moved behind a per-row ⋯ trigger + one shared bottom sheet: open a member's menu
+ *  by pressing their `member-menu-${pk}` trigger before asserting on/pressing its rows. */
+function openMemberMenu(tree: renderer.ReactTestRenderer, pk: string): void {
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === `member-menu-${pk}`)[0]!.props.onPress();
+  });
+}
+
 it('an admin sees Kick for other members but not for themselves (Manage page)', () => {
   const tree = render(base());
   openManage(tree);
+  openMemberMenu(tree, BOB);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `kick-${BOB}`).length).toBeGreaterThan(0);
+  // Self gets no ⋯ trigger at all, so its menu (and Kick within it) can never open.
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `member-menu-${ME}`)).toHaveLength(0);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `kick-${ME}`)).toHaveLength(0);
 });
 
@@ -122,6 +134,7 @@ it('kicking a member invokes onKick with their pubkey', () => {
   const props = base();
   const tree = render(props);
   openManage(tree);
+  openMemberMenu(tree, BOB);
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === `kick-${BOB}`)[0]!.props.onPress();
   });
@@ -130,10 +143,11 @@ it('kicking a member invokes onKick with their pubkey', () => {
 
 it('a non-admin member sees no Kick controls', () => {
   // A group-chat member still reaches "Members & settings" (they may invite) but gets no
-  // moderation controls there.
+  // moderation controls there — assert the ⋯ trigger itself is absent (there is no menu to open).
   const props = {...base(), isAdmin: false, admins: []};
   const tree = render(props);
   openManage(tree);
+  expect(tree.root.findAll(n => String(n.props.accessibilityLabel).startsWith('member-menu-'))).toHaveLength(0);
   expect(tree.root.findAll(n => String(n.props.accessibilityLabel).startsWith('kick-'))).toHaveLength(0);
 });
 
@@ -182,11 +196,15 @@ it('an admin sees Promote for non-admin members and Demote for admins', () => {
   const props = {...base(), members: [ME, BOB, CAROL], admins: [ME, CAROL]};
   const tree = render(props);
   openManage(tree);
-  // Promote shown for BOB (non-admin).
+  // Promote shown for BOB (non-admin), in BOB's own ⋯ menu.
+  openMemberMenu(tree, BOB);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `promote-${BOB}`).length).toBeGreaterThan(0);
-  // Demote shown for CAROL (admin, not self).
+  // Demote shown for CAROL (admin, not self), in CAROL's own ⋯ menu (one shared sheet — switching
+  // its target just re-presses a different row's trigger).
+  openMemberMenu(tree, CAROL);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `demote-${CAROL}`).length).toBeGreaterThan(0);
-  // No promote/demote for self (ME).
+  // No ⋯ trigger for self (ME) at all, so promote/demote can never target them.
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `member-menu-${ME}`)).toHaveLength(0);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `promote-${ME}`)).toHaveLength(0);
   expect(tree.root.findAll(n => n.props.accessibilityLabel === `demote-${ME}`)).toHaveLength(0);
 });
@@ -195,10 +213,87 @@ it('pressing Promote calls onAddMember(pubkey, true)', () => {
   const props = base(); // BOB is plain member
   const tree = render(props);
   openManage(tree);
+  openMemberMenu(tree, BOB);
   act(() => {
     tree.root.findAll(n => n.props.accessibilityLabel === `promote-${BOB}`)[0]!.props.onPress();
   });
   expect(props.onAddMember).toHaveBeenCalledWith(BOB, true);
+});
+
+describe('member ⋯ menu (Manage page)', () => {
+  it('an owner sees Transfer ownership on a member\'s menu; a non-owner admin does not', () => {
+    const ownerTree = render({...base(), isOwner: true});
+    openManage(ownerTree);
+    openMemberMenu(ownerTree, BOB);
+    expect(ownerTree.root.findAll(n => n.props.accessibilityLabel === `transfer-${BOB}`).length).toBeGreaterThan(0);
+
+    const adminTree = render({...base(), isOwner: false});
+    openManage(adminTree);
+    openMemberMenu(adminTree, BOB);
+    expect(adminTree.root.findAll(n => n.props.accessibilityLabel === `transfer-${BOB}`)).toHaveLength(0);
+  });
+
+  it('the self (isMe) row has no ⋯ trigger', () => {
+    const tree = render(base());
+    openManage(tree);
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === `member-menu-${ME}`)).toHaveLength(0);
+  });
+
+  it('Cancel closes the sheet without firing onKick/onAddMember/onTransfer', () => {
+    const props = {...base(), isOwner: true};
+    const tree = render(props);
+    openManage(tree);
+    openMemberMenu(tree, BOB);
+    // Sanity: the sheet is actually open (its rows are present) before Cancel is pressed.
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === `kick-${BOB}`).length).toBeGreaterThan(0);
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'member-menu-cancel')[0]!.props.onPress();
+    });
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === `kick-${BOB}`)).toHaveLength(0);
+    expect(props.onKick).not.toHaveBeenCalled();
+    expect(props.onAddMember).not.toHaveBeenCalled();
+    expect(props.onTransfer).not.toHaveBeenCalled();
+  });
+
+  it('Transfer ownership is confirmed via Alert — onTransfer fires only from the confirm button', () => {
+    const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
+    const props = {...base(), isOwner: true};
+    const tree = render(props);
+    openManage(tree);
+    openMemberMenu(tree, BOB);
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === `transfer-${BOB}`)[0]!.props.onPress();
+    });
+    // Tapping the row only opens the confirm — onTransfer must not have fired yet.
+    expect(alertSpy).toHaveBeenCalledTimes(1);
+    expect(props.onTransfer).not.toHaveBeenCalled();
+    const buttons = alertSpy.mock.calls[0]![2] as Array<{text: string; onPress?: () => void}>;
+    expect(buttons.some(b => b.text === 'Cancel')).toBe(true);
+    const confirmBtn = buttons.find(b => b.text === 'Transfer');
+    expect(confirmBtn).toBeDefined();
+    act(() => { confirmBtn!.onPress!(); });
+    expect(props.onTransfer).toHaveBeenCalledWith(BOB);
+    alertSpy.mockRestore();
+  });
+});
+
+describe('requests-before-members render order (Manage page)', () => {
+  it('renders JOIN REQUESTS above the members list when a request is pending', () => {
+    const props = {
+      ...base(),
+      closed: true,
+      pending: [CAROL],
+      joinQueue: [{pubkey: CAROL, at: 1234, name: 'Mara V.', note: 'note', invited: false}],
+    };
+    const tree = render(props);
+    openManage(tree);
+    const text = allText(tree);
+    const reqIdx = text.indexOf('JOIN REQUESTS');
+    const membersIdx = text.indexOf('MEMBERS ·');
+    expect(reqIdx).toBeGreaterThan(-1);
+    expect(membersIdx).toBeGreaterThan(-1);
+    expect(reqIdx).toBeLessThan(membersIdx);
+  });
 });
 
 it('the Edit button is shown for admins and hidden for non-admins (Manage page)', () => {
