@@ -171,6 +171,28 @@ class StiqKeystore: NSObject {
     }
   }
 
+  // ── copySensitive: pasteboard write for npub/nsec/join-code text ────────────────────────────
+  //
+  // Plain Clipboard.setString (the RN clipboard package) writes a pasteboard item that syncs via
+  // Universal Clipboard to the user's other signed-in Apple devices and has no expiry — fine for a
+  // shared post link, wrong for a join code or a key. `.localOnly` keeps the item on THIS device only
+  // and `.expirationDate` makes iOS purge it from pasteboard history on its own after 2 minutes, so a
+  // copy-then-forget doesn't leave sensitive text sitting in clipboard managers/history indefinitely.
+  // Fire-and-forget (no resolver/rejecter): a pasteboard write is not a fallible operation the caller
+  // needs to react to, and JS has no fallback path for a rejection here anyway.
+  @objc(copySensitive:)
+  func copySensitive(_ text: String) {
+    DispatchQueue.main.async {
+      UIPasteboard.general.setItems(
+        [["public.utf8-plain-text": text]],
+        options: [
+          .localOnly: true,
+          .expirationDate: Date(timeIntervalSinceNow: 120),
+        ]
+      )
+    }
+  }
+
   // ── shared read ──────────────────────────────────────────────────────────────────────────────
 
   private enum ReadResult {

@@ -22,4 +22,6 @@ RCT_EXTERN_METHOD(removeItem:(NSString *)key
                   resolver:(RCTPromiseResolveBlock)resolve
                   rejecter:(RCTPromiseRejectBlock)reject)
 
+RCT_EXTERN_METHOD(copySensitive:(NSString *)text)
+
 @end
