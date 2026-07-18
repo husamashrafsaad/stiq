@@ -1574,6 +1574,12 @@ function App(): React.JSX.Element {
       // anti-spam token. Until then it's a no-op.
       let doDrawTokens: (() => Promise<boolean>) | null = null;
 
+      // Set in startRelay (where the Tor manager + active relay URL are live); lets the runtime open a
+      // fresh dedicated draw socket to stock the AUXILIARY token wallets (space-write, media-write)
+      // and cover an on-demand space-token spend. Until then it's a no-op (auxiliary domains ship
+      // dark, so the runtime simply skips stocking them).
+      let connectForDrawFn: (() => ReturnType<typeof createTorRelaySocket>) | null = null;
+
       const runtime = new AppRuntime({
         secureStorage,
         store,
@@ -1589,6 +1595,13 @@ function App(): React.JSX.Element {
         createStore: makeStore,
         // Transparent on-demand token top-up: called when a blind write finds the wallet empty.
         drawTokensNow: () => doDrawTokens?.() ?? Promise.resolve(false),
+        // Fresh draw socket for the auxiliary token wallets (tokens-everywhere). Late-bound: throws
+        // until startRelay wires the Tor manager + active relay URL, so the runtime's callers (which
+        // guard/try-catch) simply skip auxiliary stocking while dark or pre-connect.
+        connectForDraw: () => {
+          if (!connectForDrawFn) throw new Error('draw socket unavailable (relay not connected)');
+          return connectForDrawFn();
+        },
         // Close the live relay BEFORE a switch swaps identity/store, so no in-flight write lands in
         // the incoming community's store or gets signed with the new npub. The runtime reconnects
         // afterwards via forceRelayReconnectRef (see handleSwitchCommunity).
@@ -2114,6 +2127,10 @@ function App(): React.JSX.Element {
       };
       // The runtime forces a draw through this when a write finds the wallet empty (invisible retry).
       doDrawTokens = () => drawTokens(true);
+      // Late-bind the auxiliary-wallet draw socket now that the Tor manager + active relay URL are
+      // live (tokens-everywhere). Reads activeRelayUrl fresh at call time so a community switch draws
+      // against the current relay. Inert until the relay advertises space/media token requirements.
+      connectForDrawFn = () => createTorRelaySocket(manager, activeRelayUrl);
 
       // Read-meter unlock bridge (C7, ships dark): the tapped locked-post affordance calls this to
       // spend a read-token and unlock its content epoch over a FRESH dedicated Tor socket (same
@@ -2584,6 +2601,12 @@ function App(): React.JSX.Element {
               const relayUrl = activeRelayUrl;
               void runtime
                 .ensureWriteEpoch(() => createTorRelaySocket(manager, relayUrl))
+                .catch(() => {});
+              // Tokens-everywhere: stock the AUXILIARY token wallets (space-write, media-write) in
+              // one background sweep, so channel/group/DM writes and media attaches never block on a
+              // draw. A no-op for any domain the relay doesn't require — inert with today's caps.
+              void runtime
+                .stockAuxiliaryWallets(() => createTorRelaySocket(manager, relayUrl))
                 .catch(() => {});
             }
             // T1: TTL push-registration heartbeat (debounced ~hourly inside). Flag-gated → inert off.

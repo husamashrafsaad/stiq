@@ -69,6 +69,15 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 			// member's npub, so it can refuse a read-revoked member. The relay only ADVERTISES this;
 			// enforcement is organizer-side (it never touches read tokens). Off by default.
 			"read_auth_required": cfg.ReadAuthRequired,
+			// Tokens-everywhere: member space content (channel/group messages, h-tagged group
+			// reactions, DM wraps) must spend space-write tokens. This is the client's ONLY
+			// attach signal — today's relay rejects token-tagged space kinds, so a client must
+			// never attach until this is true. Advertised true ONLY when the verifying keys are
+			// ALSO configured (mirrors media_write_domains): the flag without space_write_issuer_
+			// public_keys can never be satisfied — gateSpaceTokens rejects every token-tagged space
+			// event — so advertising it would make compliant clients attach tokens that brick every
+			// space write. Gating it here means the client's attach decision is safe by construction.
+			"space_tokens_required": cfg.SpaceTokensRequired && len(cfg.SpaceWriteIssuerPublicKeys) > 0,
 		},
 		"pow": map[string]any{
 			"enroll": enrollPoW,
@@ -84,6 +93,8 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 			"enroll":  keyFingerprints(cfg.IssuerPublicKeys),
 			"posting": keyFingerprints(cfg.PostingIssuerPublicKeys),
 			"binding": keyFingerprints(cfg.BindingIssuerPublicKeys),
+			// Space-write token keys (tokens-everywhere) — empty until the operator supplies them.
+			"space_write": keyFingerprints(cfg.SpaceWriteIssuerPublicKeys),
 		},
 		// issuer_keys carries the RAW base64-encoded SPKI DER for the first configured key in each
 		// list (not a fingerprint) so a v2-onboarding client can pin/verify it directly:
@@ -98,6 +109,23 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 		},
 		"allowed_kinds":        allowed,
 		"reject_codes_version": policy.RejectCodesVersion,
+	}
+
+	// Media write domains (Phase 4d activation signal): list each media domain whose WRITE-issuer
+	// key set is configured — i.e. the relay actually verifies a `stiq_dom`-claiming post against
+	// that domain's dedicated key. A client must NOT spend media-write-key tokens (with stiq_dom)
+	// until its domain appears here: against an unconfigured relay those tokens fall back to the
+	// posting keys and fail, killing the post. Omitted entirely when no media keys are configured,
+	// so an unconfigured relay's capability doc is byte-identical to before.
+	mediaDomains := make([]string, 0, 2)
+	if len(cfg.PictureWriteIssuerPublicKeys) > 0 {
+		mediaDomains = append(mediaDomains, "picture")
+	}
+	if len(cfg.AudioWriteIssuerPublicKeys) > 0 {
+		mediaDomains = append(mediaDomains, "audio")
+	}
+	if len(mediaDomains) > 0 {
+		m["media_write_domains"] = mediaDomains
 	}
 
 	// Optional push discovery block: advertise the keyless watcher + ntfy onions ONLY when the

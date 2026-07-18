@@ -62,7 +62,7 @@ export {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE};
  * key so a token from one domain can never be replayed in another. The string values are the WIRE
  * `purpose` the organizer's `signKeyByPurpose` map keys on — they MUST match verbatim.
  */
-export type DrawPurpose = 'post' | 'read' | MediaPurpose;
+export type DrawPurpose = 'post' | 'read' | MediaPurpose | 'space-write';
 
 /** The READ-family purposes (content-read + media-read). These meter READING, so they carry a
  *  member-signed reader-auth under read-auth enforcement and are subject to the read-fingerprint gate;
@@ -85,6 +85,9 @@ function purposeIssuerKey(community: Community, purpose: DrawPurpose): string | 
     'picture-read': community.picReadIssuerPublicKey,
     'audio-write': community.audWriteIssuerPublicKey,
     'audio-read': community.audReadIssuerPublicKey,
+    // Space-write (tokens-everywhere): meters bound-npub space content (channels/groups/DM wraps).
+    // A WRITE purpose — isReadPurpose stays false, so its draws never carry reader-auth.
+    'space-write': community.spaceWriteIssuerPublicKey,
   };
   return byPurpose[purpose];
 }

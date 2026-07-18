@@ -62,13 +62,15 @@ func newTokenMembership(sk *rsa.PrivateKey) *Membership {
 
 // TestBlindTokenPathConfinedToBlindContentKinds: a client must not be able to attach a token to an
 // ATTRIBUTABLE allow-listed kind (channel 42, live-chat 1311) to slip it past the per-npub rate
-// limiter + client moderation while staying unattributable. handleBlindPost must reject any token-
-// bearing kind that is not in blindContentKinds, forcing it back onto the bound-npub path.
+// limiter + client moderation while staying unattributable. Since tokens-everywhere, token-bearing
+// space kinds route to the SPACE gate, which (with no space-write keys configured) rejects them —
+// the same evasion stays closed, now with the space-gate's rejection. A non-space, non-blind kind
+// with a token would still hit handleBlindPost's own kind gate.
 // (hardening: token-kind rate-limit/moderation evasion)
 func TestBlindTokenPathConfinedToBlindContentKinds(t *testing.T) {
 	sk := testIssuer(t)
-	// Allow-list INCLUDES 42 + 1311 so they pass the allow-list check and reach the blindContentKinds
-	// gate under test (not the earlier generic "kind not permitted").
+	// Allow-list INCLUDES 42 + 1311 so they pass the allow-list check and reach the token-routing
+	// gates under test (not the earlier generic "kind not permitted").
 	m := NewMembership([]*rsa.PublicKey{&sk.PublicKey}, membership.NewMemStore(), []int{1, 42, 1311, 1111}, 8, 0)
 
 	for _, kind := range []int{42, 1311} {
@@ -76,7 +78,7 @@ func TestBlindTokenPathConfinedToBlindContentKinds(t *testing.T) {
 		if !reject {
 			t.Fatalf("token-bearing attributable kind %d must be rejected off the blind path", kind)
 		}
-		if !strings.Contains(msg, "blind-post token path") {
+		if !strings.Contains(msg, "does not accept tokens here") {
 			t.Fatalf("kind %d rejected for the wrong reason: %s", kind, msg)
 		}
 	}

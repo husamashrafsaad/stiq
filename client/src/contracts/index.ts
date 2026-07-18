@@ -367,6 +367,13 @@ export const TAG_SIG = 'stiq_sig';
 export const TAG_SPEND = 'stiq_spend';
 /** Tag carrying the base64 NIP-44 ciphertext of the author attestation (see blind/attribution). */
 export const TAG_ATTR = 'stiq_attr';
+/**
+ * Media-domain claim on a blind media-blob post (kind 30351): its value (`picture` / `audio`) tells
+ * the content-blind relay which per-media WRITE-issuer key set to verify the attached tokens against
+ * (asks #3/#4, media token domain separation). Absent ⇒ the general posting keys, so a blob paying
+ * from the post wallet verifies exactly as before. MUST match the relay's `tagDomain` (membership.go).
+ */
+export const TAG_DOM = 'stiq_dom';
 
 /**
  * Content-encryption markers on a blind post whose BODY is sealed under a content epoch key (see

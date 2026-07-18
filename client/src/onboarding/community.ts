@@ -179,6 +179,16 @@ export interface Community {
   audWriteIssuerPublicKey?: string;
   audReadIssuerPublicKey?: string;
   /**
+   * Space-write token issuer RSA public key (K_spacewrite), base64 SPKI — the tokens-everywhere
+   * extension. Space-write tokens meter writes into the bound-npub kinds the blind path deliberately
+   * excludes (channel messages, group chat/replies, DM gift-wraps): the event stays signed by the
+   * member's npub (role gating + attribution intact) but must ALSO spend blind tokens, so every form
+   * of content shares the same anti-spam economics. A WRITE domain — draws carry no reader-auth, so
+   * they stay anonymous/uncensorable exactly like posting-token draws. Surfaced as the join code's
+   * `swk` field. ABSENT ⇒ space-write draws fall back to `issuerPublicKey`.
+   */
+  spaceWriteIssuerPublicKey?: string;
+  /**
    * Organizer-seeded obfs4/webtunnel bridge lines (join-code `br`, T14), no leading 'Bridge '. A
    * zero-network fallback for the webtunnel tier, which ships no bundled bridges
    * (DEFAULT_WEBTUNNEL_BRIDGES=[]) and otherwise silently skips its ladder rung when the moat is

@@ -209,10 +209,19 @@ func (l *Limiter) Diagnostics() Snapshot {
 // RejectEvent admits an event only if it stays within the configured caps. It is the last
 // admission hook, so a non-reject here means the event is stored — we count it on admit.
 func (l *Limiter) RejectEvent(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
-	// Blind posts carry a per-post token and are signed by a throwaway key: the token gate
-	// already bounded them, and per-pubkey counting here would be useless (a fresh key per post
-	// never repeats) and a slow memory leak (one map entry per throwaway key). Skip them.
-	if isBlindPost(event) {
+	// Blind posts carry a per-post token and are signed by a THROWAWAY key: the token gate already
+	// bounded them, and per-pubkey counting here would be useless (a fresh key per post never
+	// repeats) and a slow memory leak (one map entry per throwaway key). Skip them.
+	//
+	// Tokens-everywhere carve-out: a space-write token rides ATTRIBUTED content (channel/group
+	// messages, DM wraps — signed by a real npub, not a throwaway). Those must STILL flow through
+	// categorize()/admitUser()/admitDM() so the organizer's per-channel + global-DM windows keep
+	// applying — the token is an ADDITIONAL spam brake, never a replacement for the rate window (the
+	// shared per-credential token quota is far larger than the Channel/DM caps). Only the anonymous
+	// blind path is exempt. Before this feature, token-tagged space kinds were rejected at the
+	// membership gate and never reached here, so bare `isBlindPost` was safe; now that they're
+	// admitted, the exemption must exclude them explicitly.
+	if isBlindPost(event) && !isAttributedSpaceContent(event) {
 		return false, ""
 	}
 	cat := categorize(event)
@@ -524,6 +533,29 @@ func isBlindPost(event *nostr.Event) bool {
 		}
 	}
 	return false
+}
+
+// isAttributedSpaceContent reports whether a token-bearing event is ATTRIBUTED space content — a
+// channel/group message, DM gift wrap, or h-tagged group reaction, all signed by a real npub
+// (tokens-everywhere). Unlike an anonymous blind post (throwaway signer), these stay subject to the
+// per-npub / global rate windows even while carrying a space-write token, so the rate-limit
+// exemption for blind posts must NOT cover them. MUST match policy.spaceContentKinds + the
+// h-tagged-kind-7 rule (the relay's membership gate routes exactly these to the space-token chain).
+func isAttributedSpaceContent(event *nostr.Event) bool {
+	switch event.Kind {
+	case 42, 1311, 9, 11, 12, 1059:
+		return true
+	case 7:
+		// An h-tagged kind-7 is a group reaction (attributed); an untagged kind-7 is a blind feed vote.
+		for _, tag := range event.Tags {
+			if len(tag) >= 1 && tag[0] == "h" {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func hasTag(event *nostr.Event, name, value string) bool {

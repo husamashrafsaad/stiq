@@ -118,6 +118,13 @@ export interface EnrolledCommunity {
   audWriteIssuerPublicKey?: string;
   audReadIssuerPublicKey?: string;
   /**
+   * Space-write token issuer public key (base64 SPKI, join-code `swk`) — tokens-everywhere. Meters
+   * writes into the bound-npub space kinds (channel messages, group chat/replies, DM wraps): the
+   * event stays npub-signed but spends blind space-write tokens once the relay advertises
+   * `space_tokens_required`. Absent ⇒ space draws fall back to `issuerPublicKey`.
+   */
+  spaceWriteIssuerPublicKey?: string;
+  /**
    * The organizer's announced CURRENT content epoch (kind-30078 d=stiq:content-epoch) — the window
    * new posts seal under (censorable reads, #4). Live-updated; persisted so a returning member knows
    * which epoch to provision before composing. Absent until the organizer runs content sealing.
@@ -427,6 +434,7 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   if (c.picReadIssuerPublicKey !== undefined) out.picReadIssuerPublicKey = c.picReadIssuerPublicKey;
   if (c.audWriteIssuerPublicKey !== undefined) out.audWriteIssuerPublicKey = c.audWriteIssuerPublicKey;
   if (c.audReadIssuerPublicKey !== undefined) out.audReadIssuerPublicKey = c.audReadIssuerPublicKey;
+  if (c.spaceWriteIssuerPublicKey !== undefined) out.spaceWriteIssuerPublicKey = c.spaceWriteIssuerPublicKey;
   // OMIT when absent (never emit `undefined`) so upsert's absent-stays-absent merge can't wipe a
   // seeded-bridge list already held for this community on a re-join whose code carries no `br` (T14).
   if (c.seededBridges !== undefined) out.seededBridges = c.seededBridges;

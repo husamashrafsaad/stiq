@@ -158,6 +158,18 @@ TOKEN_DOMAIN_SEP="${STIQ_TOKEN_DOMAIN_SEP:-0}"
 #   tokens are drawn under K_read.
 CONTENT_ENCRYPTION="${STIQ_CONTENT_ENCRYPTION:-0}"
 
+# Space tokens everywhere (tokens-everywhere). When 1, the relay REQUIRES space-write tokens on
+# member space content (channel messages, group chat/replies, h-tagged group reactions, DM wraps) —
+# so channels/groups/DMs share the feed's anti-spam token economics. Control-plane kinds (joins,
+# leaves, adds/removes, metadata, key delivery, settings) are NEVER token-taxed. OFF by default:
+# space content publishes tokenless, byte-identical to today.
+#   ⚠ ONE-WAY, FLEET-COORDINATED FLIP (mirrors STIQ_CONTENT_ENCRYPTION): once the relay REQUIRES
+#   space tokens, a client that predates attaching them can no longer post to channels/groups/DMs.
+#   Order: (1) ship the space-token client, (2) let members update, (3) THEN re-run with
+#   STIQ_SPACE_TOKENS=1. Requires token domain separation (STIQ_TOKEN_DOMAIN_SEP=1) so space tokens
+#   are drawn+verified under K_spacewrite (the relay's space_write_issuer_public_keys, wired in 9b).
+SPACE_TOKENS="${STIQ_SPACE_TOKENS:-0}"
+
 # Real push over Tor (T1). When 1, deploy an off-the-shelf ntfy server + the keyless pushwatcher
 # (relay/cmd/pushwatcher) as systemd units, add HiddenServicePort lines for both onto the RELAY onion,
 # and write push_watcher_onion/push_ntfy_onion into the relay config (which flows into NIP-11 on the
@@ -1532,6 +1544,12 @@ if resp.get('picWritePubKey'):
     cfg['picture_write_issuer_public_keys'] = [to_pem(resp['picWritePubKey'])]
 if resp.get('audWritePubKey'):
     cfg['audio_write_issuer_public_keys'] = [to_pem(resp['audWritePubKey'])]
+# Space-write token domain (tokens-everywhere): meters bound-npub space content (channels/groups/DMs).
+# Wiring the key here lets the relay VERIFY space tokens; it does not REQUIRE them — that is the
+# separate space_tokens_required flag (STIQ_SPACE_TOKENS below), a fleet-coordinated flip. Absent ⇒
+# token-tagged space kinds stay rejected (dark), byte-identical to before.
+if resp.get('spaceWritePubKey'):
+    cfg['space_write_issuer_public_keys'] = [to_pem(resp['spaceWritePubKey'])]
 tmp = path + '.tmp'
 with open(tmp, 'w') as f:
     json.dump(cfg, f, indent=2)
@@ -1618,6 +1636,39 @@ PY
   [[ "$(systemctl is-active stiq-relay.service || true)" == "active" ]] \
     || die "stiq-relay failed to restart with content_encryption on — check: journalctl -u stiq-relay -n 50"
   say "Censorable reads verified: relay advertises content_encryption + read_auth_required."
+fi
+
+# ── 9d. Space-tokens activation (tokens-everywhere) — OFF by default, a deliberate fleet-coordinated
+# flip. When STIQ_SPACE_TOKENS=1 the relay REQUIRES space-write tokens on member space content, so
+# channels/groups/DMs share the feed's anti-spam economics. ONE-WAY for a client until it updates
+# (an un-updated client can't attach the tokens), so only enable AFTER the space-token client has
+# shipped and members updated. Requires domain separation (space tokens = K_spacewrite, wired in 9b).
+if [[ "$SPACE_TOKENS" == "1" ]]; then
+  [[ "$TOKEN_DOMAIN_SEP" == "1" ]] \
+    || die "STIQ_SPACE_TOKENS=1 requires STIQ_TOKEN_DOMAIN_SEP=1 (space tokens must be drawn under K_spacewrite). Re-run with both set."
+  say "Space tokens are ON — requiring space_tokens on channel/group/DM content..."
+  STIQ_INSTALLER_CONFIG_PATH="$CONFIG_PATH" python3 - <<'PY' \
+    || die "failed to set space_tokens_required in the relay config."
+import json, os
+path = os.environ['STIQ_INSTALLER_CONFIG_PATH']
+with open(path) as f:
+    cfg = json.load(f)
+# Guard: requiring space tokens without the verifying key would brick every space write.
+if not cfg.get('space_write_issuer_public_keys'):
+    raise SystemExit('space_write_issuer_public_keys is empty — the organizer did not surface spaceWritePubKey (is STIQ_TOKEN_DOMAIN_SEP=1?). Refusing to require space tokens with no key to verify them.')
+cfg['space_tokens_required'] = True
+tmp = path + '.tmp'
+with open(tmp, 'w') as f:
+    json.dump(cfg, f, indent=2)
+    f.write('\n')
+os.replace(tmp, path)
+PY
+  chmod 600 "$CONFIG_PATH"
+  systemctl restart stiq-relay.service
+  sleep 1
+  [[ "$(systemctl is-active stiq-relay.service || true)" == "active" ]] \
+    || die "stiq-relay failed to restart with space_tokens_required on — check: journalctl -u stiq-relay -n 50"
+  say "Space tokens verified: relay requires space_tokens on channel/group/DM content."
 fi
 
 # Relay loopback smoke test (WebSocket upgrade → 101).

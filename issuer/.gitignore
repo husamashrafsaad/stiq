@@ -34,8 +34,8 @@ mirrors.json
 # it concentrates every community secret behind only a passphrase.
 *.stiqarch
 
-# Token domain-separation purpose keys (minted when STIQ_TOKEN_DOMAIN_SEP=1) — NEVER commit
-post_token_key_private.pem
-post_token_key_public.b64
-read_token_key_private.pem
-read_token_key_public.b64
+# Token domain-separation purpose keys (minted when STIQ_TOKEN_DOMAIN_SEP=1) — NEVER commit.
+# Glob covers ALL purposes (post/read, picture/audio write+read, space-write, and any future one):
+# the earlier explicit list silently missed the four media key files.
+*_token_key_private.pem
+*_token_key_public.b64

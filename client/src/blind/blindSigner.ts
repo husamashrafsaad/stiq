@@ -32,7 +32,16 @@ import {buildAttribution} from './attribution';
 import {assembleBlindEvent} from './blindPost';
 import {tokenCost, getBytesPerToken} from './tokenCost';
 import {TAG_ATTR, TAG_ENC, ENC_NIP44, TAG_KE} from './protocol';
+import {TAG_DOM} from '../contracts';
 import type {EpochWallet} from './wallet';
+
+/**
+ * Optional per-event MEDIA routing (Phase 4d, SHIPS DARK). For a media-blob event the router returns
+ * the media-WRITE wallet its tokens should come from and the `stiq_dom` value to claim; the relay
+ * then verifies those tokens against that domain's dedicated key. Returns null for a non-media event
+ * or a domain the relay hasn't advertised — the post wallet pays, no `stiq_dom`, byte-identical.
+ */
+export type MediaTokenRouter = (unsigned: UnsignedEvent) => {wallet: EpochWallet; domain: string} | null;
 
 /** Thrown when the community is blind but the wallet has no tokens left to spend. */
 export class BlindTokensExhausted extends Error {
@@ -54,6 +63,9 @@ export class BlindSigner {
   constructor(
     private readonly deps: BlindSignerDeps,
     private readonly wallet: EpochWallet,
+    /** Optional media-token router (Phase 4d, dark). Absent ⇒ every event pays from the post wallet
+     *  with no `stiq_dom`, byte-identical to before this seam existed. */
+    private readonly mediaRouter?: MediaTokenRouter,
   ) {}
 
   /**
@@ -102,15 +114,37 @@ export class BlindSigner {
     const attrProbe = await this.deps.useSecretKey(sk =>
       buildAttribution(sk, PROBE_EVENT_PUBKEY_HEX, communityKey, meta),
     );
-    const need = tokenCost(sealed.content, [...sealed.tags, [TAG_ATTR, attrProbe]], getBytesPerToken());
-    const tokens = await this.wallet.spendMany(need);
+
+    // Media token routing (Phase 4d, dark): a media-blob event may pay from a dedicated picture/audio
+    // WRITE wallet and claim its domain via `stiq_dom`, so the organizer meters media independently.
+    // The `stiq_dom` tag IS chargeable weight, so it must be present before pricing. If the media
+    // wallet is empty we fall back to the post wallet WITHOUT the tag (posting never breaks — the
+    // relay then verifies against the posting keys as today). Router absent / returns null ⇒ the tag
+    // is never added and the post wallet pays, byte-identical to before.
+    const route = this.mediaRouter?.(unsigned) ?? null;
+    let priced = sealed;
+    let tokens = null;
+    if (route) {
+      const withDom: UnsignedEvent = {...sealed, tags: [...sealed.tags, [TAG_DOM, route.domain]]};
+      const needDom = tokenCost(withDom.content, [...withDom.tags, [TAG_ATTR, attrProbe]], getBytesPerToken());
+      const mediaTokens = await route.wallet.spendMany(needDom);
+      if (mediaTokens) {
+        priced = withDom;
+        tokens = mediaTokens;
+      }
+    }
+    if (!tokens) {
+      // Post-wallet path (no stiq_dom): the default, and the fallback when the media wallet is dry.
+      const need = tokenCost(sealed.content, [...sealed.tags, [TAG_ATTR, attrProbe]], getBytesPerToken());
+      tokens = await this.wallet.spendMany(need);
+    }
     if (!tokens) throw new BlindTokensExhausted();
 
     // Now Q0 (the event's real signer/pubkey) is known — rebuild the REAL attribution bound to it
     // (parseAttribution requires the bind tag to equal the actual event.pubkey).
     const eventPubkeyHex = bytesToHex(tokens[0]!.token);
     const attr = await this.deps.useSecretKey(sk => buildAttribution(sk, eventPubkeyHex, communityKey, meta));
-    return assembleBlindEvent(sealed, tokens, attr);
+    return assembleBlindEvent(priced, tokens, attr);
   }
 }
 
