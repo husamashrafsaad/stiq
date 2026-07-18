@@ -1,16 +1,17 @@
 /**
- * BottomDock — the app's primary navigation (Feed · Channels · Log) as a floating, frosted pill dock
- * hovering near the bottom of the screen over the scrolling content. This is the design handoff's
- * "Floating dock" (option 1c): it replaces the old top underline tab bar. Same three destinations,
- * same handlers — only the placement and styling change.
+ * BottomDock — the app's primary navigation (Feed · Channels · Log) as a floating pill dock hovering
+ * over the scrolling content, near (but lifted off) the bottom of the screen. This is the design
+ * handoff's "Floating dock" (option 1c): it replaces the old top underline tab bar. Same three
+ * destinations, same handlers — only the placement and styling change.
  *
- * Design notes (design_handoff_bottom_nav):
+ * Design notes (design_handoff_bottom_nav + on-device iteration):
  *  - Text-only, no icons. Fixed order Feed · Channels · Log. Exactly one item active at all times.
- *  - Frosted translucent surface (surface @ 82% alpha) so the feed reads through it. This bare-RN app
- *    has no blur library (not Expo; no @react-native-community/blur), so the translucency alone gives
- *    the "content survives" effect — there is no Gaussian blur.
- *  - Floating pill, never a full-width bar and no top hairline (that would make it a tab bar, which
- *    was explicitly the rejected option).
+ *  - Background is a DARK surface carrying the same faint identity aurora as the Log tab's hearth wash
+ *    (react-native-svg — blue / violet / pink radial gradients at low opacity over the dark surface),
+ *    NOT a bright opaque colour slab. The tint reads as a subtle luminous shimmer, not a light block;
+ *    the pill still sits opaque over the content (content scrolls past it, not through it).
+ *  - A generous, lifted pill (never a full-width bar, no top hairline — that would make it a tab bar,
+ *    the rejected option). Raised off the bottom edge and sized for an easy thumb target.
  *
  * Mount it once as shared chrome inside the screen's root SafeAreaView (NOT per-tab, NOT at the
  * App.tsx level) so it (a) stays put while content scrolls beneath it and (b) inherits the iOS
@@ -20,18 +21,20 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
+import Svg, {Defs, RadialGradient, Rect, Stop} from 'react-native-svg';
 import {colors, radius, weight} from './theme';
 
-/** The dock's bottom offset inside the root SafeAreaView (≈15px above the home indicator per spec). */
-const DOCK_BOTTOM = 14;
+/** The dock's bottom offset inside the root SafeAreaView — lifted well off the bottom edge so the
+ *  pill sits inside the natural thumb arc rather than down in the gesture-bar zone. */
+const DOCK_BOTTOM = 30;
 
 /**
  * Vertical space a scroll surface must reserve at its bottom so its last item can scroll clear of the
  * floating dock. Every top-level scroll view (feed, channel list, log hearth) adds this to its bottom
  * padding, and the feed's jump-to-top FAB uses it as its raised `bottom` — one source of truth so the
- * dock's footprint stays consistent everywhere. = DOCK_BOTTOM (14) + dock height (~44) + breathing gap.
+ * dock's footprint stays consistent everywhere. = DOCK_BOTTOM (30) + dock height (~50) + breathing gap.
  */
-export const BOTTOM_DOCK_CLEARANCE = 84;
+export const BOTTOM_DOCK_CLEARANCE = 100;
 
 export interface DockItem {
   /** Stable identity for the React key (the tab id: 'feed' | 'channels' | 'log'). */
@@ -49,13 +52,36 @@ export function BottomDock({items}: {items: readonly DockItem[]}): React.JSX.Ele
     // through the empty space beside the dock.
     <View style={s.wrap} pointerEvents="box-none">
       <View style={s.dock} accessibilityRole="tablist">
+        {/* Faint identity aurora — the same blue/violet/pink radial washes as the Log hearth, at low
+            opacity over the dark surface. Clipped to the pill, purely decorative + non-interactive. */}
+        <View style={s.auroraFill} pointerEvents="none">
+          <Svg width="100%" height="100%">
+            <Defs>
+              <RadialGradient id="stiqDockAu1" cx="16%" cy="35%" rx="70%" ry="140%">
+                <Stop offset="0" stopColor="#7cb2ff" stopOpacity={0.24} />
+                <Stop offset="1" stopColor="#7cb2ff" stopOpacity={0} />
+              </RadialGradient>
+              <RadialGradient id="stiqDockAu2" cx="52%" cy="14%" rx="55%" ry="140%">
+                <Stop offset="0" stopColor="#b89aff" stopOpacity={0.2} />
+                <Stop offset="1" stopColor="#b89aff" stopOpacity={0} />
+              </RadialGradient>
+              <RadialGradient id="stiqDockAu3" cx="88%" cy="74%" rx="72%" ry="150%">
+                <Stop offset="0" stopColor="#f472b6" stopOpacity={0.12} />
+                <Stop offset="1" stopColor="#f472b6" stopOpacity={0} />
+              </RadialGradient>
+            </Defs>
+            <Rect x="0" y="0" width="100%" height="100%" fill="url(#stiqDockAu1)" />
+            <Rect x="0" y="0" width="100%" height="100%" fill="url(#stiqDockAu2)" />
+            <Rect x="0" y="0" width="100%" height="100%" fill="url(#stiqDockAu3)" />
+          </Svg>
+        </View>
         {items.map(it => (
           <Pressable
             key={it.key}
             onPress={it.onPress}
-            // Item is ~34px tall; extend the touch target past the 44px minimum with invisible
-            // vertical hit-slop rather than growing the visual pill.
-            hitSlop={{top: 8, bottom: 8}}
+            // The pill is deliberately compact; generous invisible hit-slop keeps every item an easy
+            // thumb target without bloating the visual size.
+            hitSlop={{top: 12, bottom: 12, left: 4, right: 4}}
             accessibilityRole="tab"
             accessibilityState={{selected: it.active}}
             accessibilityLabel={it.label}
@@ -83,28 +109,44 @@ const s = StyleSheet.create({
   dock: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 2,
-    padding: 5,
+    gap: 4,
+    padding: 6,
     borderRadius: radius.pill,
-    // Frosted: surface at 82% alpha (no blur library available — see file header).
-    backgroundColor: colors.surfaceFrosted,
+    // Faint light hairline so the dark pill has a defined edge over the dark feed behind it.
     borderWidth: 1,
-    borderColor: colors.borderLight,
-    // 0 14px 34px rgba(0,0,0,0.55) — the design's dock shadow, transcribed to RN.
+    borderColor: 'rgba(255,255,255,0.1)',
+    // Floated: soft drop shadow so the pill reads as hovering over the content.
     shadowColor: '#000',
-    shadowOpacity: 0.55,
-    shadowRadius: 34,
-    shadowOffset: {width: 0, height: 14},
-    elevation: 12,
+    shadowOpacity: 0.4,
+    shadowRadius: 26,
+    shadowOffset: {width: 0, height: 12},
+    elevation: 10,
+    // Dark surface base; the identity aurora washes paint over it (visible for the border-radius
+    // sliver / if SVG fails too). Matches the Log hearth's dark-surface-plus-faint-wash treatment.
+    backgroundColor: colors.surface,
+    overflow: 'visible',
   },
+  // The aurora layer: absolutely fills the dock and clips itself to the pill radius.
+  auroraFill: {...StyleSheet.absoluteFillObject, borderRadius: radius.pill, overflow: 'hidden'},
   item: {
     paddingVertical: 10,
-    paddingHorizontal: 17,
+    paddingHorizontal: 18,
     borderRadius: radius.pill,
   },
-  itemActive: {backgroundColor: colors.accent},
-  label: {fontSize: 14, lineHeight: 14, fontWeight: weight.medium, color: colors.textSecondary},
-  labelActive: {color: colors.onAccent, fontWeight: weight.semibold},
-  // Pressed feedback for an inactive item (the design's hover/pressed → --text).
+  // Selected = a soft glass chip on the dark aurora, for an unmistakable "you are here".
+  itemActive: {backgroundColor: 'rgba(255,255,255,0.12)'},
+  // Muted light label on the dark aurora; centred both ways (includeFontPadding:false drops Android's
+  // asymmetric font padding so the word doesn't sit high in the pill).
+  label: {
+    fontSize: 14.5,
+    lineHeight: 18,
+    fontWeight: weight.semibold,
+    color: colors.textSecondary,
+    textAlign: 'center',
+    textAlignVertical: 'center',
+    includeFontPadding: false,
+  },
+  labelActive: {color: colors.textPrimary},
+  // Pressed feedback for an inactive item — brighten toward the active colour.
   labelPressed: {color: colors.textPrimary},
 });

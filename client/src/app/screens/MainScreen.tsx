@@ -6,7 +6,7 @@
  * Channels: list channels, create new channel, open channel for reading/broadcasting.
  * Messages: DM inbox and conversation view.
  */
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState} from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const TAGS_STORAGE_KEY = 'stiq_selected_tags';
@@ -1758,6 +1758,36 @@ export function MainScreen({
     (tab === 'channels' &&
       (openChannelId !== null || openGroupId !== null || openPeer !== null || showCreateChannel || showNewMessage));
 
+  // Cross-tab transition: when the top-level tab CHANGES, the incoming Channels/Log body fades in from
+  // transparent — a soft, clearly-visible ease-in on the dark theme (a bg-coloured scrim is invisible
+  // here, and content opacity reads on any background). The Feed body is deliberately NOT wrapped: it
+  // drives an Animated scroll event (useScrollChrome) that conflicts with an Animated.View ancestor and
+  // hangs when search opens over it, so switching to Feed is an instant show. Channels/Log have no
+  // Animated scroll, so wrapping them is safe. First mount is skipped (no fade on the opening screen);
+  // a no-op under jest so a real timer can't outlive a synchronous unit test and fire post-teardown.
+  const tabContentFade = useRef(new Animated.Value(1)).current;
+  const tabFadedOnce = useRef(false);
+  useLayoutEffect(() => {
+    if (!tabFadedOnce.current) {
+      tabFadedOnce.current = true;
+      return;
+    }
+    if (process.env.NODE_ENV === 'test') {
+      tabContentFade.setValue(1);
+      return;
+    }
+    tabContentFade.setValue(0);
+    const a = Animated.timing(tabContentFade, {
+      toValue: 1,
+      duration: 260,
+      easing: Easing.out(Easing.quad),
+      useNativeDriver: true,
+    });
+    a.start();
+    return () => a.stop();
+  }, [tab, tabContentFade]);
+  const tabContentStyle = useMemo(() => ({opacity: tabContentFade}), [tabContentFade]);
+
   // ── Android hardware BACK ────────────────────────────────────────────────────
   // One app-level listener closes the INNERMOST open overlay (deepest first) and returns true to
   // swallow the press, mirroring each sub-screen's on-screen back button. Only the plain-View overlays
@@ -2632,25 +2662,17 @@ export function MainScreen({
 
       {/* ── Channels tab ── */}
       {tab === 'channels' && !openChannelId && !openGroupId && !showCreateChannel && !showNewMessage && (
-        <View style={styles.flex}>
-          {/* Header: "Channels" title + new-DM icon + "+ New" button */}
-          <View style={styles.channelHeader}>
-            <Text style={styles.channelHeading}>Channels</Text>
-            <View style={styles.channelHeaderActions}>
-              <Pressable style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
-                <Text style={styles.channelNewDmIcon}>✏️</Text>
-              </Pressable>
-              <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
-                <Text style={styles.newChannelText}>+ New</Text>
-              </Pressable>
-            </View>
-          </View>
-
-          {/* Filter menu — All / DMs / Public / Private / Group. Sits at the TOP under the header
-              (matching the Notifications page's chip menu), now that primary nav moved to the bottom
-              dock — a bottom filter bar would collide with the floating dock. */}
-          <View style={styles.channelFilterBar}>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.channelFilterRow}>
+        <Animated.View style={[styles.flex, tabContentStyle]}>
+          {/* One toolbar: the All/DMs/Public/Private/Group filter (scrolls) on the left, the new-DM
+              (✏️) and "+ New" actions pinned on the right. The old "Channels" title row is gone — the
+              bottom dock already names the tab — and folding it into the filter row collapses two
+              stacked bars into a single clean one and keeps the list higher on screen. */}
+          <View style={styles.channelBar}>
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={styles.channelFilterScroll}
+              contentContainerStyle={styles.channelFilterRow}>
               {([
                 {key: 'all',     label: 'All'},
                 {key: 'dms',     label: 'DMs'},
@@ -2670,6 +2692,14 @@ export function MainScreen({
                 </Pressable>
               ))}
             </ScrollView>
+            <View style={styles.channelHeaderActions}>
+              <Pressable style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
+                <Text style={styles.channelNewDmIcon}>✏️</Text>
+              </Pressable>
+              <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
+                <Text style={styles.newChannelText}>+ New</Text>
+              </Pressable>
+            </View>
           </View>
 
           {/* While searching, the bar lives in the header row (expanding search) and this list
@@ -2748,7 +2778,7 @@ export function MainScreen({
             }}
             onGetProfile={onGetProfile}
           />
-        </View>
+        </Animated.View>
       )}
       {tab === 'channels' && openGroupId && (
         <ErrorBoundary scope="group-view" onReset={() => setOpenGroupId(null)}>
@@ -3063,7 +3093,11 @@ export function MainScreen({
       {profileContent}
 
       {/* ── Moderation / guide log tab ── */}
-      {logContent}
+      {tab === 'log' && (
+        <Animated.View style={[styles.flex, tabContentStyle]}>
+          {logContent}
+        </Animated.View>
+      )}
 
       {/* ── Log full-post view (Overlay B): the original post behind a mod-log entry.
           A Modal (always-mounted, visible-toggled per the Android rule) so it stacks ABOVE the
@@ -3450,27 +3484,19 @@ const ChannelList = React.memo(function ChannelList({
     return showGroups || showPrivate; // 'all' / non-group filters fall through to false below
   };
 
-  const runRows: ChRow[] = [
+  // One unified stream — every channel, group and DM in a single list, newest activity first. There
+  // are no "Channels you run" / "Recent" section headers anymore (the recency order is self-evident);
+  // the ones you own or admin are marked ONLY by their OWNER/ADMIN badge (carried by the 'run'
+  // section), which is now the sole thing that sets them apart from the rest of the list.
+  const allRows: ChRow[] = [
     ...(showPublic ? ownedChannels.map(c => channelRow(c, 'run')) : []),
     ...adminGroups.filter(groupVisible).map(g => groupRow(g, 'run')),
-  ];
-
-  const recentRows: ChRow[] = [
     ...(showDms ? inbox.map(dmRow) : []),
     ...(showPublic ? otherChannels.map(c => channelRow(c, 'recent')) : []),
     ...otherGroups.filter(groupVisible).map(g => groupRow(g, 'recent')),
   ].sort((a, b) => b.lastAt - a.lastAt); // most-recent activity first
 
-  const rows: ChListItem[] = [];
-  if (runRows.length > 0) {
-    rows.push({_kind: 'header', label: '📌 CHANNELS YOU RUN'});
-    rows.push(...runRows.map(r => ({_kind: 'row' as const, ...r})));
-  }
-  if (recentRows.length > 0) {
-    rows.push({_kind: 'header', label: 'RECENT'});
-    rows.push(...recentRows.map(r => ({_kind: 'row' as const, ...r})));
-  }
-  return rows;
+  return allRows.map(r => ({_kind: 'row' as const, ...r}));
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channels, groups, inbox, filter, me, subscribedIds, readVersion, feedToken]);
 
@@ -3488,7 +3514,7 @@ const ChannelList = React.memo(function ChannelList({
     const isRun = item.section === 'run';
     return (
       <Pressable
-        style={[styles.channelRow, isRun && styles.channelRowRun]}
+        style={styles.channelRow}
         onPress={item.onPress}>
         <GradientAvatar gradient={item.gradient} seed={item.seed} size={44} shape={item.shape} />
         <View style={styles.channelRowBody}>
@@ -3640,7 +3666,10 @@ const styles = StyleSheet.create({
   // Quiet fallback affordance — infinite scroll is primary, so this stays small and muted.
   loadMoreBtn: {alignItems: 'center', paddingVertical: 12, paddingHorizontal: space.md},
   loadMoreText: {color: colors.textMuted, fontSize: 12.5, fontWeight: '500'},
-  header: {paddingTop: 2, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  // minHeight pins the bar to the same height on every tab. The Feed/Channels headers carry 36px icon
+  // buttons (search/bell) that the Log header lacks, which used to leave Log's bar visibly shorter —
+  // minHeight makes it identical regardless of which actions are present.
+  header: {minHeight: 50, paddingTop: 2, paddingHorizontal: 16, paddingBottom: 12, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
   headerLeft: {flexDirection: 'row', alignItems: 'center', gap: 8, flexShrink: 1},
   // M7: quiet background-sync pill — deliberately muted (surfaceAlt/textMuted, no accent) so it reads
   // as ambient status, not an alert. accessibilityLabel dupes the visible text.
@@ -3874,7 +3903,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.lg, paddingTop: 13, paddingBottom: 10,
     borderBottomWidth: 1, borderBottomColor: colors.border,
   },
-  channelHeading: {color: colors.textPrimary, fontSize: 20, fontWeight: '700'},
   // Placeholder shown while an unresolved channel-embed coordinate is being fetched (finding 1) —
   // never a blank screen while `openChannel` hasn't resolved yet.
   channelLoadingWrap: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.lg},
@@ -3915,8 +3943,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.lg, paddingVertical: 11,
     borderBottomColor: colors.border, borderBottomWidth: 1,
   },
-  // "Channels you run" cards sit on a slightly lighter surface to set them apart from RECENT.
-  channelRowRun: {backgroundColor: colors.surfaceAlt},
   // Channel edit bottom sheet: backdrop + rounded-top sheet (~88% height) with a drag handle.
   sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.6)'},
   sheet: {
@@ -3942,10 +3968,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7, paddingVertical: 2,
   },
   ownerBadgeText: {fontSize: 10, color: colors.accent, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase'},
-  // Channel filter menu (TOP of channels tab, styled like the Notifications page's chip menu):
-  // a horizontal-scrolling row of pill chips under a hairline, accent-filled on the active one.
-  channelFilterBar: {borderBottomWidth: 1, borderBottomColor: colors.border},
-  channelFilterRow: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 16, paddingVertical: 12},
+  // Merged channels toolbar: the filter chips (a horizontal-scrolling row of pill chips, accent-filled
+  // on the active one, styled like the Notifications page) share ONE hairline-bottomed bar with the
+  // new-DM + "+ New" actions — the chips flex and scroll, the actions stay pinned on the right.
+  channelBar: {
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+    paddingHorizontal: 16, paddingVertical: 9,
+    borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  channelFilterScroll: {flex: 1},
+  channelFilterRow: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingRight: 4},
   channelFilterChip: {paddingVertical: 6, paddingHorizontal: 13, borderRadius: radius.pill, backgroundColor: colors.surface},
   channelFilterChipActive: {backgroundColor: colors.accent},
   channelFilterText: {fontSize: 13, color: colors.textSecondary, fontWeight: weight.semibold},
