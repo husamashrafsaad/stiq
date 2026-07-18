@@ -109,6 +109,14 @@ type Config struct {
 	// relay admission (reads are metered at the organizer), so there is no picture/audio READ key here.
 	PictureWriteIssuerPublicKeys []string `json:"picture_write_issuer_public_keys"`
 	AudioWriteIssuerPublicKeys   []string `json:"audio_write_issuer_public_keys"`
+	// SpaceWriteIssuerPublicKeys (tokens-everywhere): the issuer key set for SPACE-WRITE tokens —
+	// the blind anti-spam tokens attached to BOUND-NPUB space content (channel messages 1311/42,
+	// group chat/replies 9/11/12, h-tagged group reactions, DM gift wraps 1059). The event stays
+	// signed by the member's npub (roles + attribution intact — or the wrap's ephemeral key for
+	// DMs); the tokens prove the spam price was paid without revealing whose they are, verified via
+	// an ALL-PROOFS stiq_spend chain (every token carries a proof — no token equals event.pubkey,
+	// unlike the blind path). Empty ⇒ token-tagged space kinds stay rejected exactly as today.
+	SpaceWriteIssuerPublicKeys []string `json:"space_write_issuer_public_keys"`
 	AllowedKinds                 []int    `json:"allowed_kinds"`
 	// OrganizerPubkeys are the hex Nostr pubkeys of the community organizer(s) (PLAN.md §3.4).
 	// Their kind-30078 `stiq:` config events (moderator roster + rate-limit policy) are the
@@ -192,6 +200,15 @@ type Config struct {
 	// dormant, byte-identical to before. Enabling it is a coordinated clients-first flip (older clients
 	// can't decrypt sealed bodies), exactly like BlindRequired/HolderProofRequired above.
 	ContentEncryption bool `json:"content_encryption"`
+	// SpaceTokensRequired (tokens-everywhere) closes the last unmetered write surfaces: when true,
+	// member space content (channel messages, group chat/replies, h-tagged group reactions, DM gift
+	// wraps) MUST carry space-write tokens (see SpaceWriteIssuerPublicKeys), so channels/groups/DMs
+	// share the feed's token economics instead of (partly absent) per-npub rate windows. Control-
+	// plane kinds (joins, leaves, adds/removes, metadata, key delivery, settings docs) are NEVER
+	// token-taxed — a joiner has no wallet yet. false (the default) ships DARK — byte-identical
+	// admission. A deliberate clients-first flip: enable only once the community's apps attach space
+	// tokens (they do so when NIP-11 advertises this flag), else un-updated members' spaces break.
+	SpaceTokensRequired bool `json:"space_tokens_required"`
 	// ReadAuthRequired advertises censorable reads (#4): the organizer requires a READ-purpose token
 	// draw to prove the member's npub (a reader-auth), so it can refuse a read-REVOKED member. The
 	// relay only ADVERTISES this so clients attach the proof; it never touches read tokens itself

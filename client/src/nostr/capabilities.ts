@@ -60,7 +60,24 @@ export interface RelayCapabilities {
      * stay anonymous, byte-identical to before. Meaningful only alongside `contentEncryption`.
      */
     readAuthRequired: boolean;
+    /**
+     * Tokens-everywhere: member space content (channel messages 1311, group chat/replies 9/12,
+     * h-tagged group reactions, DM gift wraps 1059) must spend blind SPACE-WRITE tokens. This is the
+     * client's ONLY attach signal — a relay without this flag REJECTS token-tagged space kinds, so
+     * attaching early would kill every space write. When true, the space signer attaches an
+     * all-proofs stiq_spend chain and the WalletHub stocks the space wallet proactively. DEFAULT
+     * false → space publishes stay byte-identical to today.
+     */
+    spaceTokensRequired: boolean;
   };
+  /**
+   * Media WRITE domains the relay actually verifies against dedicated issuer keys (`stiq_dom`
+   * routing, Phase 4d activation): a client must NOT spend media-write-key tokens (with a stiq_dom
+   * claim) until that domain appears here — against an unconfigured relay those tokens fall back to
+   * the posting-key check and FAIL, killing the post. DEFAULT both false (relay omitted the field
+   * or predates it) → media blobs keep paying from the post wallet, byte-identical to today.
+   */
+  mediaWriteDomains: {picture: boolean; audio: boolean};
   /** Fingerprints of the relay's purpose keys (base64/hex), when advertised. */
   purposeKeyFingerprints: {
     posting?: string;
@@ -188,7 +205,12 @@ export function defaultRelayCapabilities(): RelayCapabilities {
       // plaintext and the read meter dormant with today's fallback caps.
       contentEncryption: false,
       readAuthRequired: false,
+      // Space-write tokens OFF by default (tokens-everywhere ships dark): a relay must explicitly
+      // advertise enforcement before the client ever attaches tokens to space content.
+      spaceTokensRequired: false,
     },
+    // No media write domains until the relay advertises them (Phase 4d activation signal).
+    mediaWriteDomains: {picture: false, audio: false},
     purposeKeyFingerprints: {},
     issuerKeys: {},
     allowedKinds: [...CLIENT_KINDS],
@@ -313,6 +335,23 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
         // a relay explicitly advertises `enforced.content_encryption: true`.
         contentEncryption: boolOr(enforced.content_encryption, caps.enforcedFlags.contentEncryption),
         readAuthRequired: boolOr(enforced.read_auth_required, caps.enforcedFlags.readAuthRequired),
+        // Absent/malformed → false: space publishes stay tokenless until a relay explicitly
+        // advertises `enforced.space_tokens_required: true` (tokens-everywhere).
+        spaceTokensRequired: boolOr(
+          enforced.space_tokens_required,
+          caps.enforcedFlags.spaceTokensRequired,
+        ),
+      };
+    }
+
+    // Media write domains (Phase 4d activation): `media_write_domains: ["picture","audio"]` lists
+    // each domain whose write-issuer keys the relay verifies. Absent/malformed → both false, so
+    // media blobs keep paying from the post wallet against an older/unconfigured relay.
+    if (Array.isArray(stiq.media_write_domains)) {
+      const domains = stiq.media_write_domains.filter((d): d is string => typeof d === 'string');
+      caps.mediaWriteDomains = {
+        picture: domains.includes('picture'),
+        audio: domains.includes('audio'),
       };
     }
 

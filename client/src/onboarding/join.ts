@@ -158,6 +158,9 @@ interface JoinJson {
   prk?: string;
   awk?: string;
   ark?: string;
+  /** Space-write token issuer public key (base64 SPKI) — meters bound-npub space content
+   *  (channels/groups/DMs). Absent when the organizer runs a single issuer key. */
+  swk?: string;
   /**
    * v2: relay mirror list — `[wsOnionUrl, onionAuthKeyOrNull][]`. Falls back to `r`+`oa` as a
    * one-element list when absent (a v2 code with no mirrors of its own). Capped at MAX_MIRRORS.
@@ -271,6 +274,9 @@ export function encodeJoinCode(j: JoinCode): string {
   }
   if (c.audReadIssuerPublicKey) {
     json.ark = c.audReadIssuerPublicKey;
+  }
+  if (c.spaceWriteIssuerPublicKey) {
+    json.swk = c.spaceWriteIssuerPublicKey;
   }
   if (typeof c.advisoryExpiry === 'number' && Number.isFinite(c.advisoryExpiry)) {
     json.x = c.advisoryExpiry;
@@ -496,6 +502,7 @@ export function parseJoinCode(text: string): JoinResult {
     ['prk', 'picReadIssuerPublicKey'],
     ['awk', 'audWriteIssuerPublicKey'],
     ['ark', 'audReadIssuerPublicKey'],
+    ['swk', 'spaceWriteIssuerPublicKey'],
   ] as const) {
     const v = json[field];
     if (typeof v === 'string' && v) {

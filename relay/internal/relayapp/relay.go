@@ -66,6 +66,9 @@ func (r *Reloader) Apply(cfg config.Config) {
 	// on SIGHUP for the same reason — an operator can tune the per-byte token price without a full
 	// restart, consistent with blind_required above. 0 keeps one-token-per-event (dark).
 	r.m.UpdateBytesPerToken(cfg.BytesPerToken)
+	// space_tokens_required (tokens-everywhere) is likewise a static config.json flag, reloadable so
+	// the operator can flip space-token enforcement on via SIGHUP once the fleet updates. Dark (false).
+	r.m.UpdateSpaceTokensRequired(cfg.SpaceTokensRequired)
 	// Retain the freshly-loaded config so the NIP-11 capabilities builder reflects this reload
 	// (blind_required / bytes_per_token / organizer_pubkeys / issuer keys). Store a copy so a later
 	// caller mutation can't race concurrent Config() readers.
@@ -274,6 +277,17 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		}
 		m.SetAudioWriteIssuers(audWriteIssuers)
 	}
+	// Space-write token keys (tokens-everywhere): the domain metering bound-npub space content +
+	// DM wraps. Absent ⇒ token-tagged space kinds stay rejected (dark), like the media domains.
+	if len(cfg.SpaceWriteIssuerPublicKeys) > 0 {
+		spaceWriteIssuers, err := config.ParseIssuerKeys(cfg.SpaceWriteIssuerPublicKeys)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		m.SetSpaceWriteIssuers(spaceWriteIssuers)
+	}
+	// Space-token enforcement flag. Ships dark (false) — see config.SpaceTokensRequired.
+	m.SetSpaceTokensRequired(cfg.SpaceTokensRequired)
 	// Weight-priced tokens: 0 (default) keeps one-token-per-event (dark); >0 charges by size. See
 	// config.BytesPerToken — turning it on is a deliberate clients-first migration.
 	m.SetBytesPerToken(cfg.BytesPerToken)

@@ -230,13 +230,48 @@ func TestStiqCapabilitiesAdvertisesHolderProofRequired(t *testing.T) {
 	}
 }
 
-// TestRejectCodesVersionPinnedAtThree pins policy.RejectCodesVersion at 3 (v3 added the organizer
-// content/permission + group reject codes on top of P3's holder-bound-token codes). A client
-// switches on this exact number to know the reject-code vocabulary it can rely on, so an accidental
-// revert/bump here must fail loudly.
-func TestRejectCodesVersionPinnedAtThree(t *testing.T) {
-	if policy.RejectCodesVersion != 3 {
-		t.Fatalf("policy.RejectCodesVersion = %d, want 3 (v3 organizer/group codes)", policy.RejectCodesVersion)
+// TestRejectCodesVersionPinnedAtFour pins policy.RejectCodesVersion at 4 (v4 added
+// codeSpaceTokenRequired for the tokens-everywhere space-write token gate, on top of v3's
+// organizer/group codes). A client switches on this exact number to know the reject-code
+// vocabulary it can rely on, so an accidental revert/bump here must fail loudly.
+func TestRejectCodesVersionPinnedAtFour(t *testing.T) {
+	if policy.RejectCodesVersion != 4 {
+		t.Fatalf("policy.RejectCodesVersion = %d, want 4 (v4 space-token code)", policy.RejectCodesVersion)
+	}
+}
+
+// TestSpaceTokensRequiredGatedOnKeys (tokens-everywhere) locks in that the advertised
+// space_tokens_required is true ONLY when the verifying keys are also configured — a flag without
+// space_write_issuer_public_keys can never be satisfied (gateSpaceTokens rejects every token-tagged
+// space event), so advertising it would make compliant clients attach tokens that brick every space
+// write. Mirrors the media_write_domains key-gating.
+func TestSpaceTokensRequiredGatedOnKeys(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+	_, spacePEM := issuerKeyPEM(t)
+
+	// Flag set but NO space keys → advertised false (safe: clients won't attach).
+	flagOnly := roundTrip(t, &config.Config{IssuerPublicKeys: []string{enrollPEM}, SpaceTokensRequired: true})
+	if flagOnly["enforced"].(map[string]any)["space_tokens_required"] != false {
+		t.Error("space_tokens_required must advertise false when space_write_issuer_public_keys is empty")
+	}
+
+	// Flag set AND space keys present → advertised true.
+	both := roundTrip(t, &config.Config{
+		IssuerPublicKeys:           []string{enrollPEM},
+		SpaceWriteIssuerPublicKeys: []string{spacePEM},
+		SpaceTokensRequired:        true,
+	})
+	if both["enforced"].(map[string]any)["space_tokens_required"] != true {
+		t.Error("space_tokens_required must advertise true when flag AND keys are both set")
+	}
+
+	// Keys present but flag off → advertised false (dark).
+	keysOnly := roundTrip(t, &config.Config{
+		IssuerPublicKeys:           []string{enrollPEM},
+		SpaceWriteIssuerPublicKeys: []string{spacePEM},
+	})
+	if keysOnly["enforced"].(map[string]any)["space_tokens_required"] != false {
+		t.Error("space_tokens_required must advertise false while the flag is off")
 	}
 }
 
