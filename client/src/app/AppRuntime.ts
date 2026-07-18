@@ -9410,16 +9410,26 @@ export class AppRuntime {
     contentWarning?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    // A PRIVATE/encrypted space's post must NOT be promotable to the PUBLIC feed: promotion publishes
-    // the body as a public kind-1 AND edits the source in place — for a members-only space that would
-    // publish members-only content in the clear, and the (unencrypted) edit-back would be a plaintext
-    // write into an E2E space (which decrypt-on-read then hides, making the post vanish). Refuse it
-    // here; the UI also hides the action for private spaces (defence in depth).
-    if (message.kind === GroupKind.Chat) {
-      const sourceGid = eventGroupId(message);
-      if (sourceGid && (this.isPrivateSpace(sourceGid) || isEncryptedSpace(sourceGid))) return;
-    }
     const body = this.withMyName(content);
+    // Promotion is offered in PRIVATE spaces too (author-only via the card's isMine gate): the
+    // author publishing their OWN words to the public feed is a deliberate choice, same display +
+    // mechanism as a public channel. The one hard rule: the in-place EDIT of the private source
+    // must re-seal under the space key — a plaintext write into an E2E space is hidden by
+    // decrypt-on-read (the message would vanish). Resolve the edit template (and the seal) FIRST,
+    // fail-closed BEFORE the public post goes out, so a keyless space never half-promotes.
+    let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
+    if (message.kind === Kind.LiveChat) {
+      const coord = messageChannelId(message);
+      if (coord) editTemplate = buildChannelMessageEdit(coord, message.id, body);
+    } else if (message.kind === GroupKind.Chat) {
+      const gid = eventGroupId(message);
+      if (gid) {
+        const {enc, blocked} = this.outgoingSeal(gid);
+        if (blocked) throw new Error('this space is still unlocking — try again shortly');
+        editTemplate = buildGroupChatEdit(gid, message.id, body, enc);
+      }
+    }
+    if (!editTemplate) return;
     // 1) Publish the canonical feed thread (article if titled, else a plain note). Build the UNSIGNED
     // template FIRST and render it optimistically via signOptimisticWrite — mirrors post()'s
     // publish-durability fix (#3/#5): promoting must not block on a Tor blind-token draw.
@@ -9429,15 +9439,6 @@ export class AppRuntime {
     const feedEvent = await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
     if (!feedEvent) return; // silo guard dropped it (switched community/account mid-draw)
     // 2) Edit the source channel/group message in place: final text + the promoted marker.
-    let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
-    if (message.kind === Kind.LiveChat) {
-      const coord = messageChannelId(message);
-      if (coord) editTemplate = buildChannelMessageEdit(coord, message.id, body);
-    } else if (message.kind === GroupKind.Chat) {
-      const gid = eventGroupId(message);
-      if (gid) editTemplate = buildGroupChatEdit(gid, message.id, body);
-    }
-    if (!editTemplate) return;
     const promoteEdit = await this.identity.sign(withPromotedTag(editTemplate, feedEvent.id));
     await this.publishOptimistic(promoteEdit);
   }

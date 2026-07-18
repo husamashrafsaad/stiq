@@ -973,9 +973,11 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           quote={quote}
           firstInRun={firstInRun.get(item.id) ?? true}
           onReply={!channelFeed && isMember ? row.onReply : undefined}
-          // Promote publishes to the PUBLIC feed — never offer it in a PRIVATE space (members-only
-          // content must not be one-tap publishable to everyone).
-          onEnableReplies={isPrivate ? undefined : onEnableReplies}
+          // Promote ("Turn on replies") publishes the message to the PUBLIC feed. Offered in
+          // private spaces too — the card's isMine gate keeps it AUTHOR-only, and publishing your
+          // OWN words publicly is the author's deliberate choice (same display + mechanism as a
+          // public channel, per design). The edit-back re-seals under the space key (AppRuntime).
+          onEnableReplies={onEnableReplies}
           onOpenPromoted={onOpenPromoted}
           promotedReplyCount={promotedCounts.get(item.id)}
           onSaveToEmbed={row.onSaveToEmbed}

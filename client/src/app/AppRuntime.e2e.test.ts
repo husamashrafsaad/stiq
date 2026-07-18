@@ -419,7 +419,7 @@ describe('AppRuntime E2E: private group encryption', () => {
     expect(published.some(e => e.content.includes('should never leak'))).toBe(false);
   });
 
-  it('refuses to PROMOTE a private-space post to the public feed (publishes nothing)', async () => {
+  it('PROMOTES a private-space post (author choice) and RE-SEALS the in-place edit', async () => {
     const {runtime, store, published} = await enrolledRuntime();
     // A private channel we own (key minted at create → treated as encrypted).
     const gid = (await runtime.createGroup({name: 'Inner', private: true, broadcast: true}))!;
@@ -429,10 +429,38 @@ describe('AppRuntime E2E: private group encryption', () => {
     } as Event);
     await runtime.postToGroup(gid, 'internal announcement');
     const source = lastOfKind(published, GroupKind.Chat)!;
-    const before = published.length;
-    // Promoting a members-only post would publish it to the PUBLIC feed → refused entirely.
+    // "Turn on replies" in a private channel: the AUTHOR deliberately publishes their own words
+    // to the public feed — same mechanism as a public channel (user directive). The public post
+    // goes out; the in-place edit stays SEALED under the space key (never a plaintext write into
+    // an E2E space) and carries the promoted marker.
     await runtime.promoteChannelPost(source, 'internal announcement');
-    expect(published.length).toBe(before); // neither the public kind-1 nor the in-place edit
+    const feedPost = lastOfKind(published, 1)!;
+    expect(feedPost).toBeDefined();
+    expect(feedPost.content).toContain('internal announcement'); // public by author choice
+    const edit = [...published].reverse().find(
+      e => e.kind === GroupKind.Chat && e.tags.some(t => t[0] === 'promoted'),
+    )!;
+    expect(edit).toBeDefined();
+    expect(edit.tags).toContainEqual(['promoted', feedPost.id]);
+    expect(edit.content).not.toContain('internal announcement'); // edit-back re-sealed
+    expect(edit.tags).toContainEqual(['encrypted', 'nip44']);
+  });
+
+  it('FAIL-CLOSED: promoting from a KEYLESS private space throws before anything publishes', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    // A private space we're in but hold NO key for (grant-admit window / lost key).
+    const gid = 'keylesspromote' + '0'.repeat(42);
+    store.save({
+      id: 'kpmeta' + '0'.repeat(50), pubkey: 'relay', created_at: 1, kind: GroupKind.Metadata,
+      tags: [['d', gid], ['name', 'Locked'], ['private'], ['broadcast']], content: '', sig: '',
+    } as Event);
+    const source = {
+      id: 'srcmsg' + '0'.repeat(50), pubkey: runtime.getSnapshot().currentUserPubkey!,
+      created_at: 2, kind: GroupKind.Chat, tags: [['h', gid]], content: 'x', sig: 's',
+    } as Event;
+    const before = published.length;
+    await expect(runtime.promoteChannelPost(source, 'x')).rejects.toThrow(/unlocking/);
+    expect(published.length).toBe(before); // fail-closed BEFORE the public post went out
   });
 });
 
