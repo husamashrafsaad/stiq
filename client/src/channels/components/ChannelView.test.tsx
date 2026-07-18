@@ -5,13 +5,34 @@ import renderer, {act} from 'react-test-renderer';
 import {ChannelView} from './ChannelView';
 import * as displayName from '../../profile/displayName';
 import {saveChannelEmbed, removeEmbed} from '../savedEmbeds';
+import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Event} from 'nostr-tools/pure';
 
-const channel = {id: 'c1', owner: 'a'.repeat(64), name: 'Dispatch', about: 'updates'};
+const OWNER = 'a'.repeat(64);
+const ADMIN = 'b'.repeat(64);
+const channel = {id: 'c1', owner: OWNER, name: 'Dispatch', about: 'updates'};
 const messages: Event[] = [
-  {id: 'm1', pubkey: 'a'.repeat(64), created_at: 1, kind: 42, tags: [], content: 'first broadcast', sig: 's'},
-  {id: 'm2', pubkey: 'a'.repeat(64), created_at: 2, kind: 42, tags: [], content: 'second broadcast', sig: 's'},
+  {id: 'm1', pubkey: OWNER, created_at: 1, kind: 42, tags: [], content: 'first broadcast', sig: 's'},
+  {id: 'm2', pubkey: OWNER, created_at: 2, kind: 42, tags: [], content: 'second broadcast', sig: 's'},
 ];
+
+// GradientAvatar is React.memo'd with the default (null) comparator, so React collapses it to a
+// "simple memo component" whose fiber `.type` is the INNER render function, not the outer memo()
+// wrapper object — findAllByType(GradientAvatar) would never match. Compare against the inner
+// function instead (same pattern as GroupView.test.tsx / MessageFooter.test.tsx).
+const gradientAvatarInner = (GradientAvatar as unknown as {type: React.ComponentType}).type;
+function findAvatars(tree: renderer.ReactTestRenderer) {
+  return tree.root.findAll(n => n.type === gradientAvatarInner);
+}
+
+/** All string children rendered anywhere in the tree, concatenated. */
+function allText(tree: renderer.ReactTestRenderer): string {
+  return tree.root
+    .findAll(() => true)
+    .flatMap(n => (Array.isArray(n.children) ? n.children : []))
+    .filter((c): c is string => typeof c === 'string')
+    .join(' ');
+}
 
 it('renders channel header, messages, and the owner composer', () => {
   const sent: string[] = [];
@@ -173,5 +194,75 @@ describe('saved CHANNEL embed picker (stiq:space token, not nevent)', () => {
     const value = input!.props.value as string;
     expect(value.startsWith('stiq:space:')).toBe(true);
     expect(value).not.toContain('nevent');
+  });
+});
+
+// Open-community card parity (2700b1a template, applied to public channels): an open-community
+// channel post must render IDENTICAL to an owner-voiced public channel post (no per-message author
+// header, no ADMIN badge) with exactly ONE addition — a clickable footer author gradient circle.
+// The old "🌐 Open · anyone can join · N admin(s)" banner strip is gone too (the header's subtitle
+// already carries "Open community · …").
+describe('open-community card parity (no open banner; footer author circle is the one addition)', () => {
+  const openChannel = {id: 'c2', owner: OWNER, name: 'Town Square', about: 'the commons', admins: [ADMIN], openCommunity: true};
+  const openMessages: Event[] = [
+    {id: 'm1', pubkey: ADMIN, created_at: 1, kind: 42, tags: [], content: 'hello everyone', sig: 's'},
+  ];
+
+  function renderOpen(extra: Record<string, unknown> = {}) {
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={openChannel} messages={openMessages} isOwner={false} onBroadcast={() => undefined} {...extra} />,
+      );
+    });
+    return tree!;
+  }
+
+  it('renders no "Open · anyone can join" banner text and no "ADMIN" badge', () => {
+    const text = allText(renderOpen());
+    expect(text).not.toContain('anyone can join');
+    expect(text).not.toContain('ADMIN');
+  });
+
+  it('renders no per-message author-header row (showAuthor is false)', () => {
+    const tree = renderOpen();
+    // AuthorHeader's avatar renders at ctAvatar.cardAuthor (22dp); an open-community post must show
+    // none — showAuthor is now false, matching non-open public channel cards.
+    expect(findAvatars(tree).some(n => n.props.size === 22)).toBe(false);
+  });
+
+  it('carries the footer author-avatar circle (18dp, shape="circle"), seeded from the message author', () => {
+    const tree = renderOpen();
+    const footerAvatar = findAvatars(tree).find(n => n.props.shape === 'circle' && n.props.size === 18);
+    expect(footerAvatar).toBeDefined();
+  });
+
+  it('the footer author-avatar tap calls onOpenAuthor with the message author\'s pubkey', () => {
+    const onOpenAuthor = jest.fn();
+    const tree = renderOpen({onOpenAuthor});
+    const authorPressable = tree.root.findAll(n => n.props.accessibilityLabel === 'Author')[0];
+    expect(authorPressable).toBeDefined();
+    act(() => { authorPressable!.props.onPress(); });
+    expect(onOpenAuthor).toHaveBeenCalledWith(ADMIN);
+  });
+
+  it('renders no "Author" pressable when onOpenAuthor is not provided (avatar stays a plain, non-tappable circle)', () => {
+    const tree = renderOpen({onOpenAuthor: undefined});
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'Author')).toHaveLength(0);
+    // The avatar itself still renders — just without a Pressable wrapper.
+    expect(findAvatars(tree).some(n => n.props.shape === 'circle' && n.props.size === 18)).toBe(true);
+  });
+
+  it('a NON-open (owner-voiced) channel renders no footer author avatar — byte-identical to before', () => {
+    // `channel`/`messages` (module-level) are the owner-voiced, non-open fixtures used throughout
+    // this file.
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={messages} isOwner onBroadcast={() => undefined} />,
+      );
+    });
+    expect(findAvatars(tree!).some(n => n.props.shape === 'circle' && n.props.size === 18)).toBe(false);
+    expect(tree!.root.findAll(n => n.props.accessibilityLabel === 'Author')).toHaveLength(0);
   });
 });

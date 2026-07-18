@@ -50,7 +50,7 @@ import {
   spaceEmbedLabel,
   type SavedEmbed,
 } from '../savedEmbeds';
-import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill, referencedLabel} from './primitives';
+import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill, referencedLabel, npubFor} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
 import {colors as ct, ctType, ctTracking, ctRadius, ctSpace, ctWeight} from '../tokens';
 
@@ -96,6 +96,8 @@ export interface ChannelViewProps {
   getAuthorName?: (pubkey: string) => string | undefined;
   /** Resolve a message author's identity gradient (else derived from their npub). */
   getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
+  /** Open-community-only: tap the footer author gradient circle → open that author's profile. */
+  onOpenAuthor?: (pubkey: string) => void;
   /** Current per-message interaction state (comments/reactions open?). Defaults to both closed. */
   getMessageInteractions?: (messageId: string) => PostInteractions;
   /** Owner action: open/close comments & reactions on a specific broadcast message. */
@@ -161,6 +163,7 @@ export function ChannelView({
   onModerate,
   getAuthorName,
   getAuthorGradient,
+  onOpenAuthor,
   getMessageInteractions,
   reactionEmojis = [],
   onGetReactionsByTarget,
@@ -395,7 +398,6 @@ export function ChannelView({
   );
   const isAdmin = !!currentUserPubkey && adminSet.has(currentUserPubkey);
   const canPost = isOpen ? isAdmin : isOwner;
-  const adminCount = (channel.admins?.length ?? 0) + 1;
 
   const headerTrailing = isOwner ? (
     <StatusPill label="Owner" />
@@ -537,10 +539,12 @@ export function ChannelView({
       return (
         <BroadcastCard
           event={item}
-          showAuthor={isOpen}
-          authorName={isOpen ? getAuthorName?.(item.pubkey) : undefined}
-          authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
-          authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>ADMIN</Text> : undefined}
+          showAuthor={false}
+          author={isOpen ? {
+            seed: npubFor(item.pubkey),
+            gradient: getAuthorGradient?.(item.pubkey),
+            onPress: onOpenAuthor ? () => onOpenAuthor(item.pubkey) : undefined,
+          } : undefined}
           status={sendStatus?.get(item.id)}
           reason={sendReasons?.get(item.id)}
           onRetry={onRetry ? row.onRetry : undefined}
@@ -580,7 +584,7 @@ export function ChannelView({
     // getRowHandlers/togglePinExpand are permanently-stable (empty-dep useCallback) so listing them
     // costs nothing.
     [
-      getMessageInteractions, isOpen, getAuthorName, getAuthorGradient, adminSet, sendStatus,
+      getMessageInteractions, isOpen, getAuthorName, getAuthorGradient, onOpenAuthor, sendStatus,
       sendReasons, onRetry, onCancel, reactionEmojis, reactionTallies, onReactToMessage, isOwner,
       commentCounts, onGetChannelThread, onPostChannelComment, canModerate, onModerate, onGetEvent,
       onOpenRef, onOpenMessage, currentUserPubkey, onEditMessage, pinnedMessageId, onSetPinned,
@@ -606,13 +610,6 @@ export function ChannelView({
         onPressBody={onOpenDetail}
         trailing={headerTrailing}
       />
-      {isOpen && (
-        <View style={s.openBanner}>
-          <Text style={s.openBannerText} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-            🌐 Open · anyone can join · {adminCount} admin{adminCount === 1 ? '' : 's'}
-          </Text>
-        </View>
-      )}
 
       {messages.length === 0 ? (
         <View style={s.empty}>
@@ -759,22 +756,6 @@ export function ChannelView({
 
 const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
-  // ── open-community banner (§7): sits under the header, above the posts ──
-  openBanner: {
-    paddingHorizontal: 16,
-    paddingVertical: 9,
-    backgroundColor: ct.surfaceAlt,
-    borderBottomWidth: 1,
-    borderBottomColor: ct.border,
-  },
-  openBannerText: {fontSize: 12.5, color: ct.textSecondary},
-  // ADMIN badge shown after an author's name on open-community posts.
-  adminBadge: {
-    fontSize: 9.5,
-    fontWeight: weight.bold,
-    letterSpacing: 0.5,
-    color: ct.textMuted,
-  },
   // ── pinned post: collapsed bar + expanded toggle row ──
   pinnedCollapsed: {
     flexDirection: 'row',

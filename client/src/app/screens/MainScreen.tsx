@@ -3278,6 +3278,11 @@ export function MainScreen({
             onModerate={(id, authorPubkey) => onChannelOwnerHide?.(id, authorPubkey)}
             getAuthorName={pubkey => onGetProfile?.(pubkey)?.name}
             getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
+            onOpenAuthor={onGetProfile ? pubkey => {
+              if (openChannelId) pushNavOrigin({kind: 'channel', channelId: openChannelId}, {kind: 'profile', pubkey});
+              setOpenChannelId(null);
+              setOpenProfile(onGetProfile(pubkey));
+            } : undefined}
             getMessageInteractions={mid => getChannelMessageInteractions?.(openChannel.id, mid) ?? {comments: false, reactions: false}}
             onSetMessageInteractions={onSetChannelInteractions}
             reactionEmojis={openChannel.reactions ?? []}
