@@ -47,6 +47,7 @@ import type {Feed, FeedItem} from '../../feed/feed';
 import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
+import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
@@ -2045,13 +2046,8 @@ export function MainScreen({
           <Text style={styles.bannerText}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
         </Pressable>
       )}
-      {!onSubScreen && (
-        <View style={styles.tabs}>
-          <TabButton label="Feed" active={tab === 'feed'} onPress={() => { cancelSearch(); setTab('feed'); setOpenPost(null); }} />
-          <TabButton label="Channels" active={tab === 'channels'} onPress={() => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }} />
-          <TabButton label="Log" active={tab === 'log'} onPress={() => { cancelSearch(); setTab('log'); }} />
-        </View>
-      )}
+      {/* Primary Feed/Channels/Log navigation now lives in the floating <BottomDock> (rendered near the
+          end of this SafeAreaView), not a top tab bar. It binds to the same `tab`/`setTab` state. */}
 
       {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
       {draftsMounted.current && <DraftsScreen
@@ -2162,6 +2158,9 @@ export function MainScreen({
           <JumpButton
             visible={feedScroll.showJump}
             direction="up"
+            // Raised to clear the floating bottom nav dock (the only JumpButton on a screen where the
+            // dock is visible; the channel/group/DM ones live in dock-hidden sub-screens).
+            bottom={BOTTOM_DOCK_CLEARANCE}
             onPress={() => feedListRef.current?.scrollToOffset({offset: 0, animated: true})}
           />
         </View>
@@ -2604,6 +2603,32 @@ export function MainScreen({
             </View>
           </View>
 
+          {/* Filter menu — All / DMs / Public / Private / Group. Sits at the TOP under the header
+              (matching the Notifications page's chip menu), now that primary nav moved to the bottom
+              dock — a bottom filter bar would collide with the floating dock. */}
+          <View style={styles.channelFilterBar}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.channelFilterRow}>
+              {([
+                {key: 'all',     label: 'All'},
+                {key: 'dms',     label: 'DMs'},
+                {key: 'public',  label: 'Public'},
+                {key: 'private', label: 'Private'},
+                {key: 'group',   label: 'Group'},
+              ] as const).map(({key, label}) => (
+                <Pressable
+                  key={key}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Filter ${label}`}
+                  style={[styles.channelFilterChip, channelFilter === key && styles.channelFilterChipActive]}
+                  onPress={() => setChannelFilter(key)}>
+                  <Text style={[styles.channelFilterText, channelFilter === key && styles.channelFilterTextActive]}>
+                    {label}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+          </View>
+
           {/* While searching, the bar lives in the header row (expanding search) and this list
               filters live by channel / group / person name below it. */}
 
@@ -2680,26 +2705,6 @@ export function MainScreen({
             }}
             onGetProfile={onGetProfile}
           />
-
-          {/* Filter bar: All / DMs / Public / Private / Group */}
-          <View style={styles.channelFilterBar}>
-            {([
-              {key: 'all',     label: 'All'},
-              {key: 'dms',     label: 'DMs'},
-              {key: 'public',  label: 'Public'},
-              {key: 'private', label: 'Private'},
-              {key: 'group',   label: 'Group'},
-            ] as const).map(({key, label}) => (
-              <Pressable
-                key={key}
-                style={[styles.channelFilterChip, channelFilter === key && styles.channelFilterChipActive]}
-                onPress={() => setChannelFilter(key)}>
-                <Text style={[styles.channelFilterText, channelFilter === key && styles.channelFilterTextActive]}>
-                  {label}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
         </View>
       )}
       {tab === 'channels' && openGroupId && (
@@ -3197,6 +3202,24 @@ export function MainScreen({
           })()}
         </SafeAreaView>
       </Modal>
+
+      {/* ── Floating bottom navigation dock (design_handoff_bottom_nav · "Floating dock") ──
+          Shared top-level chrome, mounted once here as the last child of the root SafeAreaView so it
+          paints over whichever root screen is showing. Hidden on drill-in sub-screens with the SAME
+          `!onSubScreen` gate the old top tab bar used. The three handlers are moved verbatim from that
+          tab bar — same `tab`/`setTab` state and per-tab sub-state resets — so what navigation DOES is
+          unchanged; only where the control lives changed. Modals (sheets, pickers, the log full-post
+          view) render in their own native layer above it; the drill-in overlays only appear when
+          `onSubScreen` is true, i.e. when the dock is hidden, so there is no z-order conflict. */}
+      {!onSubScreen && (
+        <BottomDock
+          items={[
+            {key: 'feed', label: 'Feed', active: tab === 'feed', onPress: () => { cancelSearch(); setTab('feed'); setOpenPost(null); }},
+            {key: 'channels', label: 'Channels', active: tab === 'channels', onPress: () => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
+            {key: 'log', label: 'Log', active: tab === 'log', onPress: () => { cancelSearch(); setTab('log'); }},
+          ]}
+        />
+      )}
     </SafeAreaView>
   );
 }
@@ -3467,6 +3490,8 @@ const ChannelList = React.memo(function ChannelList({
   return (
     <FlatList
       style={styles.flex}
+      // Tail padding so the last channel row scrolls clear of the floating bottom nav dock.
+      contentContainerStyle={styles.channelListContent}
       // readVersion in extraData forces a re-render when unread counts change after opening a source.
       extraData={readVersion}
       data={items}
@@ -3482,21 +3507,6 @@ const ChannelList = React.memo(function ChannelList({
   );
 });
 
-function TabButton({
-  label,
-  active,
-  onPress,
-}: {
-  label: string;
-  active: boolean;
-  onPress: () => void;
-}): React.JSX.Element {
-  return (
-    <Pressable style={[styles.tab, active && styles.tabActive]} onPress={onPress}>
-      <Text style={[styles.tabText, active && styles.tabTextActive]}>{label}</Text>
-    </Pressable>
-  );
-}
 
 // ── SearchBar (design "Expanding search") ─────────────────────────────────────
 // Pill field (🔍 lead icon, border brightens on focus) + accent "Cancel" text button, entering at
@@ -3614,11 +3624,6 @@ const styles = StyleSheet.create({
   banner: {paddingVertical: 4, alignItems: 'center'},
   bannerOff: {backgroundColor: colors.dangerBg},
   bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf', fontWeight: '400'},
-  tabs: {flexDirection: 'row', borderBottomColor: colors.border, borderBottomWidth: 1},
-  tab: {flex: 1, paddingVertical: 11, paddingHorizontal: 8, alignItems: 'center', borderBottomWidth: 2, borderBottomColor: 'transparent', marginBottom: -1},
-  tabActive: {borderBottomColor: colors.accent},
-  tabText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400', lineHeight: 14},
-  tabTextActive: {color: colors.textPrimary, fontWeight: '600'},
   dmOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 15},
 
   // Log full-post modal (Overlay B) — fills the window; LogPostView's absolute fill sits inside.
@@ -3894,26 +3899,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 7, paddingVertical: 2,
   },
   ownerBadgeText: {fontSize: 10, color: colors.accent, fontWeight: '700', letterSpacing: 0.4, textTransform: 'uppercase'},
-  // Channel filter bar (bottom of channels tab)
-  channelFilterBar: {
-    flexDirection: 'row',
-    paddingHorizontal: 10,
-    paddingVertical: 9,
-    gap: 6,
-    borderTopWidth: 1,
-    borderTopColor: colors.border,
-    backgroundColor: colors.surfaceAlt,
-  },
-  channelFilterChip: {
-    flex: 1,
-    paddingVertical: 7,
-    borderRadius: radius.pill,
-    borderWidth: 1, borderColor: colors.borderLight,
-    alignItems: 'center',
-  },
-  channelFilterChipActive: {backgroundColor: colors.accent, borderColor: colors.accent},
-  channelFilterText: {fontSize: 11.5, color: colors.textSecondary, fontWeight: '600'},
-  channelFilterTextActive: {color: '#fff'},
+  // Channel filter menu (TOP of channels tab, styled like the Notifications page's chip menu):
+  // a horizontal-scrolling row of pill chips under a hairline, accent-filled on the active one.
+  channelFilterBar: {borderBottomWidth: 1, borderBottomColor: colors.border},
+  channelFilterRow: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 16, paddingVertical: 12},
+  channelFilterChip: {paddingVertical: 6, paddingHorizontal: 13, borderRadius: radius.pill, backgroundColor: colors.surface},
+  channelFilterChipActive: {backgroundColor: colors.accent},
+  channelFilterText: {fontSize: 13, color: colors.textSecondary, fontWeight: weight.semibold},
+  channelFilterTextActive: {color: colors.onAccent},
+  // Tail so the channel list's last row clears the floating bottom nav dock.
+  channelListContent: {paddingBottom: BOTTOM_DOCK_CLEARANCE},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
   emptyText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
 

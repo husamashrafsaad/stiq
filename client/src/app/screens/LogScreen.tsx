@@ -63,6 +63,7 @@ import type {GradientSpec} from '../../media/gradient';
 import {GradientDot} from '../../ui/GradientDot';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {colors, weight} from '../../ui/theme';
+import {BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {fonts} from '../../ui/typography';
 import {relTime as relTimeStyled} from '../../ui/relTime';
 
@@ -1307,8 +1308,9 @@ const s = StyleSheet.create({
   root: {flex: 1, backgroundColor: colors.bg},
   flex1: {flex: 1},
 
-  // hearth
-  hearthScroll: {paddingBottom: 24},
+  // hearth — bottom padding reserves room for the floating nav dock (shared chrome across all three
+  // top-level screens) so the hearth's tail scrolls clear of it (was a plain 24px before the dock).
+  hearthScroll: {paddingBottom: BOTTOM_DOCK_CLEARANCE},
   aurora: {
     position: 'absolute',
     top: -50,

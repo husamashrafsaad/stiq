@@ -18,6 +18,9 @@ export const darkColors = {
   surface: '#1c1c1e',
   surfaceAlt: '#161618',
   surfaceHover: '#242426',
+  // Surface at 82% alpha — the floating nav dock's frosted background. There is no blur library in
+  // this bare-RN app, so the translucency alone is what lets the feed read through the dock.
+  surfaceFrosted: 'rgba(28,28,30,0.82)',
 
   border: '#2c2c2e',
   borderLight: '#3a3a3c',

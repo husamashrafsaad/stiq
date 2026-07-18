@@ -18,6 +18,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Animated, Easing, StyleSheet, Text, View} from 'react-native';
 import {colors, radius, space, type as typeScale, weight} from './theme';
+import {BOTTOM_DOCK_CLEARANCE} from './BottomDock';
 
 const FADE_IN_MS = 160;
 const FADE_OUT_MS = 220;
@@ -113,9 +114,12 @@ const s = StyleSheet.create({
     ...StyleSheet.absoluteFillObject,
     justifyContent: 'flex-end',
     alignItems: 'center',
-    // Clears the bottom-right JumpButton (bottom 30 + 42 tall), so a "scroll to top" FAB and the
-    // toast never overlap.
-    paddingBottom: 84,
+    // Floats above the centred bottom nav dock (BottomDock). The dock lives inside the screen's
+    // SafeAreaView, so on iOS it sits a home-indicator inset higher than this full-screen wrapper's
+    // own bottom edge; the margin over BOTTOM_DOCK_CLEARANCE covers that inset so the toast clears the
+    // dock on both platforms. (The right-side JumpButton is a different column and pointerEvents:none
+    // means the toast never blocks a tap regardless.)
+    paddingBottom: BOTTOM_DOCK_CLEARANCE + space.xl,
   },
   toast: {
     backgroundColor: colors.surface,

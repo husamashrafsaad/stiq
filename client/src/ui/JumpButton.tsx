@@ -13,12 +13,15 @@ export interface JumpButtonProps {
   visible: boolean;
   direction: 'up' | 'down';
   onPress: () => void;
+  /** Override the default bottom offset (30). The Feed tab raises it so the FAB clears the floating
+   *  bottom nav dock; the channel/group/DM sub-screens (where no dock shows) keep the default. */
+  bottom?: number;
 }
 
-export function JumpButton({visible, direction, onPress}: JumpButtonProps): React.JSX.Element | null {
+export function JumpButton({visible, direction, onPress, bottom}: JumpButtonProps): React.JSX.Element | null {
   if (!visible) return null;
   return (
-    <Pressable style={s.btn} onPress={onPress} hitSlop={8} accessibilityRole="button" accessibilityLabel={direction === 'up' ? 'scroll to top' : 'scroll to latest'}>
+    <Pressable style={[s.btn, bottom !== undefined && {bottom}]} onPress={onPress} hitSlop={8} accessibilityRole="button" accessibilityLabel={direction === 'up' ? 'scroll to top' : 'scroll to latest'}>
       <Text style={[s.chevron, direction === 'up' ? s.up : s.down]}>⌄</Text>
     </Pressable>
   );

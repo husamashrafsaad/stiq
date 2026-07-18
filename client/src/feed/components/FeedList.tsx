@@ -4,6 +4,7 @@
 import React, {forwardRef, useCallback, useMemo, useRef} from 'react';
 import {FlatList, RefreshControl, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {colors} from '../../ui/theme';
+import {BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {isOnline, type ConnectionState} from '../../connection';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
@@ -259,9 +260,9 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
 
 const styles = StyleSheet.create({
   list: {flex: 1},
-  // Cards carry their own side inset + top gap; the list only needs a tail so the last card
-  // clears the bottom edge.
-  content: {paddingBottom: 28},
+  // Cards carry their own side inset + top gap; the tail reserves room for the floating bottom nav
+  // dock so the last card scrolls clear of it (was a plain 28px edge before the dock existed).
+  content: {paddingBottom: BOTTOM_DOCK_CLEARANCE},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
   emptyText: {color: '#8a8a8a', fontSize: 14, fontWeight: '400'},
   // Static loading silhouettes (see FeedSkeleton) — dimmed neutral blocks, no animation.
