@@ -62,6 +62,14 @@ export interface RichTextProps {
    * `white-space: normal` cards. Full article/detail bodies omit this to keep paragraph breaks.
    */
   flow?: boolean;
+  /**
+   * Enable native text selection on the body's prose — long-press starts a selection, then the
+   * system floating bar offers Copy / Select-all (exactly the reader-copy gesture). Defaults to ON
+   * for a FULL body (post detail, comment, chat bubble, channel message) and OFF for a clamped or
+   * flowed feed teaser, whose tap opens the post — selecting inside it would fight that gesture.
+   * Pass explicitly to override either default.
+   */
+  selectable?: boolean;
 }
 
 // Inline style tokens (links handled separately).
@@ -298,6 +306,7 @@ function renderBlock(
   key: string,
   style: StyleProp<TextStyle>,
   onLinkPress: (url: string, title: string) => void,
+  selectable: boolean,
 ): React.ReactNode {
   switch (block.kind) {
     case 'hr':
@@ -308,7 +317,7 @@ function renderBlock(
           {block.items.map((item, i) => (
             <View key={i} style={s.bulletRow}>
               <Text style={s.bulletGlyph}>{'• '}</Text>
-              <Text style={[style, s.listText]}>{renderInline(item, `${key}i${i}`, onLinkPress)}</Text>
+              <Text style={[style, s.listText]} selectable={selectable}>{renderInline(item, `${key}i${i}`, onLinkPress)}</Text>
             </View>
           ))}
         </View>
@@ -319,7 +328,7 @@ function renderBlock(
           {block.items.map((item, i) => (
             <View key={i} style={s.bulletRow}>
               <Text style={s.olIndex}>{`${i + 1}. `}</Text>
-              <Text style={[style, s.listText]}>{renderInline(item, `${key}i${i}`, onLinkPress)}</Text>
+              <Text style={[style, s.listText]} selectable={selectable}>{renderInline(item, `${key}i${i}`, onLinkPress)}</Text>
             </View>
           ))}
         </View>
@@ -328,7 +337,7 @@ function renderBlock(
       return (
         <View key={key} style={s.quoteBlock}>
           <View style={s.quoteBar} />
-          <Text style={[style, s.quoteText]}>
+          <Text style={[style, s.quoteText]} selectable={selectable}>
             {block.lines.map((line, li) => (
               <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
             ))}
@@ -341,7 +350,7 @@ function renderBlock(
       return (
         <View key={key} style={s.pull}>
           <View style={[s.pullRule, s.pullRuleTop]} />
-          <Text style={s.pullText}>
+          <Text style={s.pullText} selectable={selectable}>
             {block.lines.map((line, li) => (
               <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
             ))}
@@ -353,7 +362,7 @@ function renderBlock(
       // Footer / small print (design .footer): a hairline-topped strip of muted caption text.
       return (
         <View key={key} style={s.footer}>
-          <Text style={s.footerText}>
+          <Text style={s.footerText} selectable={selectable}>
             {block.lines.map((line, li) => (
               <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
             ))}
@@ -370,7 +379,7 @@ function renderBlock(
               <View style={[s.taskBox, item.checked && s.taskBoxChecked]}>
                 {item.checked && <Text style={s.taskCheck}>{'✓'}</Text>}
               </View>
-              <Text style={[style, s.taskText, item.checked && s.taskTextChecked]}>
+              <Text style={[style, s.taskText, item.checked && s.taskTextChecked]} selectable={selectable}>
                 {renderInline(item.text, `${key}i${i}`, onLinkPress)}
               </Text>
             </View>
@@ -380,7 +389,7 @@ function renderBlock(
     case 'details':
       // Collapsible details needs its own open/closed state, so it's a real component rather than a
       // static element (see DetailsBlock below).
-      return <DetailsBlock key={key} summary={block.summary} body={block.body} onLinkPress={onLinkPress} />;
+      return <DetailsBlock key={key} summary={block.summary} body={block.body} onLinkPress={onLinkPress} selectable={selectable} />;
     case 'table':
       // Table (design .table-wrap): a bordered grid inside a horizontal ScrollView so a wide table
       // scrolls in place rather than clipping or squeezing every column unreadably thin.
@@ -388,9 +397,9 @@ function renderBlock(
         <View key={key} style={s.tableWrap}>
           <ScrollView horizontal showsHorizontalScrollIndicator={false}>
             <View>
-              {renderTableRow(block.header, `${key}h`, true, block.rows.length === 0, onLinkPress)}
+              {renderTableRow(block.header, `${key}h`, true, block.rows.length === 0, onLinkPress, selectable)}
               {block.rows.map((row, ri) =>
-                renderTableRow(row, `${key}r${ri}`, false, ri === block.rows.length - 1, onLinkPress),
+                renderTableRow(row, `${key}r${ri}`, false, ri === block.rows.length - 1, onLinkPress, selectable),
               )}
             </View>
           </ScrollView>
@@ -398,7 +407,7 @@ function renderBlock(
       );
     default:
       return (
-        <Text key={key} style={style}>
+        <Text key={key} style={style} selectable={selectable}>
           {block.lines.map((line, li) => (
             <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `${key}l${li}`, onLinkPress)}</Text>
           ))}
@@ -414,6 +423,7 @@ function renderTableRow(
   isHeader: boolean,
   isLastRow: boolean,
   onLinkPress: (url: string, title: string) => void,
+  selectable: boolean,
 ): React.ReactNode {
   return (
     <View key={key} style={s.tableRow}>
@@ -426,7 +436,7 @@ function renderTableRow(
             ci < cells.length - 1 && s.tableCellBorderRight,
             !isLastRow && s.tableCellBorderBottom,
           ]}>
-          <Text style={isHeader ? s.tableHeadText : s.tableBodyText}>
+          <Text style={isHeader ? s.tableHeadText : s.tableBodyText} selectable={selectable}>
             {renderInline(cell, `${key}c${ci}`, onLinkPress)}
           </Text>
         </View>
@@ -439,6 +449,8 @@ interface DetailsBlockProps {
   summary: string;
   body: string[];
   onLinkPress: (url: string, title: string) => void;
+  /** Make the expanded body's prose selectable (long-press → Copy / Select-all). */
+  selectable: boolean;
 }
 
 /**
@@ -446,7 +458,7 @@ interface DetailsBlockProps {
  * contract, not a default that happens to start false — so a reader always chooses to expand it
  * rather than being handed the spoiler up front.
  */
-function DetailsBlock({summary, body, onLinkPress}: DetailsBlockProps): React.JSX.Element {
+function DetailsBlock({summary, body, onLinkPress, selectable}: DetailsBlockProps): React.JSX.Element {
   const [open, setOpen] = useState(false);
   return (
     <View style={s.details}>
@@ -456,7 +468,7 @@ function DetailsBlock({summary, body, onLinkPress}: DetailsBlockProps): React.JS
       </Pressable>
       {open && (
         <View style={s.detailsBody}>
-          <Text style={s.detailsBodyText}>
+          <Text style={s.detailsBodyText} selectable={selectable}>
             {body.map((line, li) => (
               <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `db${li}`, onLinkPress)}</Text>
             ))}
@@ -602,6 +614,7 @@ export function RichText({
   imageMetas,
   paragraphSpacing,
   flow,
+  selectable,
 }: RichTextProps): React.JSX.Element {
   const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
   const onLinkPress = (url: string, title: string): void => setDlg({url, title});
@@ -637,6 +650,9 @@ export function RichText({
   // prose. A clamped/flowed teaser (feed card) instead keeps a single Text so numberOfLines can clamp
   // and white-space:normal cards fill every line, and collects its media at the bottom (below).
   const full = !numberOfLines && !flow;
+  // Reader-copy: selection defaults ON for a full body (a post/comment/message being read) and OFF
+  // for a clamped/flowed teaser (whose tap opens the post). A caller can force either way.
+  const canSelect = selectable ?? full;
 
   // Render one text chunk (a run of prose between inline media) as paragraphs-with-spacing or grouped
   // blocks. Returns null for an empty/whitespace-only chunk so media that abuts media leaves no gap.
@@ -654,7 +670,7 @@ export function RichText({
         const paraStyle = [style, dirAlign(firstStrongDir(para))];
         return (
           <View key={`${keyBase}p${pi}`} style={wrapStyle}>
-            {blocks.map((b, bi) => renderBlock(b, `${keyBase}p${pi}b${bi}`, paraStyle, onLinkPress))}
+            {blocks.map((b, bi) => renderBlock(b, `${keyBase}p${pi}b${bi}`, paraStyle, onLinkPress, canSelect))}
           </View>
         );
       });
@@ -663,7 +679,7 @@ export function RichText({
     const blocks = groupBlocks(t.split('\n'));
     const blockStyle = [style, dirAlign(firstStrongDir(t))];
     return (
-      <View key={keyBase}>{blocks.map((b, bi) => renderBlock(b, `${keyBase}b${bi}`, blockStyle, onLinkPress))}</View>
+      <View key={keyBase}>{blocks.map((b, bi) => renderBlock(b, `${keyBase}b${bi}`, blockStyle, onLinkPress, canSelect))}</View>
     );
   };
 
@@ -688,7 +704,7 @@ export function RichText({
     // paragraph's first-strong direction (the teaser's lead).
     const lines = (flow ? compact.replace(/\s*\n+\s*/g, ' ') : compact).split('\n');
     bodyContent = (
-      <Text style={[style, dirAlign(firstStrongDir(compact))]} numberOfLines={numberOfLines}>
+      <Text style={[style, dirAlign(firstStrongDir(compact))]} numberOfLines={numberOfLines} selectable={canSelect}>
         {lines.map((line, li) => (
           <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress)}</Text>
         ))}

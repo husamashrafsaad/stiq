@@ -386,3 +386,30 @@ describe('New dialect blocks — pullquote / footer / task / details / table', (
     });
   });
 });
+
+describe('reader-copy text selection (selectable)', () => {
+  // A body being READ (post detail, comment, chat bubble, channel message) renders in full mode, so
+  // its prose is `selectable` — long-press starts a selection and the system Copy / Select-all bar
+  // appears. A clamped/flowed feed teaser is NOT, because its tap opens the post.
+  it('a FULL body is selectable by default (long-press → Copy / Select-all)', () => {
+    expect(renderBody('a paragraph worth copying')).toContain('"selectable":true');
+  });
+
+  it('block constructs (list / quote / table) are selectable too', () => {
+    expect(renderBody('- one\n- two')).toContain('"selectable":true');
+    expect(renderBody('> a quoted line')).toContain('"selectable":true');
+    expect(renderBody('| A | B |\n|---|---|\n| 1 | 2 |')).toContain('"selectable":true');
+  });
+
+  it('a clamped/flowed feed teaser is NOT selectable (its tap opens the post)', () => {
+    expect(renderBody('a teaser body', {flow: true, numberOfLines: 3})).not.toContain('"selectable":true');
+  });
+
+  it('selection can be forced OFF on a full body via the prop', () => {
+    expect(renderBody('a paragraph', {selectable: false})).not.toContain('"selectable":true');
+  });
+
+  it('selection can be forced ON for a teaser via the prop', () => {
+    expect(renderBody('a teaser body', {flow: true, numberOfLines: 3, selectable: true})).toContain('"selectable":true');
+  });
+});
