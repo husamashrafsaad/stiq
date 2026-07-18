@@ -50,6 +50,7 @@ import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
+import {dockDefaultTab} from '../dockPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
@@ -701,7 +702,11 @@ export function MainScreen({
       });
     }
   }, []);
-  const [tab, setTab] = useState<Tab>('feed');
+  // The app opens on the user's persisted default tab (the last dock item they chose — see
+  // BottomDock/dockPrefs). The prefs mirror is eager-loaded during loadWorkspaceState (splash-
+  // gated), so this lazy initializer reads the hydrated value on first mount; a fresh install
+  // (or tests with empty storage) falls back to 'feed'.
+  const [tab, setTab] = useState<Tab>(() => dockDefaultTab());
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
   // FIX 2 (tab-switch scroll restore): each top-level tab body unmounts on tab switch
