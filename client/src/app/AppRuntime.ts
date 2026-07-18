@@ -524,6 +524,30 @@ function parseMirrorsEvent(content: string): RelayEntry[] | null {
  */
 const DM_WRAP_PRUNE_AGE_SECONDS = 3 * 24 * 60 * 60;
 
+/**
+ * Optimistic roster overlay (session-only). An admin action (promote/demote/kick/approve/deny)
+ * publishes a NIP-29 management event, but the roster UI derives from relay-generated 39001/39002/
+ * 39004 state — a full Tor round-trip away. The overlay lets the three UI-facing getters reflect the
+ * intended change INSTANTLY, then be reconciled against (and superseded by) the relay's fresh state,
+ * or reverted the moment the relay rejects the publish. Never touches the crypto readers, which must
+ * only ever act on relay-confirmed truth.
+ */
+type RosterOp = 'promote' | 'demote' | 'kick' | 'approve' | 'deny';
+interface RosterOverlayEntry {
+  op: RosterOp;
+  /** The signed management event's id — its outbox status gates apply-vs-revert. */
+  eventId: string;
+  /** Wall-clock stamp (Date.now) for opportunistic GC of stale intent. */
+  at: number;
+}
+
+/**
+ * Opportunistic GC horizon: an overlay entry the relay never reconciled (a dropped publish, a relay
+ * that silently ignored the management event) must not pin the UI forever. On any reconcile, entries
+ * older than this are dropped regardless of whether the fresh relay state reflects them.
+ */
+const ROSTER_OVERLAY_TTL_MS = 15 * 60 * 1000;
+
 export interface AppRuntimeDeps {
   /** Hardware-backed secure storage, or null when unavailable (→ onboarding). */
   secureStorage: SecureStorage | null;
@@ -1180,6 +1204,16 @@ export class AppRuntime {
    * kickGroupMember — never double-rotates when its resulting member-list shrink arrives.
    */
   private readonly _rotatedOut = new Map<string, Set<string>>();
+  /**
+   * Session-only optimistic roster overlay: groupId → pubkey → the latest admin-action intent for
+   * that pubkey. Applied ONLY at the three UI-facing getters (getGroupMembers/getGroupAdmins/
+   * getJoinRequestQueue) so promote/demote/kick/approve/deny reflect before the relay's 39001/39002/
+   * 39004 round-trip; reconciled + GC'd on incoming relay state ({@link reconcileRosterOverlay}) and
+   * reverted the instant its publish is terminally 'rejected'. NEVER persisted, NEVER read by the
+   * crypto readers (space-key delivery/rotation act on relay-confirmed truth only). Cleared on
+   * community/account switch (clearSwitchCaches), like {@link _rotatedOut}.
+   */
+  private readonly _rosterOverlay = new Map<string, Map<string, RosterOverlayEntry>>();
   /** Per-(space:member) highest space-key epoch THIS device has wrapped+delivered as a 30079 — the
    *  dedupe behind {@link maybeDeliverKeyToNewMembers}. Hydrated per slot; persisted best-effort. */
   private _deliveredKeyTo = new Map<string, number>();
@@ -6068,9 +6102,23 @@ export class AppRuntime {
 
   /** Admin action: add (or, with asAdmin, promote) a user to a group. For a private/encrypted space,
    * deliver the CURRENT-epoch key to the new member so they can immediately read + post. */
-  async addGroupMember(groupId: string, pubkey: string, asAdmin = false): Promise<void> {
+  async addGroupMember(
+    groupId: string,
+    pubkey: string,
+    asAdmin = false,
+    overlayOp?: RosterOp | null,
+  ): Promise<void> {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupAddUser(groupId, pubkey, asAdmin));
+    // Stamp the optimistic overlay BEFORE publishOptimistic so its emit() already sees the intent.
+    // An explicit overlayOp (approveJoin passes 'approve') wins; otherwise a bare add promotes-or-
+    // demotes by the admin flag. The three UI getters apply it until the relay reconciles or rejects.
+    // `null` suppresses stamping entirely — the BACKGROUND invited-accept auto-approve sweep
+    // (autoApproveInvited) is not a user tap needing instant feedback, and its established UX keeps
+    // the invitee visible in getJoinRequestQueue flagged invited:true until the relay's 39002 lands.
+    if (overlayOp !== null) {
+      this.stampRosterOverlay(groupId, pubkey, overlayOp ?? (asAdmin ? 'promote' : 'demote'), event.id);
+    }
     await this.publishOptimistic(event);
     // KEY THE NEW MEMBER (availability + closes the stale-invite leak): an admin silently adding a
     // member must hand them the current key, else they can never decrypt/post. Delivering the CURRENT
@@ -6116,6 +6164,9 @@ export class AppRuntime {
   async kickGroupMember(groupId: string, pubkey: string): Promise<void> {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupRemoveUser(groupId, pubkey));
+    // Stamp the optimistic 'kick' BEFORE publishOptimistic (so its emit() sees it) and BEFORE the
+    // rotate/revoke side effects below, which are unchanged and keep reading relay-confirmed truth.
+    this.stampRosterOverlay(groupId, pubkey, 'kick', event.id);
     await this.publishOptimistic(event);
     // For a PRIVATE space, rotate the shared key so the removed member can't read post-removal
     // messages. Mint epoch+1, store it locally, and deliver it (NIP-44-wrapped per member) to every
@@ -6296,7 +6347,9 @@ export class AppRuntime {
 
   /** Admin action: approve a pending join request (adds the user as a plain member). */
   async approveJoin(groupId: string, pubkey: string): Promise<void> {
-    await this.addGroupMember(groupId, pubkey, false);
+    // Pass 'approve' so the overlay stamps an approve (adds to members + drops from the pending
+    // queue) rather than being mis-stamped 'demote' by addGroupMember's asAdmin=false default.
+    await this.addGroupMember(groupId, pubkey, false, 'approve');
   }
 
   /**
@@ -6310,6 +6363,9 @@ export class AppRuntime {
   async denyJoin(groupId: string, pubkey: string): Promise<void> {
     if (!this.identity) return;
     const event = await this.identity.sign(buildGroupRemoveUser(groupId, pubkey));
+    // Kick and deny share the 9001 wire kind, so the overlay op is the only discriminator: stamp
+    // 'deny' here (drops from the pending queue) vs kickGroupMember's 'kick' (drops from members).
+    this.stampRosterOverlay(groupId, pubkey, 'deny', event.id);
     await this.publishOptimistic(event);
   }
 
@@ -6491,8 +6547,20 @@ export class AppRuntime {
     note?: string;
     invited: boolean;
   }[] {
-    const pending = groupPendingOf(this.deps.store, groupId);
+    let pending = groupPendingOf(this.deps.store, groupId);
     if (pending.length === 0) return [];
+    // Optimistic overlay: an approve or deny still awaiting the relay's 39004 must drop from the
+    // review queue at once. A terminally-rejected publish (rosterOverlayApplies=false) keeps the
+    // entry, so a bounced approve/deny reverts the row back into the queue.
+    const overlay = this._rosterOverlay.get(groupId);
+    if (overlay) {
+      pending = pending.filter(pk => {
+        const entry = overlay.get(pk);
+        if (!entry || !this.rosterOverlayApplies(entry)) return true;
+        return entry.op !== 'approve' && entry.op !== 'deny';
+      });
+      if (pending.length === 0) return [];
+    }
     const raw = latestJoinRequests(this.deps.store, groupId);
     const invited = new Set(this.getSpaceInvited(groupId).map(i => i.p));
     return pending.map(pk => {
@@ -6783,7 +6851,10 @@ export class AppRuntime {
       const guard = `${groupId}:${pk}`;
       if (this._autoApproved.has(guard)) continue;
       this._autoApproved.add(guard);
-      void this.approveJoin(groupId, pk);
+      // Silent approve (overlayOp=null): a background sweep, not a user tap, so it must NOT stamp the
+      // optimistic overlay — that would drop the invitee from getJoinRequestQueue, whereas the
+      // invited-accept UX keeps them flagged invited:true in the strip until the relay's 39002 lands.
+      void this.addGroupMember(groupId, pk, false, null);
     }
   }
 
@@ -6875,14 +6946,79 @@ export class AppRuntime {
     return groupStateOf(this.deps.store, groupId);
   }
 
-  /** Member pubkeys of a group (from the relay's latest 39002). */
-  getGroupMembers(groupId: string): string[] {
-    return groupMembersOf(this.deps.store, groupId);
+  // ── Optimistic roster overlay (see {@link _rosterOverlay}) ──────────────────────────────────
+
+  /** Record the latest admin-action intent for a pubkey in a group so the UI getters reflect it at
+   *  once. Keyed by pubkey — a newer op for the same member replaces any older one. */
+  private stampRosterOverlay(groupId: string, pubkey: string, op: RosterOp, eventId: string): void {
+    let byPk = this._rosterOverlay.get(groupId);
+    if (!byPk) this._rosterOverlay.set(groupId, (byPk = new Map()));
+    byPk.set(pubkey, {op, eventId, at: Date.now()});
   }
 
-  /** Admin pubkeys of a group (from the relay's latest 39001). */
+  /**
+   * Whether an overlay entry should still be applied by the getters. It applies unless its publish
+   * is TERMINALLY 'rejected' (the relay's OK frame said no — the instant-revert path). A non-terminal
+   * 'failed' (ambiguous timeout, auto-retried) KEEPS applying, matching the message-bubble send-status
+   * convention; a missing status (still in flight / already confirmed-and-swept) also applies.
+   */
+  private rosterOverlayApplies(entry: RosterOverlayEntry): boolean {
+    return this.outbox.statuses().get(entry.eventId) !== 'rejected';
+  }
+
+  /**
+   * Reconcile a group's overlay against fresh relay state (called from handleIncomingEvent on an
+   * incoming 39001/39002/39004): drop each entry whose semantic outcome the relay now reflects, plus
+   * opportunistic GC of entries older than {@link ROSTER_OVERLAY_TTL_MS}. No emit needed — the state
+   * event's own save→emit re-renders. Reads relay-confirmed truth ONLY (never the overlaid getters).
+   */
+  private reconcileRosterOverlay(groupId: string): void {
+    const overlay = this._rosterOverlay.get(groupId);
+    if (!overlay) return;
+    const admins = new Set(groupAdminsOf(this.deps.store, groupId));
+    const members = new Set(groupMembersOf(this.deps.store, groupId));
+    const pending = new Set(groupPendingOf(this.deps.store, groupId));
+    const now = Date.now();
+    for (const [pk, entry] of overlay) {
+      let reflected = false;
+      switch (entry.op) {
+        case 'promote': reflected = admins.has(pk); break;
+        case 'demote': reflected = !admins.has(pk); break;
+        case 'kick': reflected = !members.has(pk); break;
+        case 'approve': reflected = members.has(pk); break;
+        case 'deny': reflected = !pending.has(pk); break;
+      }
+      if (reflected || now - entry.at > ROSTER_OVERLAY_TTL_MS) overlay.delete(pk);
+    }
+    if (overlay.size === 0) this._rosterOverlay.delete(groupId);
+  }
+
+  /** Member pubkeys of a group (relay's latest 39002, with the optimistic roster overlay applied). */
+  getGroupMembers(groupId: string): string[] {
+    const base = groupMembersOf(this.deps.store, groupId);
+    const overlay = this._rosterOverlay.get(groupId);
+    if (!overlay) return base;
+    const set = new Set(base);
+    for (const [pk, entry] of overlay) {
+      if (!this.rosterOverlayApplies(entry)) continue;
+      if (entry.op === 'kick') set.delete(pk);
+      else if (entry.op === 'approve') set.add(pk);
+    }
+    return [...set];
+  }
+
+  /** Admin pubkeys of a group (relay's latest 39001, with the optimistic roster overlay applied). */
   getGroupAdmins(groupId: string): string[] {
-    return groupAdminsOf(this.deps.store, groupId);
+    const base = groupAdminsOf(this.deps.store, groupId);
+    const overlay = this._rosterOverlay.get(groupId);
+    if (!overlay) return base;
+    const set = new Set(base);
+    for (const [pk, entry] of overlay) {
+      if (!this.rosterOverlayApplies(entry)) continue;
+      if (entry.op === 'promote') set.add(pk);
+      else if (entry.op === 'demote') set.delete(pk);
+    }
+    return [...set];
   }
 
   /** Whether the current user is an admin of the group. */
@@ -7563,6 +7699,7 @@ export class AppRuntime {
     this._spaceEpoch.clear();
     this._spaceMemberSnapshot.clear(); // per-space member snapshot is per-community (leave-rekey)
     this._rotatedOut.clear();
+    this._rosterOverlay.clear(); // session-only optimistic admin-action intents never survive a switch
     this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext with the space keys
     this._spaceKeyDeliveryMeta.clear();
     this.uploadedMedia.clear();
@@ -8551,6 +8688,17 @@ export class AppRuntime {
     if (event.kind === GroupKind.Pending || event.kind === GroupKind.JoinRequest) {
       const gid = event.kind === GroupKind.Pending ? stateGroupId(event) : eventGroupId(event);
       if (gid) this.autoApproveInvited(gid);
+    }
+    // Fresh relay roster state (39001 admins / 39002 members / 39004 pending) is authoritative:
+    // retire any optimistic overlay entries it now reflects (+ GC stale intent). The state event's
+    // own notifyStoreChanged/save→emit already re-renders, so no extra emit is needed here.
+    if (
+      event.kind === GroupKind.Admins ||
+      event.kind === GroupKind.Members ||
+      event.kind === GroupKind.Pending
+    ) {
+      const gid = stateGroupId(event);
+      if (gid) this.reconcileRosterOverlay(gid);
     }
 
     // A moderator's mute list (kind-10000) may newly remove a DM peer → auto-block. Regroup the
