@@ -555,13 +555,15 @@ function PickCard({pick, onOpen}: {pick: LogPickRow; onOpen?: () => void}): Reac
       onPress={onOpen}
       accessibilityRole="button"
       accessibilityLabel={`${pick.name}, ${pick.chip} channel${pick.membersLabel ? `, ${pick.membersLabel}` : ''}`}>
-      {/* kind chip: a corner tag pinned flush to the card's top-left */}
-      <View style={s.pickChipCorner}>
-        <Text style={s.pickChipText}>{pick.chip}</Text>
-      </View>
       <GradientAvatar gradient={pick.gradient} seed={pick.seed} size={40} shape={pick.shape} />
       <View style={s.pickBody}>
-        <Text style={s.pickName} numberOfLines={1}>{pick.name}</Text>
+        <View style={s.pickNameRow}>
+          <Text style={s.pickName} numberOfLines={1}>{pick.name}</Text>
+          {/* kind chip: a pill bubble on the title row, anchored to the right edge */}
+          <View style={s.pickChip}>
+            <Text style={s.pickChipText}>{pick.chip}</Text>
+          </View>
+        </View>
         {!!pick.blurb && (
           <Text style={s.pickBlurb} numberOfLines={1}>{`“${pick.blurb}”`}</Text>
         )}
@@ -1441,27 +1443,21 @@ const s = StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 13,
-    paddingTop: 26,
-    paddingBottom: 11,
+    paddingVertical: 11,
     paddingHorizontal: 13,
   },
   pickBody: {flex: 1, minWidth: 0},
-  pickName: {fontSize: 14.5, fontWeight: weight.semibold, color: colors.textPrimary, flexShrink: 1},
-  // The kind chip, pinned as a corner tag flush to the card's top-left: the outer corner follows
-  // the card radius (13 − 1px border), the inner (bottom-right) corner gets its own small radius,
-  // and only the inner edges draw a hairline so the card's own border is never doubled.
-  pickChipCorner: {
-    position: 'absolute',
-    top: 0,
-    left: 0,
+  pickNameRow: {flexDirection: 'row', alignItems: 'center', gap: 7},
+  pickName: {fontSize: 14.5, fontWeight: weight.semibold, color: colors.textPrimary, flex: 1},
+  // The kind chip: the design's pill (radius 999, 2×7 pad, hairline border) kept on the title
+  // row but pushed to its right edge by the title's flex:1.
+  pickChip: {
     backgroundColor: colors.surfaceAlt,
-    borderBottomWidth: 1,
-    borderRightWidth: 1,
+    borderWidth: 1,
     borderColor: colors.border,
-    borderTopLeftRadius: 12,
-    borderBottomRightRadius: 9,
+    borderRadius: 999,
     paddingVertical: 2,
-    paddingHorizontal: 9,
+    paddingHorizontal: 7,
   },
   pickChipText: {
     fontSize: 10,
