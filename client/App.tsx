@@ -12,7 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StyleSheet, Text, View} from 'react-native';
+import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
@@ -3636,6 +3636,18 @@ function App(): React.JSX.Element {
 function AppWithBoundary(): React.JSX.Element {
   return (
     <ErrorBoundary>
+      {/* Make the system status bar read as an extension of the dark Stiq page (like
+          Telegram/WhatsApp) rather than an opaque black strip. Mounted once at the root so it
+          covers every screen — splash, onboarding, lock, and the feed shell — and every platform:
+          • Android: backgroundColor paints the status-bar strip colors.bg (#111111). This mirrors
+            the android:statusBarColor set on AppTheme (values/styles.xml), which additionally paints
+            it correctly on the very first native frame before React mounts (no black flash).
+          • iOS: backgroundColor is a no-op (the bar is a transparent overlay and the #111111 root
+            SafeAreaView already shows through), but barStyle="light-content" forces the
+            clock/battery/wifi icons light so they're legible on the dark page regardless of the
+            device's light/dark setting — the app is dark-only. UIViewControllerBasedStatusBarAppearance
+            is NO in Info.plist, so this sets the style app-wide. */}
+      <StatusBar barStyle="light-content" backgroundColor={colors.bg} translucent={false} />
       <App />
     </ErrorBoundary>
   );
