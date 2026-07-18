@@ -19,6 +19,8 @@ import {
   setContentKeyStorage,
   storeContentEpochKey,
   loadContentKeys,
+  parseContentEpochDoc,
+  CONTENT_EPOCH_D_TAG,
 } from './contentKey';
 import {mintGroupKey, encryptForSpace} from '../channels/groupCrypto';
 import {newTokenKeypair} from './holderProof';
@@ -188,5 +190,24 @@ describe('BlindSigner content sealing + round-trip', () => {
     expect(isSealedContent(spaceMsg)).toBe(false);
     expect(resolveContent(spaceMsg)).toEqual({text: 'ciphertext', locked: false});
     expect(contentLockState(spaceMsg)).toBe('');
+  });
+});
+
+describe('parseContentEpochDoc (stiq:content-epoch announcement, #4)', () => {
+  it('has the wire d-tag the organizer publishes', () => {
+    expect(CONTENT_EPOCH_D_TAG).toBe('stiq:content-epoch');
+  });
+
+  it('reads a well-formed announcement', () => {
+    expect(parseContentEpochDoc(JSON.stringify({epoch: 7, rotateEvery: 500}))).toEqual({epoch: 7});
+    expect(parseContentEpochDoc(JSON.stringify({epoch: 0}))).toEqual({epoch: 0});
+  });
+
+  it('rejects malformed / negative / non-integer / foreign docs', () => {
+    expect(parseContentEpochDoc('not json')).toBeNull();
+    expect(parseContentEpochDoc(JSON.stringify({epoch: -1}))).toBeNull();
+    expect(parseContentEpochDoc(JSON.stringify({epoch: 1.5}))).toBeNull();
+    expect(parseContentEpochDoc(JSON.stringify({epoch: '3'}))).toBeNull();
+    expect(parseContentEpochDoc(JSON.stringify({notEpoch: 1}))).toBeNull();
   });
 });

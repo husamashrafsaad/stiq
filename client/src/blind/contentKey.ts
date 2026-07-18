@@ -34,6 +34,30 @@ import type {SecureStorage} from '../keys/keystore';
 /** A content epoch key is exactly 32 bytes — the NIP-44 v2 conversation-key width. */
 export const CONTENT_KEY_BYTES = 32;
 
+/**
+ * kind-30078 `d` tag under which the organizer announces the CURRENT content epoch (the window new
+ * posts seal under) so a writing client can provision that epoch's key before composing. Signed by the
+ * organizer, ingested client-side in AppRuntime.applyOrgConfig. MUST match the organizer's
+ * `signConfig('stiq:content-epoch', …)` (issuer/organizer-server.mjs publishContentEpoch).
+ */
+export const CONTENT_EPOCH_D_TAG = 'stiq:content-epoch';
+
+/**
+ * Parse a `stiq:content-epoch` doc body `{epoch, rotateEvery}`. Returns the announced current epoch
+ * (a non-negative integer) or null for a malformed/foreign doc. `rotateEvery` is advisory (the client
+ * doesn't rotate — the organizer does) so it is not surfaced.
+ */
+export function parseContentEpochDoc(content: string): {epoch: number} | null {
+  try {
+    const raw = JSON.parse(content) as {epoch?: unknown};
+    const epoch = raw?.epoch;
+    if (typeof epoch === 'number' && Number.isInteger(epoch) && epoch >= 0) return {epoch};
+  } catch {
+    // malformed → ignore, leave state untouched
+  }
+  return null;
+}
+
 let _storage: SecureStorage | null = null;
 
 /** Wire the secure storage backing content epoch keys (app init). Idempotent. */

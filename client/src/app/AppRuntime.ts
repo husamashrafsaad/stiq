@@ -38,6 +38,8 @@ import {
   setContentEpochKey,
   storeContentEpochKey,
   hasContentEpochKey,
+  CONTENT_EPOCH_D_TAG,
+  parseContentEpochDoc,
 } from '../blind/contentKey';
 import {
   clearAuthorCache,
@@ -882,6 +884,13 @@ export class AppRuntime {
    *  to the active slot in lock-step with the posting/read wallets and only drawn/spent once token
    *  domain separation + content sealing are on. Null on builds without secure storage. */
   private mediaWallets: Map<MediaPurpose, EpochWallet> | null = null;
+  /** The organizer's announced CURRENT content epoch (kind-30078 stiq:content-epoch) — the window new
+   *  posts seal under (censorable reads, #4). Null until the organizer runs content sealing. Read by
+   *  {@link ensureWriteEpoch} to provision the write key so seal-on-write works. */
+  private _announcedContentEpoch: number | null = null;
+  /** In-flight guard for ensureWriteEpoch so overlapping relay syncs don't each spend a read token
+   *  provisioning the SAME epoch (mirrors _lowWaterRefillInFlight). */
+  private _writeEpochProvisionInFlight = false;
   /** Signs blind-eligible content (feed posts/comments/reactions/polls/voice) as relay-blind when
    *  the community is provisioned; falls back to plain npub signing otherwise. */
   private contentSigner: BlindSigner | null = null;
@@ -2319,6 +2328,31 @@ export class AppRuntime {
     return {ok: true};
   }
 
+  /**
+   * Provision the CURRENT content epoch's key so seal-on-write works (censorable reads, #4 — SHIPS
+   * DARK). Without this a member with the content-encryption flag on has no write key and would post
+   * PLAINTEXT (a leak) — so once the organizer announces `stiq:content-epoch` and the relay advertises
+   * the flag, the client unlocks that epoch (spending one read token, over Tor) so BlindSigner seals
+   * new bodies under it. Idempotent + guarded so overlapping relay syncs don't each burn a token; a
+   * no-op unless the flag is on AND an epoch was announced AND it isn't already unlocked. The host
+   * calls this on relay sync alongside the proactive token top-up, passing a fresh Tor `connect`.
+   */
+  async ensureWriteEpoch(connect: () => RelaySocket): Promise<void> {
+    if (!this._relayCaps.enforcedFlags.contentEncryption) return; // dark-ship master gate
+    const epoch = this._announcedContentEpoch;
+    if (epoch === null || !Number.isInteger(epoch) || epoch < 0) return;
+    if (hasContentEpochKey(epoch)) return; // already unlocked → we can already write under it
+    if (this._writeEpochProvisionInFlight) return;
+    this._writeEpochProvisionInFlight = true;
+    try {
+      await this.unlockContentEpoch(connect, epoch); // spends one read token; caps-gated + idempotent
+    } catch {
+      // best-effort background provision — a later sync retries
+    } finally {
+      this._writeEpochProvisionInFlight = false;
+    }
+  }
+
   /** Persist my DM reactions so they survive a restart (the peer's copy lives in the wrap cache). */
   private async saveDmReactions(): Promise<void> {
     if (!this.deps.secureStorage) return;
@@ -2607,6 +2641,10 @@ export class AppRuntime {
     this.reasons = active?.reasons ?? DEFAULT_REASONS;
     this.ranking = active?.ranking ?? DEFAULT_RANKING;
     this.activeOrganizerPubkey = active?.organizerPubkey;
+    // Pick up the last-known content epoch (censorable reads, #4) for the ACTIVE community so a
+    // returning member can provision the write key before a fresh announcement arrives. Absent until
+    // the organizer runs content sealing.
+    this._announcedContentEpoch = active?.contentEpoch ?? null;
     // v3: the shared community key rides in the community record (per-community secret). Re-read it
     // on every switch so a blind-posting consumer always sees the ACTIVE community's key.
     this.activeCommunityKey = active?.communityKey;
@@ -7660,6 +7698,17 @@ export class AppRuntime {
         this.audioRules = v;
         setActiveAudioRules(v);
         return {audioRules: v};
+      }
+      case CONTENT_EPOCH_D_TAG: {
+        // The organizer's announced CURRENT content epoch (censorable reads, #4). Remember it so
+        // ensureWriteEpoch can provision the write key before composing — otherwise a member with the
+        // content-encryption flag on would seal under a stale/absent key. The created_at rollback guard
+        // in handleIncomingEvent already blocks a mirror replaying an OLDER announcement, so the epoch
+        // only ever moves forward. Persisted so a returning member knows which epoch to provision.
+        const v = parseContentEpochDoc(content);
+        if (!v) return null;
+        this._announcedContentEpoch = v.epoch;
+        return {contentEpoch: v.epoch};
       }
       case REASONS_D_TAG: {
         const v = parseReasonsEvent(content);

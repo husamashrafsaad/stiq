@@ -2576,6 +2576,16 @@ function App(): React.JSX.Element {
             // useful background task out of the initial relay history burst; on-demand draws still
             // run immediately if the user posts before sync finishes.
             maybeDrawTokens();
+            // Content sealing (censorable reads, #4 — ships dark): provision the current content
+            // epoch's key so new posts seal on write. Inert unless the relay advertises content
+            // encryption AND the organizer announced an epoch; guarded + idempotent inside. Uses its
+            // own fresh Tor socket bound to the active relay, same isolation as the token draw.
+            if (activeRelayUrl) {
+              const relayUrl = activeRelayUrl;
+              void runtime
+                .ensureWriteEpoch(() => createTorRelaySocket(manager, relayUrl))
+                .catch(() => {});
+            }
             // T1: TTL push-registration heartbeat (debounced ~hourly inside). Flag-gated → inert off.
             if (PUSH_UNIFIEDPUSH) {
               pushHeartbeat();

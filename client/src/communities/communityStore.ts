@@ -117,6 +117,12 @@ export interface EnrolledCommunity {
   picReadIssuerPublicKey?: string;
   audWriteIssuerPublicKey?: string;
   audReadIssuerPublicKey?: string;
+  /**
+   * The organizer's announced CURRENT content epoch (kind-30078 d=stiq:content-epoch) — the window
+   * new posts seal under (censorable reads, #4). Live-updated; persisted so a returning member knows
+   * which epoch to provision before composing. Absent until the organizer runs content sealing.
+   */
+  contentEpoch?: number;
   /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels (updated live via kind-30078 d=stiq:labels). */
