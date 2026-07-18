@@ -1,9 +1,46 @@
 # Media token domains + censorable reads — implementation spec
 
-Status: **Phases 1–3 shipped** (commit `1d8dabb` on `claude/media-tokens`). Phases 4–6 specced
-here, grounded in a live-code recon (2026-07-18). Everything below ships **dark** (byte-identical
-to today until an operator flips config) and is activated by a **coordinated migration** (§6),
-because the flip locks out clients that predate it.
+Status: **Phases 1–3 shipped** (`1d8dabb`). **Phase 4a shipped** (`5034043` — media issuer keys).
+**Phase 5a shipped** (`879132b` — read-revocation gate). **Round 3 (this doc's update):** Phase 4b
+(client media wallets + draws), Phase 4c (relay write-domain verification), Phase 5b client link
+(write-epoch provisioning), and Phase 6 deploy config are now BUILT (all dark). Everything ships
+**dark** (byte-identical until an operator flips config) and is activated by a **coordinated
+migration** (§6), because the flip locks out clients that predate it.
+
+## Round-3 delivery (2026-07-18) — what is now built vs deferred
+
+**BUILT (dark, verified):**
+- **4b** — `client/src/blind/mediaWallets.ts`: four `EpochWallet`s (picture/audio × write/read) keyed
+  by `MediaPurpose`, distinct storage bases; `drawExchange` purpose union widened to 6 with per-purpose
+  issuer-key routing + reader-auth on the READ family; join code `pwk/prk/awk/ark` parsed/persisted;
+  AppRuntime constructs/rebuilds/fingerprint-binds/wipes the four wallets in lock-step.
+- **4c** — relay `postingKeysForDomain(stiq_dom)` routes a media-claiming post to
+  `picture_write_issuer_public_keys` / `audio_write_issuer_public_keys` (config), falling back to the
+  posting keys when unconfigured (byte-identical). Single spent-set kept (key-set routing already
+  blocks cross-domain reuse).
+- **5b client link** — `stiq:content-epoch` ingestion (`CONTENT_EPOCH_D_TAG` + `parseContentEpochDoc`)
+  + `AppRuntime.ensureWriteEpoch(connect)` provisions the current epoch's key on relay sync so
+  seal-on-write actually runs. **Correction to the stale notes below:** the organizer epoch-drive
+  (`publishContentEpoch` + `startContentEpochWatcher`) AND the locked-body tap UI (`onUnlockContent` →
+  `unlockContentEpoch`, wired App.tsx → MainScreen → FeedList → PostCard) were ALREADY built — the
+  "no UI / drive not wired" claims in §5a/§5b are obsolete.
+- **6 deploy** — `deploy/stiq-up.sh` §9b now wires `picture_write`/`audio_write` issuer keys into the
+  relay config under domain sep; a new guarded `STIQ_CONTENT_ENCRYPTION=1` opt-in (default 0) sets
+  `content_encryption` + `read_auth_required` on the relay and `STIQ_READ_AUTH` on the organizer, with
+  a loud one-way-flip guardrail.
+
+**DEFERRED (documented, not built) — the "media-token activation" bundle:**
+- **4d auto-draw/attach/spend** — the media wallets are drawable + relay-verifiable + siloed, but the
+  compose path does not yet auto-DRAW media-write tokens, attach the `stiq_dom` tag + spend them on a
+  media post, nor spend a media-READ token on view. This needs proactive media-wallet stocking + a
+  BlindSigner seam that spends a media wallet for a blob. It is dark-only (needs media issuer keys +
+  relay media-write issuers) and belongs with the same operator activation as sealing.
+- **Per-media separate epoch keys** — media currently seals under the SINGLE content epoch (unlocked
+  by a `read` token). For a picture-read/audio-read token to unlock media SPECIFICALLY, media must be
+  sealed under a per-domain epoch key (4× the organizer custody). Core censorship works without it
+  (single content epoch + read-revocation gate).
+- **Production flip** — turning `content_encryption` on against the live fleet remains a deliberate
+  operator step AFTER members update (§6). Not automated.
 
 ## The principle (asks #3 + #4)
 

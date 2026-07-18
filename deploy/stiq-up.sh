@@ -144,6 +144,20 @@ STIQ_VANGUARDS="${STIQ_VANGUARDS:-0}"
 #   (see step 9b below) — so enabling it here does the whole coordinated rollout in one run.
 TOKEN_DOMAIN_SEP="${STIQ_TOKEN_DOMAIN_SEP:-0}"
 
+# Censorable reads (asks #4). When 1, the organizer enforces read-auth (STIQ_READ_AUTH) so it can
+# refuse a read-REVOKED member's read-token draws, and the relay ADVERTISES content_encryption +
+# read_auth_required so clients seal post bodies and carry a reader-auth on read draws. POSTING stays
+# blind + uncensorable regardless (write draws never carry reader-auth); the most a mod can do to a
+# poster is ban → advisory mod-log. OFF by default: read draws stay anonymous, bodies stay plaintext,
+# byte-identical to today.
+#   ⚠ ONE-WAY, FLEET-COORDINATED FLIP: once the relay advertises content_encryption, updated clients
+#   SEAL new post bodies — a client that predates sealing can no longer read them. NEVER enable this
+#   the instant the binary swaps. The correct order (see MEDIA_TOKENS_CENSORABLE_READS_SPEC.md §6):
+#   (1) ship the sealing-aware client, (2) let members update, (3) THEN re-run with
+#   STIQ_CONTENT_ENCRYPTION=1. Requires token domain separation (STIQ_TOKEN_DOMAIN_SEP=1) so read
+#   tokens are drawn under K_read.
+CONTENT_ENCRYPTION="${STIQ_CONTENT_ENCRYPTION:-0}"
+
 # Real push over Tor (T1). When 1, deploy an off-the-shelf ntfy server + the keyless pushwatcher
 # (relay/cmd/pushwatcher) as systemd units, add HiddenServicePort lines for both onto the RELAY onion,
 # and write push_watcher_onion/push_ntfy_onion into the relay config (which flows into NIP-11 on the
@@ -1389,6 +1403,7 @@ Environment=STIQ_ENROLL_POW=${ENROLL_POW}
 # Token domain separation (mints posting/read tokens under dedicated keys). OFF (0) by default; when
 # on, step 9b below fetches the resulting posting/binding public keys and wires them into the relay.
 Environment=STIQ_TOKEN_DOMAIN_SEP=${TOKEN_DOMAIN_SEP}
+Environment=STIQ_READ_AUTH=${CONTENT_ENCRYPTION}
 # Dashboard binds loopback only; a Tor onion (with client auth) or SSH tunnel fronts it.
 Environment=STIQ_BIND=127.0.0.1
 Environment=STIQ_COMMUNITY_NAME=${COMMUNITY_NAME}
@@ -1508,6 +1523,15 @@ with open(path) as f:
 # credential, even once K_post exists.
 cfg['posting_issuer_public_keys'] = [to_pem(resp['postPubKey'])]
 cfg['binding_issuer_public_keys'] = [to_pem(resp['enrollPubKey'])]
+# Media WRITE-token domain separation (asks #3/#4): a post CLAIMING stiq_dom=picture/audio must
+# verify against K_picwrite / K_audwrite. Only wired when the organizer surfaced the keys (it does
+# under domain sep). Absent ⇒ the relay falls back to the posting keys for that domain (byte-identical),
+# so an organizer that predates media keys stays valid. Media READ tokens never touch relay admission
+# (reads are metered at the organizer), so there is no picture/audio read key in the relay config.
+if resp.get('picWritePubKey'):
+    cfg['picture_write_issuer_public_keys'] = [to_pem(resp['picWritePubKey'])]
+if resp.get('audWritePubKey'):
+    cfg['audio_write_issuer_public_keys'] = [to_pem(resp['audWritePubKey'])]
 tmp = path + '.tmp'
 with open(tmp, 'w') as f:
     json.dump(cfg, f, indent=2)
@@ -1562,6 +1586,38 @@ removing posting_issuer_public_keys/binding_issuer_public_keys from ${CONFIG_PAT
 EOM
 )"
   fi
+fi
+
+# ── 9c. Censorable-reads activation (asks #4) — OFF by default, a deliberate fleet-coordinated flip.
+# When STIQ_CONTENT_ENCRYPTION=1 the relay ADVERTISES content_encryption + read_auth_required so
+# updated clients seal post bodies and attach a reader-auth to read draws (letting the organizer
+# refuse a read-revoked member). POSTING stays uncensorable regardless. This is ONE-WAY for a client
+# until it updates, so only enable it AFTER the sealing-aware client has shipped and members updated
+# (see MEDIA_TOKENS_CENSORABLE_READS_SPEC.md §6). Requires domain separation (read tokens = K_read).
+if [[ "$CONTENT_ENCRYPTION" == "1" ]]; then
+  [[ "$TOKEN_DOMAIN_SEP" == "1" ]] \
+    || die "STIQ_CONTENT_ENCRYPTION=1 requires STIQ_TOKEN_DOMAIN_SEP=1 (read tokens must be drawn under K_read). Re-run with both set."
+  say "Censorable reads are ON — advertising content_encryption + read_auth_required on the relay..."
+  STIQ_INSTALLER_CONFIG_PATH="$CONFIG_PATH" python3 - <<'PY' \
+    || die "failed to set content_encryption/read_auth_required in the relay config."
+import json, os
+path = os.environ['STIQ_INSTALLER_CONFIG_PATH']
+with open(path) as f:
+    cfg = json.load(f)
+cfg['content_encryption'] = True
+cfg['read_auth_required'] = True
+tmp = path + '.tmp'
+with open(tmp, 'w') as f:
+    json.dump(cfg, f, indent=2)
+    f.write('\n')
+os.replace(tmp, path)
+PY
+  chmod 600 "$CONFIG_PATH"
+  systemctl restart stiq-relay.service
+  sleep 1
+  [[ "$(systemctl is-active stiq-relay.service || true)" == "active" ]] \
+    || die "stiq-relay failed to restart with content_encryption on — check: journalctl -u stiq-relay -n 50"
+  say "Censorable reads verified: relay advertises content_encryption + read_auth_required."
 fi
 
 # Relay loopback smoke test (WebSocket upgrade → 101).
