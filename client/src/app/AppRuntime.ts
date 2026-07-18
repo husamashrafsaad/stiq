@@ -1105,8 +1105,9 @@ export class AppRuntime {
    * per identity slot (a 9021 is signed by one npub). Loaded in loadWorkspaceState.
    */
   private myJoinRequests: Record<string, MyJoinRequest> = {};
-  /** Space ids whose incoming invite was dismissed with "Not now" (local-only; per slot). */
-  private dismissedInvites = new Set<string>();
+  /** "Not now" invite dismissals: space id → the dismissed invite's `at` (local-only; per slot).
+   *  A strictly newer invite (a deliberate re-invite) re-surfaces the card. */
+  private dismissedInvites = new Map<string, number>();
   /**
    * Incoming space invites lifted off decrypted DM bodies (the SOH-i frame; see ingestDecrypted),
    * newest per space. Session-lived — rebuilt from the decrypted-wrap cache each run, exactly like
@@ -1977,7 +1978,7 @@ export class AppRuntime {
       loadJoinedGroups(slotId).then(g => { this.joinedGroups = new Set(g); }),
       // My outstanding join requests + dismissed invites (membership handoff) — same slot siloing.
       loadMyJoinRequests(slotId).then(m => { this.myJoinRequests = m; }),
-      loadDismissedInvites(slotId).then(ids => { this.dismissedInvites = new Set(ids); }),
+      loadDismissedInvites(slotId).then(m => { this.dismissedInvites = new Map(Object.entries(m)); }),
       // Which (space, member) pairs this admin device has already keyed (30079) — the dedupe
       // behind the member-arrival key backfill, persisted so cold starts don't re-deliver.
       loadDeliveredSpaceKeys(slotId).then(m => { this._deliveredKeyTo = new Map(Object.entries(m)); }),
@@ -6536,21 +6537,28 @@ export class AppRuntime {
     // chat) sends a grantless invite — the accept then falls to the pending queue for an admin to
     // approve, exactly as before. Computed once; the per-recipient grant is signed inside the loop.
     const canGrant = !!this.myPubkey && isGroupAdminOf(this.deps.store, groupId, this.myPubkey);
-    for (const pk of pubkeys) {
-      if (pk === this.myPubkey) continue;
-      let gr: string | undefined;
-      if (canGrant) {
-        try {
-          const grant = await this.identity.sign(buildInviteGrant(groupId, pk, at + INVITE_GRANT_TTL_SECS));
-          gr = encodeInviteGrant(grant);
-        } catch {
-          // Best-effort: a failed grant just means this invitee's accept waits for an admin.
+    // Per-recipient DM sends run CONCURRENTLY, and the invites-doc publish (an unrelated resource
+    // with no dependency on the DMs landing) rides alongside: the serial version stacked K×(PoW
+    // mine + send jitter + Tor round-trip) before other admins' Invited strip even updated. Hermes
+    // is single-threaded so the PoW CPU time is unchanged — the win is the wall-clock idle time
+    // (jitter + network) overlapping across recipients. Each sendDM already renders its optimistic
+    // echo + surfaces its own failure state, so per-recipient errors stay independently visible.
+    const sends = pubkeys
+      .filter(pk => pk !== this.myPubkey)
+      .map(async pk => {
+        let gr: string | undefined;
+        if (canGrant) {
+          try {
+            const grant = await this.identity!.sign(buildInviteGrant(groupId, pk, at + INVITE_GRANT_TTL_SECS));
+            gr = encodeInviteGrant(grant);
+          } catch {
+            // Best-effort: a failed grant just means this invitee's accept waits for an admin.
+          }
         }
-      }
-      const wire = encodeInvitePayload({...base, gr});
-      await this.sendDM(pk, `You're invited to join "${name}" on Stiq.\n${embed}`, undefined, wire);
-    }
-    await this.publishMyInvitesDoc(groupId, doc => {
+        const wire = encodeInvitePayload({...base, gr});
+        await this.sendDM(pk, `You're invited to join "${name}" on Stiq.\n${embed}`, undefined, wire);
+      });
+    const doc = this.publishMyInvitesDoc(groupId, doc => {
       const fresh = pubkeys.filter(pk => pk !== this.myPubkey);
       const rest = doc.inv.filter(i => !fresh.includes(i.p));
       return {
@@ -6558,6 +6566,7 @@ export class AppRuntime {
         rev: doc.rev.filter(r => !fresh.includes(r.p)), // a re-invite supersedes my old revoke
       };
     });
+    await Promise.all([...sends, doc]);
   }
 
   /** Revoke an outstanding invite (any admin may revoke any inviter's) — strip row's ✕. */
@@ -6662,7 +6671,9 @@ export class AppRuntime {
   getIncomingInvites(): IncomingSpaceInvite[] {
     const out: IncomingSpaceInvite[] = [];
     for (const [gid, inv] of this.incomingInvites) {
-      if (this.dismissedInvites.has(gid)) continue;
+      // Suppressed only while the dismissal covers THIS invite: a strictly newer invite (bigger
+      // at — a deliberate re-invite after a leave/kick) re-surfaces the card.
+      if ((this.dismissedInvites.get(gid) ?? -1) >= inv.at) continue;
       if (this.myPubkey && isGroupMemberOf(this.deps.store, gid, this.myPubkey)) continue;
       if (this.myJoinRequests[gid]) continue; // accepted already — pending an admin's auto-approve
       out.push({
@@ -6696,10 +6707,12 @@ export class AppRuntime {
     this.emit();
   }
 
-  /** "Not now": local-only dismissal — the space is never told, the DM stays in the thread. */
+  /** "Not now": local-only dismissal — the space is never told, the DM stays in the thread.
+   *  Records the dismissed invite's own `at`, so only invites up to this one stay hidden. */
   async dismissSpaceInvite(groupId: string): Promise<void> {
-    this.dismissedInvites.add(groupId);
-    await saveDismissedInvites([...this.dismissedInvites], this.activeSlotId);
+    const at = this.incomingInvites.get(groupId)?.at ?? Math.floor(Date.now() / 1000);
+    this.dismissedInvites.set(groupId, Math.max(at, this.dismissedInvites.get(groupId) ?? 0));
+    await saveDismissedInvites(Object.fromEntries(this.dismissedInvites), this.activeSlotId);
     this.emit();
   }
 
@@ -7505,7 +7518,7 @@ export class AppRuntime {
     // Membership-handoff per-slot state: requests/dismissals are re-hydrated for the new slot by
     // loadWorkspaceState; the derived/secret-adjacent caches must never survive a switch.
     this.myJoinRequests = {};
-    this.dismissedInvites = new Set();
+    this.dismissedInvites = new Map();
     this._deliveredKeyTo = new Map();
     this.incomingInvites.clear();
     this._joinNoteCache.clear();

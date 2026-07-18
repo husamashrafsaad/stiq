@@ -343,22 +343,40 @@ export async function saveMyJoinRequests(
   }
 }
 
-/** Space ids whose incoming invite the user dismissed with "Not now" (local-only — a decline is
- * never signalled to the space; the DM itself stays in the thread). */
-export async function loadDismissedInvites(slotId?: string): Promise<string[]> {
+/** Space-invite dismissals ("Not now"), keyed space id → the `at` (invite DM created_at) of the
+ * invite that was dismissed (local-only — a decline is never signalled to the space; the DM stays
+ * in the thread). A STRICTLY NEWER invite — a deliberate re-invite after a leave/kick — re-surfaces
+ * the card; the old flat-array shape suppressed every future invite to that space forever. A legacy
+ * persisted ARRAY loads as "dismissed as of migration time": every invite already received stays
+ * suppressed (old behaviour preserved), while an invite minted AFTER this load re-surfaces. */
+export async function loadDismissedInvites(slotId?: string): Promise<Record<string, number>> {
   try {
     const raw = await AsyncStorage.getItem(invitesDismissedKey(slotId));
-    if (!raw) return [];
+    if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    if (Array.isArray(parsed)) {
+      const now = Math.floor(Date.now() / 1000);
+      const out: Record<string, number> = {};
+      for (const x of parsed) if (typeof x === 'string') out[x] = now;
+      return out;
+    }
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, number> = {};
+    for (const [gid, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v)) out[gid] = v;
+    }
+    return out;
   } catch {
-    return [];
+    return {};
   }
 }
 
-export async function saveDismissedInvites(ids: string[], slotId?: string): Promise<void> {
+export async function saveDismissedInvites(
+  map: Record<string, number>,
+  slotId?: string,
+): Promise<void> {
   try {
-    await AsyncStorage.setItem(invitesDismissedKey(slotId), JSON.stringify([...new Set(ids)]));
+    await AsyncStorage.setItem(invitesDismissedKey(slotId), JSON.stringify(map));
   } catch {
     // best effort
   }
