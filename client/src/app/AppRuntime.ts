@@ -259,6 +259,8 @@ import {
   saveMyJoinRequests,
   loadDismissedInvites,
   saveDismissedInvites,
+  loadDeliveredSpaceKeys,
+  saveDeliveredSpaceKeys,
   KIND_SPACE_INVITES,
   type InvitePayload,
   type JoinNotePayload,
@@ -1158,6 +1160,9 @@ export class AppRuntime {
    * kickGroupMember — never double-rotates when its resulting member-list shrink arrives.
    */
   private readonly _rotatedOut = new Map<string, Set<string>>();
+  /** Per-(space:member) highest space-key epoch THIS device has wrapped+delivered as a 30079 — the
+   *  dedupe behind {@link maybeDeliverKeyToNewMembers}. Hydrated per slot; persisted best-effort. */
+  private _deliveredKeyTo = new Map<string, number>();
   /**
    * Decrypted-PLAINTEXT cache for private-space messages (finding #4), keyed by event id. A NIP-44
    * decrypt of an immutable event always yields the same plaintext, so we run decryptForSpace at most
@@ -1973,6 +1978,9 @@ export class AppRuntime {
       // My outstanding join requests + dismissed invites (membership handoff) — same slot siloing.
       loadMyJoinRequests(slotId).then(m => { this.myJoinRequests = m; }),
       loadDismissedInvites(slotId).then(ids => { this.dismissedInvites = new Set(ids); }),
+      // Which (space, member) pairs this admin device has already keyed (30079) — the dedupe
+      // behind the member-arrival key backfill, persisted so cold starts don't re-deliver.
+      loadDeliveredSpaceKeys(slotId).then(m => { this._deliveredKeyTo = new Map(Object.entries(m)); }),
       // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
       // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
       loadEncryptedSpaces(slotId),
@@ -6058,9 +6066,23 @@ export class AppRuntime {
     try {
       const delivery = await this.identity.wrapSpaceKeyFor(groupId, current.epoch, current.key, member);
       await this.publishOptimistic(delivery);
+      this.markKeyDelivered(groupId, member, current.epoch);
     } catch {
       // best effort — the new member picks the key up from the replaceable delivery on later sync
     }
+  }
+
+  /** Record (and persist, best-effort) that `member` has been handed the space key for `epoch`,
+   *  so the 39002-driven backfill never re-delivers what this device already sent. */
+  private markKeyDelivered(groupId: string, member: string, epoch: number): void {
+    const key = `${groupId}:${member}`;
+    const prev = this._deliveredKeyTo.get(key);
+    if (prev !== undefined && prev >= epoch) return;
+    this._deliveredKeyTo.set(key, epoch);
+    void saveDeliveredSpaceKeys(
+      Object.fromEntries(this._deliveredKeyTo),
+      this.activeSlotId ?? undefined,
+    );
   }
 
   /** Admin action: remove (kick) a user from a group. Rotates the E2E key for a private space. */
@@ -6074,6 +6096,15 @@ export class AppRuntime {
     if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) {
       await this.rotateSpaceKey(groupId, pubkey);
     }
+    // A kick must also RETIRE the target's fulfilled invite entry: it is only masked from the fold
+    // while they are a member, so post-kick it would resurface in getSpaceInvited and any online
+    // admin's autoApproveInvited would silently re-admit their next bare 9021 — undoing the kick
+    // with no admin decision. A revoke from any authorized author is authoritative across the whole
+    // fold (foldInvites: newer revoke beats every older add), so the kicker's own doc suffices.
+    // (A VOLUNTARY leaver's entry is deliberately left alone: a leaver asking to rejoin being
+    // auto-approved by a still-standing invite is the smooth re-entry we want, not a hole — and the
+    // relay-side grant gate (RemovedAt) already forces a kicked member's GRANT path to pending.)
+    await this.revokeSpaceInvite(groupId, pubkey);
   }
 
   /**
@@ -6114,6 +6145,7 @@ export class AppRuntime {
       try {
         const delivery = await this.identity.wrapSpaceKeyFor(groupId, newEpoch, newKey, member);
         await this.publishOptimistic(delivery);
+        this.markKeyDelivered(groupId, member, newEpoch);
       } catch {
         // a single member's delivery failing must not abort the rotation
       }
@@ -6154,6 +6186,38 @@ export class AppRuntime {
       if (rotatedOut?.has(pk)) continue; // already rotated away from (a kick) — don't double-rotate
       // A member left and we haven't rekeyed them out yet — rotate now (best-effort, background).
       void this.rotateSpaceKey(groupId, pk).catch(() => {});
+    }
+  }
+
+  /**
+   * Member-arrival key backfill (the "joined but can't read/post" fix). The relay's grant-admit
+   * path (inviteGrantAdmits) makes someone a MEMBER with no admin action at all — and no admin
+   * action means nobody ever ran {@link deliverCurrentSpaceKeyTo} for them: they land in a private
+   * space that renders empty and where their own sends are blocked (outgoingSeal is fail-closed).
+   *
+   * Fix: every time an admin/owner device that HOLDS the key sees a 39002 for a private/encrypted
+   * space, it delivers the current-epoch key to every member it hasn't already keyed at that epoch
+   * (the persisted {@link _deliveredKeyTo} dedupe bounds the cost — one delivery per member per
+   * epoch, ever). Deliberately NOT diffed against a member-list snapshot: sweeping the full list
+   * also BACKFILLS members grant-admitted before this fix shipped, self-healing existing spaces the
+   * moment any admin's client sees their 39002. Epoch-keyed dedupe also covers the
+   * rotate-between-invite-and-accept race for free: a rotation bumps the epoch, the next 39002
+   * re-delivers the fresh key. Not owner-gated (any keyed admin may backfill — delivery is
+   * idempotent per (author, space, member) via the addressable 30079).
+   */
+  private maybeDeliverKeyToNewMembers(event: Event): void {
+    const groupId = event.tags.find(t => t[0] === 'd')?.[1];
+    if (!groupId || !this.myPubkey || !this.identity) return;
+    if (!isGroupAdminOf(this.deps.store, groupId, this.myPubkey)) return;
+    if (!(this.isPrivateSpace(groupId) || isEncryptedSpace(groupId))) return;
+    const current = this.outgoingSpaceKey(groupId);
+    if (!current) return; // we hold no key ourselves — nothing to hand out
+    for (const member of groupMembersOf(this.deps.store, groupId)) {
+      if (member === this.myPubkey) continue;
+      if ((this._deliveredKeyTo.get(`${groupId}:${member}`) ?? -1) >= current.epoch) continue;
+      // Best-effort, background — deliverCurrentSpaceKeyTo marks the dedupe on success only, so a
+      // failed publish retries on the next 39002 arrival.
+      void this.deliverCurrentSpaceKeyTo(groupId, member);
     }
   }
 
@@ -7442,6 +7506,7 @@ export class AppRuntime {
     // loadWorkspaceState; the derived/secret-adjacent caches must never survive a switch.
     this.myJoinRequests = {};
     this.dismissedInvites = new Set();
+    this._deliveredKeyTo = new Map();
     this.incomingInvites.clear();
     this._joinNoteCache.clear();
     this._joinNoteInflight.clear();
@@ -8406,6 +8471,7 @@ export class AppRuntime {
     if (event.kind === GroupKind.Members) {
       this.reconcileMyJoinRequests(event);
       this.maybeRekeyOnMemberLeave(event);
+      this.maybeDeliverKeyToNewMembers(event);
     }
     if (event.kind === GroupKind.Pending || event.kind === GroupKind.JoinRequest) {
       const gid = event.kind === GroupKind.Pending ? stateGroupId(event) : eventGroupId(event);

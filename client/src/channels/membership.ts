@@ -37,7 +37,7 @@ import type {Event} from 'nostr-tools/pure';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import type {EventStore} from '../nostr/store';
 import {Kind} from '../nostr/events';
-import {joinRequestsKey, invitesDismissedKey} from '../app/workspaceKeys';
+import {joinRequestsKey, invitesDismissedKey, spaceKeysDeliveredKey} from '../app/workspaceKeys';
 import {sanitizeSpaceName} from './spaceEmbed';
 import {GroupKind, eventGroupId} from './groups';
 
@@ -359,6 +359,37 @@ export async function loadDismissedInvites(slotId?: string): Promise<string[]> {
 export async function saveDismissedInvites(ids: string[], slotId?: string): Promise<void> {
   try {
     await AsyncStorage.setItem(invitesDismissedKey(slotId), JSON.stringify([...new Set(ids)]));
+  } catch {
+    // best effort
+  }
+}
+
+/** Per-(space, member) highest space-key epoch this ADMIN device has already wrapped + delivered
+ * as a kind-30079 — the dedupe behind the member-arrival key backfill (an admin observing a 39002
+ * keys every member it hasn't yet keyed, covering relay grant-admits no admin action ever keyed).
+ * Keys are `${groupId}:${memberPk}`. Local-only bookkeeping; holds no key material. */
+export async function loadDeliveredSpaceKeys(slotId?: string): Promise<Record<string, number>> {
+  try {
+    const raw = await AsyncStorage.getItem(spaceKeysDeliveredKey(slotId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveDeliveredSpaceKeys(
+  map: Record<string, number>,
+  slotId?: string,
+): Promise<void> {
+  try {
+    await AsyncStorage.setItem(spaceKeysDeliveredKey(slotId), JSON.stringify(map));
   } catch {
     // best effort
   }

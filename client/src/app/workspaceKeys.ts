@@ -93,6 +93,10 @@ export const invitesDismissedKey = (slotId?: string): string =>
   slotId ? `stiq.invites.dismissed.slot.${slotId}` : 'stiq.invites.dismissed';
 /** Encrypted-space id set — per ACCOUNT (only the account that joined a space may treat it encrypted). */
 export const spacesEncryptedKey = (slotId: string): string => `stiq.spaces.encrypted.slot.${slotId}`;
+/** Per-(space,member) highest space-key epoch THIS admin device already delivered (30079) — the
+ *  dedupe behind the member-arrival key backfill. Per ACCOUNT: deliveries are signed by one npub. */
+export const spaceKeysDeliveredKey = (slotId?: string): string =>
+  slotId ? `stiq.spacekeys.delivered.slot.${slotId}` : 'stiq.spacekeys.delivered';
 /** Per-period picture-allowance spend — per ACCOUNT (a metered budget belongs to one npub). */
 export const pictureSpendKey = (slotId: string): string => `stiq.pictures.spend.${slotId}`;
 /** Durable recovery queue of token-exhausted compose intents (raw post bodies) awaiting an auto
