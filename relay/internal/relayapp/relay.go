@@ -323,7 +323,15 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		return nil, nil, nil, err
 	}
 	groupGuard := policy.NewGroupGuard(groupStore, relaySK, relayPK, func(e *nostr.Event) {
-		_ = saveEvent(context.Background(), e)
+		// Persist the relay-generated state (39000-39005), THEN push it to open subscriptions.
+		// khatru only runs notifyListeners for CLIENT-published events (handlers.go), so state we
+		// generate internally — a member add/remove, a metadata edit, a pending-queue change —
+		// would otherwise land in badger but never reach a live subscriber; they'd see it only
+		// after a reconnect re-REQs the group. BroadcastEvent closes that gap, so an approved
+		// join-request (and kicks/edits/admin changes) surface live instead of on next reconnect.
+		if err := saveEvent(context.Background(), e); err == nil {
+			relay.BroadcastEvent(e)
+		}
 	}, queryFn, deleteEvent)
 
 	// The content-neutral weight gate: max event size + tag count. It consults no identity, so

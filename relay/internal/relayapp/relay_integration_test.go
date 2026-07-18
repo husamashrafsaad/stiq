@@ -783,3 +783,124 @@ func TestRelayRejectsGiftWrapWithoutPoW(t *testing.T) {
 		t.Fatalf("expected a proof-of-work message, got %q", msg)
 	}
 }
+
+// openSubscription dials a fresh WebSocket, sends a standing REQ, and drains the stored matches
+// through EOSE — returning the still-open connection so the caller can read events the relay
+// PUSHES afterwards. This is how a client's live group subscription behaves: it sees the current
+// state, then waits for updates. The caller closes the connection.
+func openSubscription(t *testing.T, wsURL, subID string, filter map[string]any) *websocket.Conn {
+	t.Helper()
+	c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	payload, err := json.Marshal([]any{"REQ", subID, filter})
+	if err != nil {
+		t.Fatalf("marshal REQ: %v", err)
+	}
+	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := c.WriteMessage(websocket.TextMessage, payload); err != nil {
+		t.Fatalf("write REQ: %v", err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			t.Fatalf("read to EOSE: %v", err)
+		}
+		var frame []json.RawMessage
+		if err := json.Unmarshal(data, &frame); err != nil || len(frame) < 1 {
+			continue
+		}
+		var typ string
+		_ = json.Unmarshal(frame[0], &typ)
+		if typ == "EOSE" {
+			return c
+		}
+	}
+}
+
+// readPushedEvent reads frames on an already-open subscription until it sees an EVENT for subID
+// (what a relay-side BroadcastEvent delivers) or the deadline fires. Returns the parsed event.
+func readPushedEvent(t *testing.T, c *websocket.Conn, subID string, within time.Duration) *nostr.Event {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(within))
+	for {
+		_, data, err := c.ReadMessage()
+		if err != nil {
+			t.Fatalf("no EVENT pushed to the open subscription within %s: %v", within, err)
+		}
+		var frame []json.RawMessage
+		if err := json.Unmarshal(data, &frame); err != nil || len(frame) < 3 {
+			continue
+		}
+		var typ, sub string
+		_ = json.Unmarshal(frame[0], &typ)
+		_ = json.Unmarshal(frame[1], &sub)
+		if typ != "EVENT" || sub != subID {
+			continue
+		}
+		var ev nostr.Event
+		if err := json.Unmarshal(frame[2], &ev); err != nil {
+			t.Fatalf("decode pushed event: %v", err)
+		}
+		return &ev
+	}
+}
+
+// TestApprovedMemberBroadcastLive is the regression test for the membership-approval delivery
+// bug. When an admin approves a pending join request (kind 9000), the relay regenerates the
+// group's 39002 member list and stores it via db.ReplaceEvent — a path that BYPASSES khatru's
+// notifyListeners (that only runs for client-published events, see khatru/handlers.go). Before
+// the fix, an already-subscribed requester therefore received nothing on approval and the space
+// stayed hidden from their channels tab until a reconnect re-REQ'd the group. The fix
+// BroadcastEvents relay-generated state; this asserts the updated 39002 is PUSHED to a live
+// subscription (no re-REQ) and lists the newly approved member.
+func TestApprovedMemberBroadcastLive(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+
+	// Owner creates a CLOSED group: a join request queues as Pending until an admin approves,
+	// so the later 9000 genuinely changes the member set (and re-emits 39002).
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "closed-approve-live-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{
+		{"h", gid}, {"name", "Closed"}, {"closed"},
+	})); !ok {
+		t.Fatalf("create closed group should succeed: %q", msg)
+	}
+
+	// A requester asks to join → lands in the pending queue, not yet a member.
+	reqSK, _ := bindMember(t, ws, issuerSK)
+	reqPK := mustPub(t, reqSK)
+	if ok, msg := publish(t, ws, signedTags(t, reqSK, 9021, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("join request should succeed: %q", msg)
+	}
+
+	// The requester opens a LIVE subscription to the member list and drains the current state
+	// (owner only) through EOSE — exactly what the client's subscribeGroup does while pending.
+	sub := openSubscription(t, ws, "members", map[string]any{"kinds": []int{39002}, "#d": []string{gid}})
+	defer sub.Close()
+
+	// Owner approves on a SEPARATE connection (publish dials its own socket).
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9000, nostr.Tags{{"h", gid}, {"p", reqPK}})); !ok {
+		t.Fatalf("approve (9000 add-user) should succeed: %q", msg)
+	}
+
+	// The heart of the regression: the updated 39002 must be PUSHED to the open subscription,
+	// and it must now list the requester. Before the fix nothing arrived here and the read timed out.
+	ev := readPushedEvent(t, sub, "members", 5*time.Second)
+	if ev.Kind != 39002 {
+		t.Fatalf("expected a pushed 39002 member list, got kind %d", ev.Kind)
+	}
+	found := false
+	for _, tag := range ev.Tags {
+		if len(tag) >= 2 && tag[0] == "p" && tag[1] == reqPK {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("pushed 39002 does not list the approved member %s: tags %v", reqPK, ev.Tags)
+	}
+}
