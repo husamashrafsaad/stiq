@@ -31,10 +31,29 @@ describe('tallyEmojiReactions', () => {
     expect(t.find(x => x.emoji === '🔥')?.mine).toBe(false);
   });
 
-  it('ignores emojis outside the channel set', () => {
-    const t = tallyEmojiReactions([react('a', '🎉'), react('b', '👍')], emojis);
-    expect(t.find(x => x.emoji === '👍')?.count).toBe(1);
-    expect(t.some(x => x.emoji === '🎉')).toBe(false);
+  it('appends off-palette reactions (present in events, absent from the configured set) after the '
+    + 'configured entries, count > 0 only, ordered by first appearance', () => {
+    const events = [
+      react('b', '🎉'), react('a', '👍'),
+      react('c', '🎉'), // second voter on the same off-palette emoji
+      react('a', '🦄'),
+    ];
+    const t = tallyEmojiReactions(events, emojis, 'a');
+    // Configured entries keep their configured order and zero-count entries, unchanged.
+    expect(t.slice(0, 3).map(x => [x.emoji, x.count])).toEqual([['👍', 1], ['🔥', 0], ['🙏', 0]]);
+    // Off-palette entries are appended, ordered by first appearance in `events` (🎉 before 🦄).
+    expect(t.slice(3).map(x => [x.emoji, x.count, x.mine])).toEqual([['🎉', 2, false], ['🦄', 1, true]]);
+  });
+
+  it('an empty configured set with no reaction events tallies to nothing', () => {
+    expect(tallyEmojiReactions([], [])).toEqual([]);
+  });
+
+  it('an empty configured set still surfaces real reaction events (the load-bearing fallback fix: '
+    + 'an unconfigured space must not hide reactions people actually sent)', () => {
+    const events = [react('a', '🔥'), react('b', '🔥'), react('c', '👍')];
+    const t = tallyEmojiReactions(events, [], 'a');
+    expect(t.map(x => [x.emoji, x.count, x.mine])).toEqual([['🔥', 2, true], ['👍', 1, false]]);
   });
 });
 

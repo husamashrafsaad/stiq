@@ -39,8 +39,11 @@ export function spaceSettingsDTag(spaceId: string): string {
 }
 
 /**
- * Default one-tap reaction palette, shared by both space types so channels and groups seed the same
- * set (today channels seed a full palette while groups fall back to a hardcoded 3-emoji list).
+ * Suggested emoji palette for the reaction-CONFIGURATION UI only (ReactionPicker's `ReactionBar`
+ * groups/DMs picker, and channel/group create+edit reaction pickers) — a set of options an admin can
+ * pick from when choosing a space's one-tap reactions. It is never auto-applied as a space's live
+ * reaction set: an unconfigured space shows NO one-tap palette (see GroupView's `EMPTY_REACTIONS` /
+ * ChannelView's `reactionEmojis = []` default).
  */
 export const DEFAULT_SPACE_REACTIONS: readonly string[] = ['👍', '❤️', '🔥', '😂', '🙏', '🎉', '👀'];
 

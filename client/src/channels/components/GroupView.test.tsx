@@ -447,6 +447,40 @@ describe('send-status pill parity (B6)', () => {
   });
 });
 
+// Root-cause regression test: a fresh space with no configured reaction set must render NO reaction
+// chips (the old code fell back to a hardcoded 7-emoji default palette, showing 7 zero-count chips
+// on every message). A space that DOES configure reactions still renders exactly that set.
+describe('reaction chips (unconfigured space shows none — no default-palette fallback)', () => {
+  function broadcastChatProps(extra: Partial<GroupViewProps> = {}) {
+    return {
+      ...base(),
+      broadcast: true,
+      messages: [{id: 'm1', pubkey: ME, created_at: 1, kind: 9, tags: [], content: 'hello', sig: 's'}] as Event[],
+      ...extra,
+    };
+  }
+  /** ReactionChips labels each chip `react <emoji>` (space-joined) — distinct from the group-chat
+   *  ⋯-menu ReactionBar's `react-<emoji>` (dash-joined), so this prefix only matches rendered chips.
+   *  A single Pressable surfaces its accessibilityLabel on more than one fiber layer in this renderer
+   *  (same convention as this file's other accessibilityLabel checks), so dedupe to unique chips. */
+  function reactionChipLabels(tree: renderer.ReactTestRenderer): string[] {
+    const labels = tree.root
+      .findAll(n => typeof n.props.accessibilityLabel === 'string' && n.props.accessibilityLabel.startsWith('react '))
+      .map(n => n.props.accessibilityLabel as string);
+    return [...new Set(labels)];
+  }
+
+  it('a broadcast/private-channel message in a space with no configured reactions renders zero chips', () => {
+    const tree = render(broadcastChatProps());
+    expect(reactionChipLabels(tree)).toHaveLength(0);
+  });
+
+  it('reactions={["👍"]} renders exactly the one 👍 chip', () => {
+    const tree = render(broadcastChatProps({reactions: ['👍']}));
+    expect(reactionChipLabels(tree)).toEqual(['react 👍']);
+  });
+});
+
 // Private-channel card parity: a private/broadcast channel post must render IDENTICAL to a public
 // channel post (no author header, no members-bar banner) with exactly ONE addition — a clickable
 // footer author gradient circle. The old members bar ("🔐 … admin(s) … member(s)" + "🔒 Encrypted")

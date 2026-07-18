@@ -34,36 +34,63 @@ export interface EmojiTally {
 }
 
 /**
- * Tally kind-7 reactions for one message against the channel's configured emoji set, preserving the
- * configured order. `events` may contain reactions for other messages/emojis — they're ignored.
- * One reaction per (pubkey, emoji) is counted, so a double-tap can't inflate a count.
+ * Fold kind-7 reactions into a per-emoji voter set (+ the viewer's own reactions), in the order each
+ * emoji first appears in `events`. Shared counting core for {@link tallyEmojiReactions}'s two passes
+ * (configured entries, then the off-palette union).
+ */
+function foldReactionEvents(
+  events: ReadonlyArray<Event>,
+  viewerPubkey?: string | null,
+): {order: string[]; byEmoji: Map<string, Set<string>>; mine: Set<string>} {
+  const order: string[] = [];
+  const byEmoji = new Map<string, Set<string>>();
+  const mine = new Set<string>();
+  for (const ev of events) {
+    if (ev.kind !== Kind.Reaction) continue;
+    const emoji = ev.content.trim();
+    if (!emoji) continue;
+    // Fold on the RESOLVED author: a public-channel reaction rides the blind path (throwaway
+    // signer + encrypted attribution), so the raw pubkey is a fresh key per tap — dedup and
+    // `mine` must use the attributed member. Attributed reactions resolve to their own pubkey.
+    const voter = resolveAuthorPubkey(ev);
+    let set = byEmoji.get(emoji);
+    if (!set) { set = new Set(); byEmoji.set(emoji, set); order.push(emoji); }
+    set.add(voter);
+    if (viewerPubkey && voter === viewerPubkey) mine.add(emoji);
+  }
+  return {order, byEmoji, mine};
+}
+
+/**
+ * Tally kind-7 reactions for one message into a UNION of two groups:
+ *  1. one entry per emoji in the channel's configured set, in configured order, zero-count included
+ *     — this is the one-tap palette (unchanged; a space with e.g. 3 configured emojis always shows
+ *     exactly those 3 chips, tapped or not).
+ *  2. any emoji actually present on the message but NOT in the configured set, count > 0 only,
+ *     ordered by first appearance in `events`.
+ * Group 2 exists because a palette change — or a space with no configured palette at all — must
+ * never make real reactions people sent disappear; it only means those reactions won't ALSO get a
+ * dedicated one-tap chip for everyone else. One reaction per (pubkey, emoji) is counted, so a
+ * double-tap can't inflate a count.
  */
 export function tallyEmojiReactions(
   events: ReadonlyArray<Event>,
   emojis: ReadonlyArray<string>,
   viewerPubkey?: string | null,
 ): EmojiTally[] {
-  // emoji → set of pubkeys that reacted with it, and whether the viewer is among them.
-  const byEmoji = new Map<string, Set<string>>();
-  const mine = new Set<string>();
-  const allowed = new Set(emojis);
-  for (const ev of events) {
-    if (ev.kind !== Kind.Reaction) continue;
-    const emoji = ev.content.trim();
-    if (!allowed.has(emoji)) continue;
-    // Fold on the RESOLVED author: a public-channel reaction rides the blind path (throwaway
-    // signer + encrypted attribution), so the raw pubkey is a fresh key per tap — dedup and
-    // `mine` must use the attributed member. Attributed reactions resolve to their own pubkey.
-    const voter = resolveAuthorPubkey(ev);
-    let set = byEmoji.get(emoji);
-    if (!set) { set = new Set(); byEmoji.set(emoji, set); }
-    set.add(voter);
-    if (viewerPubkey && voter === viewerPubkey) mine.add(emoji);
-  }
-  return emojis.map(emoji => {
+  const configured = new Set(emojis);
+  const {order, byEmoji, mine} = foldReactionEvents(events, viewerPubkey);
+  const configuredTallies = emojis.map(emoji => {
     const set = byEmoji.get(emoji);
     return {emoji, count: set?.size ?? 0, mine: mine.has(emoji), pubkeys: set ? [...set] : []};
   });
+  const offPalette = order
+    .filter(emoji => !configured.has(emoji))
+    .map(emoji => {
+      const set = byEmoji.get(emoji)!;
+      return {emoji, count: set.size, mine: mine.has(emoji), pubkeys: [...set]};
+    });
+  return [...configuredTallies, ...offPalette];
 }
 
 /**

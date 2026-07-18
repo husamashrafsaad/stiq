@@ -38,12 +38,12 @@ import type {Contact} from './NewMessageScreen';
 import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {EditChannelModal} from './EditChannelModal';
-import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
 import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveEmbed, removeEmbed, nostrLinkForEvent, savedEmbedUri, spaceEmbedLabel, type SavedEmbed} from '../savedEmbeds';
 
-/** Stable fallback reaction set (shared default palette) — a module constant so it never changes
- * identity across renders (keeps the reaction-tally useMemo dependencies stable). */
-const DEFAULT_REACTIONS_FALLBACK: string[] = [...DEFAULT_SPACE_REACTIONS];
+/** Stable empty reaction-palette — a module constant so it never changes identity across renders
+ * (keeps the reaction-tally useMemo dependencies stable). An unconfigured space has NO one-tap
+ * palette; real reactions people sent still render via tallyEmojiReactions's off-palette union. */
+const EMPTY_REACTIONS: string[] = [];
 /** Stable empty tally array (mirrors ChannelView) so a message with no reactions doesn't hand
  * MessageItem a fresh `[]` every render — that would defeat its React.memo below. */
 const EMPTY_TALLIES: EmojiTally[] = [];
@@ -617,9 +617,10 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     [messages, channelFeed],
   );
   // Prefer the group's admin-configured reaction set (parsed GroupMeta.reactions); fall back to an
-  // explicit reactionEmojis prop, then the standard default set for groups that never set one.
+  // explicit reactionEmojis prop, then no palette at all for a space that never configured one — an
+  // unconfigured space shows no one-tap chips (real reactions still render via the tally's union).
   const configuredReactions = props.reactions && props.reactions.length > 0 ? props.reactions : undefined;
-  const reactionEmojis = configuredReactions ?? props.reactionEmojis ?? DEFAULT_REACTIONS_FALLBACK;
+  const reactionEmojis = configuredReactions ?? props.reactionEmojis ?? EMPTY_REACTIONS;
   // Comment counts + reaction tallies for the channel-card path, computed once per snapshot (mirrors
   // ChannelView). Cheap no-ops for plain group chats (channelFeed false → BroadcastCard not used).
   const commentCounts = useMemo(() => {
