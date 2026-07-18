@@ -1,8 +1,11 @@
 package groups
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -480,4 +483,120 @@ func stateByKind(events []nostr.Event, kind int) nostr.Event {
 		}
 	}
 	return nostr.Event{}
+}
+
+// grantB64For builds a signed invite grant (kind 9010) with an explicit CreatedAt, base64-encoded
+// exactly as it rides in a 9021's invite_grant tag. Mirrors the inviting admin's client.
+func grantB64For(t *testing.T, signerSK, gid, invitedPk string, at nostr.Timestamp) string {
+	t.Helper()
+	grant := &nostr.Event{
+		Kind:      KindInviteGrant,
+		CreatedAt: at,
+		Tags: nostr.Tags{
+			{"h", gid}, {"p", invitedPk},
+			{"exp", strconv.FormatInt(int64(nostr.Now())+3600, 10)},
+		},
+	}
+	if err := grant.Sign(signerSK); err != nil {
+		t.Fatalf("sign grant: %v", err)
+	}
+	raw, err := json.Marshal(grant)
+	if err != nil {
+		t.Fatalf("marshal grant: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+// TestKickInvalidatesOlderGrants is the stale-grant self-readmit fix: a kicked member replaying
+// the grant from their original invite DM must fall to pending, while a deliberately re-minted
+// fresh grant (created after the kick) still admits directly.
+func TestKickInvalidatesOlderGrants(t *testing.T) {
+	adminSK := nostr.GeneratePrivateKey()
+	adminPK, _ := nostr.GetPublicKey(adminSK)
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, adminPK, nostr.Tag{"h", "g1"}, nostr.Tag{"closed"}))
+
+	join := func(grant string) *nostr.Event {
+		return ev(KindJoinRequest, member3, nostr.Tag{"h", "g1"}, nostr.Tag{"invite_grant", grant})
+	}
+
+	// Baseline: the original grant admits directly.
+	original := grantB64For(t, adminSK, "g1", member3, nostr.Now()-100)
+	mustApply(t, s, join(original))
+	if !s.IsMember("g1", member3) {
+		t.Fatal("a valid grant should admit directly")
+	}
+
+	// Kick (strictly after the grant's mint time) — must record the removal.
+	kick := ev(KindRemoveUser, adminPK, nostr.Tag{"h", "g1"}, nostr.Tag{"p", member3})
+	kick.CreatedAt = nostr.Now() - 50
+	mustApply(t, s, kick)
+	if g, ok := s.snapshot("g1"); !ok || g.RemovedAt[member3] != int64(kick.CreatedAt) {
+		t.Fatal("kick should record RemovedAt for the target")
+	}
+
+	// Replaying the ORIGINAL grant must not re-admit — it falls to the pending queue.
+	mustApply(t, s, join(original))
+	if s.IsMember("g1", member3) {
+		t.Fatal("a grant minted before the kick must NOT re-admit")
+	}
+	if g, _ := s.snapshot("g1"); !g.Pending[member3] {
+		t.Fatal("the stale-grant request should fall to pending")
+	}
+
+	// A FRESH grant minted after the kick is a deliberate re-invite and admits again.
+	fresh := grantB64For(t, adminSK, "g1", member3, nostr.Now())
+	mustApply(t, s, join(fresh))
+	if !s.IsMember("g1", member3) {
+		t.Fatal("a fresh grant minted after the kick should admit")
+	}
+}
+
+// TestLeaveInvalidatesOlderGrants: a voluntary leave (9022) invalidates the leaver's older grants
+// the same way a kick does.
+func TestLeaveInvalidatesOlderGrants(t *testing.T) {
+	adminSK := nostr.GeneratePrivateKey()
+	adminPK, _ := nostr.GetPublicKey(adminSK)
+	s := NewStore()
+	mustApply(t, s, ev(KindCreateGroup, adminPK, nostr.Tag{"h", "g1"}, nostr.Tag{"closed"}))
+
+	original := grantB64For(t, adminSK, "g1", member3, nostr.Now()-100)
+	mustApply(t, s, ev(KindJoinRequest, member3, nostr.Tag{"h", "g1"}, nostr.Tag{"invite_grant", original}))
+	if !s.IsMember("g1", member3) {
+		t.Fatal("grant should admit")
+	}
+
+	leave := ev(KindLeaveRequest, member3, nostr.Tag{"h", "g1"})
+	leave.CreatedAt = nostr.Now() - 50
+	mustApply(t, s, leave)
+
+	mustApply(t, s, ev(KindJoinRequest, member3, nostr.Tag{"h", "g1"}, nostr.Tag{"invite_grant", original}))
+	if s.IsMember("g1", member3) {
+		t.Fatal("a grant minted before the leave must NOT re-admit")
+	}
+	if g, _ := s.snapshot("g1"); !g.Pending[member3] {
+		t.Fatal("the stale-grant request should fall to pending")
+	}
+}
+
+// TestLegacyGroupKickRecordsRemovalWithoutPanic: a group persisted by a binary that predates
+// RemovedAt loads with a nil map; the first kick must lazily initialize it, not panic.
+func TestLegacyGroupKickRecordsRemovalWithoutPanic(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "groups.json")
+	legacy := `{"gL":{"id":"gL","name":"Legacy","closed":true,"owner":"` + owner +
+		`","admins":{"` + owner + `":true},"members":{"` + owner + `":true,"` + member3 + `":true}}}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	kick := ev(KindRemoveUser, owner, nostr.Tag{"h", "gL"}, nostr.Tag{"p", member3})
+	kick.CreatedAt = nostr.Now()
+	mustApply(t, s, kick)
+	if g, ok := s.snapshot("gL"); !ok || g.RemovedAt[member3] != int64(kick.CreatedAt) {
+		t.Fatal("legacy group should record RemovedAt after the first kick")
+	}
 }

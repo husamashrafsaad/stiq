@@ -77,6 +77,24 @@ type Group struct {
 	Pending map[string]bool `json:"pending,omitempty"`
 	// Interactions holds per-post comment/reaction gates, keyed by postId. Absent = both closed.
 	Interactions map[string]PostInteraction `json:"interactions,omitempty"`
+	// RemovedAt records, per hex pubkey, the unix time of that pubkey's last removal from the
+	// group — an admin kick (9001, which also covers a declined pending request) or a voluntary
+	// leave (9022). Read by inviteGrantAdmits: an invite grant minted at-or-before this time is
+	// STALE and must not re-admit the pubkey (a kicked member replaying their original invite DM's
+	// grant would otherwise silently self-readmit for the grant's whole 30-day TTL). A grant
+	// minted AFTER the removal — a deliberate fresh re-invite — admits as normal. Never emitted
+	// in any 39xxx state event; additive + omitempty, so legacy stores load with a nil map
+	// (normalized in LoadStore, lazily initialized by recordRemoval).
+	RemovedAt map[string]int64 `json:"removedAt,omitempty"`
+}
+
+// recordRemoval stamps pk's removal time, lazily initializing the map so a Group built by any
+// path that predates the field (a legacy unmarshal missed by normalization) can never panic.
+func (g *Group) recordRemoval(pk string, at nostr.Timestamp) {
+	if g.RemovedAt == nil {
+		g.RemovedAt = map[string]int64{}
+	}
+	g.RemovedAt[pk] = int64(at)
 }
 
 // PostInteraction is the per-post gate: whether comments and reactions are open. The zero value
@@ -146,6 +164,9 @@ func LoadStore(path string) (*Store, error) {
 		}
 		if g.Interactions == nil {
 			g.Interactions = map[string]PostInteraction{}
+		}
+		if g.RemovedAt == nil {
+			g.RemovedAt = map[string]int64{}
 		}
 	}
 	return s, nil
@@ -391,6 +412,10 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		delete(g.Members, target)
 		delete(g.Admins, target)
 		delete(g.Pending, target) // also denies a pending join request
+		// Invalidate every invite grant minted at-or-before this removal (see inviteGrantAdmits):
+		// a kick (or a declined pending request) must also kill the target's outstanding grants,
+		// or the removed person could replay their original invite DM's grant and self-readmit.
+		g.recordRemoval(target, event.CreatedAt)
 
 	case KindJoinRequest:
 		if g == nil {
@@ -422,6 +447,9 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 		delete(g.Members, event.PubKey)
 		delete(g.Admins, event.PubKey)
 		delete(g.Pending, event.PubKey)
+		// A voluntary leave also invalidates the leaver's older grants — rejoining requires either
+		// a fresh invite (a grant minted after this) or the normal pending-approval path.
+		g.recordRemoval(event.PubKey, event.CreatedAt)
 
 	case KindSetInteractions:
 		if g == nil {
@@ -759,6 +787,14 @@ func inviteGrantAdmits(joinReq *nostr.Event, g *Group) bool {
 	n, err := strconv.ParseInt(exp, 10, 64)
 	if err != nil || nostr.Timestamp(n) < nostr.Now() {
 		return false // malformed or expired
+	}
+	// A removal (kick / declined request / voluntary leave) invalidates every grant minted
+	// at-or-before it: without this, a kicked member replaying the grant from their original
+	// invite DM would silently self-readmit for the grant's whole TTL, with no admin involved.
+	// `<=` deliberately treats a same-second grant as stale (safety over convenience — it just
+	// falls to the pending queue); a deliberate re-invite mints a strictly newer grant and admits.
+	if removedAt, wasRemoved := g.RemovedAt[joinReq.PubKey]; wasRemoved && int64(grant.CreatedAt) <= removedAt {
+		return false
 	}
 	ok, err := grant.CheckSignature()
 	return err == nil && ok

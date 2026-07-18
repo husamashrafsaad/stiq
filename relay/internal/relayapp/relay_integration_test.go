@@ -1089,3 +1089,136 @@ func TestInviteGrantInvalidFallsToPending(t *testing.T) {
 		})
 	}
 }
+
+// signedInviteGrantAt is signedInviteGrant with an explicit CreatedAt — the staleness tests need
+// to control where the grant's mint time falls relative to a kick/leave.
+func signedInviteGrantAt(t *testing.T, signerSK, gid, invitedPk string, exp int64, at nostr.Timestamp) string {
+	t.Helper()
+	grant := &nostr.Event{
+		Kind:      9010,
+		CreatedAt: at,
+		Tags:      nostr.Tags{{"h", gid}, {"p", invitedPk}, {"exp", strconv.FormatInt(exp, 10)}},
+		Content:   "",
+	}
+	if err := grant.Sign(signerSK); err != nil {
+		t.Fatalf("sign invite grant: %v", err)
+	}
+	raw, err := json.Marshal(grant)
+	if err != nil {
+		t.Fatalf("marshal invite grant: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+// staleGrantFixture builds the shared setup for the grant-staleness tests: a closed+private group,
+// an invitee admitted via an ORIGINAL grant (minted in the past), and returns everything needed to
+// remove them and try re-admission.
+func staleGrantFixture(t *testing.T, gid string) (ws, ownerSK, inviteeSK, inviteePK, originalGrant string) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws = newTestRelay(t, issuerPEM)
+
+	ownerSK, _ = bindMember(t, ws, issuerSK)
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{
+		{"h", gid}, {"name", "Club"}, {"closed"}, {"private"},
+	})); !ok {
+		t.Fatalf("create closed group should succeed: %q", msg)
+	}
+
+	inviteeSK, _ = bindMember(t, ws, issuerSK)
+	inviteePK = mustPub(t, inviteeSK)
+	// The original invite grant, minted well before any removal.
+	originalGrant = signedInviteGrantAt(t, ownerSK, gid, inviteePK, int64(nostr.Now())+3600, nostr.Now()-100)
+
+	if ok, msg := publish(t, ws, signedTags(t, inviteeSK, 9021, nostr.Tags{
+		{"h", gid}, {"invite"}, {"invite_grant", originalGrant},
+	})); !ok {
+		t.Fatalf("grant-bearing 9021 should be accepted: %q", msg)
+	}
+	if !stateListsPubkey(t, ws, 39002, gid, inviteePK) {
+		t.Fatalf("baseline: the original grant should have admitted %s", inviteePK)
+	}
+	return ws, ownerSK, inviteeSK, inviteePK, originalGrant
+}
+
+// TestStaleGrantAfterKickFallsToPending closes the self-readmit hole: a kicked member replaying
+// the grant from their original invite DM lands in the PENDING queue (a real admin decision is
+// required again), never back in the member list.
+func TestStaleGrantAfterKickFallsToPending(t *testing.T) {
+	gid := "stale-grant-kick-1"
+	ws, ownerSK, inviteeSK, inviteePK, originalGrant := staleGrantFixture(t, gid)
+
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9001, nostr.Tags{
+		{"h", gid}, {"p", inviteePK},
+	})); !ok {
+		t.Fatalf("kick should succeed: %q", msg)
+	}
+	if stateListsPubkey(t, ws, 39002, gid, inviteePK) {
+		t.Fatalf("invitee should be out of the member list after the kick")
+	}
+
+	// The kicked member replays the ORIGINAL grant.
+	if ok, msg := publish(t, ws, signedTags(t, inviteeSK, 9021, nostr.Tags{
+		{"h", gid}, {"invite"}, {"invite_grant", originalGrant},
+	})); !ok {
+		t.Fatalf("the replayed 9021 is still accepted as an event: %q", msg)
+	}
+	if stateListsPubkey(t, ws, 39002, gid, inviteePK) {
+		t.Fatalf("a grant minted before the kick must NOT re-admit %s", inviteePK)
+	}
+	if !stateListsPubkey(t, ws, 39004, gid, inviteePK) {
+		t.Fatalf("the stale-grant request should fall to pending")
+	}
+}
+
+// TestFreshGrantAfterKickReadmits proves the staleness gate doesn't break a deliberate re-invite:
+// a grant minted strictly AFTER the kick admits directly, exactly like a first-time invite.
+func TestFreshGrantAfterKickReadmits(t *testing.T) {
+	gid := "stale-grant-fresh-1"
+	ws, ownerSK, inviteeSK, inviteePK, _ := staleGrantFixture(t, gid)
+
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9001, nostr.Tags{
+		{"h", gid}, {"p", inviteePK},
+	})); !ok {
+		t.Fatalf("kick should succeed: %q", msg)
+	}
+
+	// A deliberate re-invite: a FRESH grant minted strictly after the kick.
+	fresh := signedInviteGrantAt(t, ownerSK, gid, inviteePK, int64(nostr.Now())+3600, nostr.Now()+2)
+	if ok, msg := publish(t, ws, signedTags(t, inviteeSK, 9021, nostr.Tags{
+		{"h", gid}, {"invite"}, {"invite_grant", fresh},
+	})); !ok {
+		t.Fatalf("fresh-grant 9021 should be accepted: %q", msg)
+	}
+	if !stateListsPubkey(t, ws, 39002, gid, inviteePK) {
+		t.Fatalf("a fresh grant minted after the kick should re-admit %s", inviteePK)
+	}
+	if stateListsPubkey(t, ws, 39004, gid, inviteePK) {
+		t.Fatalf("re-admitted invitee should not linger in pending")
+	}
+}
+
+// TestStaleGrantAfterVoluntaryLeaveFallsToPending: leaving on your own also invalidates your older
+// grants — rejoining needs a fresh invite or the normal pending-approval path.
+func TestStaleGrantAfterVoluntaryLeaveFallsToPending(t *testing.T) {
+	gid := "stale-grant-leave-1"
+	ws, _, inviteeSK, inviteePK, originalGrant := staleGrantFixture(t, gid)
+
+	if ok, msg := publish(t, ws, signedTags(t, inviteeSK, 9022, nostr.Tags{{"h", gid}})); !ok {
+		t.Fatalf("leave should succeed: %q", msg)
+	}
+	if stateListsPubkey(t, ws, 39002, gid, inviteePK) {
+		t.Fatalf("invitee should be out of the member list after leaving")
+	}
+
+	if ok, msg := publish(t, ws, signedTags(t, inviteeSK, 9021, nostr.Tags{
+		{"h", gid}, {"invite"}, {"invite_grant", originalGrant},
+	})); !ok {
+		t.Fatalf("the replayed 9021 is still accepted as an event: %q", msg)
+	}
+	if stateListsPubkey(t, ws, 39002, gid, inviteePK) {
+		t.Fatalf("a grant minted before the leave must NOT re-admit %s", inviteePK)
+	}
+	if !stateListsPubkey(t, ws, 39004, gid, inviteePK) {
+		t.Fatalf("the stale-grant request should fall to pending")
+	}
+}
