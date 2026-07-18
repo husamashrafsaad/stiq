@@ -363,10 +363,20 @@ const AuroraWash = React.memo(function AuroraWash(): React.JSX.Element {
             <Stop offset="0" stopColor="#f472b6" stopOpacity={0.07} />
             <Stop offset="1" stopColor="#f472b6" stopOpacity={0} />
           </RadialGradient>
+          {/* Top veil: the wash used to overhang the ScrollView by 50px so its softest band was
+              CLIPPED — the visible gradient started at non-zero alpha exactly at the header seam,
+              reading as an abrupt cut. This bg-coloured fade makes the wash's top edge
+              mathematically equal the header's flat background, so the aurora now melts into the
+              chrome instead of being sliced by it. */}
+          <LinearGradient id="auVeil" x1="0" y1="0" x2="0" y2="1">
+            <Stop offset="0" stopColor={colors.bg} stopOpacity={1} />
+            <Stop offset="1" stopColor={colors.bg} stopOpacity={0} />
+          </LinearGradient>
         </Defs>
         <Rect x="0" y="0" width="100%" height="300" fill="url(#au1)" />
         <Rect x="0" y="0" width="100%" height="300" fill="url(#au2)" />
         <Rect x="0" y="0" width="100%" height="300" fill="url(#au3)" />
+        <Rect x="0" y="0" width="100%" height="72" fill="url(#auVeil)" />
       </Svg>
     </View>
   );
@@ -1343,11 +1353,14 @@ const s = StyleSheet.create({
   // hearth — bottom padding reserves room for the floating nav dock (shared chrome across all three
   // top-level screens) so the hearth's tail scrolls clear of it (was a plain 24px before the dock).
   hearthScroll: {paddingBottom: BOTTOM_DOCK_CLEARANCE},
+  // Flush with the ScrollView's own edges: the old -50/-40 overhang was silently CLIPPED (a
+  // ScrollView clips its content), which is what produced the hard cut at the header seam — the
+  // in-Svg top veil now owns the fade instead of relying on clipped-away gradient tail.
   aurora: {
     position: 'absolute',
-    top: -50,
-    left: -40,
-    right: -40,
+    top: 0,
+    left: 0,
+    right: 0,
     height: 300,
   },
 
@@ -1386,21 +1399,41 @@ const s = StyleSheet.create({
     borderColor: 'rgba(184,154,255,0.45)',
   },
   noteIdentityText: {minWidth: 0, flex: 1},
-  noteTitle: {fontSize: 15, fontWeight: '700', color: colors.textPrimary},
-  noteSubline: {fontSize: 11.5, color: colors.textMuted, marginTop: 1},
+  // The card is a LETTER from the organizer — one serif voice throughout. The title joins the
+  // serif family (the old bold system-sans 15 clashed with the serif body), sized as a small
+  // display line; the subline becomes a quiet tracked-caps meta line so the hierarchy reads
+  // eyebrow-title-letter rather than three competing sans/serif weights.
+  noteTitle: {
+    fontFamily: fonts.serif,
+    fontSize: 18,
+    lineHeight: 23,
+    fontWeight: '600',
+    letterSpacing: 0.2,
+    color: colors.textPrimary,
+  },
+  noteSubline: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    letterSpacing: 1.1,
+    textTransform: 'uppercase',
+    color: colors.textMuted,
+    marginTop: 3,
+  },
   noteBody: {
     fontFamily: fonts.serif,
-    fontSize: 15.5,
-    lineHeight: 24.8,
+    fontSize: 16,
+    lineHeight: 26.4,
+    letterSpacing: 0.1,
     color: colors.textPrimary,
-    marginTop: 13,
+    marginTop: 14,
   },
   noteSignature: {
     fontFamily: fonts.serif,
     fontStyle: 'italic',
-    fontSize: 14,
+    fontSize: 15,
+    lineHeight: 21,
     color: colors.textSecondary,
-    marginTop: 10,
+    marginTop: 12,
   },
   noteActions: {flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 13},
   rulesToggleText: {fontSize: 13, fontWeight: '600', color: colors.accent},
@@ -1410,15 +1443,22 @@ const s = StyleSheet.create({
 
   // standing rules (§1.5)
   rulesBlock: {marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: colors.border},
+  // Matches the subline's tracked-caps treatment (one meta style across the card), and the rules
+  // text joins the letter's serif voice at a step down from the body.
   rulesEyebrow: {
-    fontSize: 11,
+    fontSize: 10.5,
     color: colors.textMuted,
-    fontWeight: '700',
-    letterSpacing: 0.88,
+    fontWeight: '600',
+    letterSpacing: 1.1,
     textTransform: 'uppercase',
     marginBottom: 8,
   },
-  rulesBody: {fontSize: 14, lineHeight: 22.68, color: colors.textSecondary},
+  rulesBody: {
+    fontFamily: fonts.serif,
+    fontSize: 14.5,
+    lineHeight: 24,
+    color: colors.textSecondary,
+  },
   rulesMeta: {marginTop: 11, fontSize: 11.5, color: colors.textMuted},
 
   // collapsed pill strip (§1.6)
