@@ -14,6 +14,13 @@ import type {Channel} from '../../channels/channels';
 import type {Conversation} from '../../dm/conversations';
 import type {Event} from 'nostr-tools/pure';
 import type {Profile} from '../../profile/profile';
+import {setDockPrefsSlot} from '../dockPrefs';
+
+// Dock presses persist the chosen tab as the launch default (dockPrefs module mirror) — without a
+// fresh slot per test, an earlier test's `pressByText('Channels')` makes the NEXT MainScreen mount
+// on the channels tab instead of the feed. Same isolation idiom as LogScreen.hearth.test.tsx.
+let dockSlotSeq = 0;
+beforeEach(() => setDockPrefsSlot(`store-versions-${dockSlotSeq++}`));
 
 const noop = (): void => undefined;
 const OWNER = 'a'.repeat(64);
