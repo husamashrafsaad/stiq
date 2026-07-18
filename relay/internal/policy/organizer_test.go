@@ -109,6 +109,20 @@ func TestNonStiqAppDataAllowedFromAnyone(t *testing.T) {
 	}
 }
 
+// TestSpaceOfferDTagNotOrganizerReserved pins the wire contract of the client's "offer to
+// community log" consent event (kind-30078, d="space-offer:<groupId>", signed by the space
+// OWNER — not the organizer): that d tag must stay outside the organizer-reserved `stiq:`
+// prefix, or every owner-published offer would bounce with code_config_reserved. The log-offer
+// feature (client logOffer.ts + dashboard /api/discover) depends on exactly this acceptance.
+func TestSpaceOfferDTagNotOrganizerReserved(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	offer := appData("space-owner", "space-offer:group-abc",
+		`{"v":1,"gid":"group-abc","n":"Quiet Corner","pr":true,"cl":true,"bc":false,"at":1752900000}`)
+	if reject, msg := h.RejectEvent(context.Background(), offer); reject {
+		t.Fatalf("owner-signed space-offer must not be organizer-reserved: %s", msg)
+	}
+}
+
 func TestLimitsParsed(t *testing.T) {
 	h := NewConfigHolder([]string{orgPK})
 	body := `{"posts":{"daily":20,"weekly":100},"dm_global_per_min":60,"exempt_moderators":true}`

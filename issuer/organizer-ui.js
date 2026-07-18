@@ -814,6 +814,19 @@ function logPickRow(arr, i, rerender) {
     warn.style.cssText = 'font-size:11px;color:#d9a441;margin:-4px 0 10px 2px;line-height:1.5;width:100%';
     var wrap = document.createElement('div');
     wrap.appendChild(row); wrap.appendChild(warn);
+    // Staleness caveat (purely visual — never auto-removes the pick): once discover has been loaded,
+    // an offered-private group whose owner has since revoked its offer is DROPPED by the server, so a
+    // saved group pick that is absent from discover (or present but private-and-unoffered) is flagged
+    // so the organizer can decide to remove it. The manual share-link path is unaffected.
+    if (lpDiscoverData && d.a) {
+      var de = lpDiscoverData.groups.find(function (g) { return g.ref === d.a; });
+      if (!de || (de.private && !de.offered)) {
+        var stale = document.createElement('div');
+        stale.textContent = '⚠️ no longer offered';
+        stale.style.cssText = 'font-size:11px;color:#e0867a;margin:-2px 0 10px 2px;line-height:1.5;width:100%';
+        wrap.appendChild(stale);
+      }
+    }
     return wrap;
   }
   return row;
@@ -1039,7 +1052,7 @@ function publishLogPage() {
 // Everything rendered here (channel titles, display names) is MEMBER-controlled, so rows are built
 // with createElement + textContent only — never innerHTML — the same stored-DOM-XSS guard used by
 // the pick/person rows above. Only the fixed, developer-authored strings use innerHTML.
-var lpDiscoverData = null; // {channels:[{ref,name,owner,open}], users:[{ref,npub,name,hint}], groups:[{ref,name,gradient,closed,private,broadcast}]} or null
+var lpDiscoverData = null; // {channels:[{ref,name,owner,open}], users:[{ref,npub,name,hint}], groups:[{ref,name,gradient,closed,private,broadcast,offered,offerVerified}]} or null
 
 async function loadLpDiscover() {
   var btn = document.getElementById('lp-load-btn');
@@ -1105,20 +1118,40 @@ function renderLpPicker() {
     });
   }
 
-  var groups = lpDiscoverData.groups.filter(function (g) { return matches(g.name) || matches(g.ref); });
-  if (groups.length) {
+  // Groups split into two rails. Plain (non-private) groups list as before. PRIVATE groups reach the
+  // picker ONLY when their owner has published a live "log offer" (the server drops unoffered private
+  // groups), so they get their own OFFERED PRIVATE SPACES heading. A degraded offer whose ownership
+  // couldn't be verified (offerVerified === false) carries an inline "unverified owner" caveat.
+  var allGroups = lpDiscoverData.groups.filter(function (g) { return matches(g.name) || matches(g.ref); });
+  var openGroups = allGroups.filter(function (g) { return !g.private; });
+  var privateGroups = allGroups.filter(function (g) { return g.private; });
+
+  var addGroupRow = function (g, extraSub) {
+    // Precedence private > closed > broadcast, else a plain open group — matches the chip the
+    // app itself would derive live, so a picked-but-unsynced group still shows the right label.
+    var flavorLabel = g.private ? 'Private' : g.closed ? 'Closed' : g.broadcast ? 'Broadcast' : 'Open';
+    var glyph = g.private ? '🕶️' : g.closed ? '🔒' : g.broadcast ? '📣' : '👥';
+    var chip = flavorLabel === 'Open' ? '' : flavorLabel;
+    var sub = flavorLabel + ' group · ' + g.ref + (extraSub || '');
+    box.appendChild(pickerItem(glyph, g.name, sub, !!havePicks[g.ref],
+      function () { addLpGroupFromPicker(g.ref, g.name, g.gradient, chip); }));
+  };
+
+  if (openGroups.length) {
     any = true;
     var hg = document.createElement('div'); hg.textContent = 'GROUPS';
     hg.style.cssText = 'font-size:11px;letter-spacing:.06em;color:var(--mu);margin:10px 0 2px';
     box.appendChild(hg);
-    groups.forEach(function (g) {
-      // Precedence private > closed > broadcast, else a plain open group — matches the chip the
-      // app itself would derive live, so a picked-but-unsynced group still shows the right label.
-      var flavorLabel = g.private ? 'Private' : g.closed ? 'Closed' : g.broadcast ? 'Broadcast' : 'Open';
-      var glyph = g.private ? '🕶️' : g.closed ? '🔒' : g.broadcast ? '📣' : '👥';
-      var chip = flavorLabel === 'Open' ? '' : flavorLabel;
-      box.appendChild(pickerItem(glyph, g.name, flavorLabel + ' group · ' + g.ref, !!havePicks[g.ref],
-        function () { addLpGroupFromPicker(g.ref, g.name, g.gradient, chip); }));
+    openGroups.forEach(function (g) { addGroupRow(g, ''); });
+  }
+
+  if (privateGroups.length) {
+    any = true;
+    var hp = document.createElement('div'); hp.textContent = 'OFFERED PRIVATE SPACES';
+    hp.style.cssText = 'font-size:11px;letter-spacing:.06em;color:var(--mu);margin:10px 0 2px';
+    box.appendChild(hp);
+    privateGroups.forEach(function (g) {
+      addGroupRow(g, g.offerVerified === false ? ' · ⚠️ unverified owner' : '');
     });
   }
 

@@ -25,6 +25,7 @@ import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, fetchEvents, encodeNpub, decodeNpub, verifyReaderAuth} from './organizer-nostr.mjs';
 import {buildArchive, collectArtifactPaths} from './archive.mjs';
+import {SPACE_OFFER_D_PREFIX, latestOffersByGid, newestOfferOf, resolveOfferedGroup, offeredGroupFromOffer} from './log-offer.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.argv[2] ?? '7799', 10);
@@ -2778,11 +2779,24 @@ const server = createServer(async (req, res) => {
             const prev = latestByD.get(d);
             if (!prev || ev.created_at > prev.created_at) latestByD.set(d, ev);
           }
+          // Owner-consent gate: a private group is listable ONLY when its owner has published a live
+          // "log offer" — an OWNER-signed kind-30078 with d=space-offer:<gid>. Scope the read by those
+          // exact d-tags (mirrors the 39000 call's style/timeout); keep the latest per gid so a revoke
+          // tombstone supersedes an earlier offer. See issuer/log-offer.mjs for the wire contract.
+          const offerEvents = await fetchEvents(
+            [{kinds: [30078], '#d': ids.map(id => SPACE_OFFER_D_PREFIX + id), limit: 500}],
+            {relayWs: RELAY_WS, timeoutMs: 4500},
+          );
+          const offersByGid = latestOffersByGid(offerEvents);
+
           const list = [];
+          const resolvedGids = new Set();
           for (const ev of latestByD.values()) {
+            const gid = evTag(ev, 'd');
+            resolvedGids.add(gid);
             noteUser(evTag(ev, 'owner'), 'Group owner');
-            list.push({
-              ref: evTag(ev, 'd'),
+            const base = {
+              ref: gid,
               name: evTag(ev, 'name') || 'group',
               gradient: evTag(ev, 'gradient') || '',
               // Flavor flags are single-element tags whose NAME is the value; 'open'/'public' are
@@ -2790,7 +2804,20 @@ const server = createServer(async (req, res) => {
               closed: ev.tags.some(t => t[0] === 'closed'),
               private: ev.tags.some(t => t[0] === 'private'),
               broadcast: ev.tags.some(t => t[0] === 'broadcast'),
-            });
+            };
+            // The owner is known (39000 resolved) ⇒ consider ONLY the owner's own latest offer (a
+            // non-owner's event can never shadow it — see latestOffersByGid); a private group
+            // without a verified live offer is DROPPED entirely from the results.
+            const entry = resolveOfferedGroup(base, evTag(ev, 'owner'), offersByGid.get(gid)?.get(evTag(ev, 'owner')));
+            if (entry) list.push(entry);
+          }
+          // Future hardened-relay state: a gid we know from kind-9007 whose 39000 is not resolvable but
+          // which carries a live offer — build a degraded (offerVerified:false) entry from the offer's
+          // own carried fields so the picker can still surface it with an "unverified owner" caveat.
+          for (const [gid, signers] of offersByGid) {
+            if (resolvedGids.has(gid)) continue;
+            const entry = offeredGroupFromOffer(gid, newestOfferOf(signers));
+            if (entry) list.push(entry);
           }
           list.sort((a, b) => a.name.localeCompare(b.name));
           groups = list;
