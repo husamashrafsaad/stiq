@@ -367,7 +367,43 @@ class StiqSocket: RCTEventEmitter {
       p = info.pointee.ai_next
     }
     if fd < 0 { throw SocketError.fail("connect failed to \(host):\(port)") }
+    enableKeepalive(fd)
     return fd
+  }
+
+  /// Turn on TCP keepalive for the just-connected fd. `tcpConnect` is only ever called with
+  /// (socksHost, socksPort) — 127.0.0.1 and the in-process Tor daemon's local SOCKS listener (see
+  /// StiqTor.swift, which only ever reports "127.0.0.1" as `socks.host`) — so this is always a LOCAL
+  /// loopback socket, never a socket to a remote host. That means these probes never touch the
+  /// network: they exist purely to detect the local Tor SOCKS end dying (e.g. the process was
+  /// suspended and Tor's side of the loopback pipe got torn down) faster than the JS layer's 90-second
+  /// relay watchdog would notice a silently-dead fd. Tor-level KeepalivePeriod was deliberately
+  /// dropped on iOS (see StiqTor.swift's "DROPPED vs Android" comment) because Path A suspends the
+  /// process and a Tor-side keepalive can't fire when it would matter — this is a different,
+  /// unrelated mechanism (kernel-level, local-only) and does not reintroduce that.
+  /// Best-effort: any setsockopt failure here is non-fatal and silently ignored, matching this file's
+  /// existing style of not logging (there is no logger in this file — failures surface only via
+  /// thrown SocketError / emitted events, and a keepalive misconfiguration shouldn't kill a socket
+  /// that otherwise connected fine).
+  private func enableKeepalive(_ fd: Int32) {
+    var one: Int32 = 1
+    _ = withUnsafePointer(to: &one) {
+      setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, $0, socklen_t(MemoryLayout<Int32>.size))
+    }
+    // Darwin has no TCP_KEEPIDLE — TCP_KEEPALIVE is the (differently-named) equivalent: idle seconds
+    // before the first probe.
+    var idle: Int32 = 60
+    _ = withUnsafePointer(to: &idle) {
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, $0, socklen_t(MemoryLayout<Int32>.size))
+    }
+    var interval: Int32 = 30
+    _ = withUnsafePointer(to: &interval) {
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, $0, socklen_t(MemoryLayout<Int32>.size))
+    }
+    var count: Int32 = 3
+    _ = withUnsafePointer(to: &count) {
+      setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, $0, socklen_t(MemoryLayout<Int32>.size))
+    }
   }
 
   private func writeAll(_ fd: Int32, _ data: [UInt8]) throws { try writeAllRaw(fd, data) }

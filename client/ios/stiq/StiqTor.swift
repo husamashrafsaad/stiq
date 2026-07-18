@@ -15,8 +15,11 @@
 //  Emits "StiqTorStatus" shaped like TorBackendEvent:
 //      {kind:"starting"} / {kind:"bootstrapping",percent,summary} /
 //      {kind:"connected",socks:{host,port},torVersion?} / {kind:"error",message} / {kind:"stopped"}
-//  Emits "StiqTorNetworkChange" {networkClass} when the default network SWITCHES (Android parity:
-//  StiqTorModule.registerNetworkMonitor) so App.tsx can bounce the relay ahead of the ~90s watchdog.
+//  Emits "StiqTorNetworkChange" {networkClass, isExpensive, isConstrained} when the default network
+//  SWITCHES (Android parity: StiqTorModule.registerNetworkMonitor) so App.tsx can bounce the relay
+//  ahead of the ~90s watchdog. iOS's payload is a SUPERSET of Android's: it adds the NWPath cost
+//  hints (isExpensive/isConstrained booleans); Android emits {networkClass} alone. JS listeners
+//  ignore unknown fields, so the extra keys are purely additive.
 //
 //  THE ONE-START INVARIANT (see the port plan's Ruling). A second TorThread in one process re-enters
 //  tor_run_main over tor's shared C globals → SIGABRT. So tor starts AT MOST ONCE per process
@@ -34,6 +37,7 @@
 import Foundation
 import Network
 import os
+import UIKit
 
 #if canImport(Tor)
 import Tor
@@ -77,6 +81,23 @@ class StiqTor: RCTEventEmitter {
   private let netMonitorQueue = DispatchQueue(label: "stiq.tor.netmonitor")
   private var lastNetSignature: String?
   private var sawPathLoss = false
+
+  // Latest classification + path attributes cached by the persistent monitor for every update, so
+  // getNetworkClass() reads the live value instead of spinning up a throwaway one-shot monitor
+  // (change #2). Guarded by `netStateLock`; `netStateFresh` flips true on the first delivered update.
+  private let netStateLock = NSLock()
+  private var lastNetworkClass = "unknown"
+  private var lastPathExpensive = false
+  private var lastPathConstrained = false
+  private var netStateFresh = false
+
+  // Background quiesce assertion (change #1). iOS suspends the process seconds after backgrounding,
+  // which freezes the JS 30s grace timer that would enter Tor dormancy (SIGNAL DORMANT + relay
+  // close). A UIBackgroundTask assertion buys ~30s of wall-clock so that designed quiesce actually
+  // runs; the JS side independently handles the OS granting less. Guarded by `bgTaskLock`.
+  private let bgTaskLock = NSLock()
+  private var bgQuiesceTask: UIBackgroundTaskIdentifier = .invalid
+  private var quiesceObserversRegistered = false
 
   override static func requiresMainQueueSetup() -> Bool { false }
   override func supportedEvents() -> [String]! { ["StiqTorStatus", "StiqTorNetworkChange"] }
@@ -173,8 +194,10 @@ class StiqTor: RCTEventEmitter {
   @objc(getNetworkClass:rejecter:)
   func getNetworkClass(_ resolve: @escaping RCTPromiseResolveBlock,
                        rejecter reject: @escaping RCTPromiseRejectBlock) {
-    // Best-effort coarse class from a one-shot NWPathMonitor. Normalized JS-side (nativeBackend.ts)
-    // — any value it doesn't recognize becomes 'unknown', so an odd result is harmless.
+    // Best-effort coarse class. Served from the persistent monitor's cached value once it has
+    // delivered at least one update (change #2 — no more per-call one-shot NWPathMonitor); falls
+    // back to a bounded one-shot probe only before the persistent monitor is armed. Normalized
+    // JS-side (nativeBackend.ts) — any value it doesn't recognize becomes 'unknown', so harmless.
     resolve(currentNetworkClass())
   }
 
@@ -187,6 +210,9 @@ class StiqTor: RCTEventEmitter {
     // Arm the default-network monitor alongside the (one) daemon start. Idempotent — the guard
     // inside keeps a retried/aborted first start from doubling it.
     startNetworkMonitor()
+    // Arm the background quiesce assertion observers (change #1). Idempotent; only registered on
+    // a real (first) start so the assertion is never taken before Tor exists to quiesce.
+    registerQuiesceObservers()
     do {
       // App-private state directory (tor refuses group/other-accessible dirs).
       let dataDir: URL
@@ -199,6 +225,22 @@ class StiqTor: RCTEventEmitter {
       }
       try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true,
                                               attributes: [.posixPermissions: 0o700])
+
+      // Keep the tor state out of iCloud backups (change #4a). The DataDirectory holds guard state
+      // and the control_auth_cookie; under the censorship-resistance threat model neither must ever
+      // reach an off-device backup. Directory-level exclusion covers files tor creates later. The
+      // keychain side is already WhenUnlockedThisDeviceOnly, so this closes the last backup leak.
+      // Best-effort: try? + log on failure, never fatal (a missing exclusion is not worth aborting
+      // the whole daemon start over).
+      do {
+        var excludedDir = dataDir
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try excludedDir.setResourceValues(values)
+      } catch {
+        os_log("backup-exclude: dataDir failed: %{public}@", log: Self.logHandle, type: .error,
+               error.localizedDescription)
+      }
 
       // v3 onion client authorization (lever 2): materialize <host>.auth_private into a private
       // ClientOnionAuthDir BEFORE boot, so tor can resolve the members-only relay's auth-gated
@@ -512,8 +554,26 @@ class StiqTor: RCTEventEmitter {
     if httpPort > 0 { lastHttpTunnelPort = httpPort }
     let port = lastSocksPort
     let version = lastTorVersion
+    let dataDir = torDataDir
     let r = startResolve; startResolve = nil
     lifecycleLock.unlock()
+
+    // Tighten data protection on the control cookie now that the daemon is up (change #4b). Apply
+    // FileProtectionType.complete: the file is unreadable while the device is locked. This is safe
+    // under the one-start invariant — tor writes the cookie exactly once per process (at boot,
+    // before this point), and the only readers are NEW control connections, which we open only from
+    // the unlocked foreground (startTor/getHttpTunnelPort, all foreground-driven). Best-effort:
+    // try? + log on failure, never fatal.
+    if let dir = dataDir {
+      let cookie = dir.appendingPathComponent("control_auth_cookie")
+      do {
+        try FileManager.default.setAttributes(
+          [.protectionKey: FileProtectionType.complete], ofItemAtPath: cookie.path)
+      } catch {
+        os_log("cookie-protect: setAttributes failed: %{public}@", log: Self.logHandle,
+               type: .error, error.localizedDescription)
+      }
+    }
 
     var body: [String: Any] = ["kind": "connected", "socks": ["host": "127.0.0.1", "port": port]]
     if let v = version { body["torVersion"] = v }
@@ -646,7 +706,20 @@ class StiqTor: RCTEventEmitter {
     return path.status == .satisfied ? "other" : "unknown"
   }
 
+  /// Coarse network class for the exported getNetworkClass bridge (Android parity: wifi|cellular|
+  /// ethernet|other|unknown). Prefers the value the PERSISTENT monitor has cached (change #2) so we
+  /// no longer spin up a throwaway one-shot NWPathMonitor + semaphore on the hot path. The one-shot
+  /// probe survives ONLY as a fallback for the case where the persistent monitor has never delivered
+  /// an update yet — e.g. JS calls getNetworkClass before startTor arms the monitor. Always resolves
+  /// a String; the signature is unchanged.
   private func currentNetworkClass() -> String {
+    netStateLock.lock()
+    let fresh = netStateFresh
+    let cached = lastNetworkClass
+    netStateLock.unlock()
+    if fresh { return cached }
+
+    // Fallback: persistent monitor not armed / no update yet. One-shot probe, bounded to 2s.
     let monitor = NWPathMonitor()
     let sem = DispatchSemaphore(value: 0)
     var result = "unknown"
@@ -688,6 +761,24 @@ class StiqTor: RCTEventEmitter {
       os_log("net path update: status=%{public}@ ifaces=%{public}@", log: Self.logHandle,
              type: .info, String(describing: path.status),
              path.availableInterfaces.map { $0.name }.joined(separator: ","))
+
+      // Cache the latest class + attributes for currentNetworkClass() (change #2). For an
+      // UNSATISFIED path we KEEP the last known class rather than overwrite it with "unknown":
+      // getNetworkClass() is a best-effort coarse hint the JS layer normalizes, and a transient
+      // loss is usually followed by a regain onto the same class — reporting the last-known class
+      // is more useful (and matches what a caller mid-transition expects) than flapping to
+      // "unknown". isExpensive/isConstrained still reflect this path so they stay in step. On the
+      // very first update, if that first path is unsatisfied, the class stays "unknown" (its
+      // initial value), which is correct — we have never seen a usable network.
+      self.netStateLock.lock()
+      if path.status == .satisfied || !self.netStateFresh {
+        self.lastNetworkClass = Self.classify(path)
+      }
+      self.lastPathExpensive = path.isExpensive
+      self.lastPathConstrained = path.isConstrained
+      self.netStateFresh = true
+      self.netStateLock.unlock()
+
       guard path.status == .satisfied else {
         // A LOSS invalidates the baseline (but never emits — bouncing the relay onto a dead
         // network would misfire the escalation chain). Android behaves the same way structurally:
@@ -710,11 +801,93 @@ class StiqTor: RCTEventEmitter {
         os_log("default network changed → %{public}@ (regained=%{public}d hasListeners=%{public}d)",
                log: Self.logHandle, type: .info, cls, regained ? 1 : 0, self.hasListeners ? 1 : 0)
         if self.hasListeners {
-          self.sendEvent(withName: "StiqTorNetworkChange", body: ["networkClass": cls])
+          // iOS payload is a SUPERSET of Android's {networkClass}: it also carries the path's
+          // NWPath cost hints (change #3). JS listeners ignore unknown fields, so this is purely
+          // additive; Android's emitter keeps its {networkClass}-only shape and that's fine. The
+          // debounce/when-to-fire semantics are unchanged — only the body grew.
+          self.sendEvent(withName: "StiqTorNetworkChange", body: [
+            "networkClass": cls,
+            "isExpensive": path.isExpensive,
+            "isConstrained": path.isConstrained,
+          ])
         }
       }
     }
     monitor.start(queue: netMonitorQueue)
+  }
+
+  // ── Background quiesce window (change #1) ──────────────────────────────────────────────────────
+
+  /// Observe app background/foreground once per process. Registered from the (one) real first start
+  /// so neither observer can fire before the module and the daemon exist. Idempotent.
+  private func registerQuiesceObservers() {
+    bgTaskLock.lock()
+    if quiesceObserversRegistered { bgTaskLock.unlock(); return }
+    quiesceObserversRegistered = true
+    bgTaskLock.unlock()
+
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(handleDidEnterBackground),
+      name: UIApplication.didEnterBackgroundNotification, object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(handleWillEnterForeground),
+      name: UIApplication.willEnterForegroundNotification, object: nil)
+  }
+
+  /// On background: IF Tor has actually started, take a UIBackgroundTask assertion so the process is
+  /// not suspended for ~30s. That window lets the JS-side 30s grace timer fire its designed quiesce
+  /// (SIGNAL DORMANT + relay close) which the OS would otherwise freeze. We do NOT run the quiesce
+  /// here — the JS layer owns it; this only keeps the process alive long enough for it to run. The
+  /// expiration handler ends the task and clears the id so the OS is never left holding an assertion.
+  @objc private func handleDidEnterBackground() {
+    lifecycleLock.lock()
+    let torStarted = started
+    lifecycleLock.unlock()
+    guard torStarted else { return }
+
+    // UIApplication is main-thread-only; hop to main for both begin and the expiration handler.
+    DispatchQueue.main.async { [weak self] in
+      guard let self = self else { return }
+      self.bgTaskLock.lock()
+      // Guard against double-begin (e.g. a rapid background→foreground→background flurry that
+      // re-enters before the previous task was ended).
+      if self.bgQuiesceTask != .invalid { self.bgTaskLock.unlock(); return }
+      let task = UIApplication.shared.beginBackgroundTask(withName: "stiq.tor.quiesce") { [weak self] in
+        // Expiration: the OS is reclaiming the assertion. End it and reset so the id is reusable.
+        guard let self = self else { return }
+        os_log("quiesce bg task: expired", log: Self.logHandle, type: .info)
+        self.endQuiesceTask()
+      }
+      self.bgQuiesceTask = task
+      self.bgTaskLock.unlock()
+      os_log("quiesce bg task: begin (id=%{public}ld)", log: Self.logHandle, type: .info,
+             task.rawValue)
+    }
+  }
+
+  /// On foreground: end the assertion if still active (the JS grace timer is cancelled on foreground,
+  /// so the window is no longer needed).
+  @objc private func handleWillEnterForeground() {
+    endQuiesceTask()
+  }
+
+  /// End the quiesce assertion and reset the identifier. Safe to call when none is held (no-op).
+  /// Runs INLINE when already on the main thread — the expiration handler arrives on main and the OS
+  /// expects the assertion ended synchronously inside it (an async hop risks the "task not ended
+  /// before expiration" watchdog); off-main callers hop to the main queue for UIApplication.
+  private func endQuiesceTask() {
+    let body: () -> Void = { [weak self] in
+      guard let self = self else { return }
+      self.bgTaskLock.lock()
+      let task = self.bgQuiesceTask
+      self.bgQuiesceTask = .invalid
+      self.bgTaskLock.unlock()
+      guard task != .invalid else { return }
+      UIApplication.shared.endBackgroundTask(task)
+      os_log("quiesce bg task: end (id=%{public}ld)", log: Self.logHandle, type: .info,
+             task.rawValue)
+    }
+    if Thread.isMainThread { body() } else { DispatchQueue.main.async(execute: body) }
   }
 
   // ── Pluggable transports (obfs4 / webtunnel / snowflake via IPtProxy) ────────────────────────
