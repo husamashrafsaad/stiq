@@ -20,12 +20,13 @@ import {
   View,
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
+import {copySensitive} from '../../util/clipboard';
 import type {Event} from 'nostr-tools/pure';
 import type {GroupMeta} from '../groups';
 import type {PostInteractions} from '../interactions';
 import type {SendStatus} from '../../nostr/outbox';
 import type {GradientSpec} from '../../media/gradient';
-import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
@@ -424,7 +425,7 @@ const MessageItem = React.memo(function MessageItem({
           showAuthor
           authorName={name}
           authorGradient={getAuthorGradient?.(item.pubkey)}
-          authorTrailing={adminSet.has(item.pubkey) ? <Text style={s.adminBadgeSm}>ADMIN</Text> : undefined}
+          authorTrailing={adminSet.has(item.pubkey) ? <Text style={s.adminBadgeSm} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>ADMIN</Text> : undefined}
           status={status}
           reason={reason}
           onRetry={onRetry}
@@ -490,12 +491,12 @@ const MessageItem = React.memo(function MessageItem({
           )}
           <View style={s.actionCard}>
             <Pressable style={[s.actionRow, s.actionRowLast]} onPress={copyLink} accessibilityLabel={`copy-link-${item.id}`}>
-              <Text style={s.actionIcon}>🔗</Text>
-              <Text style={s.actionLabel}>Copy link</Text>
+              <Text style={s.actionIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔗</Text>
+              <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Copy link</Text>
             </Pressable>
           </View>
           <Pressable style={s.actionCancel} onPress={() => setMenuOpen(false)}>
-            <Text style={s.actionCancelText}>Cancel</Text>
+            <Text style={s.actionCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
           </Pressable>
         </View>
       </Modal>
@@ -1222,7 +1223,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             <StatusPill label="Invite only" />
           ) : (
             <Pressable style={[s.pill, s.join]} onPress={onJoin} accessibilityLabel="join-group">
-              <Text style={s.pillText}>{closed ? 'Request' : 'Join'}</Text>
+              <Text style={s.pillText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{closed ? 'Request' : 'Join'}</Text>
             </Pressable>
           )
         }
@@ -1233,12 +1234,12 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           read it. (Broadcast spaces are public by design, so no lock.) */}
       {isPrivate && (
         <View style={s.privateBanner}>
-          <Text style={s.privateBannerText}>
+          <Text style={s.privateBannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             🔐 {inviteOnly ? 'Invite-only' : 'Members-only'} · {admins.length} admin{admins.length === 1 ? '' : 's'} · {members.length} member{members.length === 1 ? '' : 's'}
           </Text>
           <View style={s.encBadge} accessibilityLabel="encrypted-badge">
             <Icon name="🔒" size={12} />
-            <Text style={s.encBadgeText}>Encrypted</Text>
+            <Text style={s.encBadgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Encrypted</Text>
           </View>
         </View>
       )}
@@ -1256,8 +1257,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           <ScrollView contentContainerStyle={s.sheetContent}>
             <View style={s.sheetHead}>
               <GradientAvatar gradient={gradient} seed={groupId} size={72} shape={avatarShape} radius={radius.lg} />
-              <Text style={s.sheetName}>{name}</Text>
-              <Text style={s.sheetSub}>
+              <Text style={s.sheetName} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text>
+              <Text style={s.sheetSub} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 {spaceLabel} · {members.length} member{members.length === 1 ? '' : 's'}
               </Text>
               {about ? <Text style={s.sheetAbout}>{about}</Text> : null}
@@ -1282,7 +1283,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               <Pressable
                 style={s.quickRow}
                 onPress={() => {
-                  Clipboard.setString(shareToken);
+                  // Invite secret — local-only + 2-min expiring pasteboard on iOS (see util/clipboard).
+                  copySensitive(shareToken);
                   setShareCopied(true);
                   setTimeout(() => setShareCopied(false), 1800);
                 }}
@@ -1293,7 +1295,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               </Pressable>
             ) : null}
             <Pressable style={s.muteRow} onPress={handleMuteToggle}>
-              <Text style={s.muteLabel}>🔕 Mute notifications</Text>
+              <Text style={s.muteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔕 Mute notifications</Text>
               <Switch value={muted} onValueChange={handleMuteToggle} trackColor={{true: colors.accent, false: colors.borderLight}} thumbColor={colors.onAccent} />
             </Pressable>
             {isOwner && onDelete ? (
@@ -1332,7 +1334,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         // A tap on a link chip / REFERENCED card must register even while the composer keyboard is
         // still up (parity with the DM chat list) — without this the first tap only dismisses it.
         keyboardShouldPersistTaps="handled"
-        ListEmptyComponent={<Text style={s.empty}>No messages yet.</Text>}
+        ListEmptyComponent={<Text style={s.empty} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No messages yet.</Text>}
         renderItem={renderRow}
       />
         <JumpButton visible={jump.showJump} direction={channelFeed ? 'up' : 'down'} onPress={scrollToLatest} />
@@ -1341,7 +1343,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       {/* Composer — only members may post (relay enforces this too). In a broadcast channel,
           only admins post top-level; everyone else is a read-only audience. */}
       {broadcast && !isAdmin ? (
-        <Text style={s.joinHint}>
+        <Text style={s.joinHint} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           {isMember
             ? 'Audience — only admins can post here.'
             : (closed ? 'Request to join — an admin must approve you.' : 'Join to follow this broadcast channel.')}
@@ -1350,9 +1352,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         <>
           {editingId && (
             <View style={s.editingBar}>
-              <Text style={s.editingText}>✏️ Editing message</Text>
+              <Text style={s.editingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️ Editing message</Text>
               <Pressable onPress={cancelEdit} hitSlop={8}>
-                <Text style={s.editingCancel}>Cancel</Text>
+                <Text style={s.editingCancel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
               </Pressable>
             </View>
           )}
@@ -1394,7 +1396,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           />
         </>
       ) : (
-        <Text style={s.joinHint}>
+        <Text style={s.joinHint} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           {inviteOnly
             ? '🔒 Invite only — an admin must add you to this group.'
             : closed
@@ -1452,23 +1454,23 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         <View style={s.savedSheetWrap}>
           <View style={s.savedCard}>
             <View style={s.savedHeader}>
-              <Text style={s.savedHeaderLabel}>WHO REACTED</Text>
-              <Text style={s.savedHeaderCount}>{reactorsSheet?.reduce((n, t) => n + t.count, 0) ?? 0}</Text>
+              <Text style={s.savedHeaderLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>WHO REACTED</Text>
+              <Text style={s.savedHeaderCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{reactorsSheet?.reduce((n, t) => n + t.count, 0) ?? 0}</Text>
             </View>
             <ScrollView style={s.savedList}>
               {(reactorsSheet ?? []).flatMap(t =>
                 t.pubkeys.map(pk => (
                   <View key={`${t.emoji}:${pk}`} style={s.reactorRow}>
                     <GradientAvatar gradient={getAuthorGradient?.(pk)} seed={npubFor(pk)} size={28} radius={14} />
-                    <Text style={s.reactorName} numberOfLines={1}>{memberName(pk)}</Text>
-                    <Text style={s.reactorEmoji}>{t.emoji}</Text>
+                    <Text style={s.reactorName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{memberName(pk)}</Text>
+                    <Text style={s.reactorEmoji} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{t.emoji}</Text>
                   </View>
                 )),
               )}
             </ScrollView>
           </View>
           <Pressable style={s.savedDoneBtn} onPress={() => setReactorsSheet(null)}>
-            <Text style={s.savedDoneText}>Done</Text>
+            <Text style={s.savedDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
           </Pressable>
         </View>
       </Modal>
@@ -1479,11 +1481,11 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         <View style={s.savedSheetWrap}>
           <View style={s.savedCard}>
             <View style={s.savedHeader}>
-              <Text style={s.savedHeaderLabel}>SAVED · TAP TO EMBED</Text>
-              <Text style={s.savedHeaderCount}>{savedEmbeds.length} saved</Text>
+              <Text style={s.savedHeaderLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>SAVED · TAP TO EMBED</Text>
+              <Text style={s.savedHeaderCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{savedEmbeds.length} saved</Text>
             </View>
             {savedEmbeds.length === 0 ? (
-              <Text style={s.savedEmpty}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
+              <Text style={s.savedEmpty} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
             ) : (
               <ScrollView style={s.savedList}>
                 {savedEmbeds.map(it => {
@@ -1497,12 +1499,12 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                   return (
                     <View key={it.id} style={s.savedRow}>
                       <Pressable style={s.savedRowBody} onPress={() => embedSaved(it)}>
-                        <Text style={s.savedRowLabel}>{label}</Text>
-                        <Text style={s.savedRowTitle} numberOfLines={1}>{title}</Text>
+                        <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
+                        <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{title}</Text>
                         {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
                       </Pressable>
                       <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(it.id)}>
-                        <Text style={s.savedRemove}>✕</Text>
+                        <Text style={s.savedRemove} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>
                       </Pressable>
                     </View>
                   );
@@ -1511,7 +1513,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             )}
           </View>
           <Pressable style={s.savedDoneBtn} onPress={() => setSavedSheetOpen(false)}>
-            <Text style={s.savedDoneText}>Done</Text>
+            <Text style={s.savedDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
           </Pressable>
         </View>
       </Modal>
