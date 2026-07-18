@@ -31,6 +31,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useScrollChrome} from '../../ui/useScrollChrome';
 import {JumpButton} from '../../ui/JumpButton';
 import {BackButton} from '../../ui/BackButton';
@@ -227,9 +228,11 @@ export interface MainScreenProps {
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   /** Create a channel; returns its coordinate so the create flow can navigate straight into it. */
   onCreateChannel: (meta: ChannelMetadata) => Promise<string | null> | void;
-  onPostToChannel: (channelId: string, content: string) => void;
-  /** Author: edit one of your broadcasts in place (position-preserving). */
-  onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
+  /** Resolves false (never rejects) on a failed send — ChannelView's composer awaits it to restore
+   *  a failed draft rather than silently discarding it. */
+  onPostToChannel: (channelId: string, content: string) => Promise<boolean> | void;
+  /** Author: edit one of your broadcasts in place (position-preserving). Same resolves-false shape. */
+  onEditChannelMessage?: (channelId: string, originalId: string, content: string) => Promise<boolean> | void;
   /** Owner: edit a channel's metadata (name/about/gradient). */
   onEditChannel?: (channelId: string, meta: ChannelMetadata) => void;
   onDeleteChannel?: (channelId: string) => void;
@@ -428,6 +431,9 @@ export interface MainScreenProps {
   onGetInvited?: (groupId: string) => {p: string; by: string; at: number}[];
   /** Incoming invitation cards for the top of the Channels inbox. */
   spaceInvites?: import('../AppRuntime').IncomingSpaceInvite[];
+  /** Spaces the viewer asked to join (accepted invite or manual request) but isn't a MEMBER of yet —
+   *  a non-actionable "Joining…" row for the Accept→39002 gap, rendered below the invitation cards. */
+  joiningSpaces?: import('../AppRuntime').JoiningSpace[];
   /** Accept an incoming invite (consent moment — membership only lands on the admin's approve). */
   onAcceptSpaceInvite?: (groupId: string) => void;
   /** "Not now" — local dismissal; the space is never told. */
@@ -441,11 +447,17 @@ export interface MainScreenProps {
   onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string, emoji?: string) => void;
   /** Read the interaction state (comments/reactions) of a broadcast-group post. */
   getGroupPostInteractions?: (groupId: string, messageId: string) => import('../../channels/interactions').PostInteractions;
-  onPostToGroup?: (groupId: string, content: string, replyTo?: string) => void;
-  /** Author edit of one of your private/broadcast-channel posts (position-preserving). */
-  onEditGroupMessage?: (groupId: string, messageId: string, content: string) => void;
+  /** Resolves false (never rejects) on a failed send — GroupView's composer awaits it to restore a
+   *  failed draft + reply target rather than silently discarding them. */
+  onPostToGroup?: (groupId: string, content: string, replyTo?: string) => Promise<boolean> | void;
+  /** Author edit of one of your private/broadcast-channel posts (position-preserving). Same
+   *  resolves-false shape. */
+  onEditGroupMessage?: (groupId: string, messageId: string, content: string) => Promise<boolean> | void;
   /** Post a threaded reply (kind 12) to a parent message. */
   onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
+  /** Whether GROUP's outgoing sends are blocked for lack of a space key (drives GroupView's
+   *  "Unlocking this space…" composer banner). */
+  onIsSpaceKeyMissing?: (groupId: string) => boolean;
   onGetGroupState?: (groupId: string) => GroupState | null;
   onGetGroupMembers?: (groupId: string) => string[];
   onGetGroupAdmins?: (groupId: string) => string[];
@@ -508,6 +520,17 @@ export interface MainScreenProps {
   onMarkNotificationRead?: (id: string) => void;
   /** Mark every notification read (center ✓✓) — persists + clears the badge. */
   onMarkAllNotificationsRead?: () => void;
+}
+
+/**
+ * Adapts a write handler's `Promise<boolean> | void` result (runWrite's shape in App.tsx — resolves
+ * `false` rather than rejecting, so the many fire-and-forget `runWrite(...)` call sites never see an
+ * unhandled rejection) to the `Promise<void> | void` shape GroupView/ChannelView's composers expect,
+ * where a REJECTION is the signal their `sendText` restores a failed draft on.
+ */
+function toVoidPromise(p: Promise<boolean> | void): Promise<void> | void {
+  if (!p) return undefined;
+  return p.then(ok => { if (!ok) throw new Error('SEND_FAILED'); });
 }
 
 export function MainScreen({
@@ -642,6 +665,7 @@ export function MainScreen({
   onRevokeInvite,
   onGetInvited,
   spaceInvites = [],
+  joiningSpaces = [],
   onAcceptSpaceInvite,
   onDismissSpaceInvite,
   onDeleteGroup,
@@ -651,6 +675,7 @@ export function MainScreen({
   getGroupPostInteractions,
   onPostToGroup,
   onReplyToGroup,
+  onIsSpaceKeyMissing,
   onGetGroupState,
   onGetGroupMembers,
   onGetGroupAdmins,
@@ -2910,33 +2935,51 @@ export function MainScreen({
               bottom dock already names the tab — and folding it into the filter row collapses two
               stacked bars into a single clean one and keeps the list higher on screen. */}
           <View style={styles.channelBar}>
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={styles.channelFilterScroll}
-              contentContainerStyle={styles.channelFilterRow}>
-              {([
-                {key: 'all',     label: 'All'},
-                {key: 'dms',     label: 'DMs'},
-                {key: 'public',  label: 'Public'},
-                {key: 'private', label: 'Private'},
-                {key: 'group',   label: 'Group'},
-              ] as const).map(({key, label}) => (
-                <Pressable
-                  key={key}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Filter ${label}`}
-                  style={[styles.channelFilterChip, channelFilter === key && styles.channelFilterChipActive]}
-                  onPress={() => setChannelFilter(key)}>
-                  <Text
-                    style={[styles.channelFilterText, channelFilter === key && styles.channelFilterTextActive]}
-                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                    {label}
-                  </Text>
-                </Pressable>
-              ))}
-            </ScrollView>
+            {/* Recessed pill track behind the scrollable chips (Task C) — makes it read as ONE
+                scrollable strip rather than chips floating loose against the bar's own background. */}
+            <View style={styles.channelFilterTrack}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.channelFilterScroll}
+                contentContainerStyle={styles.channelFilterRow}>
+                {([
+                  {key: 'all',     label: 'All'},
+                  {key: 'dms',     label: 'DMs'},
+                  {key: 'public',  label: 'Public'},
+                  {key: 'private', label: 'Private'},
+                  {key: 'group',   label: 'Group'},
+                ] as const).map(({key, label}) => (
+                  <Pressable
+                    key={key}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Filter ${label}`}
+                    style={[styles.channelFilterChip, channelFilter === key && styles.channelFilterChipActive]}
+                    onPress={() => setChannelFilter(key)}>
+                    <Text
+                      style={[styles.channelFilterText, channelFilter === key && styles.channelFilterTextActive]}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+            </View>
             <View style={styles.channelHeaderActions}>
+              {/* Left-edge fade (Task C): an opaque panel with a hard edge reads as the chip strip
+                  getting CLIPPED; fading colors.bg in from transparent makes it read as the chips
+                  sliding UNDER the pinned actions instead. Purely decorative — never eats touches. */}
+              <View style={styles.channelActionsFade} pointerEvents="none">
+                <Svg width="100%" height="100%">
+                  <Defs>
+                    <LinearGradient id="chActFade" x1="0" y1="0" x2="1" y2="0">
+                      <Stop offset="0" stopColor={colors.bg} stopOpacity={0} />
+                      <Stop offset="1" stopColor={colors.bg} stopOpacity={1} />
+                    </LinearGradient>
+                  </Defs>
+                  <Rect x="0" y="0" width="100%" height="100%" fill="url(#chActFade)" />
+                </Svg>
+              </View>
               <Pressable style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
                 <Text style={styles.channelNewDmIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️</Text>
               </Pressable>
@@ -2988,6 +3031,25 @@ export function MainScreen({
               </View>
             );
           })}
+          {/* "Joining…" rows: covers the Accept→39002 gap where an accepted invite (or a manual
+              request) has left BOTH the invitation-card list above (accepted entries are filtered
+              out) and the members-only inbox below (not a member yet) — so without this the space
+              is simply gone from the screen for a few seconds with zero feedback. Non-actionable;
+              disappears automatically once membership lands (reconcileMyJoinRequests → re-emit). */}
+          {joiningSpaces.map(js => (
+            <View key={js.groupId} style={styles.joiningRow}>
+              <GradientAvatar
+                seed={js.groupId}
+                size={32}
+                shape={js.kindWord === 'Group chat' ? 'hexagon' : 'diamond'}
+              />
+              <View style={styles.joiningText}>
+                <Text style={styles.joiningName} numberOfLines={1}>{js.name ?? 'A private space'}</Text>
+                <Text style={styles.joiningSub} numberOfLines={1}>{js.kindWord} · Joining… · waiting for approval</Text>
+              </View>
+              <Text style={styles.joiningGlyph} accessibilityLabel={`joining-${js.groupId}`}>⏳</Text>
+            </View>
+          ))}
           <ChannelList
             channels={searchActive ? channels.filter(c => listMatches([c.name, c.about])) : channels}
             groups={searchActive ? groups.filter(g => listMatches([g.name])) : groups}
@@ -3090,7 +3152,7 @@ export function MainScreen({
           onDeny={onDenyJoin ? pk => onDenyJoin(openGroupId, pk) : undefined}
           onDelete={onDeleteGroup ? () => { onDeleteGroup(openGroupId); setOpenGroupId(null); } : undefined}
           onTransfer={onTransferGroupOwner ? pk => onTransferGroupOwner(openGroupId, pk) : undefined}
-          onPostChat={(text, replyTo) => onPostToGroup?.(openGroupId, text, replyTo)}
+          onPostChat={(text, replyTo) => toVoidPromise(onPostToGroup?.(openGroupId, text, replyTo))}
           onReply={onReplyToGroup ? (parentId, text) => onReplyToGroup(openGroupId, parentId, text) : undefined}
           getMessageInteractions={mid => getGroupPostInteractions?.(openGroupId, mid) ?? {comments: false, reactions: false}}
           onSetMessageInteractions={(mid, perm) => onSetGroupInteractions?.(openGroupId, mid, perm)}
@@ -3100,7 +3162,8 @@ export function MainScreen({
           onPostChannelComment={onPostChannelComment}
           onGetReactionsByTarget={onGetReactionsByTarget}
           getAuthorGradient={pubkey => onGetProfile?.(pubkey)?.gradient}
-          onEditGroupMessage={onEditGroupMessage ? (mid, content) => onEditGroupMessage(openGroupId, mid, content) : undefined}
+          onEditGroupMessage={onEditGroupMessage ? (mid, content) => toVoidPromise(onEditGroupMessage(openGroupId, mid, content)) : undefined}
+          onIsSpaceKeyMissing={onIsSpaceKeyMissing}
           onLookupEvent={onGetEvent}
           // A group has no single-message overlay of its own (unlike a channel's ChannelPostView) —
           // every embed/reference tap here is necessarily "cross-surface", so it always routes
@@ -3205,8 +3268,8 @@ export function MainScreen({
             subscribed={subscribedChannelIds?.includes(openChannelId)}
             onSubscribe={onSubscribeChannel ? () => onSubscribeChannel(openChannelId) : undefined}
             onUnsubscribe={onUnsubscribeChannel ? () => onUnsubscribeChannel(openChannelId) : undefined}
-            onBroadcast={text => onPostToChannel(openChannelId, text)}
-            onEditMessage={onEditChannelMessage ? (id, text) => onEditChannelMessage(openChannelId, id, text) : undefined}
+            onBroadcast={text => toVoidPromise(onPostToChannel(openChannelId, text))}
+            onEditMessage={onEditChannelMessage ? (id, text) => toVoidPromise(onEditChannelMessage(openChannelId, id, text)) : undefined}
             onOpenDetail={() => setChannelDetailOpen(true)}
             sendStatus={sendStatus}
             sendReasons={sendReasons}
@@ -4189,7 +4252,12 @@ const styles = StyleSheet.create({
   // never a blank screen while `openChannel` hasn't resolved yet.
   channelLoadingWrap: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.lg},
   channelLoadingText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
-  channelHeaderActions: {flexDirection: 'row', alignItems: 'center', gap: space.sm},
+  // Opaque (not transparent) so the fade below reads as a true fade-to-solid rather than a fade
+  // onto whatever happens to render behind it (Task C).
+  channelHeaderActions: {flexDirection: 'row', alignItems: 'center', gap: space.sm, backgroundColor: colors.bg},
+  // ~24dp fade at the actions panel's own left edge, extending OVER the neighboring chip strip so a
+  // chip scrolled up against the actions reads as fading out rather than getting clipped hard.
+  channelActionsFade: {position: 'absolute', left: -24, top: 0, bottom: 0, width: 24},
   channelNewDmBtn: {
     width: 34, height: 34, borderRadius: 17,
     backgroundColor: colors.surface,
@@ -4258,6 +4326,9 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16, paddingVertical: 9,
     borderBottomWidth: 1, borderBottomColor: colors.border,
   },
+  // Soft recessed track behind the scrollable chips (Task C) — same flex:1 sizing as the ScrollView
+  // it wraps; purely a background decoration, no metrics of its own.
+  channelFilterTrack: {flex: 1, backgroundColor: colors.surfaceAlt, borderRadius: radius.pill},
   channelFilterScroll: {flex: 1},
   channelFilterRow: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingRight: 4},
   channelFilterChip: {paddingVertical: 6, paddingHorizontal: 13, borderRadius: radius.pill, backgroundColor: colors.surface},
@@ -4384,6 +4455,20 @@ const styles = StyleSheet.create({
   invDecline: {flex: 1, borderWidth: 1, borderColor: colors.borderLight, borderRadius: 999, paddingVertical: 9, alignItems: 'center'},
   invDeclineText: {color: colors.textSecondary, fontSize: 13.5, fontWeight: '600'},
   invCaption: {fontSize: 11.5, color: colors.textMuted, marginTop: 9},
+  // "Joining…" row (Task A) — same card family as the invitation card above (muted/70%-opacity
+  // reading, no actions), so an accepted-but-not-yet-member space still shows SOMETHING between
+  // Accept and the relay's 39002 landing instead of just vanishing from the list.
+  joiningRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 11,
+    marginHorizontal: 12, marginTop: 8, marginBottom: 4,
+    paddingVertical: 10, paddingHorizontal: 14,
+    backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.borderLight,
+    borderRadius: 14, opacity: 0.7,
+  },
+  joiningText: {flex: 1, minWidth: 0},
+  joiningName: {fontSize: 14, fontWeight: '600', color: colors.textPrimary},
+  joiningSub: {fontSize: 11.5, color: colors.textMuted, marginTop: 2},
+  joiningGlyph: {fontSize: 15},
   // Locked preview (membership handoff) — redlines from design_handoff_membership/SPEC.md §1.
   pvRoot: {flex: 1, backgroundColor: colors.bg},
   pvHeader: {borderBottomWidth: 1, borderBottomColor: colors.border},

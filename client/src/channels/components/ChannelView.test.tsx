@@ -18,7 +18,7 @@ it('renders channel header, messages, and the owner composer', () => {
   let tree: renderer.ReactTestRenderer | undefined;
   act(() => {
     tree = renderer.create(
-      <ChannelView channel={channel} messages={messages} isOwner onBroadcast={t => sent.push(t)} />,
+      <ChannelView channel={channel} messages={messages} isOwner onBroadcast={t => { sent.push(t); }} />,
     );
   });
 

@@ -121,9 +121,10 @@ export interface AppShellProps {
   onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onCreateChannel: (meta: ChannelMetadata) => Promise<string | null> | void;
-  onPostToChannel: (channelId: string, content: string) => void;
+  /** Resolves false (never rejects) on a failed send — the composer awaits it to restore a failed draft. */
+  onPostToChannel: (channelId: string, content: string) => Promise<boolean> | void;
   /** Author: edit one of your broadcasts in place (position-preserving). */
-  onEditChannelMessage?: (channelId: string, originalId: string, content: string) => void;
+  onEditChannelMessage?: (channelId: string, originalId: string, content: string) => Promise<boolean> | void;
   /** Owner: edit a channel's metadata (name/about/gradient). */
   onEditChannel?: (channelId: string, meta: ChannelMetadata) => void;
   onDeleteChannel?: (channelId: string) => void;
@@ -320,6 +321,8 @@ export interface AppShellProps {
   onRevokeInvite?: (groupId: string, pubkey: string) => void;
   onGetInvited?: (groupId: string) => {p: string; by: string; at: number}[];
   spaceInvites?: import('./AppRuntime').IncomingSpaceInvite[];
+  /** Spaces the viewer asked to join but isn't a MEMBER of yet (the Accept→39002 gap). */
+  joiningSpaces?: import('./AppRuntime').JoiningSpace[];
   onAcceptSpaceInvite?: (groupId: string) => void;
   onDismissSpaceInvite?: (groupId: string) => void;
   onDeleteGroup?: (groupId: string) => void;
@@ -330,10 +333,14 @@ export interface AppShellProps {
   onReactToGroupMessage?: (groupId: string, messageId: string, messagePubkey: string, emoji?: string) => void;
   /** Read the interaction state of a broadcast-group post. */
   getGroupPostInteractions?: (groupId: string, messageId: string) => import('../channels/interactions').PostInteractions;
-  onPostToGroup?: (groupId: string, content: string, replyTo?: string) => void;
+  /** Resolves false (never rejects) on a failed send — the composer awaits it to restore a failed draft. */
+  onPostToGroup?: (groupId: string, content: string, replyTo?: string) => Promise<boolean> | void;
   /** Author edit of one of your private/broadcast-channel posts. */
-  onEditGroupMessage?: (groupId: string, messageId: string, content: string) => void;
+  onEditGroupMessage?: (groupId: string, messageId: string, content: string) => Promise<boolean> | void;
   onReplyToGroup?: (groupId: string, parentId: string, content: string) => void;
+  /** Whether GROUP's outgoing sends are blocked for lack of a space key (drives the composer's
+   *  "Unlocking this space…" banner). */
+  onIsSpaceKeyMissing?: (groupId: string) => boolean;
   onGetGroupState?: (groupId: string) => import('../channels/groups').GroupState | null;
   onGetGroupMembers?: (groupId: string) => string[];
   onGetGroupAdmins?: (groupId: string) => string[];
@@ -535,6 +542,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onRevokeInvite={props.onRevokeInvite}
           onGetInvited={props.onGetInvited}
           spaceInvites={props.spaceInvites}
+          joiningSpaces={props.joiningSpaces}
           onAcceptSpaceInvite={props.onAcceptSpaceInvite}
           onDismissSpaceInvite={props.onDismissSpaceInvite}
           onDeleteGroup={props.onDeleteGroup}
@@ -545,6 +553,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onPostToGroup={props.onPostToGroup}
           onEditGroupMessage={props.onEditGroupMessage}
           onReplyToGroup={props.onReplyToGroup}
+          onIsSpaceKeyMissing={props.onIsSpaceKeyMissing}
           onGetGroupState={props.onGetGroupState}
           onGetGroupMembers={props.onGetGroupMembers}
           onGetGroupAdmins={props.onGetGroupAdmins}

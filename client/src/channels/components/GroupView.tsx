@@ -47,6 +47,9 @@ const DEFAULT_REACTIONS_FALLBACK: string[] = [...DEFAULT_SPACE_REACTIONS];
 /** Stable empty tally array (mirrors ChannelView) so a message with no reactions doesn't hand
  * MessageItem a fresh `[]` every render — that would defeat its React.memo below. */
 const EMPTY_TALLIES: EmojiTally[] = [];
+/** Stable no-op — swapped in for the composer's `onSend` while the space key hasn't hydrated yet,
+ * so the send button visibly does nothing rather than round-tripping through a doomed throw. */
+const NOOP = (): void => {};
 import {promotedFeedId} from '../promote';
 import {groupReplyParentId} from '../groups';
 import {tallyEmojiReactions, tallyAllReactions, type EmojiTally} from '../reactions';
@@ -117,8 +120,12 @@ export interface GroupViewProps {
   onDeny?: (pubkey: string) => void;
   onDelete?: () => void;
   onTransfer?: (pubkey: string) => void;
-  /** Send a group chat message; `replyTo` quotes a parent message (swipe-to-reply). */
-  onPostChat: (text: string, replyTo?: string) => void;
+  /**
+   * Send a group chat message; `replyTo` quotes a parent message (swipe-to-reply). May return a
+   * promise so the composer can await the outcome — a rejection restores the draft + reply target
+   * (see `sendText`) instead of silently discarding a message the relay never took.
+   */
+  onPostChat: (text: string, replyTo?: string) => Promise<void> | void;
   onReply?: (parentId: string, text: string) => void;
   /** Optimistic send status for broadcast/private-channel posts (parity with ChannelView). */
   sendStatus?: ReadonlyMap<string, SendStatus>;
@@ -149,8 +156,12 @@ export interface GroupViewProps {
   onReactWithEmoji?: (messageId: string, messagePubkey: string, emoji: string) => void;
   /** Resolve an author's identity gradient (card + comment authors). */
   getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
-  /** Author edit of one of your channel posts (position-preserving). */
-  onEditGroupMessage?: (messageId: string, content: string) => void;
+  /** Author edit of one of your channel posts (position-preserving). May return a promise; a
+   *  rejection restores the edit-in-progress draft (see `sendText`). */
+  onEditGroupMessage?: (messageId: string, content: string) => Promise<void> | void;
+  /** Whether this space's outgoing sends are blocked for lack of a space key — drives the
+   *  composer's "Unlocking this space…" banner and disables the send button while true. */
+  onIsSpaceKeyMissing?: (groupId: string) => boolean;
   /** Author (No.5): promote a private/broadcast post into a feed thread ("enable replies"). */
   onEnableReplies?: (message: Event) => void;
   /** Open the feed thread a promoted post points to. */
@@ -587,7 +598,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
-    getAuthorGradient, onEditGroupMessage, onLookupEvent, onOpenRef, onOpenInviteLink, onEnableReplies, onOpenPromoted,
+    getAuthorGradient, onEditGroupMessage, onIsSpaceKeyMissing, onLookupEvent, onOpenRef, onOpenInviteLink, onEnableReplies, onOpenPromoted,
     getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
     sendStatus, sendReasons, onRetry, onCancel, draftStore, onLoadOlder, onGetPhonebook,
   } = props;
@@ -835,19 +846,53 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       });
   };
 
+  // Whether this private space's outgoing sends are currently blocked for lack of the space key
+  // (AppRuntime.isSpaceKeyMissing — the same fail-closed condition postToGroup/editGroupMessage
+  // throw SPACE_KEY_UNAVAILABLE for). Drives the composer's proactive "Unlocking…" banner so a
+  // member sees the reason BEFORE tapping send, not only after the throw.
+  const isSpaceKeyMissing = onIsSpaceKeyMissing?.(groupId) ?? false;
+
+  /** True when `v` looks like a promise (duck-typed — avoids importing a Promise type guard). */
+  const isThenable = (v: unknown): v is Promise<void> =>
+    !!v && typeof (v as {catch?: unknown}).catch === 'function';
+
   const sendText = (raw: string): void => {
     const text = raw.trim();
     if (!text) return;
     if (editingId) {
-      onEditGroupMessage?.(editingId, text);
+      // Capture what's being replaced BEFORE the optimistic clear, so a rejection (e.g. the space's
+      // key isn't hydrated yet) can put the in-progress edit back instead of silently losing it.
+      const id = editingId;
+      const result = onEditGroupMessage?.(id, text);
       setEditingId(null);
-    } else {
-      onPostChat(text, replyingTo?.id);
-      setReplyingTo(null);
-      slot.clear();
+      setDraft('');
+      setEditorOpen(false);
+      if (isThenable(result)) {
+        result.catch(() => {
+          setEditingId(id);
+          setDraft(text);
+        });
+      }
+      return;
     }
+    // Capture the draft + reply target BEFORE the optimistic clear (same reasoning as above) so a
+    // failed send (SPACE_KEY_UNAVAILABLE, offline, relay rejection) restores both — never a silent
+    // "the message just vanished" for the author.
+    const replyTarget = replyingTo;
+    const result = onPostChat(text, replyTarget?.id);
+    setReplyingTo(null);
+    slot.clear();
     setDraft('');
     setEditorOpen(false);
+    if (isThenable(result)) {
+      result.catch(() => {
+        setDraft(text);
+        setReplyingTo(replyTarget);
+        // Re-fill the autosave slot too (mirrors the composer input restore above) — a rejected
+        // send must not also lose the unsent-draft safety net a reload would otherwise restore from.
+        slot.persist(text);
+      });
+    }
   };
   const send = (): void => sendText(draft);
 
@@ -1392,12 +1437,21 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               <QuotedReply name={replyingTo.name} text={replyingTo.text} onClose={() => setReplyingTo(null)} />
             </View>
           )}
+          {isSpaceKeyMissing && (
+            <View style={s.keyMissingBanner}>
+              <Text style={s.keyMissingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Unlocking this space…
+              </Text>
+            </View>
+          )}
           <ChannelComposer
             ref={composerInputRef}
             value={draft}
             onChangeText={v => { setDraft(v); if (!editingId) slot.persist(v); }}
             placeholder={editingId ? 'Edit your message…' : 'Message'}
-            onSend={send}
+            // No key means every send would immediately fail closed — disable the button rather
+            // than let the tap round-trip through a throw the user can't do anything about yet.
+            onSend={isSpaceKeyMissing ? NOOP : send}
             onEmbed={() => setSavedSheetOpen(true)}
             onExpand={() => setEditorOpen(true)}
             onRecordVoice={allowVoice ? () => setVoiceOpen(true) : undefined}
@@ -1684,6 +1738,10 @@ const s = StyleSheet.create({
   editingText: {fontSize: 13, color: colors.textSecondary, fontWeight: weight.semibold},
   editingCancel: {fontSize: 13, color: colors.accent, fontWeight: weight.semibold},
   replyBar: {paddingHorizontal: 12, paddingTop: 8, paddingBottom: 2, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
+  // Proactive "the space isn't unlocked yet" notice — thin, muted, hairline-top, shown above the
+  // composer while `isSpaceKeyMissing` (mirrors editingBar's shape, quieter tone: no action to take).
+  keyMissingBanner: {paddingHorizontal: 14, paddingVertical: 8, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
+  keyMissingText: {fontSize: 12.5, color: colors.textMuted, fontWeight: weight.semibold},
   // Broadcast/private-card row: NO horizontal padding here — the card supplies its own 12dp
   // `marginHorizontal` (public-channel parity; see `chat` above).
   msg: {marginVertical: 4},

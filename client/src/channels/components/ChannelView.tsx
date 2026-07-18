@@ -66,9 +66,14 @@ export interface ChannelViewProps {
   subscribed?: boolean;
   onSubscribe?: () => void;
   onUnsubscribe?: () => void;
-  onBroadcast: (text: string) => void;
-  /** Author edit of one of your broadcasts (position-preserving). Enables the ⋯ → Edit action. */
-  onEditMessage?: (messageId: string, content: string) => void;
+  /**
+   * Broadcast a message. May return a promise so the composer can await the outcome — a rejection
+   * restores the draft (see `sendText`) instead of silently discarding a failed message.
+   */
+  onBroadcast: (text: string) => Promise<void> | void;
+  /** Author edit of one of your broadcasts (position-preserving). Enables the ⋯ → Edit action. May
+   *  return a promise; a rejection restores the edit-in-progress draft (see `sendText`). */
+  onEditMessage?: (messageId: string, content: string) => Promise<void> | void;
   onOpenDetail?: () => void;
   /** §9: back control merged into the header row (the top chrome is hidden on sub-screens). */
   onBack?: () => void;
@@ -306,17 +311,41 @@ export function ChannelView({
   // inserted into the store) therefore pops in at the very top — visibly, not "into the void".
   const ordered = useMemo(() => messages.slice().reverse(), [messages]);
 
+  /** True when `v` looks like a promise (duck-typed — avoids importing a Promise type guard). */
+  const isThenable = (v: unknown): v is Promise<void> =>
+    !!v && typeof (v as {catch?: unknown}).catch === 'function';
+
   const sendText = (text: string): void => {
     if (!text.trim()) return;
     if (editingId) {
-      onEditMessage?.(editingId, text);
+      // Capture what's being replaced BEFORE the optimistic clear, so a rejection restores the
+      // in-progress edit instead of silently losing it.
+      const id = editingId;
+      const result = onEditMessage?.(id, text);
       setEditingId(null);
-    } else {
-      onBroadcast(text);
-      slot.clear();
+      setDraft('');
+      setEditorOpen(false);
+      if (isThenable(result)) {
+        result.catch(() => {
+          setEditingId(id);
+          setDraft(text);
+        });
+      }
+      return;
     }
+    // Capture the draft BEFORE the optimistic clear so a failed broadcast (offline, relay
+    // rejection) restores it — never a silent "the message just vanished" for the author.
+    const result = onBroadcast(text);
+    slot.clear();
     setDraft('');
     setEditorOpen(false);
+    if (isThenable(result)) {
+      result.catch(() => {
+        setDraft(text);
+        // Re-fill the autosave slot too (mirrors the composer input restore above).
+        slot.persist(text);
+      });
+    }
   };
   const send = (): void => sendText(draft);
 

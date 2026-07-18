@@ -351,3 +351,59 @@ describe('invite grant (relay-verifiable accept-first)', () => {
     expect(req.tags.some(t => t[0] === 'invite_grant')).toBe(false);
   });
 });
+
+describe('getJoiningSpaces ("Joining…" row)', () => {
+  // Covers the Accept→39002 gap: once accepted (or requested), a space is filtered OUT of
+  // getIncomingInvites (see 'accepted already' in that method) but isn't YET in the members-only
+  // inbox (inboxGroupIds excludes a pending non-member) — so without getJoiningSpaces the space is
+  // in neither list for however long the admin's auto-approve + 39002 delivery takes.
+  it('includes an accepted invite (name/kind from the invite payload) until a 39002 lists me', async () => {
+    const {runtime, store} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const admin = pkOf(9);
+    seedClosedGroup(store, GID, admin, [admin], [admin]);
+    (runtime as unknown as {
+      incomingInvites: Map<string, {payload: {g: string; n?: string; k?: 'group' | 'channel'}; inviter: string; at: number}>;
+    }).incomingInvites.set(GID, {payload: {g: GID, n: 'Secret Society', k: 'channel'}, inviter: admin, at: 1});
+
+    expect(runtime.getJoiningSpaces()).toEqual([]);
+    await runtime.acceptSpaceInvite(GID);
+
+    expect(runtime.getJoiningSpaces()).toEqual([
+      {groupId: GID, name: 'Secret Society', kindWord: 'Private channel'},
+    ]);
+    // Also gone from the invitation-card list — accepted already, pending an admin's auto-approve —
+    // the exact gap this row exists to cover.
+    expect(runtime.getIncomingInvites().some(i => i.groupId === GID)).toBe(false);
+
+    // A 39002 arrival that lists me fulfils the request (reconcileMyJoinRequests) → no longer "joining".
+    const membersNow = relayState(GroupKind.Members, [['d', GID], ['p', admin], ['p', me]]);
+    store.save(membersNow);
+    runtime.handleIncomingEvent(membersNow);
+    expect(runtime.getJoiningSpaces()).toEqual([]);
+  });
+
+  it('includes a manual requestToJoin (name/kind falls back to cached relay group state)', async () => {
+    const {runtime, store} = await enrolledRuntime();
+    seedClosedGroup(store, GID, pkOf(1), [pkOf(1)], [pkOf(1)]); // 'Whisper network', broadcast:true
+    await runtime.requestToJoin(GID, 'hi');
+
+    expect(runtime.getJoiningSpaces()).toEqual([
+      {groupId: GID, name: 'Whisper network', kindWord: 'Private channel'},
+    ]);
+  });
+
+  it('excludes a space once the viewer is already a member', async () => {
+    const {runtime, store} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    const admin = pkOf(1);
+    seedClosedGroup(store, GID, admin, [admin], [admin]);
+    await runtime.requestToJoin(GID, 'hi');
+    expect(runtime.getJoiningSpaces()).toHaveLength(1);
+
+    const membersNow = relayState(GroupKind.Members, [['d', GID], ['p', admin], ['p', me]]);
+    store.save(membersNow);
+    runtime.handleIncomingEvent(membersNow);
+    expect(runtime.getJoiningSpaces()).toEqual([]);
+  });
+});

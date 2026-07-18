@@ -353,9 +353,11 @@ describe('AppRuntime E2E: private group encryption', () => {
     await new Promise(r => setTimeout(r, 0));
 
     const before = published.length;
-    await runtime.postToGroup(groupId, 'should never leak');
-    await runtime.editGroupMessage(groupId, 'x'.repeat(64), 'should never leak');
-    await runtime.replyToGroupMessage(groupId, 'y'.repeat(64), 'should never leak');
+    // Each of the three write paths THROWS SPACE_KEY_UNAVAILABLE (a visible failure the composer
+    // reacts to) rather than a silent no-op.
+    await expect(runtime.postToGroup(groupId, 'should never leak')).rejects.toThrow('SPACE_KEY_UNAVAILABLE');
+    await expect(runtime.editGroupMessage(groupId, 'x'.repeat(64), 'should never leak')).rejects.toThrow('SPACE_KEY_UNAVAILABLE');
+    await expect(runtime.replyToGroupMessage(groupId, 'y'.repeat(64), 'should never leak')).rejects.toThrow('SPACE_KEY_UNAVAILABLE');
 
     // NOTHING was published — the private-space-with-no-key send is blocked, never plaintext.
     expect(published.length).toBe(before);
@@ -413,8 +415,10 @@ describe('AppRuntime E2E: private group encryption', () => {
       tags: [['d', gid], ['name', 'Secret channel'], ['private'], ['broadcast']], content: '', sig: '',
     } as Event);
     const before = published.length;
-    await runtime.postToGroup(gid, 'should never leak');
-    // The private-channel-with-no-key send is BLOCKED, never plaintext (same guard as a private group).
+    // The private-channel-with-no-key send THROWS (a visible failure the composer can react to —
+    // see App.tsx's runWrite + GroupView's sendText draft-restore) rather than a silent no-op.
+    await expect(runtime.postToGroup(gid, 'should never leak')).rejects.toThrow('SPACE_KEY_UNAVAILABLE');
+    // Nothing was ever plaintext (same guard as a private group) — still BLOCKED, never leaked.
     expect(published.length).toBe(before);
     expect(published.some(e => e.content.includes('should never leak'))).toBe(false);
   });
@@ -539,7 +543,7 @@ describe('AppRuntime E2E hardening: relay-independent privacy + sender-auth', ()
     victim.runtime.openGroup(groupId);
     await new Promise(r => setTimeout(r, 10));
     const beforeAttackerPost = victim.published.length;
-    await victim.runtime.postToGroup(groupId, 'should be blocked');
+    await expect(victim.runtime.postToGroup(groupId, 'should be blocked')).rejects.toThrow('SPACE_KEY_UNAVAILABLE');
     expect(victim.published.length).toBe(beforeAttackerPost); // blocked — no key from the attacker
 
     // ── Owner delivers epoch 0 → MUST be accepted; the victim can now encrypt+post.

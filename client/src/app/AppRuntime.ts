@@ -463,6 +463,7 @@ const EMPTY_CONVERSATIONS: Conversation[] = [];
 const EMPTY_CHANNELS: Channel[] = [];
 const EMPTY_GROUPS: GroupSummary[] = [];
 const EMPTY_SPACE_INVITES: IncomingSpaceInvite[] = [];
+const EMPTY_JOINING_SPACES: JoiningSpace[] = [];
 const EMPTY_SCOPES: readonly ModScope[] = [];
 
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
@@ -646,6 +647,18 @@ export interface IncomingSpaceInvite {
   at: number;
 }
 
+/**
+ * A space the viewer has ASKED to join (accepted invite or manual `requestToJoin`) but isn't a
+ * MEMBER of yet — covers the Accept→39002 gap where the space sits in NEITHER `spaceInvites`
+ * (accepted invites are filtered out of that list) nor the members-only inbox.
+ */
+export interface JoiningSpace {
+  groupId: string;
+  /** Space name, preferring the invite payload's carried name, else cached relay state. */
+  name?: string;
+  kindWord: 'Private channel' | 'Group chat';
+}
+
 export interface AppSnapshot {
   enrolled: boolean;
   lock: LockState;
@@ -663,6 +676,11 @@ export interface AppSnapshot {
    * DM-delivered invite frames; dismissed / already-member / already-accepted entries filtered.
    */
   spaceInvites: IncomingSpaceInvite[];
+  /**
+   * Spaces the viewer has asked to join (accepted invite or manual request) but isn't a MEMBER of
+   * yet — a non-actionable "Joining…" row for the Accept→39002 gap. See {@link JoiningSpace}.
+   */
+  joiningSpaces: JoiningSpace[];
   /** Hex pubkey of the enrolled user, or null before enrollment. */
   currentUserPubkey: string | null;
   /** Whether the current user is a configured moderator. */
@@ -3937,6 +3955,7 @@ export class AppRuntime {
         ? groupSummariesForIds(this.deps.store, this.inboxGroupIds(), this.myPubkey)
         : [],
       spaceInvites: this.enrolled ? this.getIncomingInvites() : [],
+      joiningSpaces: this.enrolled ? this.getJoiningSpaces() : [],
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator:
         this.enrolled && this.myPubkey
@@ -3997,6 +4016,7 @@ export class AppRuntime {
       subscribedChannelIds: EMPTY_IDS,
       groups: EMPTY_GROUPS,
       spaceInvites: EMPTY_SPACE_INVITES,
+      joiningSpaces: EMPTY_JOINING_SPACES,
       currentUserPubkey: this.enrolled ? (this.myPubkey ?? null) : null,
       isModerator: false,
       modScopes: EMPTY_SCOPES,
@@ -6695,6 +6715,30 @@ export class AppRuntime {
   }
 
   /**
+   * Spaces the viewer has asked to join (accepted invite via {@link acceptSpaceInvite} or a manual
+   * {@link requestToJoin}) but isn't a MEMBER of yet — drives a non-actionable "Joining…" row that
+   * covers the gap between Accept and the relay's 39002 landing, during which the space is in
+   * NEITHER `getIncomingInvites()` (accepted entries are filtered out of that list) nor the
+   * members-only inbox (`inboxGroupIds` excludes a pending non-member). Name/kind prefer the
+   * invite payload that produced this join (mirrors `getIncomingInvites`'s mapping); a manual
+   * `requestToJoin` has no invite payload, so it falls back to cached relay state.
+   */
+  getJoiningSpaces(): JoiningSpace[] {
+    const out: JoiningSpace[] = [];
+    for (const gid of Object.keys(this.myJoinRequests)) {
+      if (this.myPubkey && isGroupMemberOf(this.deps.store, gid, this.myPubkey)) continue;
+      const inv = this.incomingInvites.get(gid)?.payload;
+      if (inv) {
+        out.push({groupId: gid, name: inv.n, kindWord: inv.k === 'channel' ? 'Private channel' : 'Group chat'});
+        continue;
+      }
+      const st = groupStateOf(this.deps.store, gid);
+      out.push({groupId: gid, name: st?.name, kindWord: st?.broadcast ? 'Private channel' : 'Group chat'});
+    }
+    return out;
+  }
+
+  /**
    * Accept an incoming invite: a 9021 marked `['invite']` (+ track the group). Any online admin's
    * client auto-approves it against the folded invited set; membership lands with the relay's
    * 39002 + the kind-30079 key delivery. Nothing was shared with the space before this moment.
@@ -6753,12 +6797,24 @@ export class AppRuntime {
     this.emit();
   }
 
+  /**
+   * Whether GROUP's outgoing sends are currently blocked for lack of a space key — the exact
+   * fail-closed condition `outgoingSeal` guards against. Drives the composer's proactive
+   * "Unlocking this space…" banner so a member sees the reason before they even try to send,
+   * rather than only after a `SPACE_KEY_UNAVAILABLE` throw.
+   */
+  isSpaceKeyMissing(groupId: string): boolean {
+    return this.outgoingSeal(groupId).blocked === true;
+  }
+
   /** Send a chat message into a group (relay accepts it only from members). `replyTo` quotes a parent. */
   async postToGroup(groupId: string, content: string, replyTo?: string): Promise<void> {
     if (!this.identity) return;
-    // FAIL-CLOSED: a private space with no key blocks the send rather than leaking plaintext.
+    // FAIL-CLOSED: a private space with no key blocks the send rather than leaking plaintext. Throws
+    // (rather than a silent no-op) so the composer can show a visible failure AND restore the draft
+    // instead of the message vanishing with zero feedback.
     const {enc, blocked} = this.outgoingSeal(groupId);
-    if (blocked) return;
+    if (blocked) throw new Error('SPACE_KEY_UNAVAILABLE');
     // Carry the sender's relay-blind identity (name + gradient) INSIDE the body — so for a private
     // group the display name is encrypted too (the relay can't read who said what). For a private
     // space the whole body is then NIP-44-sealed under the current epoch key; public/broadcast stay
@@ -6774,7 +6830,7 @@ export class AppRuntime {
   async editGroupMessage(groupId: string, originalId: string, content: string): Promise<void> {
     if (!this.identity) return;
     const {enc, blocked} = this.outgoingSeal(groupId);
-    if (blocked) return; // fail-closed
+    if (blocked) throw new Error('SPACE_KEY_UNAVAILABLE'); // fail-closed
     const event = await this.identity.sign(
       buildGroupChatEdit(groupId, originalId, this.withMyName(content), enc),
     );
@@ -6785,7 +6841,7 @@ export class AppRuntime {
   async replyToGroupMessage(groupId: string, parentId: string, content: string): Promise<void> {
     if (!this.identity) return;
     const {enc, blocked} = this.outgoingSeal(groupId);
-    if (blocked) return; // fail-closed
+    if (blocked) throw new Error('SPACE_KEY_UNAVAILABLE'); // fail-closed
     // For a PRIVATE space, carry the sender's identity header inside the (encrypted) body so the
     // author name is hidden from the relay too. Public groups keep their exact prior behaviour
     // (bare content, no name header) to stay byte-identical.

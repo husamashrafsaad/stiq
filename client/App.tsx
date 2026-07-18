@@ -225,6 +225,7 @@ const INITIAL: AppSnapshot = {
   notifUnreadCount: 0,
   groups: [],
   spaceInvites: [],
+  joiningSpaces: [],
   currentUserPubkey: null,
   isModerator: false,
   modScopes: [],
@@ -3177,17 +3178,31 @@ function App(): React.JSX.Element {
   // trace. Mirrors the composer/comment wording: the blind-posting token is an invisible detail, so
   // a failure after the runtime's transparent top-up reads as a transient connectivity hiccup —
   // NEVER a "draw more tokens" prompt. No-op when the runtime isn't ready (undefined promise).
-  const runWrite = useCallback((p: Promise<unknown> | null | undefined): void => {
-    if (!p) return;
-    void p.catch((e: unknown) => {
-      const offlineish = e instanceof Error && e.name === 'BlindTokensExhausted';
-      Alert.alert(
-        'Couldn’t do that',
-        offlineish
-          ? 'We couldn’t reach your community — check your connection and try again in a moment.'
-          : e instanceof Error ? e.message : 'Something went wrong — please try again.',
-      );
-    });
+  //
+  // Returns a Promise<boolean> (true = landed, false = failed) that NEVER rejects — the failure is
+  // fully handled here (alerted) before the caller ever sees it. This lets call sites that need the
+  // outcome (the group/channel send paths, which restore a failed draft) await it, while the many
+  // existing fire-and-forget `runWrite(...)` call sites keep working unchanged (their return value
+  // is simply discarded, and — critically — discarding it can never produce an unhandled rejection,
+  // since this promise never rejects).
+  const runWrite = useCallback((p: Promise<unknown> | null | undefined): Promise<boolean> => {
+    if (!p) return Promise.resolve(false);
+    return p.then(
+      () => true,
+      (e: unknown) => {
+        const offlineish = e instanceof Error && e.name === 'BlindTokensExhausted';
+        const spaceKeyMissing = e instanceof Error && e.message === 'SPACE_KEY_UNAVAILABLE';
+        Alert.alert(
+          spaceKeyMissing ? 'Couldn’t send' : 'Couldn’t do that',
+          spaceKeyMissing
+            ? 'This space is still unlocking on your device — that usually resolves in a moment. Try again shortly.'
+            : offlineish
+              ? 'We couldn’t reach your community — check your connection and try again in a moment.'
+              : e instanceof Error ? e.message : 'Something went wrong — please try again.',
+        );
+        return false;
+      },
+    );
   }, []);
 
   // Retry from the init-timeout recovery screen: drop back to the splash and re-run the
@@ -3342,11 +3357,13 @@ function App(): React.JSX.Element {
       }
       onPostToChannel={(channelId, content) => {
         const notice = runtimeRef.current?.checkLimit('channel');
-        if (notice) { Alert.alert('Limit reached', notice); return; }
-        runWrite(runtimeRef.current?.postToChannel(channelId, content));
+        // A limit-reached refusal is a real send failure too — resolve false (not a bare `return`)
+        // so the composer's draft-restore logic (which awaits this) doesn't destroy the message.
+        if (notice) { Alert.alert('Limit reached', notice); return Promise.resolve(false); }
+        return runWrite(runtimeRef.current?.postToChannel(channelId, content));
       }}
       onEditChannelMessage={(channelId, originalId, content) => {
-        void runtimeRef.current?.editChannelMessage(channelId, originalId, content);
+        return runWrite(runtimeRef.current?.editChannelMessage(channelId, originalId, content));
       }}
       subscribedChannelIds={snapshot.subscribedChannelIds}
       onSubscribeChannel={channelId => {
@@ -3383,6 +3400,7 @@ function App(): React.JSX.Element {
       onRevokeInvite={(groupId, pubkey) => { void runtimeRef.current?.revokeSpaceInvite(groupId, pubkey); }}
       onGetInvited={groupId => runtimeRef.current?.getSpaceInvited(groupId) ?? []}
       spaceInvites={snapshot.spaceInvites}
+      joiningSpaces={snapshot.joiningSpaces}
       onAcceptSpaceInvite={groupId => { runWrite(runtimeRef.current?.acceptSpaceInvite(groupId)); }}
       onDismissSpaceInvite={groupId => { void runtimeRef.current?.dismissSpaceInvite(groupId); }}
       onDeleteGroup={groupId => { void runtimeRef.current?.deleteGroup(groupId); }}
@@ -3392,9 +3410,10 @@ function App(): React.JSX.Element {
       getGroupPostInteractions={(gid, mid) =>
         runtimeRef.current?.getGroupPostInteractions(gid, mid) ?? {comments: false, reactions: false}
       }
-      onPostToGroup={(groupId, content, replyTo) => { runWrite(runtimeRef.current?.postToGroup(groupId, content, replyTo)); }}
-      onEditGroupMessage={(gid, mid, content) => { void runtimeRef.current?.editGroupMessage(gid, mid, content); }}
+      onPostToGroup={(groupId, content, replyTo) => runWrite(runtimeRef.current?.postToGroup(groupId, content, replyTo))}
+      onEditGroupMessage={(gid, mid, content) => runWrite(runtimeRef.current?.editGroupMessage(gid, mid, content))}
       onReplyToGroup={(groupId, parentId, content) => { runWrite(runtimeRef.current?.replyToGroupMessage(groupId, parentId, content)); }}
+      onIsSpaceKeyMissing={groupId => runtimeRef.current?.isSpaceKeyMissing(groupId) ?? false}
       onGetGroupState={groupId => runtimeRef.current?.getGroupState(groupId) ?? null}
       onGetGroupMembers={groupId => runtimeRef.current?.getGroupMembers(groupId) ?? []}
       onGetGroupAdmins={groupId => runtimeRef.current?.getGroupAdmins(groupId) ?? []}

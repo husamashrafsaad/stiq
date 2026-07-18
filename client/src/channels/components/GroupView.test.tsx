@@ -157,6 +157,26 @@ it('a member can send chat via the composer', () => {
   expect(props.onPostChat).toHaveBeenCalledWith('hello', undefined);
 });
 
+it('a rejected onPostChat restores the draft instead of losing the message', async () => {
+  // sendText clears the composer OPTIMISTICALLY on tap; a rejection (e.g. the space's key hasn't
+  // hydrated yet — AppRuntime throws SPACE_KEY_UNAVAILABLE) must put the typed text back rather than
+  // silently discarding it.
+  const props = {...base(), onPostChat: jest.fn(() => Promise.reject(new Error('SPACE_KEY_UNAVAILABLE')))};
+  const tree = render(props);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-composer')[0]!.props.onChangeText('hello');
+  });
+  await act(async () => {
+    tree.root.findAll(n => n.props.accessibilityLabel === 'group-send')[0]!.props.onPress();
+    // Let the optimistic clear render, then the rejection's .catch restore, both flush.
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(props.onPostChat).toHaveBeenCalledWith('hello', undefined);
+  const input = tree.root.findAll(n => n.props.accessibilityLabel === 'group-composer')[0]!;
+  expect(input.props.value).toBe('hello');
+});
+
 it('an admin sees Promote for non-admin members and Demote for admins', () => {
   // ME is admin, BOB is plain member, CAROL is also admin.
   const props = {...base(), members: [ME, BOB, CAROL], admins: [ME, CAROL]};
