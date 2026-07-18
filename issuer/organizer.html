@@ -77,6 +77,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('tags')">Tags</button>
   <button onclick="switchTab('limits')">Limits</button>
   <button onclick="switchTab('tokens')">Tokens</button>
+  <button onclick="switchTab('activation')">Activation</button>
   <button onclick="switchTab('labels')">Labels</button>
   <button onclick="switchTab('postrules')">Post Rules</button>
   <button onclick="switchTab('pictures')">Pictures</button>
@@ -379,6 +380,40 @@ input.lim:focus{border-color:var(--acc)}
   </div>
   <div id="mbx-err" class="err" style="display:none"></div>
   <div id="mbx-ok" class="ok" style="display:none"></div>
+</section>
+
+<!-- ACTIVATION -->
+<section id="tab-activation">
+  <h2>Token &amp; sealing activation</h2>
+  <p class="sub">Turn the community-wide token &amp; encryption features on or off. These are <strong>relay</strong> switches (not published to Nostr), flipped live here — the relay hot-reloads within a second. <strong style="color:#c0392b">One-way for members:</strong> a member whose app hasn't updated yet will break when you enable a feature they can't speak, so only enable each one <strong>after your members have updated</strong>.</p>
+  <div id="activation-unavailable" class="sub" style="display:none;margin-bottom:12px"></div>
+
+  <div class="divider" style="margin-top:4px"></div>
+  <h3 style="margin:0 0 4px;font-size:14px">Space tokens — channels, groups &amp; DMs</h3>
+  <p class="sub" style="margin-top:0">Requires an anonymous token for every channel message, group post, and DM — the same anti-spam brake feed posts already use, extended to every space. Messages stay signed by the member (roles &amp; names unaffected); the token just proves they paid the spam price. Posting stays uncensorable.</p>
+  <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
+    <input type="checkbox" id="act-space" style="width:auto" onchange="toggleActivation('spaceTokens', this.checked)"> Require space tokens on channels / groups / DMs
+  </label>
+  <p class="sub" id="act-space-note" style="margin:6px 0 0"></p>
+
+  <div class="divider"></div>
+  <h3 style="margin:0 0 4px;font-size:14px">Media token domains — pictures &amp; audio</h3>
+  <p class="sub" style="margin-top:0">Meters pictures and audio on their own token budgets (separate from text), so you can price/limit media independently. <strong>Soft:</strong> updated apps opt in automatically; older apps keep paying from the normal post budget, so this one does not break anyone.</p>
+  <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
+    <input type="checkbox" id="act-media" style="width:auto" onchange="toggleActivation('mediaTokens', this.checked)"> Advertise the picture / audio token domains
+  </label>
+  <p class="sub" id="act-media-note" style="margin:6px 0 0"></p>
+
+  <div class="divider"></div>
+  <h3 style="margin:0 0 4px;font-size:14px">Content encryption — censorable reads</h3>
+  <p class="sub" style="margin-top:0">Seals post bodies so only members who spend a <strong>read</strong> token can decrypt them — and lets you stop a specific member from reading (revoke them under <strong>Read access</strong>). Posting stays uncensorable; the most this does to a writer is nothing. Enabling flips the relay advertisement <strong>and</strong> this box's read-auth enforcement together.</p>
+  <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer">
+    <input type="checkbox" id="act-ce" style="width:auto" onchange="toggleActivation('contentEncryption', this.checked)"> Seal post bodies + enforce read access
+  </label>
+  <p class="sub" id="act-ce-note" style="margin:6px 0 0"></p>
+
+  <div id="activation-err" class="err" style="display:none;margin-top:12px"></div>
+  <div id="activation-ok" class="ok" style="display:none;margin-top:12px"></div>
 </section>
 
 <!-- LABELS -->
