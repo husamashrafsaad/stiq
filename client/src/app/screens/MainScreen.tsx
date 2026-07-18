@@ -737,6 +737,13 @@ export function MainScreen({
    *  clears it — see the watcher effect by the back handler. A ref, not state: it must never
    *  re-render anything, only steer the close path. */
   const logReturnRef = useRef<string | null>(null);
+  /** The profile to restore when a channel or post that was opened FROM a profile (ProfileScreen's
+   *  onOpenChannel/onOpenPost) is closed — the twin of {@link logReturnRef}. Records which channel/
+   *  post id it was armed for (so closing something else can't misfire) plus the origin tab (so
+   *  backing fully out of the restored profile returns to where the user actually was, not the tab
+   *  the drill-in switched to). The watcher effect by the back handler forfeits it on any other
+   *  navigation. A ref (never re-renders), only steers the close path. */
+  const profileReturnRef = useRef<{profile: Profile; tab: Tab; channelId?: string; postId?: string} | null>(null);
   /** Whether the moderator console (reports queue + bans) is open — moderators only. */
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
   /** The live-derived notification center (bell). Items are snapshotted at open time. */
@@ -1712,11 +1719,15 @@ export function MainScreen({
           onOpenDM={openProfile.pubkey !== currentUserPubkey ? openDM : undefined}
           onOpenChannel={id => {
             cancelSearch();
+            // Remember this profile (+ the tab we came from) so BACK from the channel returns here
+            // instead of stranding the reader on the channels list.
+            profileReturnRef.current = {profile: openProfile, tab, channelId: id};
             setOpenProfile(null);
             setTab('channels');
             setOpenChannelId(id);
           }}
           onOpenPost={item => {
+            profileReturnRef.current = {profile: openProfile, tab, postId: item.id};
             setOpenProfile(null);
             setOpenPost(item);
             setTab('feed');
@@ -1762,10 +1773,16 @@ export function MainScreen({
   // tab. Used by BOTH close paths (the in-view ‹ back and the hardware back branch below).
   const closeOpenChannelView = (): void => {
     const cameFromLog = logReturnRef.current !== null && logReturnRef.current === openChannelId;
+    const ret = profileReturnRef.current?.channelId === openChannelId ? profileReturnRef.current : null;
     setOpenChannelId(null);
     if (cameFromLog) {
       logReturnRef.current = null;
       setTab('log');
+    } else if (ret) {
+      // Opened from a profile — restore it (over the tab we came from) instead of the channels list.
+      profileReturnRef.current = null;
+      setTab(ret.tab);
+      setOpenProfile(ret.profile);
     }
   };
   const closeOpenGroupView = (): void => {
@@ -1774,6 +1791,20 @@ export function MainScreen({
     if (cameFromLog) {
       logReturnRef.current = null;
       setTab('log');
+    }
+  };
+  // Close the feed thread-detail overlay. Factored out (from the inline hardware-back branch + the
+  // on-screen back button, which must behave identically) so a post opened FROM a profile returns to
+  // that profile — the openPost twin of closeOpenChannelView's profile-return.
+  const closeOpenPostView = (): void => {
+    const ret =
+      openPost !== null && profileReturnRef.current?.postId === openPost.id ? profileReturnRef.current : null;
+    setOpenPost(null);
+    setReplyTarget(null);
+    if (ret) {
+      profileReturnRef.current = null;
+      setTab(ret.tab);
+      setOpenProfile(ret.profile);
     }
   };
   // The return-to-log promise only survives while the picked space stays the view on screen.
@@ -1786,6 +1817,18 @@ export function MainScreen({
       logReturnRef.current = null;
     }
   }, [tab, openChannelId, openGroupId]);
+  // Twin of the logReturnRef watcher: the profile-return promise (armed when a channel/post is opened
+  // FROM a profile) survives only while that exact channel/post stays the view on screen. Any other
+  // navigation — a tab press, opening a different space/post, a DM — forfeits it, so a later
+  // unrelated close can never teleport back to a stale profile.
+  useEffect(() => {
+    const ret = profileReturnRef.current;
+    if (!ret) return;
+    const onTarget =
+      (ret.channelId !== undefined && tab === 'channels' && openChannelId === ret.channelId) ||
+      (ret.postId !== undefined && tab === 'feed' && openPost?.id === ret.postId);
+    if (!onTarget) profileReturnRef.current = null;
+  }, [tab, openChannelId, openPost]);
 
   const closeInnermostOverlay = (): boolean => {
     if (notifOpen) { setNotifOpen(false); return true; }
@@ -1798,7 +1841,7 @@ export function MainScreen({
     if (tab === 'log' && communityLogOpen) { setCommunityLogOpen(false); return true; }
     if (openPeer !== null) { setOpenPeer(null); return true; }
     if (tab === 'channels' && openChannelPostId !== null) { setOpenChannelPostId(null); return true; }
-    if (tab === 'feed' && openPost !== null) { setOpenPost(null); setReplyTarget(null); return true; }
+    if (tab === 'feed' && openPost !== null) { closeOpenPostView(); return true; }
     if (searchActive) { cancelSearch(); return true; }
     if (tab === 'channels' && openChannelId !== null) { closeOpenChannelView(); return true; }
     if (tab === 'channels' && openGroupId !== null) { closeOpenGroupView(); return true; }
@@ -2171,7 +2214,7 @@ export function MainScreen({
             appbar below then sits under the Dynamic Island. ThreadView has no inset of its own. */}
         <View style={[styles.flex, styles.threadOverlay, {paddingTop: topInset}]}>
           <View style={styles.appbar}>
-            <BackButton label="Back" onPress={() => { setOpenPost(null); setReplyTarget(null); }} />
+            <BackButton label="Back" onPress={closeOpenPostView} />
             <View style={styles.appbarRight}>
               <Pressable
                 style={styles.jumpBtn}

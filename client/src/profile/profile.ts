@@ -17,11 +17,33 @@ import type {FeedItem} from '../feed/feed';
 import {parseChannel} from '../channels/channels';
 import {safeNpubEncode} from '../util/npub';
 
+/**
+ * One "idea" — a comment (NIP-22 kind-1111 or hybrid kind-1 stiq-comment) authored by the profiled
+ * user, resolved for display in their profile's Ideas tab. Populated by AppRuntime.getProfile; always
+ * [] straight out of buildProfile (see the Profile.ideas note).
+ */
+export interface ProfileIdea {
+  /** The comment event id. */
+  id: string;
+  /** Resolved comment text (identity header stripped, blind content unsealed; '' when locked). */
+  content: string;
+  createdAt: number;
+  /** The post this comment lives under, resolved to a feed item so a tap opens that thread.
+   *  Undefined when the root post isn't in the viewer's visible feed (aged out / hidden). */
+  rootPost?: FeedItem;
+  /** Short title/excerpt of the root post, for the "on <post>" subtext under the idea. */
+  rootTitle?: string;
+}
+
 export interface ChannelSummary {
   id: string; // channel-create (kind 40) event id
   name: string;
   about?: string;
   picture?: string;
+  /** The channel's OWN configured gradient (from its 30311 `gradient` tag). Undefined → the renderer
+   *  derives one from the channel-id seed. Carried through so a profile's channel rows show the
+   *  channel's real gradient, not a generic seed-derived one. */
+  gradient?: import('../media/gradient').GradientSpec;
 }
 
 export interface Profile {
@@ -39,6 +61,9 @@ export interface Profile {
   /** NIP-22 kind-1111 comments (+ hybrid kind-1 stiq-comments) by this author, resolved. Populated
    *  by AppRuntime.getProfile — always 0 straight out of buildProfile. */
   ideaCount: number;
+  /** This author's comments ("ideas"), resolved for the profile's Ideas tab. Populated by
+   *  AppRuntime.getProfile — always [] straight out of buildProfile (see the module doc comment). */
+  ideas: ProfileIdea[];
   /**
    * Set only on the VIEWER'S OWN profile, and only when their display name has definitively lost
    * the longest-held-wins arbitration to an earlier claimant — meaning the community currently
@@ -71,7 +96,7 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
   const byCoord = new Map<string, ChannelSummary>();
   for (const ev of store.query({kinds: [Kind.LiveActivity], authors: [pubkey]})) {
     const ch = parseChannel(ev);
-    if (ch) byCoord.set(ch.id, {id: ch.id, name: ch.name, about: ch.about, picture: ch.picture});
+    if (ch) byCoord.set(ch.id, {id: ch.id, name: ch.name, about: ch.about, picture: ch.picture, gradient: ch.gradient});
   }
   const channels = [...byCoord.values()];
 
@@ -85,5 +110,6 @@ export function buildProfile(store: EventStore, pubkey: string): Profile {
     // Resolved (blind-attribution-aware) by AppRuntime.getProfile — see the module doc comment.
     posts: [],
     ideaCount: 0,
+    ideas: [],
   };
 }

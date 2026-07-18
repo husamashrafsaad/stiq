@@ -14,7 +14,7 @@ import {
   View,
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import type {Profile} from '../profile';
+import type {Profile, ProfileIdea} from '../profile';
 import type {FeedItem} from '../../feed/feed';
 import {MAX_DISPLAY_NAME} from '../displayName';
 import {shortenNpub} from '../../util/npub';
@@ -57,8 +57,10 @@ type ListItem =
   | {_type: 'avatar-header'}
   | {_type: 'gradient-section'}
   | {_type: 'channel-section'}
-  | {_type: 'post-section'}
-  | {_type: 'post'; item: FeedItem};
+  | {_type: 'tab-toggle'}
+  | {_type: 'post'; item: FeedItem}
+  | {_type: 'idea'; idea: ProfileIdea}
+  | {_type: 'empty-tab'};
 
 /**
  * The name-clash warning, shown ONLY on the viewer's own profile and ONLY once the clash is a
@@ -101,6 +103,8 @@ export function ProfileScreen({
   const [editing, setEditing] = useState(false);
   // The gradient editor stays collapsed until the user taps to open it.
   const [gradOpen, setGradOpen] = useState(false);
+  // Content tab: the user's own posts (default) vs their "ideas" (comments). Either/or, never mixed.
+  const [profileTab, setProfileTab] = useState<'posts' | 'ideas'>('posts');
   const [nameDraft, setNameDraft] = useState(profile.name ?? '');
   // The name + gradient currently shown for this identity. On the viewer's OWN profile the captured
   // `profile` prop is a stale snapshot (the parent doesn't re-pass it when the runtime emits after a
@@ -152,12 +156,17 @@ export function ProfileScreen({
   // else undefined → the renderer derives one from the npub seed.
   const shownGradient = savedGradient;
 
+  const activeCount = profileTab === 'posts' ? profile.posts.length : profile.ideas.length;
   const data: ListItem[] = [
     {_type: 'avatar-header'},
     ...(showGradientSection ? [{_type: 'gradient-section' as const}] : []),
     ...(profile.channels.length > 0 ? [{_type: 'channel-section' as const}] : []),
-    {_type: 'post-section'},
-    ...profile.posts.map(p => ({_type: 'post' as const, item: p})),
+    {_type: 'tab-toggle'},
+    ...(activeCount === 0
+      ? [{_type: 'empty-tab' as const}]
+      : profileTab === 'posts'
+        ? profile.posts.map(p => ({_type: 'post' as const, item: p}))
+        : profile.ideas.map(idea => ({_type: 'idea' as const, idea}))),
   ];
 
   return (
@@ -171,7 +180,9 @@ export function ProfileScreen({
           if (item._type === 'avatar-header') return 'avatar-header';
           if (item._type === 'gradient-section') return 'gradient-section';
           if (item._type === 'channel-section') return 'channel-section';
-          if (item._type === 'post-section') return 'post-section';
+          if (item._type === 'tab-toggle') return 'tab-toggle';
+          if (item._type === 'empty-tab') return 'empty-tab';
+          if (item._type === 'idea') return `idea-${item.idea.id}-${i}`;
           return `post-${item.item.id}-${i}`;
         }}
         renderItem={({item}) => {
@@ -317,8 +328,8 @@ export function ProfileScreen({
                       style={s.channelCard}
                       onPress={() => onOpenChannel(ch.id)}
                       android_ripple={{color: '#ffffff08'}}>
-                      <GradientAvatar seed={ch.id} size={40} radius={radius.md} />
-                      <Text style={s.channelCardName} numberOfLines={2}>#{ch.name}</Text>
+                      <GradientAvatar gradient={ch.gradient} seed={ch.id} size={40} radius={radius.md} />
+                      <Text style={s.channelCardName} numberOfLines={2}>{ch.name}</Text>
                     </Pressable>
                   ))}
                 </ScrollView>
@@ -326,8 +337,51 @@ export function ProfileScreen({
             );
           }
 
-          if (item._type === 'post-section') {
-            return <Text style={s.sectionTitle}>RECENT POSTS</Text>;
+          if (item._type === 'tab-toggle') {
+            return (
+              <View style={s.tabRow}>
+                {(['posts', 'ideas'] as const).map(t => (
+                  <Pressable
+                    key={t}
+                    accessibilityRole="button"
+                    accessibilityLabel={t === 'posts' ? 'Show posts' : 'Show ideas'}
+                    style={[s.tabChip, profileTab === t && s.tabChipActive]}
+                    onPress={() => setProfileTab(t)}>
+                    <Text style={[s.tabChipText, profileTab === t && s.tabChipTextActive]}>
+                      {t === 'posts' ? 'Posts' : 'Ideas'}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            );
+          }
+
+          if (item._type === 'empty-tab') {
+            return (
+              <View style={s.empty}>
+                <Text style={s.emptyText}>{profileTab === 'posts' ? 'No posts yet.' : 'No ideas yet.'}</Text>
+              </View>
+            );
+          }
+
+          if (item._type === 'idea') {
+            const idea = item.idea;
+            return (
+              <Pressable
+                style={s.postCard}
+                onPress={idea.rootPost && onOpenPost ? () => onOpenPost(idea.rootPost!) : undefined}
+                android_ripple={{color: '#ffffff0a'}}>
+                <Text style={s.postCardContentLead} numberOfLines={3}>
+                  {idea.content || '(no text)'}
+                </Text>
+                <Text style={s.postCardMeta}>
+                  {new Date(idea.createdAt * 1000).toLocaleDateString(undefined, {
+                    month: 'short', day: 'numeric',
+                  })}
+                  {idea.rootTitle ? `  ·  on “${idea.rootTitle}”` : ''}
+                </Text>
+              </Pressable>
+            );
           }
 
           // Post mini-card
@@ -354,11 +408,6 @@ export function ProfileScreen({
             </Pressable>
           );
         }}
-        ListEmptyComponent={
-          <View style={s.empty}>
-            <Text style={s.emptyText}>No posts yet.</Text>
-          </View>
-        }
       />
     </View>
   );
@@ -507,6 +556,20 @@ const s = StyleSheet.create({
     paddingTop: 20,
     paddingBottom: space.sm,
   },
+
+  // Posts / Ideas tab toggle (matches the app's pill-chip filter pattern)
+  tabRow: {flexDirection: 'row', gap: 8, paddingHorizontal: space.md, paddingTop: 20, paddingBottom: space.sm},
+  tabChip: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  tabChipActive: {backgroundColor: colors.accent, borderColor: colors.accent},
+  tabChipText: {fontSize: 13, fontWeight: weight.semibold, color: colors.textSecondary},
+  tabChipTextActive: {color: colors.onAccent},
 
   // Channel horizontal scroll cards
   channelScroll: {paddingHorizontal: space.md, paddingBottom: space.md, gap: 10},

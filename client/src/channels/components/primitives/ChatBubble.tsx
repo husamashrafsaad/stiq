@@ -24,6 +24,9 @@ export function ChatBubble({
   senderName,
   senderSeed,
   senderGradient,
+  /** Group chat: this bubble continues a run by the same sender — drop the avatar (a spacer keeps
+   *  the bubble aligned) and tuck it up under the run's first bubble. Incoming bubbles only. */
+  continuation,
   /** Quoted-reply card rendered INSIDE the bubble, above the text (Telegram-style). */
   quote,
   /** Tapping the sender name/avatar (open their profile). Incoming only. */
@@ -48,6 +51,7 @@ export function ChatBubble({
   senderName?: string;
   senderSeed?: string;
   senderGradient?: GradientSpec;
+  continuation?: boolean;
   quote?: React.ReactNode;
   onPressSender?: () => void;
   onMenu?: () => void;
@@ -89,7 +93,7 @@ export function ChatBubble({
 
   if (mine) {
     return (
-      <View style={s.mineRow}>
+      <View style={[s.mineRow, continuation && s.continuationRow]}>
         {more}
         <View style={s.mineCol}>
           <View style={[s.bubble, s.mine]}>
@@ -108,8 +112,12 @@ export function ChatBubble({
     );
   }
   return (
-    <View style={s.theirsRow}>
-      <GradientAvatar gradient={senderGradient} seed={senderSeed ?? ''} size={ctAvatar.bubbleSender} />
+    <View style={[s.theirsRow, continuation && s.continuationRow]}>
+      {continuation ? (
+        <View style={s.avatarSpacer} />
+      ) : (
+        <GradientAvatar gradient={senderGradient} seed={senderSeed ?? ''} size={ctAvatar.bubbleSender} />
+      )}
       <View style={s.theirsBody}>
         {senderName ? (
           <Pressable disabled={!onPressSender} onPress={onPressSender}>
@@ -136,6 +144,10 @@ export function ChatBubble({
 const s = StyleSheet.create({
   mineRow: {alignSelf: 'flex-end', maxWidth: '82%', flexDirection: 'row', alignItems: 'flex-end', gap: 5, marginVertical: 4},
   theirsRow: {alignSelf: 'flex-start', maxWidth: '86%', flexDirection: 'row', alignItems: 'flex-end', gap: 8, marginVertical: 4},
+  // Grouped (same-sender continuation) bubble: tuck it up under the run's first bubble.
+  continuationRow: {marginTop: 1},
+  // Keeps a continuation bubble left-aligned with the run's first bubble now that its avatar is gone.
+  avatarSpacer: {width: ctAvatar.bubbleSender},
   theirsBody: {minWidth: 0, flexShrink: 1},
   senderName: {fontSize: 11.5, fontWeight: ctWeight.semibold, color: colors.textSecondary, marginLeft: 2, marginBottom: 3},
   bubble: {paddingHorizontal: 13, paddingVertical: 9},

@@ -144,7 +144,7 @@ import {BrowserSettingsStore} from '../browser/browserSettings';
 import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
-import {buildPinnedComment, loadPinnedHistory, type PinnedCommentHistory} from '../feed/pinned';
+import {buildPinnedComment, loadPinnedHistory, isPinnedComment, type PinnedCommentHistory} from '../feed/pinned';
 import {buildChannelComment, buildPostComment, commentParentAuthor, commentParentId, commentRootAuthor, commentRootId, isStiqComment} from '../feed/comments';
 import {buildSubscriptionList, subscribedChannelIds, channelSyncIds} from '../channels/subscriptions';
 import {buildBookmarkList, bookmarkedPostIds} from '../feed/bookmarks';
@@ -411,7 +411,7 @@ import {moderatorHides, isModeratorHidden, moderatorMutedAuthors, type Moderator
 import {buildModLog, type ModLogEntry, type SpaceAutoContext} from '../moderation/modlog';
 import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
-import {buildProfile, type Profile} from '../profile/profile';
+import {buildProfile, type Profile, type ProfileIdea} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
 import {PUBLISH_TIMEOUT_MESSAGE, classifyRejection} from '../nostr/RelayClient';
@@ -4807,22 +4807,53 @@ export class AppRuntime {
   }
 
   /**
-   * Count of NIP-22 kind-1111 comments + hybrid kind-1 stiq-comment notes authored by `pubkey`,
-   * resolved through the SAME blind-attribution path the feed uses (resolveAuthorPubkey) — a raw
-   * `{authors: [pubkey]}` query (the old buildProfile approach) never matches a blind-posted
-   * comment, since it's signed by a per-post throwaway key. Not moderation-filtered, mirroring
-   * buildProfile's pre-#8 behaviour (a hidden comment still counts as an "idea" its author wrote).
+   * This author's NIP-22 kind-1111 comments + hybrid kind-1 stiq-comment notes ("ideas"), resolved
+   * for the profile's Ideas tab AND (via `.length`) the IDEAS stat. Attribution goes through the SAME
+   * blind path the feed uses (resolveAuthorPubkey) — a raw `{authors: [pubkey]}` query never matches
+   * a blind-posted comment (per-post throwaway signer). Not moderation-filtered, mirroring
+   * buildProfile's pre-#8 behaviour (a hidden comment still counts as an "idea" its author wrote);
+   * author's-note pins ARE excluded (they aren't comments the user wrote as ideas). Each idea's root
+   * post is resolved to a visible feed item so a tap opens that thread; roots absent from the visible
+   * feed leave `rootPost` undefined (the row is shown but not tappable).
    */
-  private ideaCountFor(pubkey: string): number {
-    let count = 0;
-    // unordered: a plain commutative count++ over both buckets — result can't depend on scan order.
+  private ideasFor(pubkey: string, feedItems: readonly FeedItem[]): ProfileIdea[] {
+    // unordered: we sort by created_at at the end, so scan order is irrelevant.
+    const own: Event[] = [];
     for (const c of this.deps.store.query({kinds: [Kind.Comment], unordered: true})) {
-      if (resolveAuthorPubkey(c) === pubkey) count++;
+      if (!isPinnedComment(c) && resolveAuthorPubkey(c) === pubkey) own.push(c);
     }
     for (const p of this.deps.store.query({kinds: [Kind.Post], unordered: true})) {
-      if (isStiqComment(p) && resolveAuthorPubkey(p) === pubkey) count++;
+      if (isStiqComment(p) && resolveAuthorPubkey(p) === pubkey) own.push(p);
     }
-    return count;
+    if (own.length === 0) return [];
+    // Resolve only the roots we actually need, scanning the feed once (skipped when nobody's comment
+    // has a resolvable root) rather than building a Map of the whole feed on every getProfile miss.
+    const rootIds = new Set<string>();
+    for (const c of own) {
+      const r = commentRootId(c);
+      if (r) rootIds.add(r);
+    }
+    const rootById = new Map<string, FeedItem>();
+    if (rootIds.size > 0) {
+      for (const it of feedItems) if (rootIds.has(it.id)) rootById.set(it.id, it);
+    }
+    const ideas = own.map((c): ProfileIdea => {
+      const body = resolveContent(c);
+      const rootId = commentRootId(c);
+      const rootPost = rootId ? rootById.get(rootId) : undefined;
+      const rootTitle = rootPost
+        ? rootPost.title ?? (decodeNameHeader(rootPost.content).text.replace(/\s+/g, ' ').slice(0, 64) || undefined)
+        : undefined;
+      return {
+        id: c.id,
+        content: body.locked ? '' : decodeNameHeader(body.text).text,
+        createdAt: c.created_at,
+        ...(rootPost ? {rootPost} : {}),
+        ...(rootTitle ? {rootTitle} : {}),
+      };
+    });
+    ideas.sort((a, b) => b.createdAt - a.createdAt);
+    return ideas;
   }
 
   /**
@@ -4892,11 +4923,12 @@ export class AppRuntime {
     // moderation path every other view renders through (visibleFeed), not a second, subtly
     // different filter; a hidden post stays hidden here too, even to its own author (today's
     // single-visibility model).
-    const posts = this.visibleFeed(moderators, this.cachedOverlay(moderators)).items.filter(
-      i => i.authorPubkey === pubkey,
-    );
-    const ideaCount = this.ideaCountFor(pubkey);
-    const overlaid = {...profile, posts, ideaCount, ...(localName ? {name: localName} : {})};
+    const visibleItems = this.visibleFeed(moderators, this.cachedOverlay(moderators)).items;
+    const posts = visibleItems.filter(i => i.authorPubkey === pubkey);
+    // Ideas (this author's comments) resolved into a displayable list; the IDEAS stat is its length.
+    const ideas = this.ideasFor(pubkey, visibleItems);
+    const ideaCount = ideas.length;
+    const overlaid = {...profile, posts, ideas, ideaCount, ...(localName ? {name: localName} : {})};
     const withGradient = gradient ? {...overlaid, gradient} : overlaid;
     const result = nameConflict ? {...withGradient, nameConflict} : withGradient;
 
@@ -6402,7 +6434,7 @@ export class AppRuntime {
    * not-addressed-to-us) are recorded in a persisted negative cache and pruned from the store once
    * they age past the NIP-59 backdating window (findings #3/#4).
    */
-  async refreshInbox(): Promise<void> {
+  async refreshInbox(urgent = false): Promise<void> {
     if (!this.identity || !this.enrolled) {
       this.inbox = [];
       return;
@@ -6437,7 +6469,12 @@ export class AppRuntime {
       this.pruneStaleWraps();
     }
     this.rebuildInboxFromCache();
-    this.emitDeferred();
+    // A user's own DM action (send / react / status-flip) passes urgent=true so its optimistic echo
+    // renders on the NEXT frame — the same synchronous emit() path publishOptimistic() uses for feed/
+    // group writes. The default (false) keeps relay/backlog-driven refreshes on the throttled
+    // emitDeferred() cadence they were designed for. See sendDM/reactToDM/syncDmEcho.
+    if (urgent) this.emit();
+    else this.emitDeferred();
   }
 
   /**
@@ -6633,7 +6670,7 @@ export class AppRuntime {
     // wrap-id adoption below, and the delivery-status flip in syncDmEcho) coalesce into ONE keystore
     // write. dispose()/switch/duress flush it; the outbox independently persists the wrap itself.
     this.saveSentMessages();
-    await this.refreshInbox(); // show it right away
+    await this.refreshInbox(true); // show it right away (urgent: synchronous emit, no throttle)
 
     let wrap: Event;
     try {
@@ -6652,7 +6689,7 @@ export class AppRuntime {
       // (there is no wrap to queue), surfaced as ✕. NOT the offline-relay case handled below.
       echo.status = 'failed';
       this.saveSentMessages();
-      await this.refreshInbox();
+      await this.refreshInbox(true);
       return;
     }
     // Adopt the real gift-wrap id so the outbox entry and the echo share a key, then route the wrap
@@ -6681,7 +6718,7 @@ export class AppRuntime {
     if (this.myDmReactions.some(r => r.targetRumorId === targetRumorId && r.emoji === e)) return;
     this.myDmReactions.push({targetRumorId, emoji: e});
     await this.saveDmReactions();
-    await this.refreshInbox();
+    await this.refreshInbox(true);
     try {
       const wrap = await this.identity.sealDmReaction(peerPubkey, targetRumorId, e, this._relayCaps.dmPow); // mines PoW (C4 capability-driven)
       this.deps.store.save(wrap);
@@ -6692,7 +6729,7 @@ export class AppRuntime {
       const i = this.myDmReactions.findIndex(r => r.targetRumorId === targetRumorId && r.emoji === e);
       if (i >= 0) this.myDmReactions.splice(i, 1);
       await this.saveDmReactions();
-      await this.refreshInbox();
+      await this.refreshInbox(true);
     }
   }
 
@@ -6708,7 +6745,7 @@ export class AppRuntime {
     if (!echo || echo.status === status) return;
     echo.status = status;
     this.saveSentMessages();
-    await this.refreshInbox();
+    await this.refreshInbox(true);
   }
 
   /** Locate a sent-DM echo by its (adopted) gift-wrap id across all peer buckets. */

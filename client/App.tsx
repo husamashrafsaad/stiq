@@ -3363,7 +3363,7 @@ function App(): React.JSX.Element {
         runWrite(runtimeRef.current?.setPinnedComment(postId, postAuthorPubkey, postKind, content));
       }}
       onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
-        pubkey, npub: '', channels: [], posts: [], ideaCount: 0,
+        pubkey, npub: '', channels: [], posts: [], ideaCount: 0, ideas: [],
       }}
       onGetEvent={id => runtimeRef.current?.getEvent(id) ?? null}
       onGetEventScore={id => runtimeRef.current?.getEventScore(id) ?? {score: 0, myVote: null}}

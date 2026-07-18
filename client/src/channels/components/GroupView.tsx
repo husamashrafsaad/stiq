@@ -335,6 +335,7 @@ const MessageItem = React.memo(function MessageItem({
   onStartEdit,
   canEdit,
   quote,
+  firstInRun = true,
   onReply,
   onEnableReplies,
   onOpenPromoted,
@@ -358,6 +359,9 @@ const MessageItem = React.memo(function MessageItem({
   authored?: boolean;
   /** Quoted-reply card rendered inside the bubble when this message replies to another. */
   quote?: React.ReactNode;
+  /** Group chat: whether this is the FIRST message of a consecutive same-sender run — gates the
+   *  sender avatar + name label so a run shows them once (normal-chat grouping). Default true. */
+  firstInRun?: boolean;
   /** Swipe-to-reply trigger (group chat bubbles only). */
   onReply?: () => void;
   isAdmin?: boolean;
@@ -463,14 +467,25 @@ const MessageItem = React.memo(function MessageItem({
     Alert.alert('Link copied');
     setMenuOpen(false);
   };
+  // A continuation bubble (same sender as the message above) drops the avatar + name label and
+  // tucks up under the run's first bubble — the standard chat grouping.
+  const continuation = !firstInRun;
+  // Minimal delivery glyph on the user's OWN messages, mirroring the DM bubble (·/✓/✕) so a group
+  // send has the same at-a-glance confirmation and a failed one isn't silent. Only present while the
+  // outbox is tracking this message (the sender's fresh optimistic write); relay history has none.
+  const statusIcon =
+    status === 'sending' || status === 'accepted' ? '·' :
+    status === 'failed' || status === 'rejected' ? '✕' :
+    status === 'confirmed' ? '✓' : '';
   return (
     <SwipeToReply onReply={onReply ?? (() => {})} enabled={!!onReply}>
     <View style={s.msg}>
       <ChatBubble
         mine={isMine}
         content={decodeNameHeader(item.content).text}
-        senderName={isMine ? undefined : name}
+        senderName={isMine || continuation ? undefined : name}
         senderSeed={npub}
+        continuation={continuation}
         quote={quote}
         onMenu={() => setMenuOpen(true)}
         reactions={bubbleReactions}
@@ -480,6 +495,11 @@ const MessageItem = React.memo(function MessageItem({
         onOpenNostrPost={onOpenRef}
         onOpenInviteLink={onOpenInviteLink}
       />
+      {isMine && statusIcon ? (
+        <Text style={[s.msgStatus, (status === 'failed' || status === 'rejected') && s.msgStatusFailed]}>
+          {statusIcon}
+        </Text>
+      ) : null}
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <Pressable style={s.actionBackdrop} onPress={() => setMenuOpen(false)} />
         <View style={s.actionWrap}>
@@ -530,6 +550,7 @@ const MessageItem = React.memo(function MessageItem({
     (prev.interactions?.reactions ?? false) === (next.interactions?.reactions ?? false) &&
     prev.adminSet.has(prev.item.pubkey) === next.adminSet.has(next.item.pubkey) &&
     prev.quote === next.quote &&
+    prev.firstInRun === next.firstInRun &&
     prev.onReply === next.onReply &&
     prev.onTogglePin === next.onTogglePin &&
     prev.onEnableReplies === next.onEnableReplies &&
@@ -611,6 +632,21 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     }
     return map;
   }, [channelFeed, messages, onGetReactionsByTarget, currentUserPubkey]);
+  // Group-chat sender grouping: an incoming bubble shows the sender's avatar + name only on the
+  // FIRST message of a consecutive run by the same author (normal-chat convention); continuation
+  // bubbles omit both and align underneath. `messages` is oldest-first and the chat FlatList is NOT
+  // inverted, so array order === visual top-to-bottom order. Empty (every row defaults to first) for
+  // broadcast/authored cards — those always render their own author header.
+  const firstInRun = useMemo(() => {
+    const map = new Map<string, boolean>();
+    if (channelFeed) return map;
+    let prevPubkey: string | undefined;
+    for (const m of messages) {
+      map.set(m.id, m.pubkey !== prevPubkey);
+      prevPubkey = m.pubkey;
+    }
+    return map;
+  }, [channelFeed, messages]);
   // No.3: reply count of each promoted post's feed thread (mirrors the feed post's own count).
   const promotedCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -934,6 +970,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           onStartEdit={stableStartEdit}
           canEdit={!!currentUserPubkey && item.pubkey === currentUserPubkey && !!onEditGroupMessage}
           quote={quote}
+          firstInRun={firstInRun.get(item.id) ?? true}
           onReply={!channelFeed && isMember ? row.onReply : undefined}
           // Promote publishes to the PUBLIC feed — never offer it in a PRIVATE space (members-only
           // content must not be one-tap publishable to everyone).
@@ -962,7 +999,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       commentCounts, onGetChannelThread, onPostChannelComment, onGetDisplayName, getAuthorGradient,
       onLookupEvent, onOpenRef, stableStartEdit, onEditGroupMessage, isMember, isPrivate,
       onEnableReplies, onOpenPromoted, promotedCounts, pinnedMessageId, onSetPinned, pinnedExpanded,
-      togglePinExpand, getRowHandlers, sendStatus, sendReasons, onRetry, onCancel,
+      togglePinExpand, getRowHandlers, sendStatus, sendReasons, onRetry, onCancel, firstInRun,
     ],
   );
 
@@ -1655,6 +1692,9 @@ const s = StyleSheet.create({
   editingCancel: {fontSize: 13, color: colors.accent, fontWeight: weight.semibold},
   replyBar: {paddingHorizontal: 12, paddingTop: 8, paddingBottom: 2, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
   msg: {marginVertical: 4},
+  // Delivery glyph under the user's own group-chat bubble — mirrors the DM bubble's status style.
+  msgStatus: {alignSelf: 'flex-end', fontSize: 10, color: colors.textMuted, marginTop: 1, marginRight: 2},
+  msgStatusFailed: {color: colors.danger},
   // Reply rows (kept lightweight; the card/bubble visuals come from the shared primitives).
   msgHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8, marginLeft: 2},
   msgTime: {color: colors.textMuted, fontSize: typeScale.micro, marginLeft: 'auto'},
