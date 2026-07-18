@@ -39,11 +39,13 @@ import {setNotifReadSlot, ensureReadStateLoaded, ensureNotifReadLoaded} from './
 
 // ─── Nav model ─────────────────────────────────────────────────────────────────
 
-/** Where a notification tap routes. Post/reply always targets the ROOT post (never a comment). */
+/** Where a notification tap routes. Post/reply always targets the ROOT post (never a comment).
+ * `group_requests` routes to a group's Manage page (the pending join-request queue). */
 export type NavTarget =
   | {kind: 'dm'; peer: string}
   | {kind: 'channel'; channelId: string; channelType: 'public' | 'group'}
-  | {kind: 'post'; rootId: string};
+  | {kind: 'post'; rootId: string}
+  | {kind: 'group_requests'; groupId: string};
 
 /** The four notification-center sources (design filter chips: DMs / Channels / Comments / Posts). */
 export type NotifKind = 'dm' | 'channel' | 'reply' | 'post';
@@ -55,7 +57,9 @@ export type NotifKind = 'dm' | 'channel' | 'reply' | 'post';
  * every other avatar surface.
  */
 export interface NotifAvatar {
-  shape: 'circle' | 'square' | 'octagon';
+  // Mirrors GradientAvatar's AvatarShape (the renderer casts to it): circle → people/DMs;
+  // square/octagon → channels; hexagon/diamond → groups (a join-request row uses the group's shape).
+  shape: 'circle' | 'square' | 'octagon' | 'hexagon' | 'diamond';
   seed: string;
   gradient?: import('../media/gradient').GradientSpec;
 }
@@ -97,6 +101,8 @@ export function encodeNavTarget(t: NavTarget): Record<string, string> {
       return {kind: 'channel', channelId: t.channelId, channelType: t.channelType};
     case 'post':
       return {kind: 'post', rootId: t.rootId};
+    case 'group_requests':
+      return {kind: 'group_requests', groupId: t.groupId};
   }
 }
 
@@ -119,6 +125,11 @@ export function decodeNavTarget(data: unknown): NavTarget | null {
     const rootId = d.rootId;
     if (typeof rootId !== 'string' || !rootId) return null;
     return {kind: 'post', rootId};
+  }
+  if (d.kind === 'group_requests') {
+    const groupId = d.groupId;
+    if (typeof groupId !== 'string' || !groupId) return null;
+    return {kind: 'group_requests', groupId};
   }
   return null;
 }

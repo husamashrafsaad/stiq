@@ -984,6 +984,12 @@ export function MainScreen({
   }, []);
   // Groups (NIP-29): open group view; subscribes to the group's scoped events while mounted.
   const [openGroupId, setOpenGroupId] = useState<string | null>(null);
+  // Which internal screen the NEXT group open should land on. A join-request notification tap sets
+  // this to 'manage' right before setOpenGroupId; every other open leaves it 'chat'. It is consumed
+  // (reset to 'chat') by the open-group effect below once GroupView has mounted and read it — so the
+  // Manage intent is one-shot and a later normal open defaults back to chat, without having to touch
+  // the ~15 setOpenGroupId call sites.
+  const [openGroupInitialScreen, setOpenGroupInitialScreen] = useState<'chat' | 'manage'>('chat');
   // Hold the latest open/close callbacks in refs so the effect depends ONLY on openGroupId. The
   // callbacks arrive as new inline arrows from App.tsx on every render, so depending on them made this
   // effect re-fire on every relay emit (close→open→hydrateSpaceKeys→emit→…), a loop that froze the app
@@ -993,6 +999,11 @@ export function MainScreen({
   const onCloseGroupRef = useRef(onCloseGroup);
   onCloseGroupRef.current = onCloseGroup;
   useEffect(() => {
+    // Consume the one-shot Manage-screen intent (see openGroupInitialScreen). GroupView's useState
+    // seeds from it during render — before this effect — so resetting here can't unseed the mount.
+    // Runs on EVERY openGroupId change, including → null (a close), so a later reopen defaults to
+    // chat. The functional no-op when already 'chat' lets React bail the re-render on normal opens.
+    setOpenGroupInitialScreen(cur => (cur === 'manage' ? 'chat' : cur));
     if (!openGroupId) return;
     onOpenGroupRef.current?.(openGroupId);
     return () => onCloseGroupRef.current?.(openGroupId);
@@ -2155,6 +2166,16 @@ export function MainScreen({
         setOpenChannelId(null);
         setOpenGroupId(t.channelId);
       }
+    } else if (t.kind === 'group_requests') {
+      // A pending-join-request row: open the group straight on its Manage page (the review queue).
+      // openGroupInitialScreen seeds GroupView's screen state; the open-group effect resets it after.
+      // v1 gap: if this exact group is ALREADY open, GroupView doesn't remount, so it won't force-
+      // switch to Manage — the seed is only read at mount. Accepted (rare; the badge is elsewhere).
+      setTab('channels');
+      setChannelDetailOpen(false);
+      setOpenChannelId(null);
+      setOpenGroupInitialScreen('manage');
+      setOpenGroupId(t.groupId);
     } else {
       // Always land on the feed so a tap is never a silent no-op (the previous behaviour when the
       // root post had aged out of the cache — common for a cold-start tap on an older reply). Open
@@ -2173,6 +2194,8 @@ export function MainScreen({
   const notifTargetToDestination = (t: NavTarget): NavDestination =>
     t.kind === 'dm' ? {kind: 'dm', peer: t.peer} :
     t.kind === 'channel' ? (t.channelType === 'public' ? {kind: 'channel', channelId: t.channelId} : {kind: 'group', groupId: t.channelId}) :
+    // A join-request row lands on the same group the origin stack tracks as a 'group' destination.
+    t.kind === 'group_requests' ? {kind: 'group', groupId: t.groupId} :
     {kind: 'post', postId: t.rootId};
 
   // Cold-start / background taps arrive as a pendingNav prop (App.tsx routes notifee's
@@ -3086,6 +3109,7 @@ export function MainScreen({
           <GroupView
           key={openGroupId}
           groupId={openGroupId}
+          initialScreen={openGroupInitialScreen}
           onEnableReplies={startEnableReplies}
           onOpenPromoted={openPromotedFeed}
           getFeedReplyCount={getFeedReplyCount}

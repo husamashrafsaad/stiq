@@ -328,6 +328,12 @@ describe('encodeNavTarget / decodeNavTarget', () => {
     expect(notif.decodeNavTarget(notif.encodeNavTarget(t))).toEqual(t);
   });
 
+  it('round-trips a group_requests target', () => {
+    const notif = require('./notifications');
+    const t = {kind: 'group_requests', groupId: 'g1'};
+    expect(notif.decodeNavTarget(notif.encodeNavTarget(t))).toEqual(t);
+  });
+
   it('returns null for malformed or unrecognized input instead of throwing', () => {
     const notif = require('./notifications');
     expect(notif.decodeNavTarget(null)).toBeNull();
@@ -340,6 +346,8 @@ describe('encodeNavTarget / decodeNavTarget', () => {
     expect(notif.decodeNavTarget({kind: 'channel', channelId: 'x'})).toBeNull(); // missing channelType
     expect(notif.decodeNavTarget({kind: 'channel', channelId: 'x', channelType: 'weird'})).toBeNull();
     expect(notif.decodeNavTarget({kind: 'post'})).toBeNull(); // missing rootId
+    expect(notif.decodeNavTarget({kind: 'group_requests'})).toBeNull(); // missing groupId
+    expect(notif.decodeNavTarget({kind: 'group_requests', groupId: ''})).toBeNull(); // empty groupId
     expect(notif.decodeNavTarget({kind: 'bogus', peer: 'x'})).toBeNull();
   });
 });

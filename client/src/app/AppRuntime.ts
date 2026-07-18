@@ -4453,6 +4453,10 @@ export class AppRuntime {
       Kind.Comment, Kind.GiftWrap, Kind.LiveChat, Kind.LiveActivity,
       // Posts source: the feed post kinds + reports (moderation drops a hidden post's row).
       Kind.Post, Kind.Article, Kind.Poll, KIND_VOICE_MESSAGE, Kind.Report,
+      // Join-request source (admins of closed groups): the group roster state — 39002 members +
+      // 39001 admins gate the source, and 39004 pending IS the request set. WITHOUT these the cache
+      // never invalidates on a new/cleared request and the requests source is dead on arrival.
+      GroupKind.Members, GroupKind.Admins, GroupKind.Pending,
       // SCOPED_CHANNEL_SYNC only: the channel rows below are scoped by channelSyncSet(), which reads
       // the member's NIP-51 kind-10009 follow list — so following/unfollowing a channel now CHANGES
       // this list's contents. Without 10009 in the key the cache would keep serving the pre-Follow
@@ -4649,6 +4653,45 @@ export class AppRuntime {
         // FeedItem.author is already the npub — the same seed every feed avatar uses.
         avatar: {shape: 'circle', seed: item.author, gradient: item.authorGradient},
       });
+    }
+
+    // Pending join requests — for every CLOSED group I administer, so a request badges + notifies
+    // even when I never open that group's Manage page (the whole point of this source). Gated exactly
+    // like the channel source's TWO mutes: the GroupView info-sheet toggle (grp:<id>) AND the
+    // notification-prefs per-group/per-channel toggle (isNotifAllowed with a 'group' channel
+    // descriptor). getJoinRequestQueue already unseals the requester's name, excludes auto-approving
+    // invited accepts (filtered again here), and — via the roster overlay — omits requests an admin
+    // just approved/denied. Bounded to the handful of groups I run. Tap routes to the Manage page.
+    if (this.myPubkey) {
+      const me = this.myPubkey;
+      for (const gid of this.joinedGroups) {
+        if (!groupAdminsOf(this.deps.store, gid).includes(me)) continue;
+        const state = groupStateOf(this.deps.store, gid);
+        if (!state?.closed) continue;
+        if (isSourceMutedSync(`grp:${gid}`)) continue; // GroupView's per-group mute toggle
+        const desc: NotifDescriptor = {kind: 'channel', channelId: gid, channelType: 'group'};
+        if (!isNotifAllowed(prefs, desc)) continue;
+        // Group avatar convention (GroupView.avatarShape): a broadcast space reads as a diamond
+        // (private channel), everything else as a hexagon (group).
+        const shape = state.broadcast ? 'diamond' : 'hexagon';
+        const groupName = state.name || 'a space';
+        for (const rq of this.getJoinRequestQueue(gid)) {
+          if (rq.invited) continue; // invited accepts auto-approve — not a pending decision
+          if (!rq.reqId) continue; // no raw 9021 yet → no stable id to key read-state on
+          const ts = rq.at ?? Math.floor(Date.now() / 1000);
+          items.push({
+            id: rq.reqId,
+            ts,
+            kind: 'channel',
+            target: {kind: 'group_requests', groupId: gid},
+            read: isNotifRead(rq.reqId, ts),
+            actor: rq.name || 'Someone',
+            action: 'requested to join',
+            targetText: groupName,
+            avatar: {shape, seed: gid, gradient: state.gradient},
+          });
+        }
+      }
     }
 
     items.sort((a, b) => b.ts - a.ts);
@@ -6542,6 +6585,10 @@ export class AppRuntime {
    */
   getJoinRequestQueue(groupId: string): {
     pubkey: string;
+    /** The raw 9021 event id, when one is cached — a stable id the notification center keys read
+     *  state on. Absent only for a pending pubkey whose 9021 we never fetched (39004 lists it, but
+     *  the raw request event hasn't landed on our scoped sub yet). */
+    reqId?: string;
     at?: number;
     name?: string;
     note?: string;
@@ -6568,6 +6615,7 @@ export class AppRuntime {
       const unsealed = ev ? this.unsealJoinNote(ev) : undefined;
       return {
         pubkey: pk,
+        reqId: ev?.id,
         at: ev?.created_at,
         name: unsealed?.n ?? this.displayNames.nameFor(pk) ?? undefined,
         note: unsealed?.t,
@@ -7075,6 +7123,10 @@ export class AppRuntime {
 
   /** Close a group's scoped subscription. */
   closeGroup(groupId: string): void {
+    // Admins of a CLOSED space keep its pending/state (and chat) subscription live even after
+    // leaving the screen, so the requests badge + join-request notifications stay current without
+    // waiting for the next reconnect's resubscribeGroups(). Bounded to the few closed groups you run.
+    if (this.isGroupAdmin(groupId) && groupStateOf(this.deps.store, groupId)?.closed) return;
     this.deps.unsubscribeGroup?.(groupId);
   }
 

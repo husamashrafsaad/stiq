@@ -186,6 +186,10 @@ export interface GroupViewProps {
   draftStore?: DraftStoreApi;
   /** Scroll-back pagination: fetch older messages (fires near the top/oldest end of the list). */
   onLoadOlder?: () => void;
+  /** Which internal screen to open on mount (seeds the chat/manage/addpeople state). Only read at
+   *  mount — MainScreen renders `<GroupView key={openGroupId}>` so a fresh open remounts and re-seeds.
+   *  A join-request notification tap passes 'manage' to land straight on the review queue. */
+  initialScreen?: 'chat' | 'manage';
   onBack: () => void;
 }
 
@@ -601,6 +605,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     getAuthorGradient, onEditGroupMessage, onIsSpaceKeyMissing, onLookupEvent, onOpenRef, onOpenInviteLink, onEnableReplies, onOpenPromoted,
     getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
     sendStatus, sendReasons, onRetry, onCancel, draftStore, onLoadOlder, onGetPhonebook,
+    initialScreen,
   } = props;
   // Type is fixed at creation. Derive the human label, avatar shape, and join model from the flags:
   //   private + broadcast  = Private channel (members read, admins post; join by invite OR request)
@@ -720,7 +725,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const [reactorsSheet, setReactorsSheet] = useState<EmojiTally[] | null>(null);
   // Membership handoff screens: the quick sheet's ⚙️ Manage row opens the full Manage page; its
   // "+ Add people" chip opens the invite multi-select. Plain view state, chat renders underneath.
-  const [screen, setScreen] = useState<'chat' | 'manage' | 'addpeople'>('chat');
+  // Seeded from initialScreen (a join-request notification opens straight on 'manage'); read once at
+  // mount — a fresh group open remounts this component (keyed on openGroupId) and re-seeds.
+  const [screen, setScreen] = useState<'chat' | 'manage' | 'addpeople'>(initialScreen ?? 'chat');
   // Resolved request cards stay visible for the session after the live pending entry vanishes
   // ("✓ Approved — added to members" / "Declined quietly…"), exactly like the prototype. Keyed by
   // pubkey; also drives the members list's NEW tag (approved this session).
