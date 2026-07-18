@@ -31,6 +31,14 @@ export interface ScrollChrome {
   /** Whether the floating jump-to-top button should be shown. */
   showJump: boolean;
   onScroll: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  /**
+   * Re-derive chrome visibility + showJump from an already-known offset, INSTANTLY (no 220ms
+   * transition) — for when the list itself jumps to a known position programmatically (e.g. a
+   * tab-switch scroll restore) rather than via a live drag, so the chrome/jump-bubble state is
+   * never left describing the position the list was at before the jump. See MainScreen's
+   * `useLayoutEffect(() => { if (tab === 'feed') feedScroll.syncOffset(...) }, ...)`.
+   */
+  syncOffset: (y: number) => void;
 }
 
 export function useScrollChrome(): ScrollChrome {
@@ -69,23 +77,48 @@ export function useScrollChrome(): ScrollChrome {
     [chromeAnim],
   );
 
-  const onScroll = useCallback(
-    (e: NativeSyntheticEvent<NativeScrollEvent>): void => {
-      const y = e.nativeEvent.contentOffset.y;
-
-      // Chrome (compose bar) is only shown at the very top of the feed.
-      // Scrolling up mid-feed does NOT bring it back — the user must reach the top.
-      if (y <= 0) {
-        setChrome(true);
-      } else if (y > HIDE_AFTER) {
-        setChrome(false);
-      }
-
-      const jump = y > JUMP_AFTER;
-      setShowJump(s => (s === jump ? s : jump));
+  // Instant twin of setChrome — jumps straight to the target visual state (no Animated.timing),
+  // for re-deriving chrome from a RESTORED offset rather than a live scroll gesture. Always writes
+  // (no `visibleRef.current === next` bail-out) so visibleRef stays correctly in sync for whatever
+  // setChrome call comes next from a real scroll.
+  const setChromeInstant = useCallback(
+    (next: boolean): void => {
+      visibleRef.current = next;
+      chromeAnim.setValue(next ? 1 : 0);
+      setChromeMounted(next);
     },
-    [setChrome],
+    [chromeAnim],
   );
 
-  return {chromeAnim, chromeMounted, showJump, onScroll};
+  // Shared offset→visibility branching, parameterised on HOW to apply the chrome-visible state
+  // (animated via setChrome for a live scroll event, instant via setChromeInstant for a known
+  // offset) — onScroll and syncOffset are the same derivation with a different "how".
+  const applyOffset = useCallback((y: number, apply: (next: boolean) => void): void => {
+    // Chrome (compose bar) is only shown at the very top of the feed.
+    // Scrolling up mid-feed does NOT bring it back — the user must reach the top.
+    if (y <= 0) {
+      apply(true);
+    } else if (y > HIDE_AFTER) {
+      apply(false);
+    }
+
+    const jump = y > JUMP_AFTER;
+    setShowJump(s => (s === jump ? s : jump));
+  }, []);
+
+  const onScroll = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>): void => {
+      applyOffset(e.nativeEvent.contentOffset.y, setChrome);
+    },
+    [applyOffset, setChrome],
+  );
+
+  const syncOffset = useCallback(
+    (y: number): void => {
+      applyOffset(y, setChromeInstant);
+    },
+    [applyOffset, setChromeInstant],
+  );
+
+  return {chromeAnim, chromeMounted, showJump, onScroll, syncOffset};
 }

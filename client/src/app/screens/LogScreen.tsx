@@ -122,6 +122,15 @@ export interface LogScreenProps {
   onOpenModTools?: () => void;
   /** Member reports awaiting review — drives the mod-tools badge. */
   pendingReportCount?: number;
+  /**
+   * Tab-switch scroll restore (Fix 2): the hearth ScrollView's offset (px) to jump back to, ONCE,
+   * the first time its content is measured after mount — the Log tab body unmounts on tab switch
+   * (MainScreen renders it as `{tab === 'log' && …}`), so a fresh mount always starts at offset 0
+   * without this.
+   */
+  restoreHearthOffset?: number;
+  /** Fires on every hearth scroll (throttled) so MainScreen can remember the live offset in a ref. */
+  onHearthScroll?: (y: number) => void;
 }
 
 // ── Pure helpers (shared with tests) ─────────────────────────────────────────
@@ -955,6 +964,8 @@ export function LogScreen({
   onRestore,
   onOpenModTools,
   pendingReportCount = 0,
+  restoreHearthOffset,
+  onHearthScroll,
 }: LogScreenProps): React.JSX.Element {
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<CatFilter>('all');
@@ -976,6 +987,19 @@ export function LogScreen({
       .then(v => setReduceMotion(!!v))
       .catch(() => {});
   }, []);
+
+  // Fix 2 (tab-switch scroll restore): one-shot restore of the hearth's scroll offset, mirroring
+  // FeedList's own restoreOffset idiom — fires at most once per mount so later content changes
+  // (a fresh pick/note arriving) never re-snap the reader's position.
+  const hearthScrollRef = useRef<ScrollView>(null);
+  const hearthRestoredRef = useRef(false);
+  const handleHearthContentSizeChange = useCallback(() => {
+    if (hearthRestoredRef.current) return;
+    hearthRestoredRef.current = true;
+    if (restoreHearthOffset && restoreHearthOffset > 0) {
+      hearthScrollRef.current?.scrollTo({y: restoreHearthOffset, animated: false});
+    }
+  }, [restoreHearthOffset]);
 
   const copy = hearth?.copy ?? LOG_PAGE_COPY_DEFAULTS;
 
@@ -1109,7 +1133,13 @@ export function LogScreen({
   // ── Render ──────────────────────────────────────────────────────────────────
 
   const hearthBody = (
-    <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.hearthScroll}>
+    <ScrollView
+      ref={hearthScrollRef}
+      showsVerticalScrollIndicator={false}
+      contentContainerStyle={s.hearthScroll}
+      onScroll={onHearthScroll ? e => onHearthScroll(e.nativeEvent.contentOffset.y) : undefined}
+      scrollEventThrottle={16}
+      onContentSizeChange={handleHearthContentSizeChange}>
       {(hearth?.aurora ?? true) && <AuroraWash />}
 
       {/* the owner's note — expanded card, or the tucked pill strip */}

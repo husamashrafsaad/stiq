@@ -86,6 +86,15 @@ export interface FeedListProps {
    *  (e.g. a fresh download with an empty cache during the 30-90s Tor bootstrap), honest "quiet"
    *  copy once connected. Omitted → treated as connected (the plain empty copy). */
   connection?: ConnectionState;
+  /**
+   * Tab-switch scroll restore: the offset (px) to jump back to, ONCE, the first time this list's
+   * content is measured after mount. The feed tab body unmounts on tab switch (MainScreen renders
+   * it as `{tab === 'feed' && …}`), so a fresh FeedList always mounts at offset 0 — this restores
+   * the reader's actual position instead of stranding them at the top. Applied via the same
+   * one-shot `onContentSizeChange` idiom as GroupView.tsx/ChannelView.tsx's own initial-scroll
+   * handling: fires at most once per mount, so a later loadMore/refresh/prepend never re-scrolls.
+   */
+  restoreOffset?: number;
 }
 
 /**
@@ -113,10 +122,23 @@ function FeedSkeleton(): React.JSX.Element {
 }
 
 export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function FeedList(
-  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, sendQueuedOffline, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onScrollBeginDrag, onScrollSettle, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent, header, footer, refreshing, onRefresh, connection},
+  {items, labels = DEFAULT_LABELS, sendStatus, sendReasons, sendQueuedOffline, onVote, onItemPress, onRetry, onCancel, onAuthorPress, onScroll, onScrollBeginDrag, onScrollSettle, onEndReached, onLookupEvent, onOpenNostrPost, isModerator, onModeratePost, lockedIds, pinnedIds, onModeratorLock, onModeratorRetag, onModeratorPin, bookmarkedPostIds, onToggleBookmark, onReportPost, onMuteAuthor, onUnlockContent, header, footer, refreshing, onRefresh, connection, restoreOffset},
   ref,
 ): React.JSX.Element {
   const bookmarkedSet = useMemo(() => new Set(bookmarkedPostIds), [bookmarkedPostIds]);
+
+  // Tab-switch scroll restore (one-shot): the very first content-size measurement after this list
+  // mounts jumps to `restoreOffset`, then never again — later content growth (loadMore, a live
+  // prepend, pull-to-refresh) must not keep re-snapping the list back.
+  const restoredRef = useRef(false);
+  const handleContentSizeChange = useCallback(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    if (restoreOffset && restoreOffset > 0) {
+      const list = typeof ref === 'function' ? null : ref?.current;
+      list?.scrollToOffset({offset: restoreOffset, animated: false});
+    }
+  }, [restoreOffset, ref]);
 
   // Per-item moderator-prop cache (P2-2 / C2): PostCard is React.memo'd, but building a fresh
   // `moderator` object (with fresh onHide/onLockThread/… closures) on every renderItem call gave
@@ -217,6 +239,7 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       onScrollEndDrag={e => { onScroll?.(e); onScrollSettle?.(); }}
       onEndReached={onEndReached}
       onEndReachedThreshold={0.6}
+      onContentSizeChange={handleContentSizeChange}
       scrollEventThrottle={16}
       removeClippedSubviews
       maxToRenderPerBatch={4}

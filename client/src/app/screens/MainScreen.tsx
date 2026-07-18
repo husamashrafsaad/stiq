@@ -19,7 +19,9 @@ import {
   FlatList,
   InteractionManager,
   Modal,
+  type NativeScrollEvent,
   NativeModules,
+  type NativeSyntheticEvent,
   Platform,
   Pressable,
   SafeAreaView,
@@ -112,6 +114,53 @@ import type {NavTarget, NotifItem} from '../../notifications/notifications';
 import {DEFAULT_PREFS, type NotificationPrefs} from '../../notifications/prefs';
 
 type Tab = 'feed' | 'channels' | 'log';
+
+// ── Generic nav-origin stack (back always means "back") ─────────────────────────
+// Replaces the old single-purpose logReturnRef / profileReturnRef: ANY surface that navigates AWAY
+// from where the reader was (notifications → post, profile → DM, a Log pick → channel/group, a
+// mod-log entry's author-tap → profile, an embedded reference tapped while something else was open,
+// …) records where to come back to. `NavOrigin` is that "where to come back to"; `NavDestination` is
+// the shape used to recognise WHICH on-screen surface a stack entry belongs to (so back closing a
+// DIFFERENT surface than the one that was navigated-to never misfires a restore).
+//
+// Named `NavDestination` rather than `NavTarget` — `NavTarget` is already imported above from
+// notifications.ts for a differently-shaped (notification-routing) purpose, and the name collision
+// would either shadow that import or need it renamed at every notification call site.
+type NavOrigin =
+  | {kind: 'notifications'}
+  | {kind: 'profile'; pubkey: string; tab: Tab}
+  | {kind: 'modConsole'}
+  | {kind: 'logHearth'; ref: string}
+  | {kind: 'logPost'; info: LogPostOpenInfo; entryKey: string | null}
+  | {kind: 'group'; groupId: string}
+  | {kind: 'channel'; channelId: string}
+  | {kind: 'post'; postId: string}
+  | {kind: 'dm'; peer: string};
+
+type NavDestination =
+  | {kind: 'notifications'}
+  | {kind: 'profile'; pubkey: string}
+  | {kind: 'channel'; channelId: string}
+  | {kind: 'group'; groupId: string}
+  | {kind: 'post'; postId: string}
+  | {kind: 'dm'; peer: string}
+  | {kind: 'channelPost'; postId: string};
+
+/** Structural equality for two `NavDestination`s — same kind AND same identifying field. */
+function navDestinationsEqual(a: NavDestination, b: NavDestination): boolean {
+  if (a.kind !== b.kind) return false;
+  switch (a.kind) {
+    case 'notifications': return true;
+    case 'profile': return a.pubkey === (b as {pubkey: string}).pubkey;
+    case 'channel': return a.channelId === (b as {channelId: string}).channelId;
+    case 'group': return a.groupId === (b as {groupId: string}).groupId;
+    case 'post': return a.postId === (b as {postId: string}).postId;
+    case 'dm': return a.peer === (b as {peer: string}).peer;
+    case 'channelPost': return a.postId === (b as {postId: string}).postId;
+  }
+}
+
+const NAV_STACK_DEPTH = 5;
 
 export interface MainScreenProps {
   feed: Feed;
@@ -655,6 +704,27 @@ export function MainScreen({
   const [tab, setTab] = useState<Tab>('feed');
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
+  // FIX 2 (tab-switch scroll restore): each top-level tab body unmounts on tab switch
+  // (`{tab === 'feed' && …}` / `{tab === 'channels' && …}` / `{tab === 'log' && …}` below), which
+  // would otherwise reset its list to offset 0 on return. These refs remember the last scroll
+  // offset per surface (updated from each list's onScroll) so the freshly-remounted list can jump
+  // straight back — see FeedList's restoreOffset, ChannelList's restoreOffset, and LogScreen's
+  // restoreHearthOffset.
+  const feedScrollYRef = useRef(0);
+  const channelsScrollYRef = useRef(0);
+  const logHearthScrollYRef = useRef(0);
+  const handleFeedScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>): void => {
+    feedScrollYRef.current = e.nativeEvent.contentOffset.y;
+    feedScroll.onScroll(e);
+  }, [feedScroll]);
+  // FIX 3 (stale jump bubble): re-derive chrome visibility + the jump-to-top bubble from the known
+  // restore offset the instant the feed tab becomes current, BEFORE paint — mirrors the
+  // tabContentFade pre-paint pattern below. Correct under FIX 2 by construction: the same ref
+  // drives the FlatList's own restore, so a restored offset > 240 legitimately shows the bubble
+  // and a fresh top hides it.
+  useLayoutEffect(() => {
+    if (tab === 'feed') feedScroll.syncOffset(feedScrollYRef.current);
+  }, [tab, feedScroll]);
   const [sort, setSort] = useState<SortMode>('new');
   // Persist the chosen sort across restarts (the active mode is always the LEFT chip).
   useEffect(() => {
@@ -731,19 +801,11 @@ export function MainScreen({
   /** The open mod-log detail-sheet entry key. Lifted here so the full-post modal can orchestrate
    *  with the sheet (author taps close both; closing the post returns to the still-open sheet). */
   const [openLogEntryKey, setOpenLogEntryKey] = useState<string | null>(null);
-  /** The channel/group ref opened from a Log-tab hearth pick, when that view is still the one on
-   *  screen. Closing it (back) returns to the Log tab instead of stranding the reader on the
-   *  Channels tab; ANY other navigation away (a tab press, a different space, a non-log open)
-   *  clears it — see the watcher effect by the back handler. A ref, not state: it must never
-   *  re-render anything, only steer the close path. */
-  const logReturnRef = useRef<string | null>(null);
-  /** The profile to restore when a channel or post that was opened FROM a profile (ProfileScreen's
-   *  onOpenChannel/onOpenPost) is closed — the twin of {@link logReturnRef}. Records which channel/
-   *  post id it was armed for (so closing something else can't misfire) plus the origin tab (so
-   *  backing fully out of the restored profile returns to where the user actually was, not the tab
-   *  the drill-in switched to). The watcher effect by the back handler forfeits it on any other
-   *  navigation. A ref (never re-renders), only steers the close path. */
-  const profileReturnRef = useRef<{profile: Profile; tab: Tab; channelId?: string; postId?: string} | null>(null);
+  // The channel/group-opened-from-a-Log-pick and profile-opened-from-a-drill-in return points used
+  // to be tracked here by two single-purpose refs (logReturnRef / profileReturnRef). Both are now
+  // just entries on the generic nav-origin stack (see navStackRef near openEmbedTarget) — a
+  // {kind:'logHearth'}/{kind:'profile'} origin pushed at the same arm sites, popped+restored by the
+  // same closeOpenChannelView/closeOpenGroupView/closeOpenPostView/closeProfileView helpers below.
   /** Whether the moderator console (reports queue + bans) is open — moderators only. */
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
   /** The live-derived notification center (bell). Items are snapshotted at open time. */
@@ -1012,6 +1074,105 @@ export function MainScreen({
   embedGetGroupMessagesRef.current = onGetGroupMessages;
   const embedPreviewSpaceRef = useRef(onPreviewSpace);
   embedPreviewSpaceRef.current = onPreviewSpace;
+
+  // ── Nav-origin stack (FIX 1) ────────────────────────────────────────────────
+  // The single source of "where does back go" for every cross-surface navigation (notifications →
+  // post, profile → DM, a Log pick → channel/group, a mod-log entry's author-tap → profile, an
+  // embedded reference tapped while something else was open, …). Replaces the old single-purpose
+  // logReturnRef / profileReturnRef, which each covered exactly one navigation shape.
+  const navStackRef = useRef<{origin: NavOrigin; target: NavDestination}[]>([]);
+
+  // Push a return point. "Same target from a different origin replaces" — filter out any existing
+  // entry for this exact target first, so re-navigating to the same destination via a different
+  // route always remembers the LATEST origin, never a stale earlier one.
+  const pushNavOrigin = useCallback((origin: NavOrigin, target: NavDestination): void => {
+    const stack = navStackRef.current.filter(e => !navDestinationsEqual(e.target, target));
+    stack.push({origin, target});
+    while (stack.length > NAV_STACK_DEPTH) stack.shift();
+    navStackRef.current = stack;
+  }, []);
+
+  // Pop and return the origin ONLY when the TOP entry's target structurally matches — a close
+  // action for a DIFFERENT surface than the one on top must never consume (or misfire) someone
+  // else's return point.
+  const popNavOriginIfMatches = useCallback((target: NavDestination): NavOrigin | null => {
+    const stack = navStackRef.current;
+    const top = stack[stack.length - 1];
+    if (!top || !navDestinationsEqual(top.target, target)) return null;
+    navStackRef.current = stack.slice(0, -1);
+    return top.origin;
+  }, []);
+
+  // Apply a popped origin — the one place that knows how to reopen each kind of "where I came
+  // from". `profile` re-resolves fresh via onGetProfile (never stores the Profile object itself —
+  // it can go stale between push and pop); `post` mirrors navigateToNotification's own post branch
+  // (feed.items first, onGetPostItem as the evicted-from-cache fallback).
+  const restoreNavOrigin = useCallback((origin: NavOrigin): void => {
+    switch (origin.kind) {
+      case 'notifications':
+        setNotifOpen(true);
+        break;
+      case 'profile': {
+        const p = onGetProfile?.(origin.pubkey);
+        if (p) setOpenProfile(p);
+        setTab(origin.tab);
+        break;
+      }
+      case 'modConsole':
+        setModConsoleOpen(true);
+        break;
+      case 'logHearth':
+        setTab('log');
+        break;
+      case 'logPost':
+        setLogPostInfo(origin.info);
+        setOpenLogEntryKey(origin.entryKey);
+        setTab('log');
+        break;
+      case 'group':
+        setTab('channels');
+        setOpenChannelId(null);
+        setOpenGroupId(origin.groupId);
+        break;
+      case 'channel':
+        setTab('channels');
+        setOpenGroupId(null);
+        setOpenChannelId(origin.channelId);
+        break;
+      case 'post': {
+        setTab('feed');
+        const item = feed.items.find(f => f.id === origin.postId) ?? onGetPostItem?.(origin.postId) ?? null;
+        if (item) setOpenPost(item);
+        break;
+      }
+      case 'dm':
+        setOpenPeer(origin.peer);
+        break;
+    }
+  }, [onGetProfile, feed.items, onGetPostItem]);
+
+  // Sibling refs to the embed* block above, holding the latest tab/open-surface state so
+  // openEmbedTarget (below) can capture "what was open before this tap" for the nav-origin stack
+  // while keeping its own [] deps genuinely stable. Same reasoning as embedFeedRef etc.: reading
+  // closed-over state directly would force openEmbedTarget to depend on it and churn its identity
+  // on every navigation.
+  const navTabRef = useRef(tab);
+  navTabRef.current = tab;
+  const navOpenPostRef = useRef(openPost);
+  navOpenPostRef.current = openPost;
+  const navOpenChannelIdRef = useRef(openChannelId);
+  navOpenChannelIdRef.current = openChannelId;
+  const navOpenGroupIdRef = useRef(openGroupId);
+  navOpenGroupIdRef.current = openGroupId;
+  const navOpenPeerRef = useRef(openPeer);
+  navOpenPeerRef.current = openPeer;
+  // pushNavOrigin's own identity is stable ([] deps — it only ever touches navStackRef), but
+  // openEmbedTarget still reads it through a ref rather than closing over it directly: closing over
+  // it would make openEmbedTarget's `[]` dep array lie to the exhaustive-deps lint rule (which has
+  // no way to know pushNavOrigin never actually changes), the same reason the embed* refs exist.
+  const pushNavOriginRef = useRef(pushNavOrigin);
+  pushNavOriginRef.current = pushNavOrigin;
+
   const openEmbedTarget = useCallback((id: string) => {
     const feed = embedFeedRef.current;
     const channels = embedChannelsRef.current;
@@ -1019,6 +1180,23 @@ export function MainScreen({
     const onGetEvent = embedGetEventRef.current;
     const onGetChannelMessages = embedGetChannelMessagesRef.current;
     const onGetGroupMessages = embedGetGroupMessagesRef.current;
+
+    // FIX 1: capture the currently-open surface (if any) as the return point for a possible push
+    // below. Tab-gated for post/channel/group — `openPost`/`openChannelId`/`openGroupId` can hold a
+    // stale non-null value left over from a tab the user has since navigated away from (e.g. the
+    // Feed dock press doesn't clear openChannelId), which would otherwise be mistaken for "still
+    // open". DM peer is NOT tab-gated: a DM can be the open surface on any tab (see the onSubScreen
+    // fix below). No open surface at all → origin stays null → no push (the in-tab case, where
+    // closing the destination already lands back in the right place with no restore needed).
+    const origin: NavOrigin | null =
+      navTabRef.current === 'feed' && navOpenPostRef.current ? {kind: 'post', postId: navOpenPostRef.current.id} :
+      navTabRef.current === 'channels' && navOpenChannelIdRef.current ? {kind: 'channel', channelId: navOpenChannelIdRef.current} :
+      navTabRef.current === 'channels' && navOpenGroupIdRef.current ? {kind: 'group', groupId: navOpenGroupIdRef.current} :
+      navOpenPeerRef.current ? {kind: 'dm', peer: navOpenPeerRef.current} :
+      null;
+    const pushIfOrigin = (target: NavDestination): void => {
+      if (origin) pushNavOriginRef.current(origin, target);
+    };
 
     // Self-contained `stiq:space:…` tokens (channel/private-group cards) resolve FIRST — they
     // never appear in the feed/channel-message/group-message stores the fallback logic below
@@ -1028,6 +1206,7 @@ export function MainScreen({
       if (spaceRef.kind === 30311) {
         // Public channel: coordinate === Channel.id. Joinable by anyone, no key required.
         const known = channels.find(c => c.id === spaceRef.coordinate);
+        pushIfOrigin({kind: 'channel', channelId: spaceRef.coordinate});
         setTab('channels');
         setOpenGroupId(null);
         setChannelDetailOpen(false);
@@ -1052,11 +1231,14 @@ export function MainScreen({
       // Private group (kind 39000): identifier is the group's h/d id.
       const isMember = groups.some(g => g.id === spaceRef.identifier);
       if (isMember) {
+        pushIfOrigin({kind: 'group', groupId: spaceRef.identifier});
         setTab('channels');
         setOpenChannelId(null);
         setChannelDetailOpen(false);
         setOpenGroupId(spaceRef.identifier);
       } else {
+        // Non-member: opens the locked-preview join dialog, which has no NavDestination shape of
+        // its own (it isn't a "surface" the stack tracks) — no push.
         setJoinReqSent(false);
         setJoinNote('');
         embedPreviewSpaceRef.current?.(spaceRef.identifier);
@@ -1066,16 +1248,17 @@ export function MainScreen({
     }
 
     const direct = feed.items.find(f => f.id === id);
-    if (direct) { setOpenPost(direct); return; }
+    if (direct) { pushIfOrigin({kind: 'post', postId: direct.id}); setOpenPost(direct); return; }
     const summary = onGetEvent?.(id);
     const root = summary?.rootId ? feed.items.find(f => f.id === summary.rootId) : undefined;
-    if (root) { setOpenPost(root); return; }
+    if (root) { pushIfOrigin({kind: 'post', postId: root.id}); setOpenPost(root); return; }
 
     // Not a feed post/comment — check whether `id` is a channel broadcast (kind 1311) already
     // cached in one of the user's channels, and land on it (channel + the single-post overlay).
     for (const ch of channels) {
       const msg = onGetChannelMessages(ch.id).find(m => m.id === id);
       if (msg) {
+        pushIfOrigin({kind: 'channelPost', postId: id});
         setTab('channels');
         setOpenGroupId(null);
         setChannelDetailOpen(false);
@@ -1089,6 +1272,7 @@ export function MainScreen({
     for (const g of groups) {
       const msgs = onGetGroupMessages?.(g.id);
       if (msgs?.some(m => m.id === id)) {
+        pushIfOrigin({kind: 'group', groupId: g.id});
         setTab('channels');
         setOpenChannelId(null);
         setChannelDetailOpen(false);
@@ -1101,12 +1285,64 @@ export function MainScreen({
     // keyed (see channels.ts), so a direct id match opens that channel.
     const asChannel = channels.find(c => c.id === id);
     if (asChannel) {
+      pushIfOrigin({kind: 'channel', channelId: asChannel.id});
       setTab('channels');
       setOpenGroupId(null);
       setChannelDetailOpen(false);
       setOpenChannelId(asChannel.id);
     }
   }, []);
+
+  // ── Close helpers (FIX 1) ────────────────────────────────────────────────────
+  // Each closes exactly one overlay/surface and, if the nav-origin stack's TOP entry was pushed FOR
+  // that exact surface, pops it and restores wherever the reader came from. Declared here (ahead of
+  // messagesContent/logContent/profileContent below, which call them) rather than down by the
+  // hardware-back ladder, so those useMemo factories — which run synchronously the first time this
+  // function reaches their `useMemo(...)` call — never reference a not-yet-initialized const.
+  const closeOpenChannelPostView = (): void => {
+    const origin = openChannelPostId !== null ? popNavOriginIfMatches({kind: 'channelPost', postId: openChannelPostId}) : null;
+    setOpenChannelPostId(null);
+    if (origin) restoreNavOrigin(origin);
+  };
+  // Closing a channel/group that was opened FROM a Log-tab hearth pick or a profile drill-in
+  // restores that origin — back should unwind to where the reader actually came from, not strand
+  // them on the Channels tab. If a channel-post overlay was ALSO open (openEmbedTarget can land on
+  // both at once from a cross-surface tap), closing the whole channel discards that overlay too —
+  // try popping its target first, since the channel view unmounting takes it down regardless of
+  // whether the reader closed the post overlay first.
+  const closeOpenChannelView = (): void => {
+    const origin =
+      (openChannelPostId !== null ? popNavOriginIfMatches({kind: 'channelPost', postId: openChannelPostId}) : null) ??
+      (openChannelId !== null ? popNavOriginIfMatches({kind: 'channel', channelId: openChannelId}) : null);
+    setOpenChannelId(null);
+    setOpenChannelPostId(null);
+    if (origin) restoreNavOrigin(origin);
+  };
+  const closeOpenGroupView = (): void => {
+    const origin = openGroupId !== null ? popNavOriginIfMatches({kind: 'group', groupId: openGroupId}) : null;
+    setOpenGroupId(null);
+    if (origin) restoreNavOrigin(origin);
+  };
+  // Close the feed thread-detail overlay. Factored out (from the inline hardware-back branch + the
+  // on-screen back button, which must behave identically) so a post opened FROM a notification, a
+  // profile, the moderator console, etc. returns to that origin — the openPost twin of
+  // closeOpenChannelView's origin-return.
+  const closeOpenPostView = (): void => {
+    const origin = openPost !== null ? popNavOriginIfMatches({kind: 'post', postId: openPost.id}) : null;
+    setOpenPost(null);
+    setReplyTarget(null);
+    if (origin) restoreNavOrigin(origin);
+  };
+  const closeOpenPeerView = (): void => {
+    const origin = openPeer !== null ? popNavOriginIfMatches({kind: 'dm', peer: openPeer}) : null;
+    setOpenPeer(null);
+    if (origin) restoreNavOrigin(origin);
+  };
+  const closeProfileView = (): void => {
+    const origin = openProfile !== null ? popNavOriginIfMatches({kind: 'profile', pubkey: openProfile.pubkey}) : null;
+    setOpenProfile(null);
+    if (origin) restoreNavOrigin(origin);
+  };
 
   // No.5 "enable replies": promote the author's channel post into a feed thread. Open the composer
   // (which lives on the feed chrome) preloaded with the post's text; publishing routes to
@@ -1492,7 +1728,7 @@ export function MainScreen({
         peerNpub={openConversation.peerNpub}
         onSend={(text, replyTo) => onSendDm(openConversation.peer, text, replyTo)}
         onReact={onReactDm ? (rid, emoji) => onReactDm(openConversation.peer, rid, emoji) : undefined}
-        onBack={() => setOpenPeer(null)}
+        onBack={closeOpenPeerView}
         onOpenProfile={onGetProfile ? () => setOpenProfile(onGetProfile(openConversation.peer)) : undefined}
         onLookupEvent={onGetEvent}
         onOpenNostrPost={openEmbedTarget}
@@ -1556,18 +1792,20 @@ export function MainScreen({
             setChannelDetailOpen(false);
             // The rail lives on the Log tab, but the channel view only renders under the Channels tab —
             // switch tabs or the tap sets openChannelId against nothing on screen (a dead tap).
+            // Remember this hearth pick as the nav-origin (FIX 1) so closing the channel returns to
+            // the Log tab instead of stranding the reader on the Channels tab.
+            pushNavOrigin({kind: 'logHearth', ref}, {kind: 'channel', channelId: ref});
             setTab('channels');
             setOpenChannelId(ref);
-            logReturnRef.current = ref;
           } else if (type === 'user') {
             // A featured person opens as their profile — the same route as tapping any post author.
             // The profile overlay renders above any tab, so no tab switch is needed here.
             if (onGetProfile) setOpenProfile(onGetProfile(ref));
           } else if (groups.some(g => g.id === ref)) {
             // A joined group renders under the Channels tab — switch or it's a dead tap.
+            pushNavOrigin({kind: 'logHearth', ref}, {kind: 'group', groupId: ref});
             setTab('channels');
             setOpenGroupId(ref);
-            logReturnRef.current = ref;
           } else {
             // Not (yet) a member — the organizer may feature private/closed groups too. Offer the
             // same locked preview a stiq:space embed opens; the pick's carried name labels it
@@ -1586,6 +1824,8 @@ export function MainScreen({
         onRestore={onModerationRestore}
         onOpenModTools={isModerator ? () => setModConsoleOpen(true) : undefined}
         pendingReportCount={pendingReports.length}
+        restoreHearthOffset={logHearthScrollYRef.current}
+        onHearthScroll={y => { logHearthScrollYRef.current = y; }}
       />
     );
     // `logHearth` is a load-bearing dep, not decoration: it comes from an organizer config doc
@@ -1709,25 +1949,31 @@ export function MainScreen({
       // measured topInset (see the topInset hook). ProfileScreen's own root is a plain View, so this
       // is the SINGLE top inset for the surface.
       <View style={[styles.flex, styles.profileOverlay, {paddingTop: topInset}]}>
-        <BackButton label="Back" onPress={() => setOpenProfile(null)} style={styles.backBtn} />
+        <BackButton label="Back" onPress={closeProfileView} style={styles.backBtn} />
         <ProfileScreen
           profile={openProfile}
           ideaCount={openProfile.ideaCount}
           editable={openProfile.pubkey === currentUserPubkey}
           onSaveName={openProfile.pubkey === currentUserPubkey ? onSetDisplayName : undefined}
           onSetGradient={openProfile.pubkey === currentUserPubkey ? onSetGradient : undefined}
-          onOpenDM={openProfile.pubkey !== currentUserPubkey ? openDM : undefined}
+          onOpenDM={openProfile.pubkey !== currentUserPubkey ? (pk => {
+            // Remember this profile (+ the tab we came from) so BACK from the DM returns here —
+            // openDM itself must stay memory-free (NewMessageScreen also calls it), so the push
+            // lives here at the call site instead.
+            pushNavOrigin({kind: 'profile', pubkey: openProfile.pubkey, tab}, {kind: 'dm', peer: pk});
+            openDM(pk);
+          }) : undefined}
           onOpenChannel={id => {
             cancelSearch();
             // Remember this profile (+ the tab we came from) so BACK from the channel returns here
             // instead of stranding the reader on the channels list.
-            profileReturnRef.current = {profile: openProfile, tab, channelId: id};
+            pushNavOrigin({kind: 'profile', pubkey: openProfile.pubkey, tab}, {kind: 'channel', channelId: id});
             setOpenProfile(null);
             setTab('channels');
             setOpenChannelId(id);
           }}
           onOpenPost={item => {
-            profileReturnRef.current = {profile: openProfile, tab, postId: item.id};
+            pushNavOrigin({kind: 'profile', pubkey: openProfile.pubkey, tab}, {kind: 'post', postId: item.id});
             setOpenProfile(null);
             setOpenPost(item);
             setTab('feed');
@@ -1752,11 +1998,16 @@ export function MainScreen({
   // The Log tab's community-log view is deliberately absent: it renders as a full-screen Modal
   // that COVERS the chrome (the design's inset:0 overlay), so hiding the chrome underneath would
   // only cause a layout jump seen through the overlay's slide-in.
+  // openPeer is deliberately NOT nested under `tab === 'channels'` — a DM opened from a
+  // notification (or any other cross-tab origin) can land with `tab === 'feed'` (FIX 1's
+  // navigateToNotification / restoreNavOrigin dm branches never change tab), and the dock/header
+  // must hide for it on ANY tab, not just Channels.
   const onSubScreen =
     openProfile !== null ||
     (tab === 'feed' && openPost !== null) ||
+    openPeer !== null ||
     (tab === 'channels' &&
-      (openChannelId !== null || openGroupId !== null || openPeer !== null || showCreateChannel || showNewMessage));
+      (openChannelId !== null || openGroupId !== null || showCreateChannel || showNewMessage));
 
   // Cross-tab transition: when the top-level tab CHANGES, the incoming Channels/Log body fades in from
   // transparent — a soft, clearly-visible ease-in on the dark theme (a bg-coloured scrim is invisible
@@ -1798,79 +2049,51 @@ export function MainScreen({
   // a mode embedded in the base view, so it closes just before the view it filters. When nothing is
   // open we return false and the OS default runs (the app backgrounds). The closure is rebuilt every
   // render and reached through a ref, so the listener registers exactly once yet never goes stale.
-  // Closing a channel/group that was opened FROM a Log-tab hearth pick returns to the Log tab —
-  // back should unwind to where the reader actually came from, not strand them on the Channels
-  // tab. Used by BOTH close paths (the in-view ‹ back and the hardware back branch below).
-  const closeOpenChannelView = (): void => {
-    const cameFromLog = logReturnRef.current !== null && logReturnRef.current === openChannelId;
-    const ret = profileReturnRef.current?.channelId === openChannelId ? profileReturnRef.current : null;
-    setOpenChannelId(null);
-    if (cameFromLog) {
-      logReturnRef.current = null;
-      setTab('log');
-    } else if (ret) {
-      // Opened from a profile — restore it (over the tab we came from) instead of the channels list.
-      profileReturnRef.current = null;
-      setTab(ret.tab);
-      setOpenProfile(ret.profile);
-    }
-  };
-  const closeOpenGroupView = (): void => {
-    const cameFromLog = logReturnRef.current !== null && logReturnRef.current === openGroupId;
-    setOpenGroupId(null);
-    if (cameFromLog) {
-      logReturnRef.current = null;
-      setTab('log');
-    }
-  };
-  // Close the feed thread-detail overlay. Factored out (from the inline hardware-back branch + the
-  // on-screen back button, which must behave identically) so a post opened FROM a profile returns to
-  // that profile — the openPost twin of closeOpenChannelView's profile-return.
-  const closeOpenPostView = (): void => {
-    const ret =
-      openPost !== null && profileReturnRef.current?.postId === openPost.id ? profileReturnRef.current : null;
-    setOpenPost(null);
-    setReplyTarget(null);
-    if (ret) {
-      profileReturnRef.current = null;
-      setTab(ret.tab);
-      setOpenProfile(ret.profile);
-    }
-  };
-  // The return-to-log promise only survives while the picked space stays the view on screen.
-  // Anything else — a tab press, opening a different space, closing through a path that isn't
-  // the helpers above — forfeits it, so a later unrelated close can never teleport to the Log
-  // tab off a stale flag. (The helpers clear the flag synchronously before this effect runs.)
+  // closeOpenChannelView / closeOpenChannelPostView / closeOpenGroupView / closeOpenPostView /
+  // closeOpenPeerView / closeProfileView are declared earlier (right after openEmbedTarget) — ahead
+  // of messagesContent/logContent/profileContent above, which call them. Used by BOTH close paths
+  // (the in-view ‹ back buttons and the hardware back branches below).
+  //
+  // Generalized twin of the two old logReturnRef/profileReturnRef watcher effects: a pushed origin
+  // only survives while its TARGET stays the view on screen. Any other navigation — a tab press, a
+  // dock press (which clears the whole stack outright), opening a different space/post, a DM —
+  // forfeits it, popping WITHOUT restoring (the close helpers above already popped-and-restored the
+  // entries that legitimately closed; this only cleans up entries the user navigated PAST rather
+  // than back OUT of). Deliberately omits openChannelPostId/openLogEntryKey/logPostInfo/
+  // modConsoleOpen from its deps — those surfaces' own dedicated close helpers pop precisely, and
+  // this effect only needs to be conservative (never evict a still-live entry), not exact.
   useEffect(() => {
-    if (!logReturnRef.current) return;
-    if (tab !== 'channels' || (openChannelId ?? openGroupId) !== logReturnRef.current) {
-      logReturnRef.current = null;
+    const stack = navStackRef.current;
+    while (stack.length > 0) {
+      const t = stack[stack.length - 1]!.target;
+      let onTarget: boolean;
+      switch (t.kind) {
+        case 'notifications': onTarget = notifOpen; break;
+        case 'profile': onTarget = openProfile?.pubkey === t.pubkey; break;
+        case 'channel': onTarget = tab === 'channels' && openChannelId === t.channelId; break;
+        case 'group': onTarget = tab === 'channels' && openGroupId === t.groupId; break;
+        case 'post': onTarget = tab === 'feed' && openPost?.id === t.postId; break;
+        case 'dm': onTarget = openPeer === t.peer; break;
+        // No openChannelPostId dep here — approximate as "still somewhere in a channel view";
+        // closeOpenChannelPostView (its own dedicated close site) pops it precisely.
+        case 'channelPost': onTarget = tab === 'channels' && openChannelId !== null; break;
+      }
+      if (onTarget) break;
+      stack.pop();
     }
-  }, [tab, openChannelId, openGroupId]);
-  // Twin of the logReturnRef watcher: the profile-return promise (armed when a channel/post is opened
-  // FROM a profile) survives only while that exact channel/post stays the view on screen. Any other
-  // navigation — a tab press, opening a different space/post, a DM — forfeits it, so a later
-  // unrelated close can never teleport back to a stale profile.
-  useEffect(() => {
-    const ret = profileReturnRef.current;
-    if (!ret) return;
-    const onTarget =
-      (ret.channelId !== undefined && tab === 'channels' && openChannelId === ret.channelId) ||
-      (ret.postId !== undefined && tab === 'feed' && openPost?.id === ret.postId);
-    if (!onTarget) profileReturnRef.current = null;
-  }, [tab, openChannelId, openPost]);
+  }, [tab, openChannelId, openGroupId, openPost, openPeer, openProfile, notifOpen]);
 
   const closeInnermostOverlay = (): boolean => {
     if (notifOpen) { setNotifOpen(false); return true; }
-    if (openProfile !== null) { setOpenProfile(null); return true; }
+    if (openProfile !== null) { closeProfileView(); return true; }
     // The log full-post view + detail sheet are Modals — normally they consume BACK themselves
     // via onRequestClose — but keep the one-level-per-press ordering here too as a net, so a
     // platform that routes BACK to JS first still peels the stack innermost-first.
     if (tab === 'log' && logPostInfo !== null) { setLogPostInfo(null); return true; }
     if (tab === 'log' && openLogEntryKey !== null) { setOpenLogEntryKey(null); return true; }
     if (tab === 'log' && communityLogOpen) { setCommunityLogOpen(false); return true; }
-    if (openPeer !== null) { setOpenPeer(null); return true; }
-    if (tab === 'channels' && openChannelPostId !== null) { setOpenChannelPostId(null); return true; }
+    if (openPeer !== null) { closeOpenPeerView(); return true; }
+    if (tab === 'channels' && openChannelPostId !== null) { closeOpenChannelPostView(); return true; }
     if (tab === 'feed' && openPost !== null) { closeOpenPostView(); return true; }
     if (searchActive) { cancelSearch(); return true; }
     if (tab === 'channels' && openChannelId !== null) { closeOpenChannelView(); return true; }
@@ -1913,6 +2136,15 @@ export function MainScreen({
       if (item) setOpenPost(item);
     }
   };
+
+  // FIX 1: the notifications module's own `NavTarget` (imported above) into a `NavDestination` for
+  // the nav-origin stack — same three shapes navigateToNotification itself switches on, just
+  // re-keyed onto the generic destination shape (its 'channel' + channelType:'group' maps to the
+  // stack's 'group' kind, matching navigateToNotification's own openGroupId branch).
+  const notifTargetToDestination = (t: NavTarget): NavDestination =>
+    t.kind === 'dm' ? {kind: 'dm', peer: t.peer} :
+    t.kind === 'channel' ? (t.channelType === 'public' ? {kind: 'channel', channelId: t.channelId} : {kind: 'group', groupId: t.channelId}) :
+    {kind: 'post', postId: t.rootId};
 
   // Cold-start / background taps arrive as a pendingNav prop (App.tsx routes notifee's
   // getInitialNotification / event streams here after runtime hydration) — apply it once, then
@@ -2058,6 +2290,9 @@ export function MainScreen({
           prefs={onGetNotificationPrefs?.() ?? DEFAULT_PREFS}
           onSetPrefs={next => onSetNotificationPrefs?.(next)}
           onSelect={target => {
+            // Push BEFORE the navigate + close below — not inside navigateToNotification itself,
+            // which the cold-start pendingNav effect also calls and must stay memory-free.
+            pushNavOrigin({kind: 'notifications'}, notifTargetToDestination(target));
             navigateToNotification(target);
             setNotifOpen(false);
           }}
@@ -2090,6 +2325,7 @@ export function MainScreen({
             onRestoreAuthor={pubkey => onModeratorRestoreAuthor?.(pubkey)}
             onUnban={pubkey => onModeratorUnban?.(pubkey)}
             onViewPost={targetId => {
+              pushNavOrigin({kind: 'modConsole'}, {kind: 'post', postId: targetId});
               setModConsoleOpen(false);
               const item = feed.items.find(f => f.id === targetId) ?? onGetLogPost?.(targetId)?.item ?? null;
               if (item) {
@@ -2202,7 +2438,8 @@ export function MainScreen({
             sendStatus={sendStatus}
             sendReasons={sendReasons}
             sendQueuedOffline={sendQueuedOffline}
-            onScroll={feedScroll.onScroll}
+            onScroll={handleFeedScroll}
+            restoreOffset={feedScrollYRef.current}
             onScrollBeginDrag={() => onSetScrolling?.(true)}
             onScrollSettle={() => onSetScrolling?.(false)}
             onVote={onVote}
@@ -2779,6 +3016,8 @@ export function MainScreen({
               setOpenPeer(peer);
             }}
             onGetProfile={onGetProfile}
+            onScroll={e => { channelsScrollYRef.current = e.nativeEvent.contentOffset.y; }}
+            restoreOffset={channelsScrollYRef.current}
           />
         </Animated.View>
       )}
@@ -2865,7 +3104,11 @@ export function MainScreen({
           // open — a dead tap.
           onOpenRef={openEmbedTarget}
           onOpenInviteLink={onAcceptInviteLink}
-          onOpenMember={onGetProfile ? pubkey => { setOpenGroupId(null); setOpenProfile(onGetProfile(pubkey)); } : undefined}
+          onOpenMember={onGetProfile ? pubkey => {
+            if (openGroupId) pushNavOrigin({kind: 'group', groupId: openGroupId}, {kind: 'profile', pubkey});
+            setOpenGroupId(null);
+            setOpenProfile(onGetProfile(pubkey));
+          } : undefined}
           onGetDisplayName={onGetProfile ? p => onGetProfile(p)?.name : undefined}
           sendStatus={sendStatus}
           sendReasons={sendReasons}
@@ -3011,7 +3254,7 @@ export function MainScreen({
               isOwner={isChOwner}
               repliesEnabled={interactions.comments || isChOwner}
               showAuthor={new Set(channelMsgs.map(m => m.pubkey)).size > 1}
-              onBack={() => setOpenChannelPostId(null)}
+              onBack={closeOpenChannelPostView}
               reactionEmojis={openChannel.reactions ?? []}
               reactionEvents={onGetReactionsByTarget?.().get(post.id) ?? []}
               currentUserPubkey={currentUserPubkey ?? undefined}
@@ -3145,7 +3388,9 @@ export function MainScreen({
                 }}
                 onAuthorPress={onGetProfile ? pubkey => {
                   // A profile is an INLINE overlay (modals cover it) — close the whole modal
-                  // stack, sheet included, before opening it.
+                  // stack, sheet included, before opening it. Remember it (FIX 1) so backing out
+                  // of the profile returns to this exact log post + sheet, not just the hearth.
+                  if (logPostInfo) pushNavOrigin({kind: 'logPost', info: logPostInfo, entryKey: openLogEntryKey}, {kind: 'profile', pubkey});
                   setLogPostInfo(null);
                   setOpenLogEntryKey(null);
                   setOpenProfile(onGetProfile(pubkey));
@@ -3293,9 +3538,12 @@ export function MainScreen({
       {!onSubScreen && (
         <BottomDock
           items={[
-            {key: 'feed', label: 'Feed', active: tab === 'feed', onPress: () => { cancelSearch(); setTab('feed'); setOpenPost(null); }},
-            {key: 'channels', label: 'Channels', active: tab === 'channels', onPress: () => { cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
-            {key: 'log', label: 'Log', active: tab === 'log', onPress: () => { cancelSearch(); setTab('log'); }},
+            // FIX 1: a dock press is a fresh top-level navigation, not a "back" — clear the whole
+            // nav-origin stack so a later back press never restores a return point from wherever
+            // the reader was before this tap.
+            {key: 'feed', label: 'Feed', active: tab === 'feed', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('feed'); setOpenPost(null); }},
+            {key: 'channels', label: 'Channels', active: tab === 'channels', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
+            {key: 'log', label: 'Log', active: tab === 'log', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('log'); }},
           ]}
         />
       )}
@@ -3370,6 +3618,8 @@ const ChannelList = React.memo(function ChannelList({
   onOpenGroup,
   onOpenDm,
   onGetProfile,
+  onScroll,
+  restoreOffset,
 }: {
   channels: Channel[];
   groups: GroupSummary[];
@@ -3390,6 +3640,12 @@ const ChannelList = React.memo(function ChannelList({
   onOpenGroup: (id: string) => void;
   onOpenDm: (peer: string) => void;
   onGetProfile?: (pubkey: string) => {name?: string; gradient?: GradientSpec | null} | null;
+  onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
+  /** Tab-switch scroll restore (FIX 2): offset (px) to jump back to, ONCE, the first time this
+   * list's content is measured after mount — this component (and the Channels tab body around it)
+   * unmounts on tab switch AND on drill-down into a channel/group/DM, so a plain remount would
+   * otherwise always land at offset 0. */
+  restoreOffset?: number;
 }): React.JSX.Element {
   const me = currentUserPubkey;
 
@@ -3548,6 +3804,21 @@ const ChannelList = React.memo(function ChannelList({
     );
   }, []);
 
+  // Tab-switch scroll restore (FIX 2), same one-shot idiom as FeedList: this component remounts on
+  // every tab switch back to Channels AND on every drill-down into/out of a channel/group/DM (the
+  // `!openChannelId && !openGroupId && …` guard around its call site), so a plain `useRef(false)`
+  // here (re-created fresh per mount) is exactly the right scope — no cross-mount bleed to guard
+  // against.
+  const listRef = useRef<FlatList<ChListItem>>(null);
+  const restoredRef = useRef(false);
+  const handleContentSizeChange = useCallback(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    if (restoreOffset && restoreOffset > 0) {
+      listRef.current?.scrollToOffset({offset: restoreOffset, animated: false});
+    }
+  }, [restoreOffset]);
+
   if (items.length === 0) {
     return (
       <View style={styles.empty}>
@@ -3560,6 +3831,7 @@ const ChannelList = React.memo(function ChannelList({
 
   return (
     <FlatList
+      ref={listRef}
       style={styles.flex}
       // Tail padding so the last channel row scrolls clear of the floating bottom nav dock.
       contentContainerStyle={styles.channelListContent}
@@ -3567,6 +3839,9 @@ const ChannelList = React.memo(function ChannelList({
       extraData={readVersion}
       data={items}
       keyExtractor={(item, i) => (item._kind === 'header' ? `h_${i}` : item.rowKey)}
+      onScroll={onScroll}
+      scrollEventThrottle={16}
+      onContentSizeChange={handleContentSizeChange}
       // Windowing consistent with FeedList — mount only what's near the viewport so a long channel/DM
       // list doesn't build every row up front.
       removeClippedSubviews
