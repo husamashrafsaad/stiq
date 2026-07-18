@@ -33,7 +33,6 @@ import {
 } from 'react-native';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useScrollChrome} from '../../ui/useScrollChrome';
-import {JumpButton} from '../../ui/JumpButton';
 import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {relTime, relTimeShort} from '../../ui/relTime';
@@ -2495,14 +2494,6 @@ export function MainScreen({
             onMuteAuthor={onMuteAuthor}
             onUnlockContent={onUnlockContent}
           />
-          <JumpButton
-            visible={feedScroll.showJump}
-            direction="up"
-            // Raised to clear the floating bottom nav dock (the only JumpButton on a screen where the
-            // dock is visible; the channel/group/DM ones live in dock-hidden sub-screens).
-            bottom={BOTTOM_DOCK_CLEARANCE}
-            onPress={() => feedListRef.current?.scrollToOffset({offset: 0, animated: true})}
-          />
         </View>
         {openPost && (
         <ErrorBoundary scope="thread-detail" onReset={() => setOpenPost(null)}>
@@ -3613,6 +3604,17 @@ export function MainScreen({
             {key: 'channels', label: 'Channels', active: tab === 'channels', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
             {key: 'log', label: 'Log', active: tab === 'log', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('log'); }},
           ]}
+          // The feed's return-to-top control lives IN the dock row now (the ↑ bubble mirroring the
+          // ≡ bubble). Other tabs pass nothing; sub-screens keep their own standalone JumpButtons
+          // (the dock — and so this bubble — is hidden there anyway).
+          jump={
+            tab === 'feed'
+              ? {
+                  visible: feedScroll.showJump,
+                  onPress: () => feedListRef.current?.scrollToOffset({offset: 0, animated: true}),
+                }
+              : undefined
+          }
         />
       )}
     </SafeAreaView>

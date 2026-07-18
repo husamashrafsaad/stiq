@@ -12,6 +12,10 @@
  *    defaults to EXPANDED so the tabs are discoverable.
  *  - Both bubble and pill keep the dark surface + faint identity aurora treatment (the Log hearth's
  *    blue/violet/pink radial washes at low opacity) with the light hairline + lifted shadow.
+ *  - Optional `jump` slot: a matching ↑ bubble right-aligned on the SAME row (the feed's
+ *    return-to-top control, symmetric with the ≡ bubble). A flex spacer between pill and ↑ makes
+ *    overlap structurally impossible; the pill's metrics are kept compact enough that the fully
+ *    expanded pill + ↑ bubble coexist on a 360dp screen.
  *
  * Mount once as shared chrome inside the screen's root SafeAreaView (NOT per-tab, NOT at App.tsx
  * level) so it stays put while content scrolls beneath and inherits the iOS home-indicator inset
@@ -25,7 +29,7 @@
 import React, {useEffect, useRef, useState} from 'react';
 import {Animated, Easing, Pressable, StyleSheet, Text, View} from 'react-native';
 import Svg, {Defs, RadialGradient, Rect, Stop} from 'react-native-svg';
-import {colors, radius, weight} from './theme';
+import {colors, radius, weight, DENSE_MAX_FONT_SCALE} from './theme';
 import {dockOpenPref, ensureDockPrefsLoaded, setDockDefaultTab, setDockOpenPref, type DockTab} from '../app/dockPrefs';
 
 /** The dock's bottom offset inside the root SafeAreaView — lifted well off the bottom edge so the
@@ -51,6 +55,12 @@ export interface DockItem {
   /** Visible label — also what tests press by text, so it must render as a Text's string child. */
   label: string;
   active: boolean;
+  onPress: () => void;
+}
+
+/** The optional right-aligned return-to-top bubble (the feed passes this; other tabs omit it). */
+export interface DockJump {
+  visible: boolean;
   onPress: () => void;
 }
 
@@ -85,13 +95,35 @@ function AuroraWash({idPrefix}: {idPrefix: string}): React.JSX.Element {
 const isDockTab = (key: string): key is DockTab =>
   key === 'feed' || key === 'channels' || key === 'log';
 
-export function BottomDock({items}: {items: readonly DockItem[]}): React.JSX.Element {
+export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: DockJump}): React.JSX.Element {
   // Collapsed/expanded, seeded from the persisted pref's synchronous mirror (defaults to open on a
   // truly fresh install — discoverability, and MainScreen's tab-press tests find the labels).
   const [open, setOpen] = useState(() => dockOpenPref());
   // Mount-before-show / animate-then-unmount-on-hide, so the pill never pops in or out.
   const [bodyMounted, setBodyMounted] = useState(open);
   const expand = useRef(new Animated.Value(open ? 1 : 0)).current;
+
+  // The ↑ bubble follows the same mount-before-show / animate-then-unmount discipline so it never
+  // pops while the reader scrolls past the show threshold.
+  const jumpVisible = !!jump?.visible;
+  const [jumpMounted, setJumpMounted] = useState(jumpVisible);
+  const jumpAnim = useRef(new Animated.Value(jumpVisible ? 1 : 0)).current;
+  useEffect(() => {
+    if (jumpVisible) {
+      setJumpMounted(true);
+      Animated.spring(jumpAnim, {toValue: 1, useNativeDriver: true, bounciness: 6, speed: 24}).start();
+    } else {
+      Animated.timing(jumpAnim, {
+        toValue: 0,
+        duration: 120,
+        easing: Easing.in(Easing.quad),
+        useNativeDriver: true,
+      }).start(({finished}) => {
+        if (finished) setJumpMounted(false);
+      });
+    }
+    return () => jumpAnim.stopAnimation();
+  }, [jumpVisible, jumpAnim]);
 
   // Re-sync once the persisted pref finishes hydrating (a cold start can render before the
   // AsyncStorage read lands). No-op when it matches — the common case.
@@ -187,6 +219,26 @@ export function BottomDock({items}: {items: readonly DockItem[]}): React.JSX.Ele
           ))}
         </Animated.View>
       )}
+      {/* Flex spacer pins the ↑ bubble to the row's right edge whatever the pill is doing; it
+          passes touches through to the content beneath. */}
+      <View style={s.spacer} pointerEvents="none" />
+      {jump && jumpMounted && (
+        <Animated.View
+          style={{
+            opacity: jumpAnim,
+            transform: [{scale: jumpAnim.interpolate({inputRange: [0, 1], outputRange: [0.6, 1]})}],
+          }}>
+          <Pressable
+            onPress={jump.onPress}
+            hitSlop={10}
+            accessibilityRole="button"
+            accessibilityLabel="scroll to top"
+            style={s.jumpBubble}>
+            <AuroraWash idPrefix="stiqDockJmp" />
+            <Text style={s.jumpChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⌄</Text>
+          </Pressable>
+        </Animated.View>
+      )}
     </View>
   );
 }
@@ -224,22 +276,48 @@ const s = StyleSheet.create({
   },
   menuGlyph: {gap: 4, alignItems: 'center'},
   menuBar: {width: 17, height: 2, borderRadius: 1, backgroundColor: colors.textPrimary, opacity: 0.85},
+  // Compact metrics (paddings/type a notch tighter than the original design) so the fully expanded
+  // three-tab pill AND the ↑ bubble coexist on a 360dp screen: 16+52+8+~197 pill ends ≈273, the
+  // 52dp ↑ bubble starts at 292 — ~19dp of air. hitSlop keeps the touch targets full-size.
   dock: {
     ...chrome,
-    marginLeft: 10,
+    marginLeft: 8,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    padding: 6,
+    gap: 3,
+    padding: 5,
     borderRadius: radius.pill,
     overflow: 'visible',
+  },
+  spacer: {flex: 1},
+  jumpBubble: {
+    ...chrome,
+    width: BUBBLE_SIZE,
+    height: BUBBLE_SIZE,
+    borderRadius: BUBBLE_SIZE / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'visible',
+  },
+  // The ⌄ caret rotated up (the JumpButton idiom), light-on-dark to match the dock chrome rather
+  // than the accent-filled sub-screen FAB.
+  jumpChevron: {
+    color: colors.textPrimary,
+    opacity: 0.9,
+    fontSize: 18,
+    lineHeight: 18,
+    fontWeight: '800',
+    textAlign: 'center',
+    includeFontPadding: false,
+    transform: [{rotate: '180deg'}],
+    marginTop: -1,
   },
   // The aurora layer: absolutely fills its container and clips itself to the rounded shape. A large
   // radius clips correctly for both the pill and the circle (the circle's own radius is smaller).
   auroraFill: {...StyleSheet.absoluteFillObject, borderRadius: radius.pill, overflow: 'hidden'},
   item: {
     paddingVertical: 10,
-    paddingHorizontal: 18,
+    paddingHorizontal: 11,
     borderRadius: radius.pill,
   },
   // Selected = a soft glass chip on the dark aurora, for an unmistakable "you are here".
@@ -247,8 +325,8 @@ const s = StyleSheet.create({
   // Muted light label on the dark aurora; centred both ways (includeFontPadding:false drops
   // Android's asymmetric font padding so the word doesn't sit high in the pill).
   label: {
-    fontSize: 14.5,
-    lineHeight: 18,
+    fontSize: 13.5,
+    lineHeight: 17,
     fontWeight: weight.semibold,
     color: colors.textSecondary,
     textAlign: 'center',

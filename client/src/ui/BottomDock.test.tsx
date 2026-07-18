@@ -112,3 +112,46 @@ test('the bubble collapses the pill (persisted) and re-expands it', async () => 
   expect(textLabels(tree)).toEqual(['Feed', 'Channels', 'Log']);
   expect(await AsyncStorage.getItem('stiq.dock.open')).toBe('1');
 });
+
+const jumpOf = (tree: renderer.ReactTestRenderer) =>
+  tree.root.findAllByType(Pressable).find(p => p.props.accessibilityLabel === 'scroll to top');
+
+test('the jump slot renders a ↑ bubble when visible and fires its onPress', async () => {
+  const onPress = jest.fn();
+  const tree = render(<BottomDock items={items('feed')} jump={{visible: true, onPress}} />);
+  await flush();
+  const jump = jumpOf(tree)!;
+  expect(jump).toBeTruthy();
+  await act(async () => jump.props.onPress());
+  expect(onPress).toHaveBeenCalledTimes(1);
+});
+
+test('no jump prop → no ↑ bubble (channels/log tabs)', async () => {
+  const tree = render(<BottomDock items={items('channels')} />);
+  await flush();
+  expect(jumpOf(tree)).toBeUndefined();
+});
+
+test('jump visible:false never mounts, and visible→false unmounts after the fade', async () => {
+  const noop = () => {};
+  const tree = render(<BottomDock items={items('feed')} jump={{visible: false, onPress: noop}} />);
+  await flush();
+  expect(jumpOf(tree)).toBeUndefined();
+
+  // Cross the show threshold: mounts immediately (mount-before-show).
+  await act(async () => {
+    tree.update(<BottomDock items={items('feed')} jump={{visible: true, onPress: noop}} />);
+  });
+  await flush();
+  expect(jumpOf(tree)).toBeTruthy();
+
+  // Back above the threshold: unmounts once the fade-out completes.
+  await act(async () => {
+    tree.update(<BottomDock items={items('feed')} jump={{visible: false, onPress: noop}} />);
+  });
+  act(() => {
+    jest.advanceTimersByTime(400);
+  });
+  await flush();
+  expect(jumpOf(tree)).toBeUndefined();
+});

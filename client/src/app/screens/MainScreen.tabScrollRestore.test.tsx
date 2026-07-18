@@ -6,7 +6,6 @@ import {FlatList} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import {MainScreen, type MainScreenProps} from './MainScreen';
 import {FeedList} from '../../feed/components/FeedList';
-import {JumpButton} from '../../ui/JumpButton';
 import {BottomDock} from '../../ui/BottomDock';
 
 /**
@@ -105,14 +104,16 @@ describe('MainScreen tab-switch scroll restore (FIX 2 + FIX 3)', () => {
     });
 
     scrollFeedTo(tree, 300);
-    expect(tree.root.findByType(JumpButton).props.visible).toBe(true);
+    // The feed's return-to-top control is the dock row's ↑ bubble now — assert via the jump prop
+    // MainScreen hands the dock (same signal that drives the bubble's mount/animation).
+    expect(tree.root.findByType(BottomDock).props.jump?.visible).toBe(true);
 
     dockPress(tree, 'channels');
     dockPress(tree, 'feed');
 
     // Re-derived synchronously (pre-paint) from the SAME ref that drives the FlatList restore —
     // correct even before the freshly-mounted FlatList has fired its own onContentSizeChange.
-    expect(tree.root.findByType(JumpButton).props.visible).toBe(true);
+    expect(tree.root.findByType(BottomDock).props.jump?.visible).toBe(true);
   });
 
   it('hides the jump-to-top bubble on tab-return when the saved offset was at the top', async () => {
@@ -124,11 +125,11 @@ describe('MainScreen tab-switch scroll restore (FIX 2 + FIX 3)', () => {
     });
 
     // Never scrolled — feedScrollYRef stays at its initial 0.
-    expect(tree.root.findByType(JumpButton).props.visible).toBe(false);
+    expect(tree.root.findByType(BottomDock).props.jump?.visible).toBe(false);
 
     dockPress(tree, 'channels');
     dockPress(tree, 'feed');
 
-    expect(tree.root.findByType(JumpButton).props.visible).toBe(false);
+    expect(tree.root.findByType(BottomDock).props.jump?.visible).toBe(false);
   });
 });
