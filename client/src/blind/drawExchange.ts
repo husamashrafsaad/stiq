@@ -52,9 +52,46 @@ import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS} from '../con
 import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import {newTokenKeypair} from './holderProof';
 import type {Token} from './wallet';
+import type {MediaPurpose} from './mediaWallets';
 
 // Draw request/response kinds are owned by the contract module; re-exported for existing importers.
 export {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE};
+
+/**
+ * Which purpose a draw MINTS (token domain separation, asks #3/#4/#29). Each maps to its own issuer
+ * key so a token from one domain can never be replayed in another. The string values are the WIRE
+ * `purpose` the organizer's `signKeyByPurpose` map keys on — they MUST match verbatim.
+ */
+export type DrawPurpose = 'post' | 'read' | MediaPurpose;
+
+/** The READ-family purposes (content-read + media-read). These meter READING, so they carry a
+ *  member-signed reader-auth under read-auth enforcement and are subject to the read-fingerprint gate;
+ *  the WRITE-family (post / picture-write / audio-write) never does — writing stays blind. */
+function isReadPurpose(p: DrawPurpose): boolean {
+  return p === 'read' || p === 'picture-read' || p === 'audio-read';
+}
+
+/**
+ * The issuer public key a draw of `purpose` blinds under, resolved from the community record. Each
+ * purpose has its own key (K_post / K_read / the four media keys); when the community carries no key
+ * for that purpose (domain separation off / older join code) it falls back to the enrollment key
+ * `issuerPublicKey`, so a single-key deployment blinds byte-identically to before.
+ */
+function purposeIssuerKey(community: Community, purpose: DrawPurpose): string | undefined {
+  const byPurpose: Record<DrawPurpose, string | undefined> = {
+    post: community.postIssuerPublicKey,
+    read: community.readIssuerPublicKey,
+    'picture-write': community.picWriteIssuerPublicKey,
+    'picture-read': community.picReadIssuerPublicKey,
+    'audio-write': community.audWriteIssuerPublicKey,
+    'audio-read': community.audReadIssuerPublicKey,
+  };
+  return byPurpose[purpose];
+}
+
+function issuerKeyForPurpose(community: Community, purpose: DrawPurpose): string {
+  return purposeIssuerKey(community, purpose) ?? community.issuerPublicKey;
+}
 
 /** Per-attempt wait for the organizer's response before we open a fresh socket and try again. */
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 45_000;
@@ -88,17 +125,17 @@ export interface DrawOptions {
   /** Parsed community — MUST carry `organizerPubkey` (mailbox) and `issuerPublicKey`. */
   community: Community;
   /**
-   * Which purpose this draw mints (token domain separation, #3/#4/#29). Defaults to `'post'`.
-   *   • 'post' → tokens are blinded under the community's `postIssuerPublicKey` (K_post) and the
-   *     request carries `purpose:'post'`; the organizer signs them with K_post so the relay accepts
-   *     them on the per-post path but a binding never does.
-   *   • 'read' → tokens are blinded under `readIssuerPublicKey` (K_read) and the request carries
-   *     `purpose:'read'`; the organizer signs them with K_read for the read meter (spent at kind 9026,
-   *     see ../blind/readUnlock).
-   * When the community lacks the purpose key (domain separation off / older code), BOTH fall back to
-   * `issuerPublicKey`, so a single-key deployment draws byte-identically to before.
+   * Which purpose this draw mints (token domain separation, asks #3/#4/#29). Defaults to `'post'`.
+   *   • 'post' / 'picture-write' / 'audio-write' → WRITE tokens, blinded under K_post / K_picwrite /
+   *     K_audwrite; pay to publish (a post, or to attach a picture / audio clip). Never carry
+   *     reader-auth — writing stays blind + uncensorable.
+   *   • 'read' / 'picture-read' / 'audio-read' → READ tokens, blinded under K_read / K_picread /
+   *     K_audread; pay to UNLOCK sealed content (spent at kind 9026, see ../blind/readUnlock). Under
+   *     read-auth enforcement they carry a member-signed reader-auth (see `readerAuth`).
+   * When the community lacks the purpose key (domain separation off / older code), the draw falls back
+   * to `issuerPublicKey`, so a single-key deployment draws byte-identically to before.
    */
-  purpose?: 'post' | 'read';
+  purpose?: DrawPurpose;
   /**
    * The relay's advertised READ purpose-key fingerprint (`caps.purposeKeyFingerprints.read`), when it
    * advertised one (domain separation is known to be ON). Supplied only for a `purpose:'read'` draw so
@@ -150,10 +187,11 @@ interface DrawRequestPayload {
   epoch: number;
   blinded: string[]; // base64 blinded tokens
   replyPubkey: string; // hex — where the organizer addresses the response
-  // Which issuer key the organizer signs the batch under (token domain separation, #3/#4/#29):
-  // 'read' → K_read, anything else (incl. absent) → K_post. Older organizers ignore this field and
-  // sign with the single issuer key, matching the client's fallback blinding.
-  purpose?: 'post' | 'read';
+  // Which issuer key the organizer signs the batch under (token domain separation, #3/#4/#29). The
+  // organizer's signKeyByPurpose maps it to K_post / K_read / the four media keys; an unknown/absent
+  // value signs with K_post. Older organizers ignore this field and sign with the single issuer key,
+  // matching the client's fallback blinding.
+  purpose?: DrawPurpose;
   // Member-signed reader-auth (censorable reads, #4) — present only on a read-purpose draw under
   // read-auth enforcement. The organizer verifies it + checks the read-revocation list. Absent on
   // posting draws (stay blind) and whenever read-auth is off, so the payload is unchanged otherwise.
@@ -230,17 +268,14 @@ function capFromResponse(data: DrawResponsePayload, schemaVersion: number): numb
 /** Blind `count` tokens and mine one signed draw request; reused verbatim by every attempt. */
 async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promise<DrawSession> {
   const {community, credential, epoch, count, blindRsa, powDifficulty} = opts;
-  const purpose: 'post' | 'read' = opts.purpose ?? 'post';
+  const purpose: DrawPurpose = opts.purpose ?? 'post';
 
   // Token domain separation (#3/#4/#29): blind each token under the issuer key the organizer will
-  // sign it with, so the returned blind signature verifies under that key. Posting tokens → K_post,
-  // read tokens → K_read; when the community carries no purpose key (domain separation off / older
-  // code) BOTH fall back to `issuerPublicKey`, so the blinding is byte-identical to the single-key
+  // sign it with, so the returned blind signature verifies under that key (K_post / K_read / the four
+  // media keys). When the community carries no key for this purpose (domain separation off / older
+  // code) it falls back to `issuerPublicKey`, so the blinding is byte-identical to the single-key
   // deployment. The MEMBERSHIP CREDENTIAL below is presented verbatim (K_enroll) regardless.
-  const tokenIssuerKey =
-    purpose === 'read'
-      ? community.readIssuerPublicKey ?? community.issuerPublicKey
-      : community.postIssuerPublicKey ?? community.issuerPublicKey;
+  const tokenIssuerKey = issuerKeyForPurpose(community, purpose);
 
   // Blind `count` fresh tokens, keeping each blinding state so we can unblind the responses. P3:
   // the token bytes ARE a BIP-340 x-only pubkey `Q`; blind the pubkey (not raw random bytes) and
@@ -270,8 +305,9 @@ async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promi
     blinded: items.map(it => bytesToBase64(it.blinded)),
     replyPubkey,
     purpose,
-    // Only a read draw under read-auth enforcement supplies this; posting draws never do.
-    ...(purpose === 'read' && opts.readerAuth ? {readerAuth: opts.readerAuth} : {}),
+    // Only a READ-family draw (content-read / picture-read / audio-read) under read-auth enforcement
+    // supplies this; WRITE draws (post / picture-write / audio-write) never do — writing stays blind.
+    ...(isReadPurpose(purpose) && opts.readerAuth ? {readerAuth: opts.readerAuth} : {}),
   };
   const reqConvKey = nip44.utils.getConversationKey(reqSk, organizerPubkey);
   const now = Math.floor(Date.now() / 1000);
@@ -388,11 +424,16 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
     return {ok: false, error: 'this community has no organizer mailbox'};
   }
   // C5 read-gate: the relay advertised a read fingerprint (domain separation known ON) but this
-  // community has no read key, so a 'read' draw would silently blind under the enroll/posting key and
-  // mint tokens the relay's read meter rejects. Fail cleanly rather than quietly mis-blinding. Only
-  // fires for purpose:'read' with a supplied readFingerprint and no `rk`; posting draws + caps fallback
-  // are untouched.
-  if ((opts.purpose ?? 'post') === 'read' && opts.readFingerprint && !opts.community.readIssuerPublicKey) {
+  // community carries no issuer key for this READ purpose, so the draw would silently blind under the
+  // enroll/posting key and mint tokens the relay's read meter rejects. Fail cleanly rather than quietly
+  // mis-blinding. Only fires for a READ-family purpose with a supplied readFingerprint and no matching
+  // key; WRITE draws + caps fallback are untouched.
+  const drawPurpose: DrawPurpose = opts.purpose ?? 'post';
+  if (
+    isReadPurpose(drawPurpose) &&
+    opts.readFingerprint &&
+    !purposeIssuerKey(opts.community, drawPurpose)
+  ) {
     return {ok: false, error: 'community mis-provisioned — update your invite'};
   }
   if (opts.count <= 0) return {ok: true, tokens: []};

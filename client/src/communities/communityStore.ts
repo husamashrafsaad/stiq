@@ -106,6 +106,17 @@ export interface EnrolledCommunity {
    */
   postIssuerPublicKey?: string;
   readIssuerPublicKey?: string;
+  /**
+   * Per-media issuer public keys (base64 SPKI) — media half of token domain separation (asks #3/#4),
+   * carried by the join code's `pwk`/`prk`/`awk`/`ark`. Pictures and audio each get an independent
+   * WRITE and READ budget, so a media post pays a media-write token and unlocking sealed media pays a
+   * media-read token. Persisted per community so the draw blinds under the right key after a switch.
+   * Absent ⇒ that domain falls back to `issuerPublicKey`, byte-identical to a single-key deployment.
+   */
+  picWriteIssuerPublicKey?: string;
+  picReadIssuerPublicKey?: string;
+  audWriteIssuerPublicKey?: string;
+  audReadIssuerPublicKey?: string;
   /** Tag policy set by the organizer (embedded in the join code; updated live via kind-30078). */
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels (updated live via kind-30078 d=stiq:labels). */
@@ -406,6 +417,10 @@ export function toEnrolledCommunity(c: Community): EnrolledCommunity {
   if (c.onionAuthKey !== undefined) out.onionAuthKey = c.onionAuthKey;
   if (c.postIssuerPublicKey !== undefined) out.postIssuerPublicKey = c.postIssuerPublicKey;
   if (c.readIssuerPublicKey !== undefined) out.readIssuerPublicKey = c.readIssuerPublicKey;
+  if (c.picWriteIssuerPublicKey !== undefined) out.picWriteIssuerPublicKey = c.picWriteIssuerPublicKey;
+  if (c.picReadIssuerPublicKey !== undefined) out.picReadIssuerPublicKey = c.picReadIssuerPublicKey;
+  if (c.audWriteIssuerPublicKey !== undefined) out.audWriteIssuerPublicKey = c.audWriteIssuerPublicKey;
+  if (c.audReadIssuerPublicKey !== undefined) out.audReadIssuerPublicKey = c.audReadIssuerPublicKey;
   // OMIT when absent (never emit `undefined`) so upsert's absent-stays-absent merge can't wipe a
   // seeded-bridge list already held for this community on a re-join whose code carries no `br` (T14).
   if (c.seededBridges !== undefined) out.seededBridges = c.seededBridges;

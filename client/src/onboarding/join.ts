@@ -152,6 +152,12 @@ interface JoinJson {
   /** Read-token issuer public key (K_read, base64 SPKI) — read half of token domain separation.
    *  Absent when the organizer runs a single issuer key. */
   rk?: string;
+  /** Per-media issuer public keys (base64 SPKI) — media token domain separation (asks #3/#4):
+   *  picture-write / picture-read / audio-write / audio-read. Absent for a non-media-metered code. */
+  pwk?: string;
+  prk?: string;
+  awk?: string;
+  ark?: string;
   /**
    * v2: relay mirror list — `[wsOnionUrl, onionAuthKeyOrNull][]`. Falls back to `r`+`oa` as a
    * one-element list when absent (a v2 code with no mirrors of its own). Capped at MAX_MIRRORS.
@@ -251,6 +257,20 @@ export function encodeJoinCode(j: JoinCode): string {
   }
   if (c.readIssuerPublicKey) {
     json.rk = c.readIssuerPublicKey;
+  }
+  // Per-media issuer keys (asks #3/#4). Emitted only when present so a community without media domain
+  // separation stays byte-identical. Same format/bound as `ik`/`pk`/`rk`.
+  if (c.picWriteIssuerPublicKey) {
+    json.pwk = c.picWriteIssuerPublicKey;
+  }
+  if (c.picReadIssuerPublicKey) {
+    json.prk = c.picReadIssuerPublicKey;
+  }
+  if (c.audWriteIssuerPublicKey) {
+    json.awk = c.audWriteIssuerPublicKey;
+  }
+  if (c.audReadIssuerPublicKey) {
+    json.ark = c.audReadIssuerPublicKey;
   }
   if (typeof c.advisoryExpiry === 'number' && Number.isFinite(c.advisoryExpiry)) {
     json.x = c.advisoryExpiry;
@@ -467,6 +487,23 @@ export function parseJoinCode(text: string): JoinResult {
       return err('join code read issuer key is malformed');
     }
     community.readIssuerPublicKey = json.rk;
+  }
+  // Per-media issuer keys (asks #3/#4). Validated with the SAME bound as `ik`/`pk`/`rk` and rejected
+  // when malformed, so a crafted code can't smuggle a bad key into the blind-RSA import. Absent ⇒ that
+  // media domain's draw falls back to `issuerPublicKey`, so an older code behaves exactly as today.
+  for (const [field, prop] of [
+    ['pwk', 'picWriteIssuerPublicKey'],
+    ['prk', 'picReadIssuerPublicKey'],
+    ['awk', 'audWriteIssuerPublicKey'],
+    ['ark', 'audReadIssuerPublicKey'],
+  ] as const) {
+    const v = json[field];
+    if (typeof v === 'string' && v) {
+      if (!isPlausibleIssuerKey(v)) {
+        return err('join code media issuer key is malformed');
+      }
+      community[prop] = v;
+    }
   }
   // Organizer-seeded bridge lines (`br`, T14) — a zero-network fallback for the webtunnel tier,
   // which ships no bundled bridges. Each line is validated through the SAME per-line guard as a

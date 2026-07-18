@@ -166,6 +166,19 @@ export interface Community {
    */
   readIssuerPublicKey?: string;
   /**
+   * Per-media token issuer RSA public keys (K_picwrite / K_picread / K_audwrite / K_audread), base64
+   * SPKI — the media half of token domain separation (asks #3/#4). Pictures and audio each get an
+   * independent WRITE budget (pays to attach the media) and READ budget (pays to unlock a sealed
+   * picture / play a sealed clip); each is blind-signed under its own key so a token from one media
+   * domain can never be spent in another (nor as a post/enroll token). Surfaced as the join code's
+   * `pwk`/`prk`/`awk`/`ark` fields. ABSENT ⇒ that domain's draw falls back to `issuerPublicKey`,
+   * byte-identical to a single-issuer-key community.
+   */
+  picWriteIssuerPublicKey?: string;
+  picReadIssuerPublicKey?: string;
+  audWriteIssuerPublicKey?: string;
+  audReadIssuerPublicKey?: string;
+  /**
    * Organizer-seeded obfs4/webtunnel bridge lines (join-code `br`, T14), no leading 'Bridge '. A
    * zero-network fallback for the webtunnel tier, which ships no bundled bridges
    * (DEFAULT_WEBTUNNEL_BRIDGES=[]) and otherwise silently skips its ladder rung when the moat is

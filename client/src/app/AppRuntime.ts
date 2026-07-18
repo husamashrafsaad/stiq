@@ -18,6 +18,12 @@ import {performDuressWipe, type DuressTargets} from '../lock/duress';
 import {Identity} from '../keys/identity';
 import {EpochWallet, walletKeyFingerprint, walletStorageKeys} from '../blind/wallet';
 import {ReadWallet, readWalletStorageKeys} from '../blind/readWallet';
+import {
+  makeMediaWallets,
+  mediaWalletStorageKeys,
+  MEDIA_PURPOSES,
+  type MediaPurpose,
+} from '../blind/mediaWallets';
 import {BlindSigner, BlindTokensExhausted} from '../blind/blindSigner';
 import {
   setActiveCommunityKey,
@@ -871,6 +877,11 @@ export class AppRuntime {
    *  from the posting wallet; only drawn/spent by unlockContentEpoch once the caps flag is on. Null
    *  on builds without secure storage. */
   private readWallet: ReadWallet | null = null;
+  /** The FOUR per-media blind-token budgets (asks #3/#4 — SHIP DARK), keyed by {@link MediaPurpose}:
+   *  picture/audio × write/read. Each is a separate metered pool (see ../blind/mediaWallets), rebound
+   *  to the active slot in lock-step with the posting/read wallets and only drawn/spent once token
+   *  domain separation + content sealing are on. Null on builds without secure storage. */
+  private mediaWallets: Map<MediaPurpose, EpochWallet> | null = null;
   /** Signs blind-eligible content (feed posts/comments/reactions/polls/voice) as relay-blind when
    *  the community is provisioned; falls back to plain npub signing otherwise. */
   private contentSigner: BlindSigner | null = null;
@@ -1521,6 +1532,9 @@ export class AppRuntime {
       // rebuildIdentity in lock-step with the posting wallet; only ever drawn/spent by
       // unlockContentEpoch, which is gated on the caps content-encryption flag.
       this.readWallet = new ReadWallet(deps.secureStorage);
+      // Four per-media budgets (asks #3/#4, ship dark) — rebound per-slot in rebuildIdentity in
+      // lock-step with the posting/read wallets; only drawn/spent once domain separation + sealing on.
+      this.mediaWallets = makeMediaWallets(deps.secureStorage);
       this.contentSigner = new BlindSigner(this.identity, this.wallet);
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
@@ -1788,6 +1802,11 @@ export class AppRuntime {
     // loadActiveCommunityPolicy (the single point where the active community's read key is resolved).
     this.readWallet = this.deps.secureStorage
       ? new ReadWallet(this.deps.secureStorage, this.activeSlotId ?? '')
+      : null;
+    // The four per-media budgets are per-account for the same reasons; rebind them to the active slot
+    // in lock-step. Their per-media issuer-key fingerprints are bound later in loadActiveCommunityPolicy.
+    this.mediaWallets = this.deps.secureStorage
+      ? makeMediaWallets(this.deps.secureStorage, this.activeSlotId ?? '')
       : null;
     // Bind the private-space E2E key store to the active ACCOUNT too, so store/load/hydrate of space
     // keys read the current slot's namespace — an account never decrypts a private space that a sibling
@@ -2611,6 +2630,23 @@ export class AppRuntime {
     // domain-sep cutover self-heals the same way the posting wallet does (discard the stale batch,
     // redraw on the next unlock). Absent read key ⇒ undefined ⇒ reconciliation disabled. (Dark today.)
     this.readWallet?.setKeyFingerprint(this.activeReadKeyFp);
+    // Bind each of the four media wallets to its own community issuer-key fingerprint, the same way —
+    // a per-media key rotation / domain-sep cutover self-heals (discard stale batch, redraw on next
+    // use). Each falls back to the enrollment key when the community carries no key for that media
+    // domain (single-key deployment), matching how the draw blinds. Absent ⇒ undefined ⇒ reconciliation
+    // off. Dark today (nothing draws/spends these until sealing is on).
+    if (this.mediaWallets) {
+      const mediaKeyByPurpose: Record<MediaPurpose, string | undefined> = {
+        'picture-write': active?.picWriteIssuerPublicKey ?? active?.issuerPublicKey,
+        'picture-read': active?.picReadIssuerPublicKey ?? active?.issuerPublicKey,
+        'audio-write': active?.audWriteIssuerPublicKey ?? active?.issuerPublicKey,
+        'audio-read': active?.audReadIssuerPublicKey ?? active?.issuerPublicKey,
+      };
+      for (const purpose of MEDIA_PURPOSES) {
+        const key = mediaKeyByPurpose[purpose];
+        this.mediaWallets.get(purpose)?.setKeyFingerprint(key ? walletKeyFingerprint(key) : undefined);
+      }
+    }
     this.verifyCommunityProvisioning();
     // Keep the blind layer's synchronous in-memory key in lock-step with the ACTIVE community, so
     // blind posts encrypt/attribute under the current community's key — never a stale one after a
@@ -7103,6 +7139,12 @@ export class AppRuntime {
     await rm(rw.tokens);
     await rm(rw.epoch);
     await rm(rw.keyfp);
+    // The four per-media budgets (asks #3/#4, ship dark — usually empty). Same three keys each.
+    for (const mw of mediaWalletStorageKeys(slotId)) {
+      await rm(mw.tokens);
+      await rm(mw.epoch);
+      await rm(mw.keyfp);
+    }
     await rm(outboxKey(slotId)); // pending optimistic sends
     await rm(pendingComposeKey(slotId)); // durable recovery queue of token-exhausted compose intents
     await rm(pictureSpendKey(slotId)); // picture-allowance spend
@@ -7179,6 +7221,9 @@ export class AppRuntime {
     // post-enrollment top-up draws a fresh batch under the new credential.
     await this.wallet?.clear();
     await this.readWallet?.clear(); // read-token budget (C7, dark) — never inherit a sibling's stash
+    if (this.mediaWallets) {
+      for (const w of this.mediaWallets.values()) await w.clear(); // media budgets (dark), same rule
+    }
     // Enroll writes the secret key + credential + relay under the slot's namespace.
     await this.identity!.enroll(session.secretKey, session.relayUrl, session.credential);
     await this.keyRing?.addSlot(slot); // registers the slot AND marks it active
