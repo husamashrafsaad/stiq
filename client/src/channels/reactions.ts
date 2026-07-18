@@ -9,6 +9,7 @@
 import {Kind} from '../nostr/events';
 import type {Event} from 'nostr-tools/pure';
 import type {UnsignedEvent} from '../keys/keystore';
+import {resolveAuthorPubkey} from '../blind/identity';
 
 /** Build an unsigned kind-7 reaction carrying `emoji` as its content, targeting a broadcast. */
 export function buildEmojiReaction(messageId: string, messagePubkey: string, emoji: string): UnsignedEvent {
@@ -50,10 +51,14 @@ export function tallyEmojiReactions(
     if (ev.kind !== Kind.Reaction) continue;
     const emoji = ev.content.trim();
     if (!allowed.has(emoji)) continue;
+    // Fold on the RESOLVED author: a public-channel reaction rides the blind path (throwaway
+    // signer + encrypted attribution), so the raw pubkey is a fresh key per tap — dedup and
+    // `mine` must use the attributed member. Attributed reactions resolve to their own pubkey.
+    const voter = resolveAuthorPubkey(ev);
     let set = byEmoji.get(emoji);
     if (!set) { set = new Set(); byEmoji.set(emoji, set); }
-    set.add(ev.pubkey);
-    if (viewerPubkey && ev.pubkey === viewerPubkey) mine.add(emoji);
+    set.add(voter);
+    if (viewerPubkey && voter === viewerPubkey) mine.add(emoji);
   }
   return emojis.map(emoji => {
     const set = byEmoji.get(emoji);
@@ -76,10 +81,13 @@ export function tallyAllReactions(
     if (ev.kind !== Kind.Reaction) continue;
     const emoji = ev.content.trim();
     if (!emoji) continue;
+    // Same resolved-author fold as tallyEmojiReactions: group/DM reactions are npub-signed today
+    // (resolve to themselves), but any blind-signed reaction still dedups by real member.
+    const voter = resolveAuthorPubkey(ev);
     let set = byEmoji.get(emoji);
     if (!set) { set = new Set(); byEmoji.set(emoji, set); }
-    set.add(ev.pubkey);
-    if (viewerPubkey && ev.pubkey === viewerPubkey) mine.add(emoji);
+    set.add(voter);
+    if (viewerPubkey && voter === viewerPubkey) mine.add(emoji);
   }
   return [...byEmoji.entries()]
     .map(([emoji, set]) => ({emoji, count: set.size, mine: mine.has(emoji), pubkeys: [...set]}))

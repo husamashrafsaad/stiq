@@ -52,10 +52,10 @@ import {
   warmAuthorResolutionCold,
 } from '../blind/identity';
 import {runTokenDraw, type DrawPurpose} from '../blind/drawExchange';
-import {base64ToBytes} from '../util/base64';
+import {base64ToBytes, bytesToBase64} from '../util/base64';
 import {runReadUnlock} from '../blind/readUnlock';
 import {setBytesPerToken, tokenCost} from '../blind/tokenCost';
-import {currentEpoch} from '../blind/protocol';
+import {currentEpoch, TAG_TOKEN, TAG_SIG} from '../blind/protocol';
 import {detectDoubleSpends} from '../blind/doubleSpend';
 import {buildSpendWitness, parseSpendWitness, verifySpendWitness} from '../blind/spendWitness';
 import {FEED_STORE_READ_KINDS, FEED_KINDS, KIND_SPEND_WITNESS, KIND_VOICE_MESSAGE, KIND_MEDIA_BLOB} from '../contracts';
@@ -174,6 +174,7 @@ import {
   D_IDENTITY_PROFILE,
 } from '../profile/identityDoc';
 import {buildReaction, buildRetraction, buildGroupReaction, myVote as myVoteFor, reactionTarget, scoreReactions, type VoteDirection} from '../feed/voting';
+import {buildEmojiReaction} from '../channels/reactions';
 import {type EventRef} from '../feed/comments';
 import {
   createChannel as signChannelCreate,
@@ -2146,6 +2147,11 @@ export class AppRuntime {
     if (!this.contentSigner || !drawNow) return inner;
     return {
       sign: async unsigned => {
+        // A write racing loadActiveCommunityPolicy (cold start / community switch) would see no
+        // community key yet and fall back to a TOKENLESS npub sign — which a blind community's
+        // relay rejects with [token_required] (the observed tokenless-30023 rejects). Wait for the
+        // in-flight policy load instead; resolves instantly when the policy is already loaded.
+        if (!getActiveCommunityKey() && this._policyLoad) await this._policyLoad.catch(() => {});
         try {
           const event = await inner.sign(unsigned);
           this.maybeRefillWallet(drawNow); // fire-and-forget low-water top-up; never blocks the write
@@ -2454,6 +2460,44 @@ export class AppRuntime {
     }
     if (!tokens) throw new Error('out of space tokens (organizer allowance spent) — message not sent');
     return tokens;
+  }
+
+  /**
+   * Bearer posting token for an ATTRIBUTED space reaction (h-tagged kind-7) — the one content shape
+   * that belongs to BOTH worlds. GroupGuard requires the real member npub (a throwaway signer fails
+   * its membership check), while the relay's blind gate (blind_required) covers kind 7 regardless of
+   * tags — so a tokenless npub reaction is rejected [token_required], and a blind-signed one is
+   * rejected [not_group_member]: without this attach, space reactions have NO admissible shape on a
+   * blind community. The relay's documented interim routing (membership.go, the kind-7 carve-out in
+   * the space gate) is "kind 7 pays a posting token either way", and handleBlindPost admits an
+   * npub-signed event carrying bearer (token, sig) pairs while holder proofs ship dark — so: spend
+   * the weight-priced cost from the POSTING wallet and attach plain stiq_token/stiq_sig pairs, no
+   * stiq_spend proofs (a bearer client emits zero, which the relay's proof-count bound allows).
+   *
+   * Returns null when the relay doesn't demand it: not a blind community, or space tokens took over
+   * (spaceTokenTagsFor owns that chain — the relay routes h-tagged 7 to the space gate then, where
+   * mixed-in bearer posting tokens would break the all-proofs count equation).
+   *
+   * OPERATOR NOTE: space_tokens_required must flip ON no later than holder_proof_required — under
+   * holder proofs an attributed bearer event fails (token 0 must equal event.pubkey), so the bearer
+   * window this helper covers must be closed by space-token enforcement first.
+   */
+  private async bearerReactionTokenTags(unsigned: {content?: string; tags?: string[][]}): Promise<string[][] | null> {
+    const flags = this._relayCaps.enforcedFlags;
+    if (!flags.blindRequired || flags.spaceTokensRequired) return null;
+    if (!this.wallet) return null;
+    const need = tokenCost(unsigned.content ?? '', unsigned.tags ?? [], flags.bytesPerToken);
+    let tokens = await this.wallet.spendMany(need);
+    if (!tokens && this.deps.drawTokensNow) {
+      // Wallet short: top up over Tor exactly like the feedSigner safety net, then retry once.
+      if (await this.deps.drawTokensNow()) tokens = await this.wallet.spendMany(need);
+    }
+    if (!tokens) throw new BlindTokensExhausted();
+    const tags: string[][] = [];
+    for (const t of tokens) {
+      tags.push([TAG_TOKEN, bytesToBase64(t.token)], [TAG_SIG, bytesToBase64(t.sig)]);
+    }
+    return tags;
   }
 
   /**
@@ -2914,7 +2958,20 @@ export class AppRuntime {
   }
 
   /** Load organizer config (tag policy, labels, post rules, reasons) + pubkey from the active community. */
-  private async loadActiveCommunityPolicy(): Promise<void> {
+  /** The in-flight {@link loadActiveCommunityPolicy} run, so a blind-eligible write racing a cold
+   *  start / community switch can wait for the community key instead of falling back to a tokenless
+   *  npub sign that a blind community is guaranteed to reject ([token_required]). Null when idle. */
+  private _policyLoad: Promise<void> | null = null;
+
+  private loadActiveCommunityPolicy(): Promise<void> {
+    const run = this.loadActiveCommunityPolicyInner();
+    this._policyLoad = run;
+    return run.finally(() => {
+      if (this._policyLoad === run) this._policyLoad = null;
+    });
+  }
+
+  private async loadActiveCommunityPolicyInner(): Promise<void> {
     if (!this.communities) return;
     const active = await this.communities.active();
     // P2 MirrorSet (synthesis §1.2/§1.6): cache the whole record so activeSecondaryMirrors() can
@@ -5738,16 +5795,13 @@ export class AppRuntime {
     content = '+',
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign({
-      kind: Kind.Reaction,
-      created_at: Math.floor(Date.now() / 1000),
-      tags: [
-        ['e', messageId],
-        ['p', messagePubkey],
-      ],
-      content,
-    });
-    await this.publishOptimistic(event);
+    // Kind 7 is a BLIND content kind relay-side (blindContentKinds): a blind community rejects a
+    // tokenless npub-signed reaction with [token_required]. A channel reaction carries no `h` tag,
+    // so it rides the same blind path as a feed vote — throwaway signer + posting token + encrypted
+    // attribution (members still resolve who reacted; the relay can't). signOptimisticWrite keeps
+    // the tap instant while the token spend happens behind the placeholder — mirrors vote().
+    const unsigned = buildEmojiReaction(messageId, messagePubkey, content);
+    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
   }
 
   /** The interaction state an owner has set for a channel message (default closed). */
@@ -6131,10 +6185,17 @@ export class AppRuntime {
     content = '+',
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(
-      buildGroupReaction(groupId, messageId, messagePubkey, content),
-    );
-    await this.publishOptimistic(event);
+    // An h-tagged kind-7 can't ride the throwaway blind path (GroupGuard requires the REAL member
+    // npub), yet the relay's blind gate covers kind 7 regardless of tags — so under blind_required
+    // it stays npub-signed and carries a BEARER posting token (see bearerReactionTokenTags). The
+    // placeholder keeps the tap instant even when the wallet needs a Tor top-up first.
+    const unsigned = buildGroupReaction(groupId, messageId, messagePubkey, content);
+    await this.signOptimisticWrite(unsigned, async () => {
+      const bearer = await this.bearerReactionTokenTags(unsigned);
+      return this.identity!.sign(
+        bearer ? {...unsigned, tags: [...unsigned.tags, ...bearer]} : unsigned,
+      );
+    });
   }
 
   /** The authoritative interaction state for a group post (default closed). */
