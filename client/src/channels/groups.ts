@@ -56,6 +56,8 @@ export const GroupKind = {
   Delete: 9008,
   JoinRequest: 9021,
   LeaveRequest: 9022,
+  /** Admin-signed invite grant (carried inside a 9021's `invite_grant` tag, never published). */
+  InviteGrant: 9010,
   Metadata: 39000,
   Admins: 39001,
   Members: 39002,
@@ -175,10 +177,39 @@ export function buildGroupEditMetadata(groupId: string, meta: GroupMeta): Unsign
  *  - `invited` marks an ACCEPT of a DM invite (`['invite']` tag) — any online admin's client
  *    auto-approves a pending pubkey that is also in the space's folded invited set.
  */
-export function buildGroupJoinRequest(groupId: string, content = '', invited = false): UnsignedEvent {
+export function buildGroupJoinRequest(
+  groupId: string,
+  content = '',
+  invited = false,
+  inviteGrant?: string,
+): UnsignedEvent {
   const tags: string[][] = [['h', groupId]];
   if (invited) tags.push(['invite']);
+  // A relay-verifiable invite grant (base64 kind-9010 event, minted by the inviting admin) admits
+  // the invitee to membership immediately — no online admin needed. The relay ignores an
+  // absent/invalid grant and queues the request as pending instead (see groups/groups.go).
+  if (inviteGrant) tags.push(['invite_grant', inviteGrant]);
   return {kind: GroupKind.JoinRequest, created_at: nowSec(), tags, content};
+}
+
+/**
+ * An admin-signed invite grant: a kind-9010 event attesting "I invite <invitedPubkey> to <groupId>,
+ * valid until <expiresAt>". The relay admits an invitee who presents a valid grant (signed by a
+ * CURRENT admin, for THIS group + THIS pubkey, unexpired) straight to membership — the
+ * relay-verifiable half of accept-first invites. It is delivered inside the invite DM and never
+ * published on its own, so the relay stays blind to who was invited until an invitee acts.
+ */
+export function buildInviteGrant(
+  groupId: string,
+  invitedPubkey: string,
+  expiresAt: number,
+): UnsignedEvent {
+  return {
+    kind: GroupKind.InviteGrant,
+    created_at: nowSec(),
+    tags: [['h', groupId], ['p', invitedPubkey], ['exp', String(Math.floor(expiresAt))]],
+    content: '',
+  };
 }
 
 export function buildGroupLeaveRequest(groupId: string): UnsignedEvent {

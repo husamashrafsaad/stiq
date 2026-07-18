@@ -199,6 +199,7 @@ import {
   buildGroupChat,
   buildGroupChatEdit,
   buildGroupJoinRequest,
+  buildInviteGrant,
   buildGroupLeaveRequest,
   buildGroupAddUser,
   buildGroupRemoveUser,
@@ -242,6 +243,8 @@ import {
   isInviteAccept,
   encodeInvitePayload,
   parseInvitePayload,
+  encodeInviteGrant,
+  INVITE_GRANT_TTL_SECS,
   spaceInvitesDTag,
   encodeInvitesDoc,
   parseInvitesDoc,
@@ -6049,12 +6052,12 @@ export class AppRuntime {
     const st = groupStateOf(this.deps.store, groupId);
     const name = st?.name ?? 'a private space';
     const memberCount = groupMembersOf(this.deps.store, groupId).length;
-    const wire = encodeInvitePayload({
+    const base: InvitePayload = {
       g: groupId,
       n: st?.name,
       k: st?.broadcast ? 'channel' : 'group',
       m: memberCount || undefined,
-    });
+    };
     const embed = encodeSpaceEmbed({
       kind: 39000,
       owner: st?.owner ?? this.myPubkey ?? '',
@@ -6064,8 +6067,22 @@ export class AppRuntime {
       gradient: st?.gradient,
     });
     const at = Math.floor(Date.now() / 1000);
+    // Only an ADMIN can mint a grant the relay will honor. A non-admin inviter (a member of a group
+    // chat) sends a grantless invite — the accept then falls to the pending queue for an admin to
+    // approve, exactly as before. Computed once; the per-recipient grant is signed inside the loop.
+    const canGrant = !!this.myPubkey && isGroupAdminOf(this.deps.store, groupId, this.myPubkey);
     for (const pk of pubkeys) {
       if (pk === this.myPubkey) continue;
+      let gr: string | undefined;
+      if (canGrant) {
+        try {
+          const grant = await this.identity.sign(buildInviteGrant(groupId, pk, at + INVITE_GRANT_TTL_SECS));
+          gr = encodeInviteGrant(grant);
+        } catch {
+          // Best-effort: a failed grant just means this invitee's accept waits for an admin.
+        }
+      }
+      const wire = encodeInvitePayload({...base, gr});
       await this.sendDM(pk, `You're invited to join "${name}" on Stiq.\n${embed}`, undefined, wire);
     }
     await this.publishMyInvitesDoc(groupId, doc => {
@@ -6202,7 +6219,11 @@ export class AppRuntime {
    */
   async acceptSpaceInvite(groupId: string): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildGroupJoinRequest(groupId, '', true));
+    // Forward the inviting admin's grant (if the invite carried one) so the relay admits me to
+    // membership immediately — no admin need be online. A grantless invite falls to the pending
+    // queue for an admin's client to auto-approve, exactly as before.
+    const grant = this.incomingInvites.get(groupId)?.payload.gr;
+    const event = await this.identity.sign(buildGroupJoinRequest(groupId, '', true, grant));
     await this.publishOptimistic(event);
     await this.trackGroup(groupId);
     this.myJoinRequests[groupId] = {sentAt: Math.floor(Date.now() / 1000)};

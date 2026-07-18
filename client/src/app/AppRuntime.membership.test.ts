@@ -15,15 +15,18 @@ jest.mock('@notifee/react-native', () => ({}), {virtual: true});
 jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
 
 import type {Event} from 'nostr-tools/pure';
-import {getPublicKey} from 'nostr-tools/pure';
+import {getPublicKey, verifyEvent} from 'nostr-tools/pure';
+import {bytesToUtf8} from '@noble/hashes/utils.js';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore} from '../nostr/store';
 import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {GroupKind} from '../channels/groups';
+import {base64ToBytes} from '../util/base64';
 import {
   parseJoinNoteContent,
+  parseInvitePayload,
   spaceInvitesDTag,
   KIND_SPACE_INVITES,
 } from '../channels/membership';
@@ -275,5 +278,76 @@ describe('admin side', () => {
     expect(req.tags).toContainEqual(['h', GID]);
     expect(req.tags).toContainEqual(['invite']);
     expect(runtime.joinRequestStateFor(GID)).toBe('pending');
+  });
+});
+
+describe('invite grant (relay-verifiable accept-first)', () => {
+  it('inviteToSpace as an admin carries a signed kind-9010 grant for each recipient', async () => {
+    const {runtime, store} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    seedClosedGroup(store, GID, me, [me], [me]); // me = owner + admin → I can mint a grant
+    const carol = pkOf(7);
+
+    const sent: {pk: string; wire?: string}[] = [];
+    (runtime as unknown as {
+      sendDM: (pk: string, t: string, r?: string, w?: string) => Promise<void>;
+    }).sendDM = async (pk, _t, _r, w) => void sent.push({pk, wire: w});
+
+    await runtime.inviteToSpace(GID, [carol]);
+
+    expect(sent).toHaveLength(1);
+    const payload = parseInvitePayload(sent[0]!.wire!)!;
+    expect(payload.gr).toBeTruthy();
+    // The grant decodes to a VALID signed event: kind 9010, signed by me, bound to THIS group and
+    // THIS recipient, with a future expiry — exactly what the relay's inviteGrantAdmits verifies.
+    const grant = JSON.parse(bytesToUtf8(base64ToBytes(payload.gr!))) as Event;
+    expect(grant.kind).toBe(GroupKind.InviteGrant);
+    expect(grant.pubkey).toBe(me);
+    expect(grant.tags).toContainEqual(['h', GID]);
+    expect(grant.tags).toContainEqual(['p', carol]);
+    const exp = grant.tags.find(t => t[0] === 'exp');
+    expect(exp && Number(exp[1]) > Math.floor(Date.now() / 1000)).toBe(true);
+    expect(verifyEvent(grant)).toBe(true);
+  });
+
+  it('a NON-admin inviter sends a grantless invite (accept falls to pending)', async () => {
+    const {runtime, store} = await enrolledRuntime();
+    const me = runtime.getSnapshot().currentUserPubkey!;
+    // me is a MEMBER of a group chat but NOT an admin → the relay would ignore any grant I mint,
+    // so the client must not attach one (the accept then rides the normal pending queue).
+    seedClosedGroup(store, GID, pkOf(1), [pkOf(1)], [pkOf(1), me]);
+    const sent: {wire?: string}[] = [];
+    (runtime as unknown as {
+      sendDM: (pk: string, t: string, r?: string, w?: string) => Promise<void>;
+    }).sendDM = async (_pk, _t, _r, w) => void sent.push({wire: w});
+
+    await runtime.inviteToSpace(GID, [pkOf(7)]);
+
+    expect(sent).toHaveLength(1);
+    expect(parseInvitePayload(sent[0]!.wire!)!.gr).toBeUndefined();
+  });
+
+  it('acceptSpaceInvite forwards a carried grant onto the 9021 invite_grant tag', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    seedClosedGroup(store, GID, pkOf(1), [pkOf(1)], [pkOf(1)]);
+    // The invite DM populated the incoming-invite card with a grant (opaque base64 to the client).
+    (runtime as unknown as {
+      incomingInvites: Map<string, {payload: {g: string; gr?: string}; inviter: string; at: number}>;
+    }).incomingInvites.set(GID, {payload: {g: GID, gr: 'R1JBTlRCNjQ='}, inviter: pkOf(1), at: 1});
+
+    await runtime.acceptSpaceInvite(GID);
+
+    const req = lastOfKind(published, GroupKind.JoinRequest)!;
+    expect(req.tags).toContainEqual(['invite']);
+    expect(req.tags).toContainEqual(['invite_grant', 'R1JBTlRCNjQ=']);
+  });
+
+  it('a grantless invite accept carries no invite_grant tag', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    seedClosedGroup(store, GID, pkOf(1), [pkOf(1)], [pkOf(1)]);
+    await runtime.acceptSpaceInvite(GID); // no incoming grant recorded
+    const req = lastOfKind(published, GroupKind.JoinRequest)!;
+    expect(req.tags).toContainEqual(['invite']);
+    expect(req.tags.some(t => t[0] === 'invite_grant')).toBe(false);
   });
 });

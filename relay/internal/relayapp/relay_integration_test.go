@@ -904,3 +904,188 @@ func TestApprovedMemberBroadcastLive(t *testing.T) {
 		t.Fatalf("pushed 39002 does not list the approved member %s: tags %v", reqPK, ev.Tags)
 	}
 }
+
+// stateListsPubkey REQs the latest relay-generated state event of `kind` for group `gid` and
+// reports whether it carries a ['p', pk] tag (member/admin/pending membership).
+func stateListsPubkey(t *testing.T, wsURL string, kind int, gid, pk string) bool {
+	t.Helper()
+	for _, ev := range reqEvents(t, wsURL, map[string]any{"kinds": []int{kind}, "#d": []string{gid}}) {
+		if ev.Kind != kind {
+			continue
+		}
+		for _, tag := range ev.Tags {
+			if len(tag) >= 2 && tag[0] == "p" && tag[1] == pk {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestInviteAcceptQueuesPending is the wire-level baseline for the accept-first invite flow: a
+// bound community member who is NOT yet a group member taps Accept, sending a 9021 marked
+// ['invite'] for a CLOSED group. The relay must accept it and queue them in the 39004 pending
+// set (not yet a member). If this ever failed, the invitee's accept would never reach the queue
+// and no admin — online or not — could approve it.
+func TestInviteAcceptQueuesPending(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "invite-accept-pending-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{
+		{"h", gid}, {"name", "Club"}, {"closed"}, {"private"},
+	})); !ok {
+		t.Fatalf("create closed group should succeed: %q", msg)
+	}
+
+	inviteeSK, _ := bindMember(t, ws, issuerSK)
+	inviteePK := mustPub(t, inviteeSK)
+	if ok, msg := publish(t, ws, signedTags(t, inviteeSK, 9021, nostr.Tags{
+		{"h", gid}, {"invite"},
+	})); !ok {
+		t.Fatalf("invite-accept 9021 should be accepted by the relay: %q", msg)
+	}
+
+	if !stateListsPubkey(t, ws, 39004, gid, inviteePK) {
+		t.Fatalf("invitee %s should be in the 39004 pending set after accepting", inviteePK)
+	}
+	if stateListsPubkey(t, ws, 39002, gid, inviteePK) {
+		t.Fatalf("invitee %s must NOT be a member yet (no admin approved)", inviteePK)
+	}
+}
+
+// signedInviteGrant builds an admin-signed invite grant (kind 9010: invited=invitedPk, group=gid,
+// expiring at exp unix-seconds) and returns it base64-encoded exactly as it rides in a 9021's
+// invite_grant tag. Mirrors what the inviting admin's client produces.
+func signedInviteGrant(t *testing.T, signerSK, gid, invitedPk string, exp int64) string {
+	t.Helper()
+	grant := &nostr.Event{
+		Kind:      9010,
+		CreatedAt: nostr.Now(),
+		Tags:      nostr.Tags{{"h", gid}, {"p", invitedPk}, {"exp", strconv.FormatInt(exp, 10)}},
+		Content:   "",
+	}
+	if err := grant.Sign(signerSK); err != nil {
+		t.Fatalf("sign invite grant: %v", err)
+	}
+	raw, err := json.Marshal(grant)
+	if err != nil {
+		t.Fatalf("marshal invite grant: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+// TestInviteGrantAdmitsMemberDirectly is the core of the accept-first invite fix: an invitee who
+// attaches a valid admin-signed invite grant to their 9021 is admitted to the group IMMEDIATELY —
+// no online admin needed. They land in the 39002 member list, not the 39004 pending queue.
+func TestInviteGrantAdmitsMemberDirectly(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "invite-grant-direct-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{
+		{"h", gid}, {"name", "Club"}, {"closed"}, {"private"},
+	})); !ok {
+		t.Fatalf("create closed group should succeed: %q", msg)
+	}
+
+	inviteeSK, _ := bindMember(t, ws, issuerSK)
+	inviteePK := mustPub(t, inviteeSK)
+	grant := signedInviteGrant(t, ownerSK, gid, inviteePK, int64(nostr.Now())+3600)
+
+	// The invitee opens a LIVE member-list subscription (as the client does on accept) and drains
+	// the current state (owner only) through EOSE — BEFORE sending their grant-bearing 9021.
+	sub := openSubscription(t, ws, "members", map[string]any{"kinds": []int{39002}, "#d": []string{gid}})
+	defer sub.Close()
+
+	if ok, msg := publish(t, ws, signedTags(t, inviteeSK, 9021, nostr.Tags{
+		{"h", gid}, {"invite"}, {"invite_grant", grant},
+	})); !ok {
+		t.Fatalf("invite-accept 9021 with a valid grant should be accepted: %q", msg)
+	}
+
+	// The heart of the fix: with NO admin action at all, the invitee's own accept makes them a
+	// member, and the updated 39002 is PUSHED to their open subscription — the space surfaces on
+	// their channels tab live.
+	ev := readPushedEvent(t, sub, "members", 5*time.Second)
+	if ev.Kind != 39002 {
+		t.Fatalf("expected a pushed 39002 member list, got kind %d", ev.Kind)
+	}
+	found := false
+	for _, tag := range ev.Tags {
+		if len(tag) >= 2 && tag[0] == "p" && tag[1] == inviteePK {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("pushed 39002 does not list the grant-admitted invitee %s: tags %v", inviteePK, ev.Tags)
+	}
+	if stateListsPubkey(t, ws, 39004, gid, inviteePK) {
+		t.Fatalf("invitee %s should NOT be pending (39004) — the grant admits directly", inviteePK)
+	}
+}
+
+// TestInviteGrantInvalidFallsToPending checks that every way a grant can be illegitimate falls
+// back to the pending queue (the safe default), never to direct membership. The 9021 itself is
+// always accepted — an invalid grant is simply ignored, not a hard reject.
+func TestInviteGrantInvalidFallsToPending(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	ws := newTestRelay(t, issuerPEM)
+
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "invite-grant-invalid-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{
+		{"h", gid}, {"name", "Club"}, {"closed"}, {"private"},
+	})); !ok {
+		t.Fatalf("create closed group should succeed: %q", msg)
+	}
+	// A second closed group the owner also admins, to exercise cross-group replay.
+	otherGid := "invite-grant-invalid-other-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{
+		{"h", otherGid}, {"name", "Other"}, {"closed"},
+	})); !ok {
+		t.Fatalf("create other group should succeed: %q", msg)
+	}
+	nonAdminSK, _ := bindMember(t, ws, issuerSK)
+
+	cases := []struct {
+		name  string
+		grant func(inviteePK string) string
+	}{
+		{"signed by a non-admin", func(pk string) string {
+			return signedInviteGrant(t, nonAdminSK, gid, pk, int64(nostr.Now())+3600)
+		}},
+		{"issued for a different pubkey", func(string) string {
+			return signedInviteGrant(t, ownerSK, gid, strings.Repeat("ab", 32), int64(nostr.Now())+3600)
+		}},
+		{"issued for a different group", func(pk string) string {
+			return signedInviteGrant(t, ownerSK, otherGid, pk, int64(nostr.Now())+3600)
+		}},
+		{"expired", func(pk string) string {
+			return signedInviteGrant(t, ownerSK, gid, pk, int64(nostr.Now())-1)
+		}},
+		{"not base64", func(string) string { return "not-base64!!" }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inviteeSK, _ := bindMember(t, ws, issuerSK)
+			inviteePK := mustPub(t, inviteeSK)
+			ev := signedTags(t, inviteeSK, 9021, nostr.Tags{
+				{"h", gid}, {"invite"}, {"invite_grant", tc.grant(inviteePK)},
+			})
+			if ok, msg := publish(t, ws, ev); !ok {
+				t.Fatalf("9021 should still be accepted (invalid grant is ignored, not rejected): %q", msg)
+			}
+			if stateListsPubkey(t, ws, 39002, gid, inviteePK) {
+				t.Fatalf("invitee %s must NOT be a member on an invalid grant (%s)", inviteePK, tc.name)
+			}
+			if !stateListsPubkey(t, ws, 39004, gid, inviteePK) {
+				t.Fatalf("invitee %s should fall to pending on an invalid grant (%s)", inviteePK, tc.name)
+			}
+		})
+	}
+}

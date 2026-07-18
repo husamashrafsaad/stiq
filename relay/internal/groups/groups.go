@@ -11,10 +11,12 @@
 package groups
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -30,6 +32,7 @@ const (
 	KindJoinRequest     = 9021 // a user asks to join
 	KindLeaveRequest    = 9022 // a user leaves
 	KindSetInteractions = 9009 // admin opens/closes comments+reactions on a specific post
+	KindInviteGrant     = 9010 // admin-signed invite grant, carried inside a 9021 tag (never published)
 
 	KindMetadata  = 39000 // relay-generated: group metadata
 	KindAdmins    = 39001 // relay-generated: admin list
@@ -394,7 +397,17 @@ func (s *Store) Apply(event *nostr.Event) (reject bool, msg string) {
 			return true, "blocked: group does not exist"
 		}
 		if g.Closed {
-			g.Pending[event.PubKey] = true // awaits an admin's add-user
+			// Accept-first invites: a join request carrying a valid admin-signed invite grant is
+			// admitted to membership IMMEDIATELY, so an invited person gets in without waiting for
+			// an admin's client to be online to approve. Consent is preserved — the invitee still
+			// chose to send this request. A grantless (or invalid/expired-grant) request queues as
+			// pending for an admin to review, exactly as before.
+			if inviteGrantAdmits(event, g) {
+				g.Members[event.PubKey] = true
+				delete(g.Pending, event.PubKey)
+			} else {
+				g.Pending[event.PubKey] = true // awaits an admin's add-user
+			}
 		} else {
 			g.Members[event.PubKey] = true
 		}
@@ -692,4 +705,61 @@ func hasRole(roles []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// InviteGrantTag is the 9021 tag that carries a base64-encoded, admin-signed invite grant (a
+// KindInviteGrant event). See inviteGrantAdmits.
+const InviteGrantTag = "invite_grant"
+
+// inviteGrantAdmits reports whether a join request (9021) carries a valid invite grant that
+// authorizes admitting its signer to g DIRECTLY — the relay-verifiable half of accept-first
+// invites. The grant is a KindInviteGrant event, base64-encoded in the request's `invite_grant`
+// tag, by which an admin attests "I invite <p> to <h>, valid until <exp>". It is verified, never
+// trusted:
+//   - the signing pubkey must be a CURRENT admin/owner of this group (a demoted admin's old grant
+//     stops working, and a non-admin can never mint one);
+//   - the grant must name THIS group and be issued FOR this exact requester, so it can be replayed
+//     neither by a different pubkey nor into a different group;
+//   - it must be unexpired (a bounded window caps the damage of a leaked/forwarded grant);
+//   - its signature must verify (CheckSignature re-serializes, so the tags above are all covered).
+//
+// The grant rides inside the DM invite and is forwarded by the invitee; it is never published as a
+// standalone event, so the relay stores no invite state and stays blind to who was invited until an
+// invitee actually acts on it.
+func inviteGrantAdmits(joinReq *nostr.Event, g *Group) bool {
+	raw := tagValue(joinReq, InviteGrantTag)
+	if raw == "" {
+		return false
+	}
+	data, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		return false
+	}
+	var grant nostr.Event
+	if err := json.Unmarshal(data, &grant); err != nil {
+		return false
+	}
+	// Cheap structural checks first — defer the costly signature verification to the end.
+	if grant.Kind != KindInviteGrant {
+		return false
+	}
+	if !g.Admins[grant.PubKey] {
+		return false // only a current admin/owner may authorize an invite
+	}
+	if hTag(&grant) != g.ID {
+		return false // grant is for a different group
+	}
+	if target, _ := pTagWithRoles(&grant); target != joinReq.PubKey {
+		return false // grant was issued for a different pubkey than the requester
+	}
+	exp := tagValue(&grant, "exp")
+	if exp == "" {
+		return false // require a bounded window — an undated grant would never expire
+	}
+	n, err := strconv.ParseInt(exp, 10, 64)
+	if err != nil || nostr.Timestamp(n) < nostr.Now() {
+		return false // malformed or expired
+	}
+	ok, err := grant.CheckSignature()
+	return err == nil && ok
 }

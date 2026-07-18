@@ -131,9 +131,29 @@ export interface InvitePayload {
   k?: 'group' | 'channel';
   /** Member count at invite time. */
   m?: number;
+  /**
+   * Relay-verifiable invite grant: a base64-encoded kind-9010 event the inviting ADMIN signed for
+   * this recipient. The invitee attaches it to their accept (9021) so the relay admits them to
+   * membership immediately — no online admin needed to approve. Absent for a non-admin inviter or a
+   * legacy invite, in which case the accept falls to the normal pending queue. (See groups.go.)
+   */
+  gr?: string;
 }
 
-const MAX_INVITE_WIRE = 600;
+/** Bounds the base64 invite grant carried in a DM (a signed kind-9010 event ≈ 640 chars). */
+const MAX_GRANT_B64 = 1000;
+/** Frame budget for the whole base64url invite payload — large enough to carry the grant above. */
+const MAX_INVITE_WIRE = 1600;
+
+/** How long an invite grant stays usable (30 days). Bounds the window a leaked grant could admit
+ *  its named recipient; after it the invitee simply falls back to admin approval. */
+export const INVITE_GRANT_TTL_SECS = 30 * 24 * 3600;
+
+/** The invite grant (a SIGNED kind-9010 event) as it rides in the invite payload and the 9021
+ *  `invite_grant` tag: standard-base64 JSON, decoded by the relay with StdEncoding. */
+export function encodeInviteGrant(grant: Event): string {
+  return bytesToBase64(utf8ToBytes(JSON.stringify(grant)));
+}
 
 function toBase64Url(bytes: Uint8Array): string {
   return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -152,6 +172,7 @@ export function encodeInvitePayload(p: InvitePayload): string {
   if (p.n) wire.n = sanitizeSpaceName(p.n);
   if (p.k) wire.k = p.k;
   if (typeof p.m === 'number' && p.m > 0) wire.m = Math.floor(p.m);
+  if (p.gr && p.gr.length <= MAX_GRANT_B64) wire.gr = p.gr;
   return toBase64Url(utf8ToBytes(JSON.stringify(wire)));
 }
 
@@ -170,6 +191,12 @@ export function parseInvitePayload(wire: string): InvitePayload | null {
     if (parsed.k === 'group' || parsed.k === 'channel') out.k = parsed.k;
     if (typeof parsed.m === 'number' && Number.isFinite(parsed.m) && parsed.m > 0) {
       out.m = Math.floor(parsed.m);
+    }
+    // The invite grant is forwarded verbatim to the relay (which does the real verification); here
+    // we only length-bound it so a hostile DM can't bloat the card state. Base64 charset only.
+    if (typeof parsed.gr === 'string' && parsed.gr && parsed.gr.length <= MAX_GRANT_B64
+        && /^[A-Za-z0-9+/=]+$/.test(parsed.gr)) {
+      out.gr = parsed.gr;
     }
     return out;
   } catch {

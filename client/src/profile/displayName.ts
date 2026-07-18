@@ -46,8 +46,9 @@ const MAX_GRADIENT_WIRE = 64;
 //                             headers — the invite semantics live entirely in membership.ts.
 const NAME_RE = new RegExp(`^${SOH}n([^${SOH}\\n]{0,${MAX_DISPLAY_NAME}})${SOH}`);
 const GRAD_RE = new RegExp(`^${SOH}g([^${SOH}\\n]{0,${MAX_GRADIENT_WIRE}})${SOH}`);
-/** Max length of an invite frame's wire (matches membership.ts MAX_INVITE_WIRE). */
-const MAX_INVITE_WIRE = 600;
+/** Max length of an invite frame's wire (matches membership.ts MAX_INVITE_WIRE). Sized to carry an
+ *  optional relay-verifiable invite grant (a base64 kind-9010 event) alongside the render snapshot. */
+const MAX_INVITE_WIRE = 1600;
 const INVITE_RE = new RegExp(`^${SOH}i([A-Za-z0-9_-]{0,${MAX_INVITE_WIRE}})${SOH}`);
 
 /** Strip control characters and clamp length so a name can't break the header framing. */

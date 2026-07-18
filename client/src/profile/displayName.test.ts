@@ -52,7 +52,9 @@ describe('space-invite header (SOH-i frame, membership handoff)', () => {
 
   it('refuses a wire that could break the framing (non-base64url or oversized)', () => {
     expect(encodeInviteHeader('hi', 'has spaces!')).toBe('hi');
-    expect(encodeInviteHeader('hi', 'x'.repeat(601))).toBe('hi');
+    // Oversized past the frame budget (1600 — sized to carry an optional invite grant) is refused.
+    expect(encodeInviteHeader('hi', 'x'.repeat(1601))).toBe('hi');
+    expect(encodeInviteHeader('hi', 'x'.repeat(1600))).not.toBe('hi'); // exactly at the limit is OK
     expect(encodeInviteHeader('hi', '')).toBe('hi');
   });
 
