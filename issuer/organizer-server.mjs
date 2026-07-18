@@ -17,6 +17,7 @@ import {readFileSync, writeFileSync, renameSync, existsSync, chmodSync, accessSy
 import {fileURLToPath, pathToFileURL} from 'url';
 import {dirname, join} from 'path';
 import {timingSafeEqual, randomBytes, createHash} from 'crypto';
+import {execFile} from 'child_process';
 import QRCode from 'qrcode';
 import {startMailbox, isOnionRelayUrl} from './mailbox.mjs';
 import {issueInviteCredential} from './invite-issuance.mjs';
@@ -169,6 +170,22 @@ function relayConfigWritable() {
   try { accessSync(RELAY_CONFIG_PATH, FS.W_OK); return true; } catch { return false; }
 }
 
+// SIGHUP the co-located relay so it re-reads config.json and hot-swaps its mutable fields (the
+// booleans the activation panel flips: space_tokens_required, media advertisement, content
+// encryption). Both services run as the SAME 'stiq' user, so `pkill -HUP` can signal the relay
+// without root. Best-effort: a missing pkill / no matching process resolves without throwing, and
+// the config write still stands (the change takes effect on the relay's next restart regardless).
+// The issuer KEY LISTS are NOT in the relay's SIGHUP set (they load at startup), which is exactly
+// why the panel only toggles booleans — the keys are put in place at deploy time.
+function reloadRelay() {
+  return new Promise(resolve => {
+    execFile('pkill', ['-HUP', '-x', 'stiq-relay'], err => {
+      // pkill exits 1 when no process matched — not fatal (dev boxes have no live relay).
+      resolve(!err || err.code === 1);
+    });
+  });
+}
+
 // ── Safe-Browsing Tor SOCKS reachability (F5) ────────────────────────────────
 // The dashboard can flip safe_browsing_api_key on and the relay hot-reloads config.json within
 // ~10s, so the toggle LOOKS live immediately. But relay/main.go's Safe-Browsing proxy dials OUT
@@ -225,7 +242,10 @@ const READ_REVOKED_PATH = join(__dirname, 'read_revoked.json');
 // This is the ONLY organizer power over reading; the WRITE path is never gated, so posting stays
 // blind + uncensorable (the most a mod can do to a poster is ban → advisory mod-log). Ships DARK:
 // off by default → read draws stay anonymous, byte-identical to before.
-const READ_AUTH = process.env.STIQ_READ_AUTH === '1' || process.env.STIQ_READ_AUTH === 'true';
+// Runtime-toggleable (was const): the dashboard's activation panel flips this in lock-step with the
+// relay's content_encryption/read_auth_required so enabling censorable reads turns on BOTH the relay
+// advertisement AND the organizer's enforcement of it. Initial value from the env for a headless boot.
+let READ_AUTH = process.env.STIQ_READ_AUTH === '1' || process.env.STIQ_READ_AUTH === 'true';
 // Member-signed reader-auth kind — carried INSIDE the NIP-44 read-draw payload, never a relay event.
 const KIND_READ_AUTH = 9028;
 const READ_PURPOSES = new Set(['read', 'picture-read', 'audio-read']);
@@ -2472,6 +2492,78 @@ const server = createServer(async (req, res) => {
       saveReadRevoked(next);
       return json(res, {ok: true, readAuth: READ_AUTH, revoked: next.pubkeys});
     } catch (e) { return fail(res, e); }
+  }
+
+  // ── Token & sealing activation (tokens-everywhere) ───────────────────────────
+  // The dashboard control for the fleet-coordinated feature flags that live in the RELAY config
+  // (not organizer-published kind-30078 — admission-critical flags stay in relay config so a
+  // malicious mirror can't roll them back). GET reports the live state + guardrails; POST flips the
+  // BOOLEANS and SIGHUPs the relay to hot-reload them. The verifying KEYS load at relay startup
+  // (put in place at deploy) and are NOT toggled here — so a toggle only ever flips a boolean that
+  // hot-reloads, never something needing a restart. Enabling space tokens / content encryption is a
+  // ONE-WAY, fleet-coordinated flip (an un-updated client breaks); the UI warns, and the guardrails
+  // below refuse a flip that could never be satisfied (flag with no key, or without domain sep).
+  if (url.pathname === '/api/activation') {
+    const buildActivationState = () => {
+      const cfg = readRelayConfig();
+      const has = k => Array.isArray(cfg?.[k]) && cfg[k].length > 0;
+      return {
+        domainSeparation: TOKEN_DOMAIN_SEP,
+        configReadable: !!cfg,
+        configWritable: relayConfigWritable(),
+        // Space tokens: needs the space-write verify key in the relay config to enable.
+        spaceTokens: {enabled: !!cfg?.space_tokens_required, keyPresent: has('space_write_issuer_public_keys')},
+        // Media token domains: soft activation; needs at least one media write key.
+        mediaTokens: {
+          enabled: !!cfg?.media_tokens_enabled,
+          pictureKeyPresent: has('picture_write_issuer_public_keys'),
+          audioKeyPresent: has('audio_write_issuer_public_keys'),
+        },
+        // Content encryption / censorable reads: relay advertises, organizer enforces (READ_AUTH).
+        // Guardrail is domain separation (read tokens must be drawn under K_read).
+        contentEncryption: {
+          enabled: !!cfg?.content_encryption && !!cfg?.read_auth_required,
+          organizerEnforcing: READ_AUTH,
+        },
+      };
+    };
+
+    if (req.method === 'GET') {
+      return json(res, buildActivationState());
+    }
+    if (req.method === 'POST') {
+      try {
+        const body = JSON.parse(await readBody(req));
+        const cfg = readRelayConfig();
+        if (!cfg) {
+          return json(res, {error: `Can't read the relay config at ${RELAY_CONFIG_PATH}. Set STIQ_RELAY_CONFIG or check permissions.`}, 500);
+        }
+        const has = k => Array.isArray(cfg[k]) && cfg[k].length > 0;
+        // Validate each requested flip against its guardrail BEFORE mutating anything.
+        if (body.spaceTokens === true && !has('space_write_issuer_public_keys')) {
+          return json(res, {error: 'The relay has no space-write issuer key configured, so requiring space tokens would reject every channel/group/DM write. Redeploy the relay with space_write_issuer_public_keys first.'}, 400);
+        }
+        if (body.mediaTokens === true && !has('picture_write_issuer_public_keys') && !has('audio_write_issuer_public_keys')) {
+          return json(res, {error: 'The relay has no picture/audio write issuer keys configured. Redeploy the relay with the media write keys first.'}, 400);
+        }
+        if (body.contentEncryption === true && !TOKEN_DOMAIN_SEP) {
+          return json(res, {error: 'Content encryption requires token domain separation (STIQ_TOKEN_DOMAIN_SEP=1) so read tokens are drawn under K_read. Enable domain separation first.'}, 400);
+        }
+        // Apply the requested flips (each field optional — only the ones present change).
+        if (typeof body.spaceTokens === 'boolean') cfg.space_tokens_required = body.spaceTokens;
+        if (typeof body.mediaTokens === 'boolean') cfg.media_tokens_enabled = body.mediaTokens;
+        if (typeof body.contentEncryption === 'boolean') {
+          cfg.content_encryption = body.contentEncryption;
+          cfg.read_auth_required = body.contentEncryption;
+          READ_AUTH = body.contentEncryption; // organizer enforcement follows the relay advertisement
+        }
+        writeRelayConfig(cfg);
+        const reloaded = await reloadRelay();
+        return json(res, {ok: true, reloaded, state: buildActivationState()});
+      } catch (e) {
+        return fail(res, e, e && e.code === 'EACCES' ? 500 : 400);
+      }
+    }
   }
 
   // Moderation reason buckets: GET current, POST to save + sign + publish kind-30078 stiq:reasons.

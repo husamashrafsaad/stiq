@@ -109,6 +109,15 @@ type Config struct {
 	// relay admission (reads are metered at the organizer), so there is no picture/audio READ key here.
 	PictureWriteIssuerPublicKeys []string `json:"picture_write_issuer_public_keys"`
 	AudioWriteIssuerPublicKeys   []string `json:"audio_write_issuer_public_keys"`
+	// MediaTokensEnabled gates the ADVERTISEMENT of the media write domains (media_write_domains in
+	// NIP-11 stiq-capabilities). The keys above load at startup so the relay can always VERIFY a
+	// stiq_dom-claiming post, but a client only ATTACHES media tokens (with stiq_dom) when the
+	// domain is advertised — so this bool is the dashboard-flippable ON/OFF for media token domains
+	// without a relay restart (the keys can't hot-reload; this bool can). false (default) ⇒ domains
+	// unadvertised ⇒ media blobs pay from the post wallet, byte-identical to today. SIGHUP-reloadable
+	// (read live by StiqCapabilities from Reloader.Config). Enabling is SOFT (updated clients opt in,
+	// old clients unaffected, media-wallet exhaustion falls back to post tokens), not a fleet-break.
+	MediaTokensEnabled bool `json:"media_tokens_enabled"`
 	// SpaceWriteIssuerPublicKeys (tokens-everywhere): the issuer key set for SPACE-WRITE tokens —
 	// the blind anti-spam tokens attached to BOUND-NPUB space content (channel messages 1311/42,
 	// group chat/replies 9/11/12, h-tagged group reactions, DM gift wraps 1059). The event stays

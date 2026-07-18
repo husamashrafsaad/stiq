@@ -3,7 +3,7 @@ var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
 var mirrors = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'labels', 'postrules', 'pictures', 'audio', 'readaccess', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays', 'guidelines'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'activation', 'labels', 'postrules', 'pictures', 'audio', 'readaccess', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays', 'guidelines'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -16,6 +16,7 @@ function switchTab(name) {
   if (name === 'tags') loadTagPolicy();
   if (name === 'limits') loadLimits();
   if (name === 'tokens') loadTokens();
+  if (name === 'activation') loadActivation();
   if (name === 'labels') loadLabels();
   if (name === 'postrules') loadPostRules();
   if (name === 'pictures') loadPictureRules();
@@ -1289,6 +1290,81 @@ async function postReadAccess(npub, revoked) {
     loadReadAccess();
   } catch (e) {
     if (errEl) { errEl.textContent = String(e.message || e); errEl.style.display = 'block'; }
+  }
+}
+
+// Token & sealing activation (tokens-everywhere): flip the relay-side feature flags live.
+async function loadActivation() {
+  var okEl = document.getElementById('activation-ok'); if (okEl) okEl.style.display = 'none';
+  var errEl = document.getElementById('activation-err'); if (errEl) errEl.style.display = 'none';
+  var unavail = document.getElementById('activation-unavailable');
+  var r = await fetch('/api/activation');
+  var d = await r.json();
+  var space = document.getElementById('act-space');
+  var media = document.getElementById('act-media');
+  var ce = document.getElementById('act-ce');
+
+  // If the dashboard can't read/write the relay config (e.g. a dev box), disable every toggle.
+  if (!d.configReadable || !d.configWritable) {
+    unavail.textContent = !d.configReadable
+      ? 'Can’t read the relay config on this box, so these switches are unavailable here.'
+      : 'The relay config is read-only for this box, so these switches are unavailable here.';
+    unavail.style.display = 'block';
+    space.disabled = media.disabled = ce.disabled = true;
+    return;
+  }
+  unavail.style.display = 'none';
+
+  // Space tokens — needs the space-write verify key deployed on the relay.
+  space.checked = !!d.spaceTokens.enabled;
+  space.disabled = !d.spaceTokens.keyPresent && !d.spaceTokens.enabled;
+  document.getElementById('act-space-note').textContent = d.spaceTokens.keyPresent
+    ? (d.spaceTokens.enabled ? '● ON — members must attach a space token to channel/group/DM writes.' : '○ OFF — channels/groups/DMs post without a token, as today.')
+    : '⚠ The relay has no space-write key yet — redeploy the relay with space keys before enabling.';
+
+  // Media token domains — needs at least one media write key deployed.
+  var mediaKey = d.mediaTokens.pictureKeyPresent || d.mediaTokens.audioKeyPresent;
+  media.checked = !!d.mediaTokens.enabled;
+  media.disabled = !mediaKey && !d.mediaTokens.enabled;
+  document.getElementById('act-media-note').textContent = mediaKey
+    ? (d.mediaTokens.enabled ? '● ON — updated apps meter pictures/audio on their own budgets.' : '○ OFF — media pays from the normal post budget.')
+    : '⚠ The relay has no picture/audio write keys yet — redeploy the relay with media keys before enabling.';
+
+  // Content encryption — needs token domain separation so read tokens are drawn under K_read.
+  ce.checked = !!d.contentEncryption.enabled;
+  ce.disabled = !d.domainSeparation && !d.contentEncryption.enabled;
+  document.getElementById('act-ce-note').textContent = d.domainSeparation
+    ? (d.contentEncryption.enabled ? '● ON — bodies are sealed; revoke a reader under Read access.' : '○ OFF — bodies post in the clear, as today.')
+    : '⚠ Needs token domain separation (STIQ_TOKEN_DOMAIN_SEP=1) before enabling.';
+}
+
+async function toggleActivation(field, checked) {
+  var okEl = document.getElementById('activation-ok');
+  var errEl = document.getElementById('activation-err');
+  okEl.style.display = 'none'; errEl.style.display = 'none';
+  // Confirm the one-way, member-breaking flips before turning them ON.
+  if (checked && (field === 'spaceTokens' || field === 'contentEncryption')) {
+    var what = field === 'spaceTokens' ? 'require space tokens on channels/groups/DMs' : 'seal post bodies';
+    if (!confirm('Enable this now? Members whose app has NOT updated will break (they can’t ' + (field === 'spaceTokens' ? 'attach the token' : 'decrypt sealed bodies') + '). Only proceed if your members have updated.\n\nThis will ' + what + ' community-wide.')) {
+      loadActivation(); // revert the checkbox to the true state
+      return;
+    }
+  }
+  var body = {}; body[field] = checked;
+  try {
+    var r = await fetch('/api/activation', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'request failed');
+    okEl.textContent = 'Saved — relay ' + (d.reloaded ? 'reloaded live.' : 'will apply on its next restart.');
+    okEl.style.display = 'block';
+    loadActivation();
+  } catch (e) {
+    errEl.textContent = String(e.message || e);
+    errEl.style.display = 'block';
+    loadActivation(); // revert the checkbox to the true state
   }
 }
 

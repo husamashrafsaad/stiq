@@ -112,17 +112,20 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 	}
 
 	// Media write domains (Phase 4d activation signal): list each media domain whose WRITE-issuer
-	// key set is configured — i.e. the relay actually verifies a `stiq_dom`-claiming post against
-	// that domain's dedicated key. A client must NOT spend media-write-key tokens (with stiq_dom)
-	// until its domain appears here: against an unconfigured relay those tokens fall back to the
-	// posting keys and fail, killing the post. Omitted entirely when no media keys are configured,
-	// so an unconfigured relay's capability doc is byte-identical to before.
+	// key set is configured AND whose advertisement the operator has enabled. A client must NOT spend
+	// media-write-key tokens (with stiq_dom) until its domain appears here: against a relay that
+	// doesn't verify it, those tokens fall back to the posting keys and fail, killing the post. Gated
+	// on BOTH the keys (so the relay can actually verify) AND MediaTokensEnabled (the dashboard-
+	// flippable ON/OFF, SIGHUP-reloadable without a relay restart). Omitted entirely when disabled or
+	// unconfigured, so a dark relay's capability doc is byte-identical to before.
 	mediaDomains := make([]string, 0, 2)
-	if len(cfg.PictureWriteIssuerPublicKeys) > 0 {
-		mediaDomains = append(mediaDomains, "picture")
-	}
-	if len(cfg.AudioWriteIssuerPublicKeys) > 0 {
-		mediaDomains = append(mediaDomains, "audio")
+	if cfg.MediaTokensEnabled {
+		if len(cfg.PictureWriteIssuerPublicKeys) > 0 {
+			mediaDomains = append(mediaDomains, "picture")
+		}
+		if len(cfg.AudioWriteIssuerPublicKeys) > 0 {
+			mediaDomains = append(mediaDomains, "audio")
+		}
 	}
 	if len(mediaDomains) > 0 {
 		m["media_write_domains"] = mediaDomains

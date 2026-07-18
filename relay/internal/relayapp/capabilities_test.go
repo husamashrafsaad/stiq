@@ -275,6 +275,62 @@ func TestSpaceTokensRequiredGatedOnKeys(t *testing.T) {
 	}
 }
 
+// TestMediaWriteDomainsGatedOnEnabled (tokens-everywhere / Phase 4d) locks in that
+// media_write_domains is advertised ONLY when MediaTokensEnabled is true AND the domain's keys are
+// configured — so the dashboard-flippable bool is the ON/OFF, and the keys (which can't hot-reload)
+// stay loaded and dark until the operator enables the advertisement.
+func TestMediaWriteDomainsGatedOnEnabled(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+	_, picPEM := issuerKeyPEM(t)
+	_, audPEM := issuerKeyPEM(t)
+
+	// Keys present but NOT enabled → field omitted entirely (dark).
+	keysOnly := roundTrip(t, &config.Config{
+		IssuerPublicKeys:             []string{enrollPEM},
+		PictureWriteIssuerPublicKeys: []string{picPEM},
+		AudioWriteIssuerPublicKeys:   []string{audPEM},
+	})
+	if _, present := keysOnly["media_write_domains"]; present {
+		t.Error("media_write_domains must be omitted while MediaTokensEnabled is false, even with keys")
+	}
+
+	// Enabled but NO keys → omitted (nothing to advertise / verify).
+	enabledNoKeys := roundTrip(t, &config.Config{IssuerPublicKeys: []string{enrollPEM}, MediaTokensEnabled: true})
+	if _, present := enabledNoKeys["media_write_domains"]; present {
+		t.Error("media_write_domains must be omitted when enabled but no media keys are configured")
+	}
+
+	// Enabled AND both keys present → both domains advertised.
+	both := roundTrip(t, &config.Config{
+		IssuerPublicKeys:             []string{enrollPEM},
+		PictureWriteIssuerPublicKeys: []string{picPEM},
+		AudioWriteIssuerPublicKeys:   []string{audPEM},
+		MediaTokensEnabled:           true,
+	})
+	domains, ok := both["media_write_domains"].([]any)
+	if !ok || len(domains) != 2 {
+		t.Fatalf("media_write_domains must list both domains when enabled + keyed, got %v", both["media_write_domains"])
+	}
+	seen := map[string]bool{}
+	for _, d := range domains {
+		seen[d.(string)] = true
+	}
+	if !seen["picture"] || !seen["audio"] {
+		t.Errorf("expected picture+audio, got %v", domains)
+	}
+
+	// Enabled with only the picture key → only picture advertised.
+	picOnly := roundTrip(t, &config.Config{
+		IssuerPublicKeys:             []string{enrollPEM},
+		PictureWriteIssuerPublicKeys: []string{picPEM},
+		MediaTokensEnabled:           true,
+	})
+	domains2, _ := picOnly["media_write_domains"].([]any)
+	if len(domains2) != 1 || domains2[0].(string) != "picture" {
+		t.Errorf("expected only picture, got %v", picOnly["media_write_domains"])
+	}
+}
+
 // TestStiqCapabilitiesPushBlock asserts the optional T1 push discovery block round-trips: it is
 // present with both onions when configured, present carrying whichever single onion is set (the
 // other empty), absent entirely when both are empty, and never disturbs the sibling capability
