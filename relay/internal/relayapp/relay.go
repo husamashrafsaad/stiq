@@ -257,6 +257,23 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 		}
 		m.SetPostingIssuers(postingIssuers)
 	}
+	// Media posting-token domain separation (asks #3/#4): when the organizer mints picture/audio WRITE
+	// tokens under distinct keys, supply their public halves so a post claiming that stiq_dom must
+	// verify against them. Empty ⇒ that domain falls back to the posting keys (dark; byte-identical).
+	if len(cfg.PictureWriteIssuerPublicKeys) > 0 {
+		picWriteIssuers, err := config.ParseIssuerKeys(cfg.PictureWriteIssuerPublicKeys)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		m.SetPictureWriteIssuers(picWriteIssuers)
+	}
+	if len(cfg.AudioWriteIssuerPublicKeys) > 0 {
+		audWriteIssuers, err := config.ParseIssuerKeys(cfg.AudioWriteIssuerPublicKeys)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		m.SetAudioWriteIssuers(audWriteIssuers)
+	}
 	// Weight-priced tokens: 0 (default) keeps one-token-per-event (dark); >0 charges by size. See
 	// config.BytesPerToken — turning it on is a deliberate clients-first migration.
 	m.SetBytesPerToken(cfg.BytesPerToken)

@@ -99,7 +99,17 @@ type Config struct {
 	// operators to REPURPOSE issuer_public_keys (which would brick every existing bound member's
 	// posting/binding). See the cross-layer note for findings #3/#4/#16.
 	PostingIssuerPublicKeys []string `json:"posting_issuer_public_keys"`
-	AllowedKinds            []int    `json:"allowed_kinds"`
+	// PictureWriteIssuerPublicKeys / AudioWriteIssuerPublicKeys extend posting-token domain separation
+	// to media (asks #3/#4): when non-empty, a blind post whose relay-visible `stiq_dom` tag CLAIMS
+	// that media domain (`picture` / `audio`) must carry a token signed under THIS key set, not the
+	// general posting key. Empty ⇒ that domain falls back to PostingIssuerPublicKeys (then
+	// IssuerPublicKeys), byte-identical to today. The relay is content-blind, so this enforces the
+	// CLAIMED domain only (a post that omits the tag pays with a post token); the real per-media
+	// ceiling is the organizer's per-(credential, purpose, epoch) draw quota. Read domains never touch
+	// relay admission (reads are metered at the organizer), so there is no picture/audio READ key here.
+	PictureWriteIssuerPublicKeys []string `json:"picture_write_issuer_public_keys"`
+	AudioWriteIssuerPublicKeys   []string `json:"audio_write_issuer_public_keys"`
+	AllowedKinds                 []int    `json:"allowed_kinds"`
 	// OrganizerPubkeys are the hex Nostr pubkeys of the community organizer(s) (PLAN.md §3.4).
 	// Their kind-30078 `stiq:` config events (moderator roster + rate-limit policy) are the
 	// relay's moderation trust root; they are also exempt from the membership gate.

@@ -81,6 +81,18 @@ const (
 	// synthesis). MUST match the client's blind/protocol.ts TAG_SPEND exactly.
 	tagSpend = "stiq_spend"
 	tagNonce = "nonce"
+	// tagDomain is the relay-visible media-domain claim on a blind post (asks #3/#4): its value routes
+	// posting-token verification to the matching per-media write-issuer key set (see
+	// postingKeysForDomain). MUST match the client's blind stiq_dom tag. Absent ⇒ the general posting
+	// key set, byte-identical to today.
+	tagDomain = "stiq_dom"
+)
+
+// Media write domains carried by tagDomain. MUST match the client's MediaPurpose write values'
+// domain component ("picture" / "audio").
+const (
+	domainPicture = "picture"
+	domainAudio   = "audio"
 )
 
 // spendDomain is the domain-separation prefix hashed into the P3 holder-bound spend-proof digest
@@ -188,7 +200,13 @@ type Membership struct {
 	// bindingIssuers. Empty ⇒ handleBlindPost falls back to issuers (backward compatible). Set once at
 	// construction; never mutated, so it needs no lock.
 	postingIssuers []*rsa.PublicKey
-	store          membership.Store
+	// pictureWriteIssuers / audioWriteIssuers extend posting-token domain separation to media (asks
+	// #3/#4): when non-empty, a blind post whose stiq_dom tag claims that domain must verify against
+	// THIS key set. Empty ⇒ that domain falls back to postingIssuers/issuers. Set once at construction;
+	// never mutated, so they need no lock (mirrors postingIssuers/bindingIssuers).
+	pictureWriteIssuers []*rsa.PublicKey
+	audioWriteIssuers   []*rsa.PublicKey
+	store               membership.Store
 	kinds          map[int]struct{}
 	minPoW         int // NIP-13 difficulty required on gift wraps; 0 disables DMs
 	enrollPoW      int // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
@@ -257,6 +275,44 @@ func (m *Membership) postingKeys() []*rsa.PublicKey {
 		return m.postingIssuers
 	}
 	return m.issuers
+}
+
+// SetPictureWriteIssuers / SetAudioWriteIssuers restrict a blind post that CLAIMS the picture/audio
+// media domain (via its stiq_dom tag) to a DISTINCT posting-token key set (asks #3/#4). An empty/nil
+// set leaves that domain on the general posting keys. Call once at construction.
+func (m *Membership) SetPictureWriteIssuers(issuers []*rsa.PublicKey) { m.pictureWriteIssuers = issuers }
+func (m *Membership) SetAudioWriteIssuers(issuers []*rsa.PublicKey)   { m.audioWriteIssuers = issuers }
+
+// postingKeysForDomain returns the key set to verify a blind post against, routed by its relay-visible
+// stiq_dom claim: the per-media write issuers for `picture`/`audio` when configured, else the general
+// posting keys. A post with no domain tag (or a domain whose media issuers aren't configured) verifies
+// exactly as today — so this is byte-identical until an operator supplies the media write keys.
+func (m *Membership) postingKeysForDomain(dom string) []*rsa.PublicKey {
+	switch dom {
+	case domainPicture:
+		if len(m.pictureWriteIssuers) > 0 {
+			return m.pictureWriteIssuers
+		}
+	case domainAudio:
+		if len(m.audioWriteIssuers) > 0 {
+			return m.audioWriteIssuers
+		}
+	}
+	return m.postingKeys()
+}
+
+// blindDomain returns the media-domain claim (stiq_dom) on a blind post: "picture", "audio", or ""
+// (no claim / unrecognized). Only the first recognized value is honored, so a padded set of stiq_dom
+// tags can't confuse routing.
+func blindDomain(event *nostr.Event) string {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == tagDomain {
+			if tag[1] == domainPicture || tag[1] == domainAudio {
+				return tag[1]
+			}
+		}
+	}
+	return ""
 }
 
 // SetOrganizers marks the given hex pubkeys as privileged: their (permitted-kind) events are
@@ -478,8 +534,11 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	}
 	// Verify each DISTINCT (token, sig) pair once — a forged pair ANYWHERE is a hard reject, so an
 	// attacker can't pad `need` with junk. The all-or-nothing SpendAll below plus this dedup is what
-	// makes "pay by size" un-gameable.
-	postingKeys := m.postingKeys()
+	// makes "pay by size" un-gameable. Route the key set by the post's media-domain claim (stiq_dom):
+	// a post claiming `picture`/`audio` must carry tokens signed under that domain's write key (asks
+	// #3/#4). Falls back to the general posting keys for an unclaimed post or an unconfigured domain,
+	// so this is byte-identical until the operator supplies media write keys.
+	postingKeys := m.postingKeysForDomain(blindDomain(event))
 	ids := make([]string, 0, len(distinct))
 	for _, cred := range distinct {
 		if !membership.VerifyAny(postingKeys, cred) {
