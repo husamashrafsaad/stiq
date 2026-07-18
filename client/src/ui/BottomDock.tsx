@@ -1,38 +1,47 @@
 /**
- * BottomDock — the app's primary navigation (Feed · Channels · Log) as a floating pill dock hovering
- * over the scrolling content, near (but lifted off) the bottom of the screen. This is the design
- * handoff's "Floating dock" (option 1c): it replaces the old top underline tab bar. Same three
- * destinations, same handlers — only the placement and styling change.
+ * BottomDock — the app's primary navigation (Feed · Channels · Log) as a FLUID BUBBLE dock: a small
+ * ≡ circle anchored toward the bottom-LEFT that, when tapped, springs open an extension pill
+ * carrying the tab items; tapping it again tucks the pill back into the bubble. This evolves the
+ * earlier centred floating pill (design_handoff_bottom_nav option 1c) per user direction:
  *
- * Design notes (design_handoff_bottom_nav + on-device iteration):
- *  - Text-only, no icons. Fixed order Feed · Channels · Log. Exactly one item active at all times.
- *  - Background is a DARK surface carrying the same faint identity aurora as the Log tab's hearth wash
- *    (react-native-svg — blue / violet / pink radial gradients at low opacity over the dark surface),
- *    NOT a bright opaque colour slab. The tint reads as a subtle luminous shimmer, not a light block;
- *    the pill still sits opaque over the content (content scrolls past it, not through it).
- *  - A generous, lifted pill (never a full-width bar, no top hairline — that would make it a tab bar,
- *    the rejected option). Raised off the bottom edge and sized for an easy thumb target.
+ *  - COLLAPSED: only the bubble (three-bar ≡ glyph) shows — maximum content space.
+ *  - EXPANDED: the pill extends to the RIGHT of the bubble; the ACTIVE tab is always the LEFTMOST
+ *    item (nearest the bubble), so the current place reads first.
+ *  - Tapping a tab switches to it AND persists it as the user's default (dockPrefs — the app opens
+ *    on it next launch). The open/collapsed state is remembered across launches too; first run
+ *    defaults to EXPANDED so the tabs are discoverable.
+ *  - Both bubble and pill keep the dark surface + faint identity aurora treatment (the Log hearth's
+ *    blue/violet/pink radial washes at low opacity) with the light hairline + lifted shadow.
  *
- * Mount it once as shared chrome inside the screen's root SafeAreaView (NOT per-tab, NOT at the
- * App.tsx level) so it (a) stays put while content scrolls beneath it and (b) inherits the iOS
- * home-indicator inset for free — RN positions `absolute` children against the ancestor
- * SafeAreaView's padded box, so a flat `bottom` constant lands above the safe area on iOS, and Android
- * is not edge-to-edge here (targetSdk 34) so the same constant clears the nav bar there too.
+ * Mount once as shared chrome inside the screen's root SafeAreaView (NOT per-tab, NOT at App.tsx
+ * level) so it stays put while content scrolls beneath and inherits the iOS home-indicator inset
+ * (absolute children position against the SafeAreaView's padded box; Android is not edge-to-edge
+ * here, targetSdk 34, so the same flat bottom constant clears the nav bar there too).
+ *
+ * The expand/collapse is transform+opacity only on the native driver (mount-before-show,
+ * animate-then-unmount-on-hide — the useScrollChrome pattern), and the dock is a root-level SIBLING
+ * of the content: it must never become an Animated ancestor of the feed subtree (documented hang).
  */
-import React from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
+import React, {useEffect, useRef, useState} from 'react';
+import {Animated, Easing, Pressable, StyleSheet, Text, View} from 'react-native';
 import Svg, {Defs, RadialGradient, Rect, Stop} from 'react-native-svg';
 import {colors, radius, weight} from './theme';
+import {dockOpenPref, ensureDockPrefsLoaded, setDockDefaultTab, setDockOpenPref, type DockTab} from '../app/dockPrefs';
 
 /** The dock's bottom offset inside the root SafeAreaView — lifted well off the bottom edge so the
- *  pill sits inside the natural thumb arc rather than down in the gesture-bar zone. */
+ *  bubble sits inside the natural thumb arc rather than down in the gesture-bar zone. */
 const DOCK_BOTTOM = 30;
 
+/** Bubble diameter — an easy left-thumb target, matching the pill's height. */
+const BUBBLE_SIZE = 52;
+
 /**
- * Vertical space a scroll surface must reserve at its bottom so its last item can scroll clear of the
- * floating dock. Every top-level scroll view (feed, channel list, log hearth) adds this to its bottom
- * padding, and the feed's jump-to-top FAB uses it as its raised `bottom` — one source of truth so the
- * dock's footprint stays consistent everywhere. = DOCK_BOTTOM (30) + dock height (~50) + breathing gap.
+ * Vertical space a scroll surface must reserve at its bottom so its last item can scroll clear of
+ * the floating dock. Every top-level scroll surface (feed, channel list, log hearth) adds this to
+ * its bottom padding, and the feed's jump-to-top FAB uses it as its raised `bottom` — one source of
+ * truth so the dock's footprint stays consistent everywhere. Kept at the EXPANDED footprint
+ * (= DOCK_BOTTOM + pill height + breathing gap) regardless of collapse state, so content padding
+ * never jumps when the dock opens.
  */
 export const BOTTOM_DOCK_CLEARANCE = 100;
 
@@ -45,58 +54,154 @@ export interface DockItem {
   onPress: () => void;
 }
 
-export function BottomDock({items}: {items: readonly DockItem[]}): React.JSX.Element {
+/** The shared identity-aurora wash (Log-hearth blue/violet/pink), clipped to its container. The id
+ *  prefix keeps the bubble's and pill's gradient defs distinct (react-native-svg ids are global). */
+function AuroraWash({idPrefix}: {idPrefix: string}): React.JSX.Element {
   return (
-    // The wrapper is a full-width strip pinned to the bottom that only centres the pill; `box-none`
-    // makes it transparent to touches everywhere except on the pill itself, so the feed still scrolls
-    // through the empty space beside the dock.
-    <View style={s.wrap} pointerEvents="box-none">
-      <View style={s.dock} accessibilityRole="tablist">
-        {/* Faint identity aurora — the same blue/violet/pink radial washes as the Log hearth, at low
-            opacity over the dark surface. Clipped to the pill, purely decorative + non-interactive. */}
-        <View style={s.auroraFill} pointerEvents="none">
-          <Svg width="100%" height="100%">
-            <Defs>
-              <RadialGradient id="stiqDockAu1" cx="16%" cy="35%" rx="70%" ry="140%">
-                <Stop offset="0" stopColor="#7cb2ff" stopOpacity={0.24} />
-                <Stop offset="1" stopColor="#7cb2ff" stopOpacity={0} />
-              </RadialGradient>
-              <RadialGradient id="stiqDockAu2" cx="52%" cy="14%" rx="55%" ry="140%">
-                <Stop offset="0" stopColor="#b89aff" stopOpacity={0.2} />
-                <Stop offset="1" stopColor="#b89aff" stopOpacity={0} />
-              </RadialGradient>
-              <RadialGradient id="stiqDockAu3" cx="88%" cy="74%" rx="72%" ry="150%">
-                <Stop offset="0" stopColor="#f472b6" stopOpacity={0.12} />
-                <Stop offset="1" stopColor="#f472b6" stopOpacity={0} />
-              </RadialGradient>
-            </Defs>
-            <Rect x="0" y="0" width="100%" height="100%" fill="url(#stiqDockAu1)" />
-            <Rect x="0" y="0" width="100%" height="100%" fill="url(#stiqDockAu2)" />
-            <Rect x="0" y="0" width="100%" height="100%" fill="url(#stiqDockAu3)" />
-          </Svg>
-        </View>
-        {items.map(it => (
-          <Pressable
-            key={it.key}
-            onPress={it.onPress}
-            // The pill is deliberately compact; generous invisible hit-slop keeps every item an easy
-            // thumb target without bloating the visual size.
-            hitSlop={{top: 12, bottom: 12, left: 4, right: 4}}
-            accessibilityRole="tab"
-            accessibilityState={{selected: it.active}}
-            accessibilityLabel={it.label}
-            style={[s.item, it.active && s.itemActive]}>
-            {({pressed}) => (
-              <Text style={[s.label, it.active ? s.labelActive : pressed && s.labelPressed]}>
-                {it.label}
-              </Text>
-            )}
-          </Pressable>
-        ))}
-      </View>
+    <View style={s.auroraFill} pointerEvents="none">
+      <Svg width="100%" height="100%">
+        <Defs>
+          <RadialGradient id={`${idPrefix}1`} cx="16%" cy="35%" rx="70%" ry="140%">
+            <Stop offset="0" stopColor="#7cb2ff" stopOpacity={0.24} />
+            <Stop offset="1" stopColor="#7cb2ff" stopOpacity={0} />
+          </RadialGradient>
+          <RadialGradient id={`${idPrefix}2`} cx="52%" cy="14%" rx="55%" ry="140%">
+            <Stop offset="0" stopColor="#b89aff" stopOpacity={0.2} />
+            <Stop offset="1" stopColor="#b89aff" stopOpacity={0} />
+          </RadialGradient>
+          <RadialGradient id={`${idPrefix}3`} cx="88%" cy="74%" rx="72%" ry="150%">
+            <Stop offset="0" stopColor="#f472b6" stopOpacity={0.12} />
+            <Stop offset="1" stopColor="#f472b6" stopOpacity={0} />
+          </RadialGradient>
+        </Defs>
+        <Rect x="0" y="0" width="100%" height="100%" fill={`url(#${idPrefix}1)`} />
+        <Rect x="0" y="0" width="100%" height="100%" fill={`url(#${idPrefix}2)`} />
+        <Rect x="0" y="0" width="100%" height="100%" fill={`url(#${idPrefix}3)`} />
+      </Svg>
     </View>
   );
 }
+
+const isDockTab = (key: string): key is DockTab =>
+  key === 'feed' || key === 'channels' || key === 'log';
+
+export function BottomDock({items}: {items: readonly DockItem[]}): React.JSX.Element {
+  // Collapsed/expanded, seeded from the persisted pref's synchronous mirror (defaults to open on a
+  // truly fresh install — discoverability, and MainScreen's tab-press tests find the labels).
+  const [open, setOpen] = useState(() => dockOpenPref());
+  // Mount-before-show / animate-then-unmount-on-hide, so the pill never pops in or out.
+  const [bodyMounted, setBodyMounted] = useState(open);
+  const expand = useRef(new Animated.Value(open ? 1 : 0)).current;
+
+  // Re-sync once the persisted pref finishes hydrating (a cold start can render before the
+  // AsyncStorage read lands). No-op when it matches — the common case.
+  useEffect(() => {
+    let alive = true;
+    void ensureDockPrefsLoaded().then(() => {
+      if (!alive) return;
+      const persisted = dockOpenPref();
+      setOpen(prev => {
+        if (prev === persisted) return prev;
+        expand.setValue(persisted ? 1 : 0);
+        setBodyMounted(persisted);
+        return persisted;
+      });
+    });
+    return () => {
+      alive = false;
+      expand.stopAnimation();
+    };
+  }, [expand]);
+
+  const toggle = (): void => {
+    const next = !open;
+    setOpen(next);
+    void setDockOpenPref(next);
+    if (next) {
+      setBodyMounted(true);
+      Animated.spring(expand, {toValue: 1, useNativeDriver: true, bounciness: 0, speed: 18}).start();
+    } else {
+      Animated.timing(expand, {
+        toValue: 0,
+        duration: 150,
+        easing: Easing.in(Easing.quad),
+        useNativeDriver: true,
+      }).start(({finished}) => {
+        if (finished) setBodyMounted(false);
+      });
+    }
+  };
+
+  // The ACTIVE tab always sits leftmost in the pill (nearest the bubble); the rest keep their
+  // given order. Stable — no churn while active doesn't change.
+  const ordered = [...items.filter(i => i.active), ...items.filter(i => !i.active)];
+
+  // Emerge from the bubble: fade + slide out of it. Transform/opacity only (native driver).
+  const bodyStyle = {
+    opacity: expand,
+    transform: [{translateX: expand.interpolate({inputRange: [0, 1], outputRange: [-14, 0]})}],
+  };
+
+  return (
+    // Full-width strip pinned to the bottom; `box-none` keeps it transparent to touches everywhere
+    // except the bubble/pill, so content still scrolls through the empty space beside the dock.
+    <View style={s.wrap} pointerEvents="box-none">
+      <Pressable
+        onPress={toggle}
+        hitSlop={{top: 10, bottom: 10, left: 10, right: 6}}
+        accessibilityRole="button"
+        accessibilityLabel="Navigation menu"
+        accessibilityState={{expanded: open}}
+        style={s.bubble}>
+        <AuroraWash idPrefix="stiqDockBub" />
+        {/* The ≡ glyph: three crisp bars (drawn, not a font glyph, so weight/spacing are exact). */}
+        <View style={s.menuGlyph} pointerEvents="none">
+          <View style={s.menuBar} />
+          <View style={s.menuBar} />
+          <View style={s.menuBar} />
+        </View>
+      </Pressable>
+      {bodyMounted && (
+        <Animated.View style={[s.dock, bodyStyle]} accessibilityRole="tablist">
+          <AuroraWash idPrefix="stiqDockAu" />
+          {ordered.map(it => (
+            <Pressable
+              key={it.key}
+              onPress={() => {
+                it.onPress();
+                if (isDockTab(it.key)) void setDockDefaultTab(it.key);
+              }}
+              // The pill is deliberately compact; generous invisible hit-slop keeps every item an
+              // easy thumb target without bloating the visual size.
+              hitSlop={{top: 12, bottom: 12, left: 4, right: 4}}
+              accessibilityRole="tab"
+              accessibilityState={{selected: it.active}}
+              accessibilityLabel={it.label}
+              style={[s.item, it.active && s.itemActive]}>
+              {({pressed}) => (
+                <Text style={[s.label, it.active ? s.labelActive : pressed && s.labelPressed]}>
+                  {it.label}
+                </Text>
+              )}
+            </Pressable>
+          ))}
+        </Animated.View>
+      )}
+    </View>
+  );
+}
+
+/** Shared chrome for both the bubble and the pill: dark surface, light hairline, lifted shadow. */
+const chrome = {
+  borderWidth: 1,
+  borderColor: 'rgba(255,255,255,0.1)',
+  shadowColor: '#000',
+  shadowOpacity: 0.4,
+  shadowRadius: 26,
+  shadowOffset: {width: 0, height: 12},
+  elevation: 10,
+  backgroundColor: colors.surface,
+} as const;
 
 const s = StyleSheet.create({
   wrap: {
@@ -104,29 +209,33 @@ const s = StyleSheet.create({
     left: 0,
     right: 0,
     bottom: DOCK_BOTTOM,
+    flexDirection: 'row',
     alignItems: 'center',
+    paddingHorizontal: 16,
   },
+  bubble: {
+    ...chrome,
+    width: BUBBLE_SIZE,
+    height: BUBBLE_SIZE,
+    borderRadius: BUBBLE_SIZE / 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'visible',
+  },
+  menuGlyph: {gap: 4, alignItems: 'center'},
+  menuBar: {width: 17, height: 2, borderRadius: 1, backgroundColor: colors.textPrimary, opacity: 0.85},
   dock: {
+    ...chrome,
+    marginLeft: 10,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
     padding: 6,
     borderRadius: radius.pill,
-    // Faint light hairline so the dark pill has a defined edge over the dark feed behind it.
-    borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
-    // Floated: soft drop shadow so the pill reads as hovering over the content.
-    shadowColor: '#000',
-    shadowOpacity: 0.4,
-    shadowRadius: 26,
-    shadowOffset: {width: 0, height: 12},
-    elevation: 10,
-    // Dark surface base; the identity aurora washes paint over it (visible for the border-radius
-    // sliver / if SVG fails too). Matches the Log hearth's dark-surface-plus-faint-wash treatment.
-    backgroundColor: colors.surface,
     overflow: 'visible',
   },
-  // The aurora layer: absolutely fills the dock and clips itself to the pill radius.
+  // The aurora layer: absolutely fills its container and clips itself to the rounded shape. A large
+  // radius clips correctly for both the pill and the circle (the circle's own radius is smaller).
   auroraFill: {...StyleSheet.absoluteFillObject, borderRadius: radius.pill, overflow: 'hidden'},
   item: {
     paddingVertical: 10,
@@ -135,8 +244,8 @@ const s = StyleSheet.create({
   },
   // Selected = a soft glass chip on the dark aurora, for an unmistakable "you are here".
   itemActive: {backgroundColor: 'rgba(255,255,255,0.12)'},
-  // Muted light label on the dark aurora; centred both ways (includeFontPadding:false drops Android's
-  // asymmetric font padding so the word doesn't sit high in the pill).
+  // Muted light label on the dark aurora; centred both ways (includeFontPadding:false drops
+  // Android's asymmetric font padding so the word doesn't sit high in the pill).
   label: {
     fontSize: 14.5,
     lineHeight: 18,

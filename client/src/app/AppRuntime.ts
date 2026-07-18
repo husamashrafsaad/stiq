@@ -439,6 +439,7 @@ import {
   type NotifItem,
 } from '../notifications/notifications';
 import {setLogPagePrefsSlot, ensureLogPagePrefsLoaded} from './logPagePrefs';
+import {setDockPrefsSlot, ensureDockPrefsLoaded} from './dockPrefs';
 import {
   ensurePrefsLoaded,
   getPrefs,
@@ -1947,6 +1948,11 @@ export class AppRuntime {
     // Log tab read the tucked state synchronously on its very first paint (no flash — STATES §2).
     setLogPagePrefsSlot(slotId);
     await ensureLogPagePrefsLoaded();
+    // Dock prefs (default tab + collapsed/expanded bubble state) follow the same contract: switch
+    // the slot + eager-load so MainScreen's initial tab and the dock's first paint read the
+    // persisted state synchronously — no flash of the wrong tab or a wrongly-open dock.
+    setDockPrefsSlot(slotId);
+    await ensureDockPrefsLoaded();
     // The remaining ~11 hydrations read disjoint keystore keys into disjoint in-memory fields, so run
     // them concurrently instead of as a serial await chain (the splash is held for this whole block via
     // init()'s first emit()). Two real ordering constraints are preserved:
