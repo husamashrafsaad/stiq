@@ -10,9 +10,9 @@
  *
  * Phone frame renders at ~411px ≈ device dp, so mockup px map to RN dp 1:1.
  */
-import {colors} from '../ui/theme';
+import {colors, DENSE_MAX_FONT_SCALE} from '../ui/theme';
 
-export {colors};
+export {colors, DENSE_MAX_FONT_SCALE};
 
 /** Type ramp — `{size, lineHeight}` pairs as measured on the channel detail screen. */
 export const ctType = {

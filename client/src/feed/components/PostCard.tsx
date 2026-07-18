@@ -17,7 +17,7 @@ import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
 import {bodyForMeasure} from '../inlineMedia';
-import {colors} from '../../ui/theme';
+import {colors, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {Icon} from '../../ui/icons';
@@ -151,9 +151,9 @@ export const PostCard = React.memo(function PostCard({
         <Pressable style={s.lockedBanner} onPress={onUnlockContent} disabled={!onUnlockContent}>
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
             <Icon name="🔒" size={14} />
-            <Text style={s.lockedLabel}>Members-only content</Text>
+            <Text style={s.lockedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Members-only content</Text>
           </View>
-          {onUnlockContent ? <Text style={s.lockedTap}>Tap to unlock</Text> : null}
+          {onUnlockContent ? <Text style={s.lockedTap} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Tap to unlock</Text> : null}
         </Pressable>
       );
     }
@@ -162,9 +162,9 @@ export const PostCard = React.memo(function PostCard({
         <Pressable style={s.cwBanner} onPress={() => setCwRevealed(true)}>
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
             <Icon name="⚠️" size={14} />
-            <Text style={s.cwLabel}>Content warning{item.contentWarning ? `: ${item.contentWarning}` : ''}</Text>
+            <Text style={s.cwLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Content warning{item.contentWarning ? `: ${item.contentWarning}` : ''}</Text>
           </View>
-          <Text style={s.cwTap}>Tap to reveal</Text>
+          <Text style={s.cwTap} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Tap to reveal</Text>
         </Pressable>
       );
     }
@@ -190,18 +190,18 @@ export const PostCard = React.memo(function PostCard({
       hitSlop={6}
       accessibilityRole="button"
       accessibilityLabel="upvote">
-      <Text style={[s.vglyph, voted && s.vOn]}>✦</Text>
-      <Text style={[s.vsc, voted && s.vOn]}>{scoreText}</Text>
+      <Text style={[s.vglyph, voted && s.vOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✦</Text>
+      <Text style={[s.vsc, voted && s.vOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{scoreText}</Text>
     </Pressable>
   );
   const moreBtn = (
     <Pressable style={s.more} onPress={() => setMenuOpen(true)} hitSlop={8} accessibilityRole="button" accessibilityLabel="more">
-      <Text style={s.moreDots}>{copied ? '✓' : '⋯'}</Text>
+      <Text style={s.moreDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{copied ? '✓' : '⋯'}</Text>
     </Pressable>
   );
   const labelChip = labelMeta ? (
     <View style={[s.label, {backgroundColor: labelMeta.bg}]}>
-      <Text style={[s.labelText, {color: labelMeta.color}]}>{labelMeta.text}</Text>
+      <Text style={[s.labelText, {color: labelMeta.color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{labelMeta.text}</Text>
     </View>
   ) : null;
 
@@ -210,8 +210,8 @@ export const PostCard = React.memo(function PostCard({
       <View style={s.tags}>
         {item.tags.map((t, i) => (
           <React.Fragment key={t}>
-            {i > 0 ? <Text style={s.tagSep}>·</Text> : null}
-            <Text style={s.tag}>{t}</Text>
+            {i > 0 ? <Text style={s.tagSep} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>·</Text> : null}
+            <Text style={s.tag} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{t}</Text>
           </React.Fragment>
         ))}
       </View>
@@ -231,12 +231,12 @@ export const PostCard = React.memo(function PostCard({
               {votePill}
               <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
                 <Icon name="💬" size={14} />
-                <Text style={s.replies}>{`${ideasN}`}</Text>
+                <Text style={s.replies} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{`${ideasN}`}</Text>
               </View>
               {tagsTopics}
               <View style={s.spacer} />
               <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
-              <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
+              <Text style={s.when} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relTimeShort(item.createdAt)}</Text>
               {moreBtn}
             </View>
           </View>
@@ -254,8 +254,8 @@ export const PostCard = React.memo(function PostCard({
         <View style={s.ptop}>
           <Pressable onPress={onAuthorPress} hitSlop={6} style={s.who}>
             <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} />
-            {item.authorName ? <Text style={s.whoName} numberOfLines={1}>{item.authorName}</Text> : null}
-            <Text style={s.whoNpub} numberOfLines={1} ellipsizeMode="middle">{shortNpub(item.author)}</Text>
+            {item.authorName ? <Text style={s.whoName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.authorName}</Text> : null}
+            <Text style={s.whoNpub} numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(item.author)}</Text>
           </Pressable>
           <View style={s.spacer} />
           {tagsTopics}
@@ -272,12 +272,12 @@ export const PostCard = React.memo(function PostCard({
           {votePill}
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
             <Icon name="💬" size={14} />
-            <Text style={s.replies}>{`${ideasN} ${ideasN === 1 ? 'idea' : 'ideas'}`}</Text>
+            <Text style={s.replies} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{`${ideasN} ${ideasN === 1 ? 'idea' : 'ideas'}`}</Text>
           </View>
           <View style={s.spacer} />
           <SendProgress status={status} reason={statusReason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
           {labelChip}
-          <Text style={s.when}>{relTimeShort(item.createdAt)}</Text>
+          <Text style={s.when} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relTimeShort(item.createdAt)}</Text>
           {moreBtn}
         </View>
       </Pressable>
@@ -295,62 +295,62 @@ export const PostCard = React.memo(function PostCard({
             <View style={s.sheetCard}>
               <Pressable style={s.sheetItem} onPress={copyLink}>
                 <View style={s.sheetIcon}><Icon name="🔗" size={16} /></View>
-                <Text style={s.sheetText}>{copied ? 'Copied ✓' : 'Copy link'}</Text>
+                <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{copied ? 'Copied ✓' : 'Copy link'}</Text>
               </Pressable>
               {onToggleBookmark && (
                 <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onToggleBookmark(); }}>
                   <View style={s.sheetIcon}><Icon name={isBookmarked ? '✅' : '🔖'} size={16} /></View>
-                  <Text style={s.sheetText}>{isBookmarked ? 'Saved · tap to remove' : 'Save'}</Text>
+                  <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{isBookmarked ? 'Saved · tap to remove' : 'Save'}</Text>
                 </Pressable>
               )}
               <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onMuteAuthor?.(); }}>
                 <View style={s.sheetIcon}><Icon name="🔕" size={16} /></View>
-                <Text style={s.sheetText}>Mute this author</Text>
+                <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Mute this author</Text>
               </Pressable>
               {onReportPost && (
                 <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onReportPost(); }}>
                   <View style={s.sheetIcon}><Icon name="🚩" size={16} /></View>
-                  <Text style={[s.sheetText, s.sheetDanger]}>Report</Text>
+                  <Text style={[s.sheetText, s.sheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Report</Text>
                 </Pressable>
               )}
               {moderator && (moderator.hidden ? (
                 <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onRestore?.(); }}>
                   <View style={s.sheetIcon}><Icon name="♻️" size={16} /></View>
-                  <Text style={s.sheetText}>Restore post</Text>
+                  <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Restore post</Text>
                 </Pressable>
               ) : (
                 <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onHide?.(); }}>
                   <View style={s.sheetIcon}><Icon name="🙈" size={16} /></View>
-                  <Text style={[s.sheetText, s.sheetDanger]}>Hide post</Text>
+                  <Text style={[s.sheetText, s.sheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Hide post</Text>
                 </Pressable>
               ))}
               {moderator?.onHideUser && (
                 <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onHideUser?.(); }}>
                   <View style={s.sheetIcon}><Icon name="🚫" size={16} /></View>
-                  <Text style={[s.sheetText, s.sheetDanger]}>Hide this user</Text>
+                  <Text style={[s.sheetText, s.sheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Hide this user</Text>
                 </Pressable>
               )}
               {moderator?.onLockThread && (
                 <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onLockThread?.(); }}>
                   <View style={s.sheetIcon}><Icon name="🔒" size={16} /></View>
-                  <Text style={s.sheetText}>{moderator.locked ? 'Unlock thread' : 'Lock thread'}</Text>
+                  <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{moderator.locked ? 'Unlock thread' : 'Lock thread'}</Text>
                 </Pressable>
               )}
               {moderator?.onRetag && (
                 <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); setRetagOpen(true); }}>
-                  <View style={s.sheetIcon}><Text style={s.sheetEmoji}>🏷️</Text></View>
-                  <Text style={s.sheetText}>Re-tag…</Text>
+                  <View style={s.sheetIcon}><Text style={s.sheetEmoji} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🏷️</Text></View>
+                  <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Re-tag…</Text>
                 </Pressable>
               )}
               {moderator?.onPin && (
                 <Pressable style={[s.sheetItem, s.sheetItemLast]} onPress={() => { setMenuOpen(false); moderator.onPin?.(); }}>
                   <View style={s.sheetIcon}><Icon name="📌" size={16} /></View>
-                  <Text style={s.sheetText}>{moderator.pinned ? 'Unpin from top' : 'Pin to top'}</Text>
+                  <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{moderator.pinned ? 'Unpin from top' : 'Pin to top'}</Text>
                 </Pressable>
               )}
             </View>
             <Pressable style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
-              <Text style={s.sheetCancelText}>Cancel</Text>
+              <Text style={s.sheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
             </Pressable>
           </Pressable>
         </Pressable>
@@ -359,7 +359,7 @@ export const PostCard = React.memo(function PostCard({
       <Modal visible={retagOpen} transparent animationType="fade" onRequestClose={() => setRetagOpen(false)}>
         <Pressable style={s.sheetBack} onPress={() => setRetagOpen(false)}>
           <Pressable style={s.retagSheet} onPress={() => {}}>
-            <Text style={s.retagTitle}>Re-tag this post</Text>
+            <Text style={s.retagTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Re-tag this post</Text>
             <View style={s.retagChips}>
               {labels.map(l => {
                 const meta = labelMetaFor(l.id, labels);
@@ -368,7 +368,7 @@ export const PostCard = React.memo(function PostCard({
                     key={l.id}
                     style={[s.retagChip, {backgroundColor: meta.bg}]}
                     onPress={() => { setRetagOpen(false); moderator?.onRetag?.(l.id); }}>
-                    <Text style={[s.retagChipText, {color: meta.color}]}>{meta.text}</Text>
+                    <Text style={[s.retagChipText, {color: meta.color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{meta.text}</Text>
                   </Pressable>
                 );
               })}

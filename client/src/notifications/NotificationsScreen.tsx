@@ -24,7 +24,7 @@
  */
 import React, {useCallback, useEffect, useState} from 'react';
 import {Modal, Pressable, SafeAreaView, ScrollView, SectionList, StyleSheet, Switch, Text, View} from 'react-native';
-import {colors, radius, space, type as typeScale, weight, type Palette} from '../ui/theme';
+import {colors, radius, space, type as typeScale, weight, type Palette, DENSE_MAX_FONT_SCALE} from '../ui/theme';
 import {relTimeShort} from '../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../util/npub';
 import {GradientAvatar, type AvatarShape} from '../ui/GradientAvatar';
@@ -119,21 +119,26 @@ const NotifRow = React.memo(function NotifRow({
           ) : null}
         </View>
         <View style={s.notifBody}>
-          <Text style={s.line1}>
-            <Text style={[s.actor, {color: c.textPrimary}]}>{item.actor}</Text>
-            <Text style={[s.action, {color: c.textSecondary}]}> {item.action}</Text>
+          <Text style={s.line1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+            <Text style={[s.actor, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.actor}</Text>
+            <Text style={[s.action, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}> {item.action}</Text>
             {item.targetText ? (
-              <Text style={[s.target, {color: c.textPrimary}]}> {item.targetText}</Text>
+              <Text style={[s.target, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}> {item.targetText}</Text>
             ) : null}
           </Text>
           {item.preview ? (
-            <Text style={[s.preview, {color: c.textMuted}]} numberOfLines={2}>
+            <Text
+              style={[s.preview, {color: c.textMuted}]}
+              numberOfLines={2}
+              maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               {item.preview}
             </Text>
           ) : null}
         </View>
         <View style={s.meta}>
-          <Text style={[s.time, {color: c.textMuted}]}>{relTimeShort(item.ts)}</Text>
+          <Text style={[s.time, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+            {relTimeShort(item.ts)}
+          </Text>
           {unread && <View style={[s.unreadDot, {backgroundColor: c.accent}]} />}
         </View>
       </View>
@@ -254,9 +259,12 @@ export function NotificationsScreen({
             onPress={goBack}
             hitSlop={12}
             style={s.backBtn}>
-            <Text style={[s.backText, {color: c.accent}]}>‹</Text>
+            <Text style={[s.backText, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>‹</Text>
           </Pressable>
-          <Text style={[s.title, {color: c.textPrimary}]} numberOfLines={1}>
+          <Text
+            style={[s.title, {color: c.textPrimary}]}
+            numberOfLines={1}
+            maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             {pane === 'settings' ? 'Notification settings' : 'Notifications'}
           </Text>
           {pane === 'list' ? (
@@ -269,7 +277,11 @@ export function NotificationsScreen({
                 hitSlop={6}
                 style={s.headerBtn}>
                 {/* Nested double checkmark — negative tracking pulls the checks together. */}
-                <Text style={[s.markAllText, {color: hasUnread ? c.accent : c.textMuted}]}>✓✓</Text>
+                <Text
+                  style={[s.markAllText, {color: hasUnread ? c.accent : c.textMuted}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  ✓✓
+                </Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -277,7 +289,9 @@ export function NotificationsScreen({
                 onPress={() => setPane('settings')}
                 hitSlop={6}
                 style={s.headerBtn}>
-                <Text style={[s.gearText, {color: c.textSecondary}]}>⚙</Text>
+                <Text style={[s.gearText, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  ⚙
+                </Text>
               </Pressable>
             </>
           ) : (
@@ -299,7 +313,9 @@ export function NotificationsScreen({
                       accessibilityLabel={`Filter ${chip.label}`}
                       onPress={() => setFilter(chip.id)}
                       style={[s.chip, {backgroundColor: active ? c.accent : c.surface}]}>
-                      <Text style={[s.chipText, {color: active ? c.onAccent : c.textSecondary}]}>
+                      <Text
+                        style={[s.chipText, {color: active ? c.onAccent : c.textSecondary}]}
+                        maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                         {chip.label}
                       </Text>
                       {count > 0 && (
@@ -308,7 +324,9 @@ export function NotificationsScreen({
                             s.chipCount,
                             {backgroundColor: active ? 'rgba(255,255,255,0.25)' : c.accentSoft},
                           ]}>
-                          <Text style={[s.chipCountText, {color: active ? c.onAccent : c.accent}]}>
+                          <Text
+                            style={[s.chipCountText, {color: active ? c.onAccent : c.accent}]}
+                            maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                             {count}
                           </Text>
                         </View>
@@ -324,8 +342,8 @@ export function NotificationsScreen({
                 <View style={[s.emptyBadge, {backgroundColor: c.surface, borderColor: c.border}]}>
                   <Icon name="🔔" size={22} />
                 </View>
-                <Text style={[s.emptyTitle, {color: c.textPrimary}]}>You're all caught up</Text>
-                <Text style={[s.emptySub, {color: c.textMuted}]}>
+                <Text style={[s.emptyTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>You're all caught up</Text>
+                <Text style={[s.emptySub, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   Nothing new in this filter right now.
                 </Text>
               </View>
@@ -337,7 +355,11 @@ export function NotificationsScreen({
                 keyExtractor={item => item.id}
                 renderItem={({item}) => <NotifRow item={item} unread={isUnread(item)} onPress={tapRow} />}
                 renderSectionHeader={({section}) => (
-                  <Text style={[s.sectionTitle, {color: c.textMuted}]}>{section.title.toUpperCase()}</Text>
+                  <Text
+                    style={[s.sectionTitle, {color: c.textMuted}]}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    {section.title.toUpperCase()}
+                  </Text>
                 )}
                 stickySectionHeadersEnabled={false}
                 showsVerticalScrollIndicator={false}
@@ -365,7 +387,8 @@ export function NotificationsScreen({
                     style={[
                       s.segText,
                       {color: settingsTab === 'inapp' ? c.onAccent : c.textSecondary},
-                    ]}>
+                    ]}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     In-app
                   </Text>
                 </Pressable>
@@ -378,7 +401,8 @@ export function NotificationsScreen({
                     style={[
                       s.segText,
                       {color: settingsTab === 'push' ? c.onAccent : c.textSecondary},
-                    ]}>
+                    ]}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Push
                   </Text>
                 </Pressable>
@@ -448,7 +472,7 @@ function InAppSettingsTab({
         c={c}
       />
       {(inboxPeers ?? []).length > 0 && (
-        <Text style={[s.subLabel, {color: c.textMuted}]}>PER-PERSON</Text>
+        <Text style={[s.subLabel, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>PER-PERSON</Text>
       )}
       {(inboxPeers ?? []).map(peer => {
         const override = dmOverrideFor(draft, peer);
@@ -459,12 +483,12 @@ function InAppSettingsTab({
             onPress={() => cycleDmOverride(draft, commit, peer)}
             android_ripple={{color: '#ffffff10'}}>
             <View style={s.rowBody}>
-              <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>
+              <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 {nameFor(peer)}
               </Text>
             </View>
             <View style={[s.chipOutline, {borderColor: chipColor(override, c)}]}>
-              <Text style={[s.chipOutlineText, {color: chipColor(override, c)}]}>
+              <Text style={[s.chipOutlineText, {color: chipColor(override, c)}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 {override === 'always' ? 'Always' : override === 'never' ? 'Never' : 'Default'}
               </Text>
             </View>
@@ -495,7 +519,7 @@ function InAppSettingsTab({
 
       {joinedChannels(channels, subscribedChannelIds).length > 0 && (
         <>
-          <Text style={[s.subLabel, {color: c.textMuted}]}>JOINED</Text>
+          <Text style={[s.subLabel, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>JOINED</Text>
           {joinedChannels(channels, subscribedChannelIds).map(ch => (
             <ToggleRow
               key={ch.id}
@@ -509,7 +533,7 @@ function InAppSettingsTab({
       )}
       {accessibleChannels(channels, subscribedChannelIds).length > 0 && (
         <>
-          <Text style={[s.subLabel, {color: c.textMuted}]}>OTHER</Text>
+          <Text style={[s.subLabel, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>OTHER</Text>
           {accessibleChannels(channels, subscribedChannelIds).map(ch => (
             <ToggleRow
               key={ch.id}
@@ -630,7 +654,7 @@ function PushSettingsTab({
         c={c}
       />
 
-      <Text style={[s.footerNote, {color: c.textMuted}]}>
+      <Text style={[s.footerNote, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
         Background delivery is checked periodically and may be delayed. Items always appear
         immediately in the In-app tab.
       </Text>
@@ -686,7 +710,11 @@ function chipColor(v: 'always' | 'never' | undefined, c: Palette): string {
 }
 
 function SectionHeader({label, color}: {label: string; color: string}): React.JSX.Element {
-  return <Text style={[s.sectionLabel, {color}]}>{label}</Text>;
+  return (
+    <Text style={[s.sectionLabel, {color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+      {label}
+    </Text>
+  );
 }
 
 function ToggleRow({
@@ -708,8 +736,8 @@ function ToggleRow({
   return (
     <View style={[s.row, {borderBottomColor: c.border}, disabled && s.rowDisabled]}>
       <View style={s.rowBody}>
-        <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1}>{label}</Text>
-        {sub ? <Text style={[s.rowSub, {color: c.textSecondary}]}>{sub}</Text> : null}
+        <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
+        {sub ? <Text style={[s.rowSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{sub}</Text> : null}
       </View>
       <Switch
         value={value}

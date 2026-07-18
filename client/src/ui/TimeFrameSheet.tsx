@@ -17,7 +17,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {colors, radius, space, type as typeScale, weight} from './theme';
+import {DENSE_MAX_FONT_SCALE, colors, radius, space, type as typeScale, weight} from './theme';
 import {
   ALL_TIME,
   fmtDate,
@@ -123,8 +123,10 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
         <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <View style={s.sheet}>
             <View style={s.grabber} />
-            <Text style={s.title}>Time frame</Text>
-            <Text style={s.subtitle}>Filter results by when they were posted.</Text>
+            <Text style={s.title} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Time frame</Text>
+            <Text style={s.subtitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              Filter results by when they were posted.
+            </Text>
 
             <View style={s.presetRow}>
               <Chip label="Any time" active={mode === 'all'} onPress={() => { setMode('all'); setError(null); }} />
@@ -133,10 +135,10 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
               ))}
             </View>
 
-            <Text style={s.sectionLabel}>CUSTOM RANGE</Text>
+            <Text style={s.sectionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>CUSTOM RANGE</Text>
             <View style={[s.customCard, mode === 'custom' && s.customCardActive]}>
               <View style={s.fieldRow}>
-                <Text style={s.fieldLabel}>From</Text>
+                <Text style={s.fieldLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>From</Text>
                 <TextInput
                   style={s.dateInput}
                   value={fromDate}
@@ -148,6 +150,7 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
                   autoCapitalize="none"
                   autoCorrect={false}
                   maxLength={10}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                 />
                 <TextInput
                   style={s.timeInput}
@@ -158,13 +161,14 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
                   placeholderTextColor={colors.textMuted}
                   keyboardType="numbers-and-punctuation"
                   maxLength={5}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                 />
               </View>
               <View style={s.divider} />
               <View style={s.fieldRow}>
-                <Text style={s.fieldLabel}>To</Text>
+                <Text style={s.fieldLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>To</Text>
                 {toNow ? (
-                  <Text style={s.nowText}>Now</Text>
+                  <Text style={s.nowText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Now</Text>
                 ) : (
                   <>
                     <TextInput
@@ -178,6 +182,7 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
                       autoCapitalize="none"
                       autoCorrect={false}
                       maxLength={10}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                     />
                     <TextInput
                       style={s.timeInput}
@@ -188,6 +193,7 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
                       placeholderTextColor={colors.textMuted}
                       keyboardType="numbers-and-punctuation"
                       maxLength={5}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                     />
                   </>
                 )}
@@ -195,25 +201,31 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
                   style={[s.nowChip, toNow && s.nowChipActive]}
                   hitSlop={4}
                   onPress={() => { setToNow(n => !n); selectCustom(); }}>
-                  <Text style={[s.nowChipText, toNow && s.nowChipTextActive]}>Now</Text>
+                  <Text
+                    style={[s.nowChipText, toNow && s.nowChipTextActive]}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    Now
+                  </Text>
                 </Pressable>
               </View>
             </View>
 
             {error ? (
-              <Text style={s.error}>{error}</Text>
+              <Text style={s.error} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{error}</Text>
             ) : preview ? (
-              <Text style={s.preview}>{preview}</Text>
+              <Text style={s.preview} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{preview}</Text>
             ) : (
-              <Text style={s.hint}>Dates are YYYY-MM-DD. Time is optional (24-hour).</Text>
+              <Text style={s.hint} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Dates are YYYY-MM-DD. Time is optional (24-hour).
+              </Text>
             )}
 
             <View style={s.actions}>
               <Pressable style={s.clearBtn} onPress={clear} hitSlop={6}>
-                <Text style={s.clearText}>Clear</Text>
+                <Text style={s.clearText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Clear</Text>
               </Pressable>
               <Pressable style={s.applyBtn} onPress={apply} hitSlop={6}>
-                <Text style={s.applyText}>Apply</Text>
+                <Text style={s.applyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Apply</Text>
               </Pressable>
             </View>
           </View>
@@ -226,7 +238,9 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
 function Chip({label, active, onPress}: {label: string; active: boolean; onPress: () => void}): React.JSX.Element {
   return (
     <Pressable style={[s.chip, active && s.chipActive]} onPress={onPress} hitSlop={4}>
-      <Text style={[s.chipText, active && s.chipTextActive]}>{label}</Text>
+      <Text style={[s.chipText, active && s.chipTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+        {label}
+      </Text>
     </Pressable>
   );
 }

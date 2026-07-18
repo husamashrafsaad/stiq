@@ -101,3 +101,11 @@ export const weight = {
 
 export const theme = {colors, space, radius, type, weight} as const;
 export type Theme = typeof theme;
+
+// ── Dynamic Type policy ──────────────────────────────────────────────────────
+
+// Dense chrome (rows, chips, tab labels, headers, sheet titles) scales up to 30%
+// with the user's Dynamic Type setting, then clamps so layouts survive
+// accessibility text sizes. Reading surfaces (post bodies, comments, DMs,
+// composer input) are left unbounded so users get their full requested size.
+export const DENSE_MAX_FONT_SCALE = 1.3;

@@ -17,7 +17,7 @@
  */
 import React, {useEffect, useRef, useState} from 'react';
 import {Animated, Easing, StyleSheet, Text, View} from 'react-native';
-import {colors, radius, space, type as typeScale, weight} from './theme';
+import {colors, radius, space, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from './theme';
 
 const FADE_IN_MS = 160;
 const FADE_OUT_MS = 220;
@@ -100,7 +100,7 @@ export function Toast({text, nonce, holdMs = DEFAULT_HOLD_MS}: ToastProps): Reac
     // it isn't even mounted the rest of the time.
     <View pointerEvents="none" style={s.wrap}>
       <Animated.View style={[s.toast, {opacity, transform: [{translateY: rise}]}]}>
-        <Text style={s.text} accessibilityLiveRegion="polite">
+        <Text style={s.text} accessibilityLiveRegion="polite" maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           {text}
         </Text>
       </Animated.View>

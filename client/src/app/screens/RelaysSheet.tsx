@@ -12,7 +12,7 @@
  */
 import React, {useCallback, useEffect, useState} from 'react';
 import {Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
+import {DENSE_MAX_FONT_SCALE, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {onionHostOf} from '../../tor/onionAuth';
 import type {RelaySource, RelayView, RelaysSnapshot} from '../../communities/communityStore';
@@ -127,7 +127,9 @@ export function RelaysSheet({
 
   const badge = (source: RelaySource): React.JSX.Element => (
     <View style={[s.badge, {borderColor: c.borderLight}]}>
-      <Text style={[s.badgeText, {color: c.textSecondary}]}>{SOURCE_LABEL[source]}</Text>
+      <Text style={[s.badgeText, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+        {SOURCE_LABEL[source]}
+      </Text>
     </View>
   );
 
@@ -138,24 +140,37 @@ export function RelaysSheet({
       disabled={busy}
       hitSlop={4}
       android_ripple={{color: '#ffffff10'}}>
-      <Text style={[s.rowBtnText, {color: danger ? c.danger : c.textPrimary}]}>{label}</Text>
+      <Text
+        style={[s.rowBtnText, {color: danger ? c.danger : c.textPrimary}]}
+        maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+        {label}
+      </Text>
     </Pressable>
   );
 
   const activeRow = (r: RelayView): React.JSX.Element => (
     <View key={r.host} style={[s.row, {borderColor: c.borderLight}]}>
       <View style={s.rowMain}>
-        <Text style={[s.rowHost, {color: c.textPrimary}]} numberOfLines={1}>
+        <Text
+          style={[s.rowHost, {color: c.textPrimary}]}
+          numberOfLines={1}
+          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           {shortHost(r.host)}
         </Text>
         <View style={s.rowMeta}>
           {badge(r.source)}
-          {r.onionAuthKey ? <Text style={[s.rowLock, {color: c.textMuted}]}>🔒 members-only</Text> : null}
+          {r.onionAuthKey ? (
+            <Text style={[s.rowLock, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              🔒 members-only
+            </Text>
+          ) : null}
         </View>
       </View>
       <View style={s.rowActions}>
         {r.source === 'primary' ? (
-          <Text style={[s.rowStatic, {color: c.textMuted}]}>Always on</Text>
+          <Text style={[s.rowStatic, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+            Always on
+          </Text>
         ) : (
           <>
             {actionBtn('Mute', () => void run(() => onMute({url: r.url, onionAuthKey: r.onionAuthKey})))}
@@ -171,7 +186,10 @@ export function RelaysSheet({
   const mutedRow = (r: RelayView): React.JSX.Element => (
     <View key={r.host} style={[s.row, {borderColor: c.borderLight, opacity: 0.7}]}>
       <View style={s.rowMain}>
-        <Text style={[s.rowHost, {color: c.textSecondary}]} numberOfLines={1}>
+        <Text
+          style={[s.rowHost, {color: c.textSecondary}]}
+          numberOfLines={1}
+          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           {shortHost(r.host)}
         </Text>
         <View style={s.rowMeta}>{badge(r.source)}</View>
@@ -190,37 +208,53 @@ export function RelaysSheet({
       <View style={s.overlay}>
         <View style={[s.sheet, {backgroundColor: c.bg, borderColor: c.border}]}>
           <View style={[s.header, {borderBottomColor: c.border}]}>
-            <Text style={[s.title, {color: c.textPrimary}]}>Relays</Text>
+            <Text style={[s.title, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              Relays
+            </Text>
             <Pressable onPress={onClose} hitSlop={10}>
-              <Text style={[s.done, {color: c.accent}]}>Done</Text>
+              <Text style={[s.done, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Done
+              </Text>
             </Pressable>
           </View>
 
           <ScrollView style={s.list} showsVerticalScrollIndicator={false}>
-            <Text style={[s.intro, {color: c.textSecondary}]}>
+            <Text style={[s.intro, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               Relays carry this community’s posts. You receive from all of them at once. Your organizer
               can publish trusted relays, and you can add your own or close ones you don’t want.
             </Text>
 
-            <Text style={[s.sectionLabel, {color: c.textPrimary}]}>Receiving from</Text>
+            <Text style={[s.sectionLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              Receiving from
+            </Text>
             {snap && snap.active.length > 0 ? (
               snap.active.map(activeRow)
             ) : (
-              <Text style={[s.empty, {color: c.textMuted}]}>No community relay yet.</Text>
+              <Text style={[s.empty, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                No community relay yet.
+              </Text>
             )}
 
             {snap && snap.muted.length > 0 ? (
               <>
-                <Text style={[s.sectionLabel, {color: c.textPrimary}]}>Closed (muted)</Text>
-                <Text style={[s.sectionSub, {color: c.textSecondary}]}>
+                <Text
+                  style={[s.sectionLabel, {color: c.textPrimary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Closed (muted)
+                </Text>
+                <Text
+                  style={[s.sectionSub, {color: c.textSecondary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   You won’t receive from these. Un-mute to turn one back on.
                 </Text>
                 {snap.muted.map(mutedRow)}
               </>
             ) : null}
 
-            <Text style={[s.sectionLabel, {color: c.textPrimary}]}>Add a relay</Text>
-            <Text style={[s.sectionSub, {color: c.textSecondary}]}>
+            <Text style={[s.sectionLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              Add a relay
+            </Text>
+            <Text style={[s.sectionSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               Paste a relay’s .onion address to also receive this community from it. Add its
               members-only key below only if the operator gave you one.
             </Text>
@@ -236,6 +270,7 @@ export function RelaysSheet({
               autoCapitalize="none"
               autoCorrect={false}
               spellCheck={false}
+              maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
             />
             <TextInput
               style={[s.input, {color: c.textPrimary, backgroundColor: c.bg, borderColor: c.border}]}
@@ -246,10 +281,15 @@ export function RelaysSheet({
               autoCapitalize="none"
               autoCorrect={false}
               spellCheck={false}
+              maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
             />
-            {error ? <Text style={[s.hint, {color: c.danger}]}>{error}</Text> : null}
+            {error ? (
+              <Text style={[s.hint, {color: c.danger}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                {error}
+              </Text>
+            ) : null}
             {atCap ? (
-              <Text style={[s.hint, {color: c.warning}]}>
+              <Text style={[s.hint, {color: c.warning}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 Relay list is full ({snap?.cap}). Mute or remove one to add another.
               </Text>
             ) : null}
@@ -258,7 +298,11 @@ export function RelaysSheet({
               onPress={submitAdd}
               disabled={!canAdd}
               android_ripple={{color: '#ffffff20'}}>
-              <Text style={[s.addText, {color: canAdd ? c.onAccent : c.textMuted}]}>Add relay</Text>
+              <Text
+                style={[s.addText, {color: canAdd ? c.onAccent : c.textMuted}]}
+                maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Add relay
+              </Text>
             </Pressable>
 
             <View style={s.bottomPad} />

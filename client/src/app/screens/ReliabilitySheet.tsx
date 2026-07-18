@@ -10,7 +10,7 @@
  */
 import React, {useCallback, useEffect, useState} from 'react';
 import {Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
-import {radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
+import {DENSE_MAX_FONT_SCALE, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {
   RELIABILITY_COPY,
   classifyOem,
@@ -82,10 +82,14 @@ export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): 
           <View style={[s.header, {borderBottomColor: c.border}]}>
             <View style={s.headerLeft}>
               <Text style={{color: statusColor, fontSize: 12}}>●</Text>
-              <Text style={[s.title, {color: c.textPrimary}]}>{RELIABILITY_COPY.sheetTitle}</Text>
+              <Text style={[s.title, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                {RELIABILITY_COPY.sheetTitle}
+              </Text>
             </View>
             <Pressable onPress={onClose} hitSlop={10}>
-              <Text style={[s.done, {color: c.accent}]}>Done</Text>
+              <Text style={[s.done, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Done
+              </Text>
             </Pressable>
           </View>
 
@@ -98,9 +102,15 @@ export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): 
                   backgroundColor: exempt === null ? c.surfaceAlt : exempt ? c.successBg : c.warningBg,
                 },
               ]}>
-              <Text style={[s.statusTitle, {color: c.textPrimary}]}>{statusLabel}</Text>
+              <Text style={[s.statusTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                {statusLabel}
+              </Text>
               {statusSub ? (
-                <Text style={[s.statusSub, {color: c.textSecondary}]}>{statusSub}</Text>
+                <Text
+                  style={[s.statusSub, {color: c.textSecondary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  {statusSub}
+                </Text>
               ) : null}
             </View>
 
@@ -110,33 +120,51 @@ export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): 
                 onPress={handleAllow}
                 disabled={checking}
                 android_ripple={{color: '#ffffff20'}}>
-                <Text style={[s.allowText, {color: c.onAccent}]}>
+                <Text
+                  style={[s.allowText, {color: c.onAccent}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   {RELIABILITY_COPY.allowButtonLabel}
                 </Text>
               </Pressable>
             )}
             {exempt === false && (
-              <Text style={[s.allowSub, {color: c.textSecondary}]}>{RELIABILITY_COPY.allowButtonSub}</Text>
+              <Text
+                style={[s.allowSub, {color: c.textSecondary}]}
+                maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                {RELIABILITY_COPY.allowButtonSub}
+              </Text>
             )}
 
             {showOemSteps && guidance && (
               <>
-                <Text style={[s.sectionLabel, {color: c.textPrimary}]}>
+                <Text
+                  style={[s.sectionLabel, {color: c.textPrimary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   {RELIABILITY_COPY.oemSectionTitle(guidance.label)}
                 </Text>
                 {guidance.steps.map((step, i) => (
                   <View key={i} style={s.stepRow}>
-                    <Text style={[s.stepBullet, {color: c.accent}]}>{i + 1}.</Text>
-                    <Text style={[s.stepText, {color: c.textSecondary}]}>{step}</Text>
+                    <Text
+                      style={[s.stepBullet, {color: c.accent}]}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                      {i + 1}.
+                    </Text>
+                    <Text
+                      style={[s.stepText, {color: c.textSecondary}]}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                      {step}
+                    </Text>
                   </View>
                 ))}
               </>
             )}
 
-            <Text style={[s.sectionLabel, {color: c.textPrimary}]}>
+            <Text style={[s.sectionLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               {RELIABILITY_COPY.recentsTipTitle}
             </Text>
-            <Text style={[s.tipBody, {color: c.textSecondary}]}>{RELIABILITY_COPY.recentsTipBody}</Text>
+            <Text style={[s.tipBody, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              {RELIABILITY_COPY.recentsTipBody}
+            </Text>
 
             <View style={s.bottomPad} />
           </ScrollView>

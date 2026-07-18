@@ -5,7 +5,7 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text} from 'react-native';
-import {colors, radius} from './theme';
+import {colors, radius, DENSE_MAX_FONT_SCALE} from './theme';
 
 const BTN_SIZE = 42;
 
@@ -19,7 +19,7 @@ export function JumpButton({visible, direction, onPress}: JumpButtonProps): Reac
   if (!visible) return null;
   return (
     <Pressable style={s.btn} onPress={onPress} hitSlop={8} accessibilityRole="button" accessibilityLabel={direction === 'up' ? 'scroll to top' : 'scroll to latest'}>
-      <Text style={[s.chevron, direction === 'up' ? s.up : s.down]}>⌄</Text>
+      <Text style={[s.chevron, direction === 'up' ? s.up : s.down]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⌄</Text>
     </Pressable>
   );
 }

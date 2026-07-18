@@ -11,7 +11,7 @@ import {RichText} from '../../../feed/components/RichText';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../../profile/displayName';
 import {paragraphAlign} from '../../../ui/textDirection';
-import {colors, ctAvatar, ctWeight} from '../../tokens';
+import {colors, ctAvatar, ctWeight, DENSE_MAX_FONT_SCALE} from '../../tokens';
 import type {EmojiTally} from '../../reactions';
 import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 
@@ -60,7 +60,7 @@ export function ChatBubble({
 }): React.JSX.Element {
   const more = onMenu ? (
     <Pressable style={s.more} hitSlop={6} onPress={onMenu} accessibilityLabel="message actions">
-      <Text style={s.moreDots}>⋯</Text>
+      <Text style={s.moreDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
     </Pressable>
   ) : null;
 
@@ -75,8 +75,8 @@ export function ChatBubble({
           onPress={onReactEmoji ? () => onReactEmoji(r.emoji) : undefined}
           onLongPress={onShowReactors}
           accessibilityLabel={`reaction-${r.emoji}-${r.count}`}>
-          <Text style={s.reactEmoji}>{r.emoji}</Text>
-          {r.count > 1 ? <Text style={s.reactCount}>{r.count}</Text> : null}
+          <Text style={s.reactEmoji} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{r.emoji}</Text>
+          {r.count > 1 ? <Text style={s.reactCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{r.count}</Text> : null}
         </Pressable>
       ))}
     </View>
@@ -113,7 +113,7 @@ export function ChatBubble({
       <View style={s.theirsBody}>
         {senderName ? (
           <Pressable disabled={!onPressSender} onPress={onPressSender}>
-            <Text style={s.senderName} numberOfLines={1}>{senderName}</Text>
+            <Text style={s.senderName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{senderName}</Text>
           </Pressable>
         ) : null}
         <View style={[s.bubble, s.theirs]}>

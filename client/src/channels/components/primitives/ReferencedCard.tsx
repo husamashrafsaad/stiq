@@ -11,7 +11,7 @@ import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {safeNpubEncode, shortenNpub} from '../../../util/npub';
 import {paragraphAlign} from '../../../ui/textDirection';
 import {embedFromSummary, embedFromSpaceRef, embedFromInviteLink} from '../../../feed/components/RefEmbed';
-import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace} from '../../tokens';
+import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace, DENSE_MAX_FONT_SCALE} from '../../tokens';
 import {npubFor, shortNpub} from './format';
 import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../../spaceEmbed';
 import {parseInviteLink} from '../../invite';
@@ -65,17 +65,17 @@ export function ReferencedCard({
         disabled={!tappable}
         onPress={tappable ? () => onOpenInvite!(uri) : undefined}
         accessibilityLabel={tappable ? 'accept channel invite' : undefined}>
-        <Text style={s.label}>{view.kind}</Text>
+        <Text style={s.label} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{view.kind}</Text>
         <Text style={[s.title, paragraphAlign(view.title)]} numberOfLines={2}>{view.title}</Text>
         {view.owner ? (
-          <Text style={s.owner} numberOfLines={1}>
+          <Text style={s.owner} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             {`by ${shortenNpub(safeNpubEncode(view.owner), {lead: 10, tail: 4})}`}
           </Text>
         ) : null}
         {view.name ? (
           <View style={s.authorRow}>
             <GradientAvatar gradient={view.gradient} seed={view.seed} size={ctAvatar.refAuthor} shape={view.shape} />
-            <Text style={s.author} numberOfLines={1}>{view.name}</Text>
+            <Text style={s.author} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{view.name}</Text>
           </View>
         ) : null}
       </Pressable>
@@ -99,19 +99,19 @@ export function ReferencedCard({
         disabled={!tappable}
         onPress={tappable ? () => onOpenRef!(uri) : undefined}
         accessibilityLabel={tappable ? 'open referenced space' : undefined}>
-        <Text style={s.label}>{view.kind}</Text>
+        <Text style={s.label} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{view.kind}</Text>
         <Text style={[s.title, paragraphAlign(view.title)]} numberOfLines={2}>{view.title}</Text>
         {/* Owner npub — an untrusted stiq:space: token carries an attacker-controlled name/gradient
             but never proves who signed it; showing the owner lets a spoof of a real space be told
             apart, since the npub can't be forged to match. */}
         {view.owner ? (
-          <Text style={s.owner} numberOfLines={1}>
+          <Text style={s.owner} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             {`by ${shortenNpub(safeNpubEncode(view.owner), {lead: 10, tail: 4})}`}
           </Text>
         ) : null}
         <View style={s.authorRow}>
           <GradientAvatar gradient={view.gradient} seed={view.seed} size={ctAvatar.refAuthor} shape={view.shape} />
-          <Text style={s.author} numberOfLines={1}>{view.name}</Text>
+          <Text style={s.author} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{view.name}</Text>
         </View>
         {cta ? <Text style={s.cta}>{cta}</Text> : null}
       </Pressable>
@@ -147,14 +147,14 @@ export function ReferencedCard({
       disabled={!tappable}
       onPress={tappable ? () => onOpenRef!(openId!) : undefined}
       accessibilityLabel={tappable ? 'open referenced event' : undefined}>
-      <Text style={s.label}>{label}</Text>
+      <Text style={s.label} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
       {/* TITLE + SNIPPET are user content → align each to its own first-strong direction. */}
       <Text style={[s.title, paragraphAlign(title)]} numberOfLines={2}>{title}</Text>
       {snippet ? <Text style={[s.snippet, paragraphAlign(snippet)]} numberOfLines={2}>{snippet}</Text> : null}
       {authorPubkey ? (
         <View style={s.authorRow}>
           <GradientAvatar seed={npub} size={ctAvatar.refAuthor} />
-          <Text style={s.author} numberOfLines={1}>{authorName}</Text>
+          <Text style={s.author} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{authorName}</Text>
         </View>
       ) : null}
     </Pressable>

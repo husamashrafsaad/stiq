@@ -24,7 +24,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import {colors, fontSerif, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
+import {colors, fontSerif, radius, space, type as typeScale, weight, type Palette, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Profile} from '../../profile/profile';
 import {shortenNpub} from '../../util/npub';
@@ -459,9 +459,9 @@ export function SettingsScreen({
         {/* Page header */}
         <View style={[s.pageHeader, {borderBottomColor: c.border}]}>
           <Pressable onPress={onClose} hitSlop={10} style={s.backBtn}>
-            <Text style={[s.backText, {color: c.accent}]}>‹</Text>
+            <Text style={[s.backText, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>‹</Text>
           </Pressable>
-          <Text style={[s.sheetTitle, {color: c.textPrimary}]}>Settings</Text>
+          <Text style={[s.sheetTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Settings</Text>
           <View style={s.backBtn} />
         </View>
 
@@ -479,12 +479,12 @@ export function SettingsScreen({
               ring
             />
             <View style={s.heroText}>
-              <Text style={[s.heroName, {color: c.textPrimary}]} numberOfLines={1}>{displayName}</Text>
+              <Text style={[s.heroName, {color: c.textPrimary}]} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{displayName}</Text>
               {npubShort ? (
-                <Text style={[s.heroNpub, {color: c.link}]} numberOfLines={1}>{npubShort}</Text>
+                <Text style={[s.heroNpub, {color: c.link}]} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{npubShort}</Text>
               ) : null}
             </View>
-            <Text style={[s.heroChevron, {color: c.textMuted}]}>›</Text>
+            <Text style={[s.heroChevron, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
           </Pressable>
 
           {/* ── Communities ──────────────────────────────────────────────────────────────
@@ -500,16 +500,19 @@ export function SettingsScreen({
                 android_ripple={{color: '#ffffff08'}}>
                 <GradientAvatar seed={activeSlot.npub} size={44} ring />
                 <View style={s.communityBody}>
-                  <Text style={[s.communityName, {color: c.textPrimary}]} numberOfLines={1}>
+                  <Text
+                    style={[s.communityName, {color: c.textPrimary}]}
+                    numberOfLines={1}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {communityNameOf(activeSlot)}
                   </Text>
-                  <Text style={[s.communitySub, {color: c.textSecondary}]} numberOfLines={1}>
+                  <Text style={[s.communitySub, {color: c.textSecondary}]} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {shortenNpub(activeSlot.npub, {lead: 22, tail: 0})}
                   </Text>
                 </View>
-                <Text style={[s.communityChevron, {color: c.textMuted}]}>›</Text>
+                <Text style={[s.communityChevron, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
               </Pressable>
-              <Text style={[s.communityHint, {color: c.textMuted}]}>
+              <Text style={[s.communityHint, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 {slots.length > 1
                   ? `Tap to switch between your ${slots.length} identities — or join another community`
                   : 'Tap to switch identity or join another community'}
@@ -537,8 +540,12 @@ export function SettingsScreen({
             <>
               <SectionHeader label="MEDIA" color={c.textMuted} />
               <View style={[s.mediaBlock, {backgroundColor: c.surfaceAlt}]}>
-                <Text style={[s.rowLabel, {color: c.textPrimary}]}>Image upload server</Text>
-                <Text style={[s.rowSub, {color: c.textSecondary, marginBottom: space.sm}]}>
+                <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Image upload server
+                </Text>
+                <Text
+                  style={[s.rowSub, {color: c.textSecondary, marginBottom: space.sm}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   Stiq hosts no images. To attach photos, point this at a Blossom server — an
                   .onion host keeps uploads inside Tor. Leave empty to disable uploads.
                 </Text>
@@ -552,8 +559,11 @@ export function SettingsScreen({
                   autoCorrect={false}
                   keyboardType="url"
                   spellCheck={false}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                 />
-                <Text style={[s.mediaHint, {color: blossomHintColor}]}>{blossomValidation.message}</Text>
+                <Text style={[s.mediaHint, {color: blossomHintColor}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  {blossomValidation.message}
+                </Text>
                 <Pressable
                   style={[
                     s.mediaSaveBtn,
@@ -563,7 +573,9 @@ export function SettingsScreen({
                   onPress={handleSaveBlossom}
                   disabled={!blossomValidation.valid}
                   android_ripple={{color: '#ffffff20'}}>
-                  <Text style={[s.mediaSaveText, {color: blossomValidation.valid ? c.onAccent : c.textMuted}]}>
+                  <Text
+                    style={[s.mediaSaveText, {color: blossomValidation.valid ? c.onAccent : c.textMuted}]}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {blossomSaved ? 'Saved ✓' : 'Save'}
                   </Text>
                 </Pressable>
@@ -622,16 +634,16 @@ export function SettingsScreen({
                 style={[s.row, {backgroundColor: c.surfaceAlt}]}
                 onPress={() => setConnectionSheetOpen(true)}
                 android_ripple={{color: '#ffffff10'}}>
-                <Text style={{color: connDot, fontSize: 11}}>●</Text>
+                <Text style={{color: connDot, fontSize: 11}} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>●</Text>
                 <View style={s.rowBody}>
-                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {MODE_LABEL[connectionPrefs.mode]}
                   </Text>
-                  <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                  <Text style={[s.rowSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {describeConnection(connState)}
                   </Text>
                 </View>
-                <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+                <Text style={[s.rowChevron, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
               </Pressable>
               {/* RELAYS: which relays this device receives the community from (add / mute your own). */}
               {onGetRelaySnapshot !== undefined && (() => {
@@ -645,10 +657,14 @@ export function SettingsScreen({
                     onPress={() => setRelaysSheetOpen(true)}
                     android_ripple={{color: '#ffffff10'}}>
                     <View style={s.rowBody}>
-                      <Text style={[s.rowLabel, {color: c.textPrimary}]}>Relays</Text>
-                      <Text style={[s.rowSub, {color: c.textSecondary}]}>{relaySub}</Text>
+                      <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                        Relays
+                      </Text>
+                      <Text style={[s.rowSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                        {relaySub}
+                      </Text>
                     </View>
-                    <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+                    <Text style={[s.rowChevron, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
                   </Pressable>
                 );
               })()}
@@ -661,8 +677,10 @@ export function SettingsScreen({
                 onPress={() => setReliabilitySheetOpen(true)}
                 android_ripple={{color: '#ffffff10'}}>
                 <View style={s.rowBody}>
-                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>Reliability</Text>
-                  <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    Reliability
+                  </Text>
+                  <Text style={[s.rowSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Keep Tor connected in the background
                   </Text>
                 </View>
@@ -681,11 +699,12 @@ export function SettingsScreen({
                         color:
                           reliabilityExempt === null ? c.textMuted : reliabilityExempt ? c.success : c.warning,
                       },
-                    ]}>
+                    ]}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {reliabilityExempt === null ? '…' : reliabilityExempt ? 'OK' : 'Action needed'}
                   </Text>
                 </View>
-                <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+                <Text style={[s.rowChevron, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
               </Pressable>
             </>
           )}
@@ -697,12 +716,17 @@ export function SettingsScreen({
               <SectionHeader label="APP UPDATES" color={c.textMuted} />
               <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
                 <View style={s.rowBody}>
-                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>Current version</Text>
-                  <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    Current version
+                  </Text>
+                  <Text style={[s.rowSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Signed updates over Tor · no app store
                   </Text>
                 </View>
-                <Text style={[s.rowValue, {color: c.textSecondary}]} numberOfLines={1}>
+                <Text
+                  style={[s.rowValue, {color: c.textSecondary}]}
+                  numberOfLines={1}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   v{version || '—'}
                 </Text>
               </View>
@@ -712,21 +736,25 @@ export function SettingsScreen({
                 disabled={updateChecking}
                 android_ripple={{color: '#ffffff10'}}>
                 <View style={s.rowBody}>
-                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {updateChecking ? 'Checking…' : 'Check for updates'}
                   </Text>
                 </View>
-                <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+                <Text style={[s.rowChevron, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
               </Pressable>
 
               {/* Inline error (check or install) — never crashes the sheet. */}
               {updateError !== null && (
-                <Text style={[s.updateStatusNote, {color: c.danger}]}>{updateError}</Text>
+                <Text style={[s.updateStatusNote, {color: c.danger}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  {updateError}
+                </Text>
               )}
 
               {/* Up-to-date confirmation, only after a real check that found nothing. */}
               {updateChecked && updateInfo === null && updateError === null && (
-                <Text style={[s.updateStatusNote, {color: c.textSecondary}]}>
+                <Text
+                  style={[s.updateStatusNote, {color: c.textSecondary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   You’re up to date.
                 </Text>
               )}
@@ -734,12 +762,14 @@ export function SettingsScreen({
               {/* Update-available card: what-changed note + Install. */}
               {updateInfo !== null && (
                 <View style={[s.updateCard, {backgroundColor: c.surface, borderColor: c.accent}]}>
-                  <Text style={[s.updateCardTitle, {color: c.textPrimary}]}>
+                  <Text style={[s.updateCardTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Update available · v{updateInfo.versionName}
                   </Text>
                   {updateInfo.whatChanged ? (
                     <ScrollView style={s.updateWhatsNewBox} nestedScrollEnabled>
-                      <Text style={[s.updateWhatsNew, {color: c.textSecondary}]}>
+                      <Text
+                        style={[s.updateWhatsNew, {color: c.textSecondary}]}
+                        maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                         {updateInfo.whatChanged}
                       </Text>
                     </ScrollView>
@@ -753,7 +783,7 @@ export function SettingsScreen({
                     onPress={handleInstallUpdate}
                     disabled={installing}
                     android_ripple={{color: '#ffffff10'}}>
-                    <Text style={[s.updateInstallText, {color: c.accent}]}>
+                    <Text style={[s.updateInstallText, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       {installing ? 'Downloading over Tor…' : 'Install'}
                     </Text>
                   </Pressable>
@@ -787,8 +817,10 @@ export function SettingsScreen({
               <SectionHeader label="SECURITY" color={c.textMuted} />
               <View style={[s.row, {backgroundColor: c.surfaceAlt}]}>
                 <View style={s.rowBody}>
-                  <Text style={[s.rowLabel, {color: c.textPrimary}]}>PIN lock</Text>
-                  <Text style={[s.rowSub, {color: c.textSecondary}]}>
+                  <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    PIN lock
+                  </Text>
+                  <Text style={[s.rowSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {pinEnabled ? 'App locks when idle' : 'Lock screen disabled'}
                   </Text>
                 </View>
@@ -810,7 +842,9 @@ export function SettingsScreen({
                   style={[s.dangerBtn, {backgroundColor: c.surface, borderColor: c.border}]}
                   onPress={onSignOut}
                   android_ripple={{color: '#ffffff10'}}>
-                  <Text style={[s.dangerBtnText, {color: c.accent}]}>Sign out</Text>
+                  <Text style={[s.dangerBtnText, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    Sign out
+                  </Text>
                 </Pressable>
               )}
               {/* Per-community leave: wipes the community you're currently in (its identity + cached
@@ -820,7 +854,10 @@ export function SettingsScreen({
                   style={[s.dangerBtn, {backgroundColor: c.dangerBg, borderColor: c.danger}]}
                   onPress={() => handleLeaveIdentity(activeSlot)}
                   android_ripple={{color: '#ff000020'}}>
-                  <Text style={[s.dangerBtnText, {color: c.danger}]} numberOfLines={1}>
+                  <Text
+                    style={[s.dangerBtnText, {color: c.danger}]}
+                    numberOfLines={1}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Leave {communityNameOf(activeSlot)}
                   </Text>
                 </Pressable>
@@ -829,8 +866,8 @@ export function SettingsScreen({
           )}
 
           {/* ── Version footer ──────────────────────────── */}
-          <Text style={[s.versionText, {color: c.textMuted}]}>
-            <Text style={{fontFamily: fontSerif}}>Stiq.</Text>
+          <Text style={[s.versionText, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+            <Text style={{fontFamily: fontSerif}} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Stiq.</Text>
             {version ? ` · v${version}` : ''}
             {'\nNostr over Tor v3 hidden services'}
           </Text>
@@ -845,9 +882,13 @@ export function SettingsScreen({
         <View style={s.identityOverlay}>
           <View style={[s.identitySheet, {backgroundColor: c.bg, borderColor: c.border}]}>
             <View style={[s.identityHeader, {borderBottomColor: c.border}]}>
-              <Text style={[s.identityTitle, {color: c.textPrimary}]}>Your communities</Text>
+              <Text style={[s.identityTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Your communities
+              </Text>
               <Pressable onPress={() => setSwitcherOpen(false)} hitSlop={10}>
-                <Text style={[s.identityClose, {color: c.accent}]}>Done</Text>
+                <Text style={[s.identityClose, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Done
+                </Text>
               </Pressable>
             </View>
             <ScrollView style={s.identityList} showsVerticalScrollIndicator={false}>
@@ -864,18 +905,27 @@ export function SettingsScreen({
                     android_ripple={{color: '#ffffff10'}}>
                     <GradientAvatar seed={slot.npub} size={40} ring={isActive} />
                     <View style={s.identityRowBody}>
-                      <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
+                      <Text
+                        style={[s.identityName, {color: c.textPrimary}]}
+                        numberOfLines={1}
+                        maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                         {communityNameOf(slot)}
                       </Text>
-                      <Text style={[s.identityNpub, {color: c.link}]} numberOfLines={1}>
+                      <Text style={[s.identityNpub, {color: c.link}]} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                         {shortenNpub(slot.npub, {lead: 18, tail: 0})}
                       </Text>
                     </View>
                     {isActive ? (
-                      <Text style={[s.identityActive, {color: c.accent}]}>Active</Text>
+                      <Text style={[s.identityActive, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                        Active
+                      </Text>
                     ) : (
                       <View style={[s.identitySwitchBtn, {borderColor: c.border}]}>
-                        <Text style={[s.identitySwitchText, {color: c.accent}]}>Switch</Text>
+                        <Text
+                          style={[s.identitySwitchText, {color: c.accent}]}
+                          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                          Switch
+                        </Text>
                       </View>
                     )}
                   </Pressable>
@@ -886,7 +936,9 @@ export function SettingsScreen({
                   style={[s.identityAddBtn, {borderColor: c.border}]}
                   onPress={() => { setSwitcherOpen(false); onJoinAnotherCommunity(); onClose(); }}
                   android_ripple={{color: '#ffffff08'}}>
-                  <Text style={[s.identityAddText, {color: c.accent}]}>＋ Join another community</Text>
+                  <Text style={[s.identityAddText, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    ＋ Join another community
+                  </Text>
                 </Pressable>
               )}
             </ScrollView>
@@ -974,8 +1026,10 @@ export function SettingsScreen({
       <Modal visible={pinDialogVisible} transparent animationType="fade" onRequestClose={() => setPinDialogVisible(false)}>
         <Pressable style={s.pinOverlay} onPress={() => setPinDialogVisible(false)}>
           <Pressable style={[s.pinDialog, {backgroundColor: c.surface}]}>
-            <Text style={[s.pinDialogTitle, {color: c.textPrimary}]}>Confirm your PIN</Text>
-            <Text style={[s.pinDialogSub, {color: c.textSecondary}]}>
+            <Text style={[s.pinDialogTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              Confirm your PIN
+            </Text>
+            <Text style={[s.pinDialogSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               Enter your current PIN to disable the lock screen.
             </Text>
             <TextInput
@@ -991,14 +1045,20 @@ export function SettingsScreen({
               returnKeyType="done"
             />
             {pinError && (
-              <Text style={s.pinErrorText}>Incorrect PIN. Try again.</Text>
+              <Text style={s.pinErrorText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Incorrect PIN. Try again.
+              </Text>
             )}
             <View style={s.pinDialogActions}>
               <Pressable style={[s.pinDialogBtn, {backgroundColor: c.surfaceAlt}]} onPress={() => setPinDialogVisible(false)}>
-                <Text style={[s.pinDialogBtnText, {color: c.textSecondary}]}>Cancel</Text>
+                <Text style={[s.pinDialogBtnText, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Cancel
+                </Text>
               </Pressable>
               <Pressable style={[s.pinDialogBtn, {backgroundColor: colors.danger}]} onPress={() => { void confirmPinDisable(); }}>
-                <Text style={[s.pinDialogBtnText, {color: '#fff'}]}>Disable PIN</Text>
+                <Text style={[s.pinDialogBtnText, {color: '#fff'}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Disable PIN
+                </Text>
               </Pressable>
             </View>
           </Pressable>
@@ -1010,7 +1070,11 @@ export function SettingsScreen({
 }
 
 function SectionHeader({label, color}: {label: string; color: string}): React.JSX.Element {
-  return <Text style={[s.sectionLabel, {color}]}>{label}</Text>;
+  return (
+    <Text style={[s.sectionLabel, {color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+      {label}
+    </Text>
+  );
 }
 
 /**
@@ -1040,9 +1104,13 @@ function BrowserPickerSheet({
       <View style={s.identityOverlay}>
         <View style={[s.identitySheet, {backgroundColor: c.bg, borderColor: c.border}]}>
           <View style={[s.identityHeader, {borderBottomColor: c.border}]}>
-            <Text style={[s.identityTitle, {color: c.textPrimary}]}>Default browser</Text>
+            <Text style={[s.identityTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              Default browser
+            </Text>
             <Pressable onPress={onClose} hitSlop={10}>
-              <Text style={[s.identityClose, {color: c.accent}]}>Done</Text>
+              <Text style={[s.identityClose, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Done
+              </Text>
             </Pressable>
           </View>
 
@@ -1050,24 +1118,32 @@ function BrowserPickerSheet({
             {torInstalledId ? (
               <>
                 <View style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}>
-                  <Text style={s.browserGlyph}>🧅</Text>
+                  <Text style={s.browserGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🧅</Text>
                   <View style={s.identityRowBody}>
-                    <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
+                    <Text
+                      style={[s.identityName, {color: c.textPrimary}]}
+                      numberOfLines={1}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       {browsers.find(b => b.id === torInstalledId)?.label ?? 'Tor Browser'}
                     </Text>
-                    <Text style={[s.rowSub, {color: c.textSecondary}]} numberOfLines={1}>
+                    <Text
+                      style={[s.rowSub, {color: c.textSecondary}]}
+                      numberOfLines={1}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       Always used — stays anonymous over Tor
                     </Text>
                   </View>
-                  <Text style={[s.identityActive, {color: c.accent}]}>✓</Text>
+                  <Text style={[s.identityActive, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    ✓
+                  </Text>
                 </View>
-                <Text style={[s.identityEmpty, {color: c.textSecondary}]}>
+                <Text style={[s.identityEmpty, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   Tor Browser is installed, so links always open there. Uninstall it to pick another
                   browser.
                 </Text>
               </>
             ) : browsers.length === 0 ? (
-              <Text style={[s.identityEmpty, {color: c.textSecondary}]}>
+              <Text style={[s.identityEmpty, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 No browsers found. Install Tor Browser to open links privately.
               </Text>
             ) : (
@@ -1081,19 +1157,31 @@ function BrowserPickerSheet({
                       style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}
                       onPress={() => onApply(b.id)}
                       android_ripple={{color: '#ffffff10'}}>
-                      <Text style={s.browserGlyph}>{tor ? '🧅' : '🌐'}</Text>
+                      <Text style={s.browserGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                        {tor ? '🧅' : '🌐'}
+                      </Text>
                       <View style={s.identityRowBody}>
-                        <Text style={[s.identityName, {color: c.textPrimary}]} numberOfLines={1}>
+                        <Text
+                          style={[s.identityName, {color: c.textPrimary}]}
+                          numberOfLines={1}
+                          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                           {b.label}
                           {tor ? '  ★' : ''}
                         </Text>
                         <Text
                           style={[s.rowSub, {color: tor ? c.textSecondary : c.danger}]}
-                          numberOfLines={1}>
+                          numberOfLines={1}
+                          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                           {tor ? 'Stays over Tor' : 'Exits Tor via an exit node'}
                         </Text>
                       </View>
-                      {isSel ? <Text style={[s.identityActive, {color: c.accent}]}>✓</Text> : null}
+                      {isSel ? (
+                        <Text
+                          style={[s.identityActive, {color: c.accent}]}
+                          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                          ✓
+                        </Text>
+                      ) : null}
                     </Pressable>
                   );
                 })}
@@ -1102,7 +1190,9 @@ function BrowserPickerSheet({
                     style={[s.identityAddBtn, {borderColor: c.border}]}
                     onPress={() => onApply('')}
                     android_ripple={{color: '#ffffff08'}}>
-                    <Text style={[s.identityAddText, {color: c.textSecondary}]}>
+                    <Text
+                      style={[s.identityAddText, {color: c.textSecondary}]}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       Clear — ask each time
                     </Text>
                   </Pressable>
@@ -1211,19 +1301,31 @@ function ManageDataSheet({
       <View style={s.identityOverlay}>
         <View style={[s.identitySheet, {backgroundColor: c.bg, borderColor: c.border}]}>
           <View style={[s.identityHeader, {borderBottomColor: c.border}]}>
-            <Text style={[s.identityTitle, {color: c.textPrimary}]}>Manage cached data</Text>
+            <Text style={[s.identityTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              Manage cached data
+            </Text>
             <Pressable onPress={onClose} hitSlop={10}>
-              <Text style={[s.identityClose, {color: c.accent}]}>Done</Text>
+              <Text style={[s.identityClose, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Done
+              </Text>
             </Pressable>
           </View>
 
           <ScrollView style={s.identityList} showsVerticalScrollIndicator={false}>
             {/* TYPE — what to delete */}
-            <Text style={[s.sectionLabel, {color: c.textMuted, paddingHorizontal: 0}]}>WHAT TO DELETE</Text>
+            <Text
+              style={[s.sectionLabel, {color: c.textMuted, paddingHorizontal: 0}]}
+              maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              WHAT TO DELETE
+            </Text>
             <View style={[s.manageToggle, {backgroundColor: c.surfaceAlt}]}>
               <View style={s.rowBody}>
-                <Text style={[s.rowLabel, {color: c.textPrimary}]}>Rendered media cache</Text>
-                <Text style={[s.rowSub, {color: c.textSecondary}]}>Decoded pictures & Tor-fetched images</Text>
+                <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Rendered media cache
+                </Text>
+                <Text style={[s.rowSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Decoded pictures & Tor-fetched images
+                </Text>
               </View>
               <Switch
                 value={media}
@@ -1234,8 +1336,12 @@ function ManageDataSheet({
             </View>
             <View style={[s.manageToggle, {backgroundColor: c.surfaceAlt}]}>
               <View style={s.rowBody}>
-                <Text style={[s.rowLabel, {color: c.textPrimary}]}>Cached posts & events</Text>
-                <Text style={[s.rowSub, {color: c.textSecondary}]}>Received community feed history</Text>
+                <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Cached posts & events
+                </Text>
+                <Text style={[s.rowSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Received community feed history
+                </Text>
               </View>
               <Switch
                 value={events}
@@ -1246,7 +1352,11 @@ function ManageDataSheet({
             </View>
 
             {/* DATE RANGE — only meaningful for cached events */}
-            <Text style={[s.sectionLabel, {color: c.textMuted, paddingHorizontal: 0}]}>HOW FAR BACK</Text>
+            <Text
+              style={[s.sectionLabel, {color: c.textMuted, paddingHorizontal: 0}]}
+              maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              HOW FAR BACK
+            </Text>
             <View style={s.presetWrap}>
               {CACHE_RANGE_PRESETS.map(p => {
                 const active = p.key === rangeKey;
@@ -1261,14 +1371,16 @@ function ManageDataSheet({
                     onPress={() => setRangeKey(p.key)}
                     disabled={!events}
                     android_ripple={{color: '#ffffff10'}}>
-                    <Text style={[s.presetChipText, {color: active ? c.accent : c.textSecondary}]}>
+                    <Text
+                      style={[s.presetChipText, {color: active ? c.accent : c.textSecondary}]}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       {p.label}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
-            <Text style={[s.manageNote, {color: c.textMuted}]}>
+            <Text style={[s.manageNote, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               {events
                 ? count != null
                   ? `≈ ${count} cached ${count === 1 ? 'event' : 'events'} match — the newest stay. Date range applies to posts & events only.`
@@ -1285,9 +1397,13 @@ function ManageDataSheet({
               onPress={confirmAndDelete}
               disabled={nothingSelected}
               android_ripple={{color: '#ff000020'}}>
-              <Text style={[s.manageDeleteText, {color: c.danger}]}>Delete selected data</Text>
+              <Text style={[s.manageDeleteText, {color: c.danger}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Delete selected data
+              </Text>
             </Pressable>
-            <Text style={[s.manageNote, {color: c.textMuted, marginBottom: space.md}]}>
+            <Text
+              style={[s.manageNote, {color: c.textMuted, marginBottom: space.md}]}
+              maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               Your identity, drafts, unsent posts, DMs, and joined communities are never affected.
             </Text>
           </ScrollView>
@@ -1317,10 +1433,17 @@ function NavRow({
       disabled={disabled}
       android_ripple={{color: '#ffffff10'}}>
       <View style={s.rowBody}>
-        <Text style={[s.rowLabel, {color: c.textPrimary}]}>{label}</Text>
+        <Text style={[s.rowLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
       </View>
-      {value ? <Text style={[s.rowValue, {color: c.textSecondary}]} numberOfLines={1}>{value}</Text> : null}
-      <Text style={[s.rowChevron, {color: c.textMuted}]}>›</Text>
+      {value ? (
+        <Text
+          style={[s.rowValue, {color: c.textSecondary}]}
+          numberOfLines={1}
+          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+          {value}
+        </Text>
+      ) : null}
+      <Text style={[s.rowChevron, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
     </Pressable>
   );
 }

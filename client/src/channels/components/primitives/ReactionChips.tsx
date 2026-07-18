@@ -6,7 +6,7 @@
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import type {EmojiTally} from '../../reactions';
-import {colors, ctType, ctRadius, ctSpace, ctWeight} from '../../tokens';
+import {colors, ctType, ctRadius, ctSpace, ctWeight, DENSE_MAX_FONT_SCALE} from '../../tokens';
 
 export function ReactionChips({
   reactions,
@@ -29,8 +29,8 @@ export function ReactionChips({
           disabled={!onReact}
           onPress={() => onReact?.(r.emoji)}
           accessibilityLabel={`react ${r.emoji}`}>
-          <Text style={s.emoji}>{r.emoji}</Text>
-          {r.count > 0 && <Text style={[s.count, r.mine && s.countMine]}>{r.count}</Text>}
+          <Text style={s.emoji} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{r.emoji}</Text>
+          {r.count > 0 && <Text style={[s.count, r.mine && s.countMine]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{r.count}</Text>}
         </Pressable>
       ))}
     </View>
