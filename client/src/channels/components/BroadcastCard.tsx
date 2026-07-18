@@ -40,6 +40,9 @@ export interface BroadcastCardProps {
   authorGradient?: GradientSpec;
   /** Trailing node in the author header (e.g. an ADMIN badge). */
   authorTrailing?: React.ReactNode;
+  /** Private-channel-only footer author avatar — a clickable gradient circle immediately left of the
+   *  timestamp (see MessageFooter). Omit for public cards, the default — they stay byte-identical. */
+  author?: {seed: string; gradient?: GradientSpec; onPress?: () => void};
   /** Optimistic send status (channels); omit for group posts. */
   status?: SendStatus;
   /** Relay's rejection reason (when status is 'rejected'/'failed'); shown as muted subtext under "failed". */
@@ -97,6 +100,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   authorName,
   authorGradient,
   authorTrailing,
+  author,
   status,
   reason,
   onRetry,
@@ -180,6 +184,7 @@ export const BroadcastCard = React.memo(function BroadcastCard({
           : relativeTime(event.created_at) + (edited ? ' · edited' : '')}
         leading={promoted ? undefined : <ReactionChips inline reactions={reactions} onReact={onReact} />}
         trailing={<SendProgress status={status} reason={reason} onRetry={onRetry} onCancel={onCancel} size={14} />}
+        author={author}
         onMenu={() => setMenuOpen(true)}
       />
 
@@ -242,6 +247,10 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   );
 }, (prev, next) => {
   const gradSame = gradientSpecEqual(prev.authorGradient, next.authorGradient);
+  const authorSame =
+    prev.author?.seed === next.author?.seed &&
+    prev.author?.onPress === next.author?.onPress &&
+    gradientSpecEqual(prev.author?.gradient, next.author?.gradient);
   const reactSame =
     prev.reactions.length === next.reactions.length &&
     prev.reactions.every((r, i) => {
@@ -263,7 +272,8 @@ export const BroadcastCard = React.memo(function BroadcastCard({
     prev.pinnedExpanded === next.pinnedExpanded &&
     prev.showAuthor === next.showAuthor &&
     reactSame &&
-    gradSame
+    gradSame &&
+    authorSame
   );
 });
 

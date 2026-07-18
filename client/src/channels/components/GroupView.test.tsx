@@ -30,6 +30,7 @@ import Clipboard from '@react-native-clipboard/clipboard';
 import {GroupView, type GroupViewProps} from './GroupView';
 import * as displayName from '../../profile/displayName';
 import {saveSpaceEmbed, removeEmbed} from '../savedEmbeds';
+import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Event} from 'nostr-tools/pure';
 
 const ME = 'a'.repeat(64);
@@ -81,6 +82,15 @@ function allText(tree: renderer.ReactTestRenderer): string {
     .flatMap(n => (Array.isArray(n.children) ? n.children : []))
     .filter((c): c is string => typeof c === 'string')
     .join(' ');
+}
+
+// GradientAvatar is React.memo'd with the default (null) comparator, so React collapses it to a
+// "simple memo component" whose fiber `.type` is the INNER render function, not the outer memo()
+// wrapper object — findAllByType(GradientAvatar) would never match. Compare against the inner
+// function instead (same pattern as ChatBubble.test.tsx / MessageFooter.test.tsx).
+const gradientAvatarInner = (GradientAvatar as unknown as {type: React.ComponentType}).type;
+function findAvatars(tree: renderer.ReactTestRenderer) {
+  return tree.root.findAll(n => n.type === gradientAvatarInner);
 }
 
 it('renders group name, chat, and a member-count header', () => {
@@ -414,6 +424,62 @@ describe('send-status pill parity (B6)', () => {
     expect(onRetry).toHaveBeenCalledWith('m1');
     act(() => { findByLabel('Cancel').props.onPress(); });
     expect(onCancel).toHaveBeenCalledWith('m1');
+  });
+});
+
+// Private-channel card parity: a private/broadcast channel post must render IDENTICAL to a public
+// channel post (no author header, no members-bar banner) with exactly ONE addition — a clickable
+// footer author gradient circle. The old members bar ("🔐 … admin(s) … member(s)" + "🔒 Encrypted")
+// and the per-message ADMIN trailing badge are both gone; member/admin info now lives only on the
+// Manage sheet.
+describe('private-channel card parity (no members bar; footer author circle is the one addition)', () => {
+  function privateBroadcastProps(extra: Partial<GroupViewProps> = {}) {
+    return {
+      ...base(),
+      broadcast: true,
+      isPrivate: true,
+      admins: [ME, BOB], // BOB (the author below) is an admin — exercises the removed-badge path.
+      messages: [{id: 'm1', pubkey: BOB, created_at: 1, kind: 9, tags: [], content: 'hello', sig: 's'}] as Event[],
+      ...extra,
+    };
+  }
+
+  it('renders no "Members-only"/"Invite-only" banner, no admin/member counts, and no "Encrypted" pill', () => {
+    const text = allText(render(privateBroadcastProps()));
+    expect(text).not.toContain('Members-only');
+    expect(text).not.toContain('Invite-only');
+    expect(text).not.toContain('Encrypted');
+    expect(text).not.toMatch(/\d+ admins?\b/);
+  });
+
+  it('renders no per-message ADMIN trailing badge and no per-message author-header row', () => {
+    const tree = render(privateBroadcastProps());
+    expect(allText(tree)).not.toContain('ADMIN');
+    // AuthorHeader's avatar renders at ctAvatar.cardAuthor (22dp); a private/broadcast post must
+    // show none — showAuthor is now false, matching public (non-open) channel cards.
+    expect(findAvatars(tree).some(n => n.props.size === 22)).toBe(false);
+  });
+
+  it('carries the footer author-avatar circle (18dp, shape="circle"), seeded from the message author', () => {
+    const tree = render(privateBroadcastProps());
+    const footerAvatar = findAvatars(tree).find(n => n.props.shape === 'circle' && n.props.size === 18);
+    expect(footerAvatar).toBeDefined();
+  });
+
+  it('the footer author-avatar tap reuses onOpenMember with the message author\'s pubkey', () => {
+    const onOpenMember = jest.fn();
+    const tree = render(privateBroadcastProps({onOpenMember}));
+    const authorPressable = tree.root.findAll(n => n.props.accessibilityLabel === 'Author')[0];
+    expect(authorPressable).toBeDefined();
+    act(() => { authorPressable!.props.onPress(); });
+    expect(onOpenMember).toHaveBeenCalledWith(BOB);
+  });
+
+  it('renders no "Author" pressable when onOpenMember is not provided (avatar stays a plain, non-tappable circle)', () => {
+    const tree = render(privateBroadcastProps({onOpenMember: undefined}));
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'Author')).toHaveLength(0);
+    // The avatar itself still renders — just without a Pressable wrapper.
+    expect(findAvatars(tree).some(n => n.props.shape === 'circle' && n.props.size === 18)).toBe(true);
   });
 });
 

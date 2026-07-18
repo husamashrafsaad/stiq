@@ -6,6 +6,8 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
+import {GradientAvatar} from '../../../ui/GradientAvatar';
+import type {GradientSpec} from '../../../media/gradient';
 import {colors, ctType, ctSpace, DENSE_MAX_FONT_SCALE} from '../../tokens';
 
 export function MessageFooter({
@@ -16,6 +18,10 @@ export function MessageFooter({
   leading,
   /** Extra trailing node, e.g. <SendProgress/>, placed left of the ⋯. */
   trailing,
+  /** Private-channel-only: a small gradient-circle author avatar, rendered immediately left of the
+   *  time text. Wrapped in a Pressable (with hitSlop) when `onPress` is given. Omit entirely for
+   *  public cards — the footer then renders byte-identical to today's. */
+  author,
   /** ⋯ overflow menu (right). */
   onMenu,
 }: {
@@ -23,6 +29,7 @@ export function MessageFooter({
   comment?: {label: string; onPress: () => void};
   leading?: React.ReactNode;
   trailing?: React.ReactNode;
+  author?: {seed: string; gradient?: GradientSpec; onPress?: () => void};
   onMenu?: () => void;
 }): React.JSX.Element {
   return (
@@ -37,7 +44,24 @@ export function MessageFooter({
       </View>
       <View style={s.right}>
         {trailing}
-        <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{time}</Text>
+        {author ? (
+          <View style={s.authorTimeGroup}>
+            {author.onPress ? (
+              <Pressable
+                onPress={author.onPress}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Author">
+                <GradientAvatar seed={author.seed} gradient={author.gradient} shape="circle" size={18} />
+              </Pressable>
+            ) : (
+              <GradientAvatar seed={author.seed} gradient={author.gradient} shape="circle" size={18} />
+            )}
+            <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{time}</Text>
+          </View>
+        ) : (
+          <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{time}</Text>
+        )}
         {onMenu && (
           <Pressable hitSlop={8} onPress={onMenu} accessibilityLabel="message actions">
             <Text style={s.menuDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
@@ -57,6 +81,9 @@ const s = StyleSheet.create({
   },
   left: {flexDirection: 'row', alignItems: 'center', gap: ctSpace.chipGap, flexShrink: 1},
   right: {flexDirection: 'row', alignItems: 'center', gap: ctSpace.footerGap},
+  /** Tighter gap (~7dp) between the author avatar and the time text, distinct from the wider gap
+   *  the `right` row uses to separate its other clusters (trailing / this group / ⋯). */
+  authorTimeGroup: {flexDirection: 'row', alignItems: 'center', gap: 7},
   time: {fontSize: 11.5, color: colors.textMuted},
   comment: {fontSize: ctType.chipCount.fontSize, color: colors.textSecondary},
   menuDots: {fontSize: 18, color: colors.textMuted},

@@ -30,7 +30,6 @@ import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} 
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
-import {Icon} from '../../ui/icons';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, shortNpub, referencedLabel} from './primitives';
 import {shortenNpub} from '../../util/npub';
@@ -317,7 +316,6 @@ function AddPeopleScreen({
 // defeated by that alone. Compare the underlying values instead — see the comparator below.
 const MessageItem = React.memo(function MessageItem({
   item,
-  adminSet,
   currentUserPubkey,
   authored = false,
   isAdmin = false,
@@ -330,6 +328,7 @@ const MessageItem = React.memo(function MessageItem({
   onPostComment,
   getAuthorName,
   getAuthorGradient,
+  onOpenMember,
   onLookupEvent,
   onOpenRef,
   onOpenInviteLink,
@@ -354,7 +353,6 @@ const MessageItem = React.memo(function MessageItem({
   onCancel,
 }: {
   item: Event;
-  adminSet: Set<string>;
   currentUserPubkey?: string;
   /** Authored-card layout (broadcast / private channels) vs chat bubbles (group chats). */
   authored?: boolean;
@@ -378,6 +376,8 @@ const MessageItem = React.memo(function MessageItem({
   onPostComment?: (messageId: string, messagePubkey: string, messageKind: number, content: string) => void;
   getAuthorName?: (pubkey: string) => string | undefined;
   getAuthorGradient?: (pubkey: string) => GradientSpec | undefined;
+  /** Open a member's profile — reused for the broadcast card footer's author-avatar tap target. */
+  onOpenMember?: (pubkey: string) => void;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenRef?: (id: string) => void;
   /** Tap a `stiq://channel/<id>` invite card in a message body → run the in-app accept-invite flow. */
@@ -419,17 +419,22 @@ const MessageItem = React.memo(function MessageItem({
   const isMine = item.pubkey === currentUserPubkey;
   const it = interactions ?? {comments: false, reactions: false};
 
-  // Private/broadcast channel posts render the shared BroadcastCard — identical to a public channel
-  // post save for the author header (reaction chips + comment counter + tap-to-comment + edit).
+  // Private/broadcast channel posts render the shared BroadcastCard — pixel-identical to a public
+  // channel post (no author header; same reaction chips / comment counter / tap-to-comment / edit),
+  // with ONE addition: a clickable author gradient circle in the footer (private spaces only), since
+  // there's no header here to carry identity and members still need to tell posts apart / open a
+  // profile.
   if (authored) {
     return (
       <View style={s.msg}>
         <BroadcastCard
           event={item}
-          showAuthor
-          authorName={name}
-          authorGradient={getAuthorGradient?.(item.pubkey)}
-          authorTrailing={adminSet.has(item.pubkey) ? <Text style={s.adminBadgeSm} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>ADMIN</Text> : undefined}
+          showAuthor={false}
+          author={{
+            seed: npub,
+            gradient: getAuthorGradient?.(item.pubkey),
+            onPress: onOpenMember ? () => onOpenMember(item.pubkey) : undefined,
+          }}
           status={status}
           reason={reason}
           onRetry={onRetry}
@@ -480,7 +485,7 @@ const MessageItem = React.memo(function MessageItem({
     status === 'confirmed' ? '✓' : '';
   return (
     <SwipeToReply onReply={onReply ?? (() => {})} enabled={!!onReply}>
-    <View style={s.msg}>
+    <View style={s.msgBubble}>
       <ChatBubble
         mine={isMine}
         content={decodeNameHeader(item.content).text}
@@ -549,7 +554,6 @@ const MessageItem = React.memo(function MessageItem({
     prev.onCancel === next.onCancel &&
     (prev.interactions?.comments ?? false) === (next.interactions?.comments ?? false) &&
     (prev.interactions?.reactions ?? false) === (next.interactions?.reactions ?? false) &&
-    prev.adminSet.has(prev.item.pubkey) === next.adminSet.has(next.item.pubkey) &&
     prev.quote === next.quote &&
     prev.firstInRun === next.firstInRun &&
     prev.onReply === next.onReply &&
@@ -561,6 +565,7 @@ const MessageItem = React.memo(function MessageItem({
     prev.onReactEmoji === next.onReactEmoji &&
     prev.getAuthorName === next.getAuthorName &&
     prev.getAuthorGradient === next.getAuthorGradient &&
+    prev.onOpenMember === next.onOpenMember &&
     prev.onGetThread === next.onGetThread &&
     prev.onPostComment === next.onPostComment &&
     prev.onLookupEvent === next.onLookupEvent &&
@@ -947,7 +952,6 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       return (
         <MessageItem
           item={item}
-          adminSet={adminSet}
           currentUserPubkey={currentUserPubkey}
           authored={channelFeed}
           isAdmin={isAdmin}
@@ -965,6 +969,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           onPostComment={onPostChannelComment}
           getAuthorName={onGetDisplayName ?? undefined}
           getAuthorGradient={getAuthorGradient}
+          onOpenMember={onOpenMember}
           onLookupEvent={onLookupEvent}
           onOpenRef={onOpenRef}
           onOpenInviteLink={onOpenInviteLink}
@@ -997,10 +1002,10 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     // the comment inside): their real inputs (currentUserPubkey, byId) are already listed here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
-      channelFeed, byId, currentUserPubkey, adminSet, isAdmin, getMessageInteractions,
+      channelFeed, byId, currentUserPubkey, isAdmin, getMessageInteractions,
       onSetMessageInteractions, reactionEmojis, reactionTallies, onReactWithEmoji, bubbleTallies,
       commentCounts, onGetChannelThread, onPostChannelComment, onGetDisplayName, getAuthorGradient,
-      onLookupEvent, onOpenRef, stableStartEdit, onEditGroupMessage, isMember, isPrivate,
+      onOpenMember, onLookupEvent, onOpenRef, stableStartEdit, onEditGroupMessage, isMember, isPrivate,
       onEnableReplies, onOpenPromoted, promotedCounts, pinnedMessageId, onSetPinned, pinnedExpanded,
       togglePinExpand, getRowHandlers, sendStatus, sendReasons, onRetry, onCancel, firstInRun,
     ],
@@ -1267,21 +1272,6 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           )
         }
       />
-
-      {/* Private channel banner (mockup: a sunken strip under the header). A private, non-broadcast
-          space is END-TO-END ENCRYPTED — show the lock affordance so members know the relay can't
-          read it. (Broadcast spaces are public by design, so no lock.) */}
-      {isPrivate && (
-        <View style={s.privateBanner}>
-          <Text style={s.privateBannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-            🔐 {inviteOnly ? 'Invite-only' : 'Members-only'} · {admins.length} admin{admins.length === 1 ? '' : 's'} · {members.length} member{members.length === 1 ? '' : 's'}
-          </Text>
-          <View style={s.encBadge} accessibilityLabel="encrypted-badge">
-            <Icon name="🔒" size={12} />
-            <Text style={s.encBadgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Encrypted</Text>
-          </View>
-        </View>
-      )}
 
       {/* Join requests live on the MANAGE page now (quick sheet → ⚙️ Manage, badge = pending
           count) — the old inline approve/deny panel is gone (membership handoff). */}
@@ -1572,7 +1562,6 @@ const s = StyleSheet.create({
   avatar: {width: 24, height: 24, borderRadius: 12, flexShrink: 0},
   avatarXs: {width: 14, height: 14, borderRadius: 7, flexShrink: 0},
   memberId: {color: colors.textPrimary, fontSize: typeScale.label, flex: 1},
-  adminBadgeSm: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
   memberActions: {flexDirection: 'row', gap: 4, flexShrink: 0, flexWrap: 'wrap', justifyContent: 'flex-end'},
   promoteBtn: {backgroundColor: '#1a3a6b', borderRadius: radius.sm, paddingHorizontal: space.sm, paddingVertical: 3},
   promoteTxt: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
@@ -1590,7 +1579,11 @@ const s = StyleSheet.create({
   addMemberText: {color: colors.accent, fontSize: typeScale.label, fontWeight: weight.semibold},
   // Wraps the message list so the return-to-latest button floats bottom-right, above the composer.
   chatWrap: {flex: 1},
-  chat: {flex: 1, paddingHorizontal: space.md},
+  // No horizontal padding here (RC-fix: this used to double up with the broadcast/private card's own
+  // 12dp `marginHorizontal`, insetting private cards 24dp/side vs public channels' 12dp). The
+  // ChatBubble (group-chat) row supplies its own equivalent inset via `msgBubble` below so its
+  // visual inset is unchanged.
+  chat: {flex: 1},
   // ── Group info bottom sheet ──
   sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.6)'},
   infoSheet: {position: 'absolute', left: 0, right: 0, bottom: 0, maxHeight: '88%', backgroundColor: colors.bg, borderTopLeftRadius: 20, borderTopRightRadius: 20, paddingTop: 8},
@@ -1687,15 +1680,16 @@ const s = StyleSheet.create({
   sheetEditText: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
   leaveBtn: {backgroundColor: colors.surface, borderRadius: radius.md, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.border},
   leaveBtnText: {color: colors.danger, fontSize: typeScale.body, fontWeight: weight.semibold},
-  privateBanner: {flexDirection: 'row', alignItems: 'center', backgroundColor: colors.surfaceAlt, borderBottomWidth: 1, borderBottomColor: colors.border, paddingHorizontal: 16, paddingVertical: 9},
-  privateBannerText: {color: colors.textSecondary, fontSize: 12.5, flex: 1},
-  encBadge: {flexDirection: 'row', alignItems: 'center', gap: 4, backgroundColor: colors.surface, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 3, borderWidth: 1, borderColor: colors.border},
-  encBadgeText: {color: colors.accent, fontSize: typeScale.micro, fontWeight: weight.bold},
   editingBar: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 14, paddingVertical: 8, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
   editingText: {fontSize: 13, color: colors.textSecondary, fontWeight: weight.semibold},
   editingCancel: {fontSize: 13, color: colors.accent, fontWeight: weight.semibold},
   replyBar: {paddingHorizontal: 12, paddingTop: 8, paddingBottom: 2, backgroundColor: colors.surfaceAlt, borderTopWidth: 1, borderTopColor: colors.border},
+  // Broadcast/private-card row: NO horizontal padding here — the card supplies its own 12dp
+  // `marginHorizontal` (public-channel parity; see `chat` above).
   msg: {marginVertical: 4},
+  // Plain group-chat (ChatBubble) row: `chat` no longer carries horizontal padding, so this row
+  // supplies the same 12dp (`space.md`) inset ChatBubble always relied on — pixel-identical to before.
+  msgBubble: {marginVertical: 4, paddingHorizontal: space.md},
   // Delivery glyph under the user's own group-chat bubble — mirrors the DM bubble's status style.
   msgStatus: {alignSelf: 'flex-end', fontSize: 10, color: colors.textMuted, marginTop: 1, marginRight: 2},
   msgStatusFailed: {color: colors.danger},
