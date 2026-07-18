@@ -11,7 +11,7 @@
  */
 import React, {useEffect, useState} from 'react';
 import {Linking, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
-import {radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
+import {DENSE_MAX_FONT_SCALE, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {describeConnection, type ConnectionState} from '../../connection';
 import type {TransportType} from '../../tor/types';
@@ -179,14 +179,22 @@ export function ConnectionSheet({
         onPress={() => selectPreset(m)}
         android_ripple={{color: '#ffffff10'}}>
         <View style={s.presetBody}>
-          <Text style={[s.presetLabel, {color: active ? c.onAccent : c.textPrimary}]}>
+          <Text
+            style={[s.presetLabel, {color: active ? c.onAccent : c.textPrimary}]}
+            maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             {MODE_LABEL[m]}
           </Text>
-          <Text style={[s.presetDesc, {color: active ? '#ffffffcc' : c.textSecondary}]}>
+          <Text
+            style={[s.presetDesc, {color: active ? '#ffffffcc' : c.textSecondary}]}
+            maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             {MODE_DESC[m]}
           </Text>
         </View>
-        {active ? <Text style={[s.presetCheck, {color: c.onAccent}]}>✓</Text> : null}
+        {active ? (
+          <Text style={[s.presetCheck, {color: c.onAccent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+            ✓
+          </Text>
+        ) : null}
       </Pressable>
     );
   });
@@ -197,11 +205,15 @@ export function ConnectionSheet({
         <View style={[s.sheet, {backgroundColor: c.bg, borderColor: c.border}]}>
           <View style={[s.header, {borderBottomColor: c.border}]}>
             <View style={s.headerLeft}>
-              <Text style={{color: dotColor(connection, c), fontSize: 12}}>●</Text>
-              <Text style={[s.title, {color: c.textPrimary}]}>Connection</Text>
+              <Text style={{color: dotColor(connection, c), fontSize: 12}} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>●</Text>
+              <Text style={[s.title, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Connection
+              </Text>
             </View>
             <Pressable onPress={onClose} hitSlop={10}>
-              <Text style={[s.done, {color: c.accent}]}>Done</Text>
+              <Text style={[s.done, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Done
+              </Text>
             </Pressable>
           </View>
 
@@ -210,17 +222,23 @@ export function ConnectionSheet({
               // Guided ladder ON: a PRIMARY "Automatic" status card leads the sheet; the live phase
               // line narrates the real rung. The preset radios move under Advanced (escape hatch).
               <View style={[s.autoCard, {borderColor: c.accent, backgroundColor: c.accentSoft}]}>
-                <Text style={[s.autoTitle, {color: c.textPrimary}]}>
+                <Text
+                  style={[s.autoTitle, {color: c.textPrimary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   Automatic — Stiq picks the best path
                 </Text>
-                <Text style={[s.autoStatus, {color: c.textSecondary}]}>
+                <Text
+                  style={[s.autoStatus, {color: c.textSecondary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   {phase?.plainLabel ?? describeConnection(connection)}
                 </Text>
               </View>
             ) : (
               // Guided ladder OFF: today's preset-first layout, byte-identical.
               <>
-                <Text style={[s.statusLine, {color: c.textSecondary}]}>
+                <Text
+                  style={[s.statusLine, {color: c.textSecondary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   {describeConnection(connection)}
                 </Text>
                 {presetList}
@@ -228,22 +246,30 @@ export function ConnectionSheet({
             )}
 
             <Pressable style={s.advToggle} onPress={() => setAdvancedOpen(o => !o)} hitSlop={6}>
-              <Text style={[s.advToggleText, {color: c.accent}]}>Advanced</Text>
-              <Text style={[s.advChevron, {color: c.accent}]}>{advancedOpen ? '▾' : '▸'}</Text>
+              <Text style={[s.advToggleText, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Advanced
+              </Text>
+              <Text style={[s.advChevron, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{advancedOpen ? '▾' : '▸'}</Text>
             </Pressable>
 
             {advancedOpen && (
               <View style={s.advBlock}>
                 {GUIDED_AUTO_LADDER && (
                   <>
-                    <Text style={[s.advLabel, {color: c.textPrimary}]}>Choose a specific path</Text>
-                    <Text style={[s.advSub, {color: c.textSecondary}]}>
+                    <Text style={[s.advLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                      Choose a specific path
+                    </Text>
+                    <Text
+                      style={[s.advSub, {color: c.textSecondary}]}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       Override the automatic ladder with a fixed preset.
                     </Text>
                     {presetList}
                   </>
                 )}
-                <Text style={[s.advLabel, {color: c.textPrimary}]}>Transport</Text>
+                <Text style={[s.advLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Transport
+                </Text>
                 <View style={s.segmented}>
                   {TRANSPORTS.map(t => {
                     const on = transport === t;
@@ -259,7 +285,9 @@ export function ConnectionSheet({
                         ]}
                         onPress={() => selectTransport(t)}
                         android_ripple={{color: '#ffffff10'}}>
-                        <Text style={[s.segText, {color: on ? c.onAccent : c.textSecondary}]}>
+                        <Text
+                          style={[s.segText, {color: on ? c.onAccent : c.textSecondary}]}
+                          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                           {TRANSPORT_LABEL[t]}
                         </Text>
                       </Pressable>
@@ -267,8 +295,12 @@ export function ConnectionSheet({
                   })}
                 </View>
 
-                <Text style={[s.advLabel, {color: c.textPrimary}]}>Custom bridges</Text>
-                <Text style={[s.advSub, {color: c.textSecondary}]}>
+                <Text style={[s.advLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Custom bridges
+                </Text>
+                <Text
+                  style={[s.advSub, {color: c.textSecondary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   Paste obfs4 or webtunnel bridge lines (e.g. from Tor’s Telegram/email
                   distributors). Used ahead of the built-in bridges.
                 </Text>
@@ -291,11 +323,18 @@ export function ConnectionSheet({
                   multiline
                   numberOfLines={4}
                   textAlignVertical="top"
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                 />
-                <Text style={[s.hint, {color: bridgeHintColor}]}>{bv.message}</Text>
+                <Text style={[s.hint, {color: bridgeHintColor}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  {bv.message}
+                </Text>
 
-                <Text style={[s.advLabel, {color: c.textPrimary}]}>Where to get bridges</Text>
-                <Text style={[s.advSub, {color: c.textSecondary}]}>
+                <Text style={[s.advLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Where to get bridges
+                </Text>
+                <Text
+                  style={[s.advSub, {color: c.textSecondary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   Request fresh obfs4 or webtunnel bridges from Tor, then paste them above. Opens
                   outside Stiq.
                 </Text>
@@ -305,12 +344,18 @@ export function ConnectionSheet({
                     style={s.linkRow}
                     onPress={() => openBridgeSource(src.url)}
                     android_ripple={{color: '#ffffff10'}}>
-                    <Text style={[s.link, {color: c.link}]}>↗ {src.label}</Text>
+                    <Text style={[s.link, {color: c.link}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                      ↗ {src.label}
+                    </Text>
                   </Pressable>
                 ))}
 
-                <Text style={[s.advLabel, {color: c.textPrimary}]}>Connection timeout</Text>
-                <Text style={[s.advSub, {color: c.textSecondary}]}>
+                <Text style={[s.advLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Connection timeout
+                </Text>
+                <Text
+                  style={[s.advSub, {color: c.textSecondary}]}
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   Seconds to wait before giving up on an attempt. Blank = automatic.
                 </Text>
                 <TextInput
@@ -320,6 +365,7 @@ export function ConnectionSheet({
                   placeholder="auto"
                   placeholderTextColor={c.textMuted}
                   keyboardType="number-pad"
+                  maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                 />
 
                 <Pressable
@@ -331,7 +377,9 @@ export function ConnectionSheet({
                   onPress={() => onApply(buildPrefs('custom'))}
                   disabled={!bv.valid}
                   android_ripple={{color: '#ffffff20'}}>
-                  <Text style={[s.applyText, {color: bv.valid ? c.onAccent : c.textMuted}]}>
+                  <Text
+                    style={[s.applyText, {color: bv.valid ? c.onAccent : c.textMuted}]}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Apply custom
                   </Text>
                 </Pressable>

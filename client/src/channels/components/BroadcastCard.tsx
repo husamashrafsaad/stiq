@@ -18,7 +18,7 @@ import type {EmojiTally} from '../reactions';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {SendProgress} from '../../feed/components/SendProgress';
 import {decodeNameHeader} from '../../profile/displayName';
-import {colors, space, weight} from '../../ui/theme';
+import {colors, space, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {colors as ct, ctType, ctTracking, ctRadius, ctSpace, ctWeight} from '../tokens';
 import {
   MessageBody,
@@ -142,9 +142,9 @@ export const BroadcastCard = React.memo(function BroadcastCard({
     const preview = inlineMediaSummary(decodeNameHeader(event.content).text);
     return (
       <Pressable style={s.pinnedCollapsed} onPress={onTogglePinExpand}>
-        <Text style={s.pinnedLabel}>📌 Pinned</Text>
-        <Text style={s.pinnedPreview} numberOfLines={1}>{preview}</Text>
-        <Text style={s.pinnedChevron}>▾</Text>
+        <Text style={s.pinnedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>📌 Pinned</Text>
+        <Text style={s.pinnedPreview} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{preview}</Text>
+        <Text style={s.pinnedChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>▾</Text>
       </Pressable>
     );
   }
@@ -160,15 +160,15 @@ export const BroadcastCard = React.memo(function BroadcastCard({
       onPress={openTarget}>
       {isPinned && (
         <Pressable style={s.pinnedToggleRow} onPress={onTogglePinExpand} hitSlop={6}>
-          <Text style={s.pinnedLabel}>📌 Pinned</Text>
-          <Text style={s.pinnedChevron}>▴</Text>
+          <Text style={s.pinnedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>📌 Pinned</Text>
+          <Text style={s.pinnedChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>▴</Text>
         </Pressable>
       )}
       {promoted && (
         /* Channels 2.0 §4: the "✦ On the feed" frame is the reward for turning on replies. The accent
            frame IS the signal; this small-caps eyebrow names it and the whole card taps through to the
            feed thread (openTarget). Tags/label live on the feed post itself. */
-        <Text style={s.promotedEyebrow}>✦ On the feed</Text>
+        <Text style={s.promotedEyebrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✦ On the feed</Text>
       )}
       <MessageBody content={event.content} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} onOpenInviteLink={onOpenInviteLink} />
       <MessageFooter
@@ -188,33 +188,33 @@ export const BroadcastCard = React.memo(function BroadcastCard({
         <View style={s.sheetWrap}>
           <View style={s.sheetCard}>
           <Pressable style={s.menuRow} onPress={act(copyLink)}>
-            <Text style={s.menuIcon}>🔗</Text><Text style={s.menuLabel}>Copy link</Text>
+            <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔗</Text><Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Copy link</Text>
           </Pressable>
           {isMine && onEdit && !promoted && (
             <Pressable style={s.menuRow} onPress={act(onEdit)}>
-              <Text style={s.menuIcon}>✏️</Text><Text style={s.menuLabel}>Edit</Text>
+              <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️</Text><Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Edit</Text>
             </Pressable>
           )}
           {onTogglePin && (
             <Pressable style={s.menuRow} onPress={act(onTogglePin)}>
-              <Text style={s.menuIcon}>📌</Text>
-              <Text style={s.menuLabel}>{isPinned ? 'Unpin from channel' : 'Pin to channel'}</Text>
+              <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>📌</Text>
+              <Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{isPinned ? 'Unpin from channel' : 'Pin to channel'}</Text>
             </Pressable>
           )}
           {isMine && onEnableReplies && !promoted && (
             <Pressable style={s.menuRow} onPress={act(onEnableReplies)}>
-              <Text style={s.menuIcon}>💬</Text>
-              <Text style={s.menuLabel}>Turn on replies</Text>
+              <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>💬</Text>
+              <Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Turn on replies</Text>
             </Pressable>
           )}
           {onSaveToEmbed && (
             <Pressable style={s.menuRow} onPress={act(onSaveToEmbed)}>
-              <Text style={s.menuIcon}>🔖</Text><Text style={s.menuLabel}>Save to embed later</Text>
+              <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔖</Text><Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save to embed later</Text>
             </Pressable>
           )}
           {onMuteAuthor && (
             <Pressable style={s.menuRow} onPress={act(onMuteAuthor)}>
-              <Text style={s.menuIcon}>🔕</Text><Text style={s.menuLabel}>Mute this author</Text>
+              <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔕</Text><Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Mute this author</Text>
             </Pressable>
           )}
           {canModerate && onModerate && (
@@ -224,17 +224,17 @@ export const BroadcastCard = React.memo(function BroadcastCard({
                 {text: 'Cancel', style: 'cancel'},
                 {text: 'Hide', style: 'destructive', onPress: () => onModerate(event.id, event.pubkey, 'hide')},
               ]))}>
-              <Text style={s.menuIcon}>🚫</Text><Text style={[s.menuLabel, s.menuDanger]}>Hide message</Text>
+              <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🚫</Text><Text style={[s.menuLabel, s.menuDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Hide message</Text>
             </Pressable>
           )}
           {onReport && (
             <Pressable style={[s.menuRow, s.menuRowLast]} onPress={act(onReport)}>
-              <Text style={s.menuIcon}>🚩</Text><Text style={[s.menuLabel, s.menuDanger]}>Report</Text>
+              <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🚩</Text><Text style={[s.menuLabel, s.menuDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Report</Text>
             </Pressable>
           )}
           </View>
           <Pressable style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
-            <Text style={s.sheetCancelText}>Cancel</Text>
+            <Text style={s.sheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
           </Pressable>
         </View>
       </Modal>

@@ -392,6 +392,7 @@ function buildJoinCode(inviteCode, expiresAt) {
     json.pk = postKey.pubB64; json.rk = readKey.pubB64;
     json.pwk = picWriteKey.pubB64; json.prk = picReadKey.pubB64;
     json.awk = audWriteKey.pubB64; json.ark = audReadKey.pubB64;
+    json.swk = spaceWriteKey.pubB64; // space-write tokens (channels/groups/DMs spam-brake)
   }
   // Embed tag policy (compact keys) so new members get it from day one, before any relay sync.
   if (policy.communityTags.length > 0 || !policy.pinCommunityTags || !policy.allowMemberTags) {
@@ -1401,6 +1402,10 @@ let picWriteKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB
 let picReadKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
 let audWriteKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
 let audReadKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
+// Space-write token domain (tokens-everywhere): meters writes into channels / groups / DMs — the
+// bound-npub kinds the blind path deliberately excludes. A WRITE purpose: never in READ_PURPOSES, so
+// its draws carry no reader-auth and stay anonymous/uncensorable exactly like posting-token draws.
+let spaceWriteKey = {priv: privateKey, pub: issuerVerifyKey, pubB64: issuerPubKeyB64};
 if (TOKEN_DOMAIN_SEP) {
   postKey = await loadOrMintPurposeKey('post_token_key');
   readKey = await loadOrMintPurposeKey('read_token_key');
@@ -1408,7 +1413,8 @@ if (TOKEN_DOMAIN_SEP) {
   picReadKey = await loadOrMintPurposeKey('picture_read_token_key');
   audWriteKey = await loadOrMintPurposeKey('audio_write_token_key');
   audReadKey = await loadOrMintPurposeKey('audio_read_token_key');
-  console.log('[organizer] token domain separation ON — post/read + picture/audio write+read tokens use dedicated issuer keys');
+  spaceWriteKey = await loadOrMintPurposeKey('space_write_token_key');
+  console.log('[organizer] token domain separation ON — post/read + picture/audio write+read + space-write tokens use dedicated issuer keys');
 }
 
 // Verify a read-token against K_read (the issuer key when domain separation is off). Salt length 48
@@ -1491,6 +1497,19 @@ async function drawTokensForMember(payload) {
     if (!readerPubkey) {
       return {error: 'read access requires member authentication', drop: mailboxPolicy.dropInvalid};
     }
+    // Epoch-bind the reader-auth (freshness): the client stamps ['epoch', <day>] when it signs, so a
+    // captured reader-auth can't be replayed indefinitely to pass this gate as someone else. Checked
+    // against OUR clock with ±1 day tolerance — the signer's clock and ours straddle day boundaries
+    // (the draw may also sit in the mailbox across one), and strict equality would spuriously refuse
+    // an honest member at midnight. verifyReaderAuth already proved the signature covers the tag.
+    const authEpochTag = Array.isArray(payload.readerAuth?.tags)
+      ? payload.readerAuth.tags.find(t => Array.isArray(t) && t[0] === 'epoch')
+      : null;
+    const authEpoch = authEpochTag ? Number(authEpochTag[1]) : NaN;
+    const nowEpoch = Math.floor(Date.now() / 1000 / 86400);
+    if (!Number.isInteger(authEpoch) || Math.abs(authEpoch - nowEpoch) > 1) {
+      return {error: 'read access requires member authentication', drop: mailboxPolicy.dropInvalid};
+    }
     if (isReadRevoked(readerPubkey)) {
       return {error: 'read access revoked by the organizer'};
     }
@@ -1517,6 +1536,7 @@ async function drawTokensForMember(payload) {
     'picture-read': picReadKey.priv,
     'audio-write': audWriteKey.priv,
     'audio-read': audReadKey.priv,
+    'space-write': spaceWriteKey.priv,
   };
   const signKey = signKeyByPurpose[payload.purpose] || postKey.priv;
   // Serialize the read-modify-write globally (#15): the whole load→quota-check→sign→persist section
@@ -1949,6 +1969,7 @@ const server = createServer(async (req, res) => {
       picReadPubKey: TOKEN_DOMAIN_SEP ? picReadKey.pubB64 : '',
       audWritePubKey: TOKEN_DOMAIN_SEP ? audWriteKey.pubB64 : '',
       audReadPubKey: TOKEN_DOMAIN_SEP ? audReadKey.pubB64 : '',
+      spaceWritePubKey: TOKEN_DOMAIN_SEP ? spaceWriteKey.pubB64 : '',
     });
   }
 

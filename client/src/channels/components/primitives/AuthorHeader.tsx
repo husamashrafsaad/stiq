@@ -6,7 +6,7 @@ import React from 'react';
 import {StyleSheet, Text, View} from 'react-native';
 import type {GradientSpec} from '../../../media/gradient';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
-import {colors, ctType, ctWeight} from '../../tokens';
+import {colors, ctType, ctWeight, DENSE_MAX_FONT_SCALE} from '../../tokens';
 import {shortNpub} from './format';
 
 export function AuthorHeader({
@@ -27,8 +27,8 @@ export function AuthorHeader({
   return (
     <View style={s.row}>
       <GradientAvatar gradient={gradient} seed={npub} size={size} />
-      {name ? <Text style={s.name} numberOfLines={1}>{name}</Text> : null}
-      <Text style={s.npub} numberOfLines={1} ellipsizeMode="middle">{shortNpub(npub)}</Text>
+      {name ? <Text style={s.name} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text> : null}
+      <Text style={s.npub} numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(npub)}</Text>
       {trailing ? <View style={s.trailing}>{trailing}</View> : null}
     </View>
   );

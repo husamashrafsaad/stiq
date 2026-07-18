@@ -146,6 +146,44 @@ func TestDefaultLimitsBoundBoundNpubButNotBlind(t *testing.T) {
 	}
 }
 
+// TestSpaceTokenContentStillRateLimited (tokens-everywhere) locks in the fix for the rate-limiter
+// bypass: an ATTRIBUTED space event (channel message 1311, DM wrap 1059) that carries a space-write
+// stiq_token is NOT a throwaway-signed blind post, so it must STILL flow through the per-channel /
+// global-DM windows — the token is an extra spam brake, not a replacement. Only the anonymous blind
+// path is exempt from the limiter.
+func TestSpaceTokenContentStillRateLimited(t *testing.T) {
+	// A channel message (1311) carrying a space token must still be capped by the Channel window.
+	l := New(&fakeSource{limits: policy.Limits{Channel: policy.Window{Daily: 3}}})
+	tok := nostr.Tag{"stiq_token", "x"}
+	for i := 0; i < 3; i++ {
+		if reject, msg := l.RejectEvent(context.Background(), ev(1311, "alice", tok)); reject {
+			t.Fatalf("token-tagged channel message %d within the cap must admit: %s", i, msg)
+		}
+	}
+	if reject, _ := l.RejectEvent(context.Background(), ev(1311, "alice", tok)); !reject {
+		t.Fatal("a token-tagged channel message PAST the Channel cap must be rejected — the space-write token must not exempt attributed content from the rate window")
+	}
+
+	// A DM gift wrap (1059) carrying a space token must still be capped by the global DM/min window.
+	l2 := New(&fakeSource{limits: policy.Limits{DMGlobalPerMin: 2}})
+	for i := 0; i < 2; i++ {
+		if reject, msg := l2.RejectEvent(context.Background(), ev(1059, "wrapkey", tok)); reject {
+			t.Fatalf("token-tagged DM wrap %d within the global cap must admit: %s", i, msg)
+		}
+	}
+	if reject, _ := l2.RejectEvent(context.Background(), ev(1059, "wrapkey", tok)); !reject {
+		t.Fatal("a token-tagged DM wrap PAST the global DM cap must be rejected")
+	}
+
+	// Control: an ANONYMOUS blind post (kind 1, throwaway signer) carrying a token stays EXEMPT.
+	l3 := New(&fakeSource{limits: policy.Limits{Posts: policy.Window{Daily: 1}}})
+	for i := 0; i < 10; i++ {
+		if reject, _ := l3.RejectEvent(context.Background(), ev(1, "throwaway", tok)); reject {
+			t.Fatal("an anonymous blind post must remain exempt from the limiter")
+		}
+	}
+}
+
 func TestWeeklyCapAcrossDays(t *testing.T) {
 	now := time.Unix(7*secondsPerDay, 0)
 	src := &fakeSource{limits: policy.Limits{Posts: policy.Window{Weekly: 3}}}

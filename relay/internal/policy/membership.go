@@ -110,7 +110,9 @@ const spendDomain = "stiq-spend-v1"
 // v2 (P3): added codeHolderProofInvalid for the holder-bound-token spend-proof gate
 // (holderProofRequired).
 // v3: organizer content/permission codes (organizer.go) + group codes (groups.go).
-const RejectCodesVersion = 3
+// v4 (tokens-everywhere): added codeSpaceTokenRequired for the space-write token gate
+// (spaceTokensRequired).
+const RejectCodesVersion = 4
 
 // reason formats a reject reason with a stable machine-readable code prefix: "[code] prose". A new
 // client switches on the code; the existing client (and any generic Nostr client) still shows the
@@ -140,6 +142,9 @@ const (
 	// P3 holder-bound token (RejectCodesVersion 2): the positional stiq_spend proof chain failed —
 	// token 0 didn't equal event.pubkey, a proof was missing/malformed, or a schnorr verify failed.
 	codeHolderProofInvalid = "holder_proof_invalid"
+	// Tokens-everywhere (RejectCodesVersion 4): member space content (channel/group messages, DM
+	// wraps) published without space-write tokens while the community requires them.
+	codeSpaceTokenRequired = "space_token_required"
 	// weight.go
 	codeTooManyTags   = "too_many_tags"
 	codeEventTooLarge = "event_too_large"
@@ -180,6 +185,46 @@ func isBlindContentKind(kind int) bool {
 	return ok
 }
 
+// spaceContentKinds (tokens-everywhere) are the MEMBER-CONTENT kinds of channels and groups — the
+// bound-npub half of the content surface, deliberately excluded from blindContentKinds because role
+// gating + attribution need the real npub. Under spaceTokensRequired these must ALSO spend blind
+// SPACE-WRITE tokens (an all-proofs stiq_spend chain — see gateSpaceTokens), so every form of
+// content shares the feed's token economics while staying attributed:
+//   - 42:   NIP-28 channel message (defensive — this client publishes NIP-53 only)
+//   - 1311: NIP-53 live chat message (+ edits; the client's actual channel-message kind)
+//   - 9/11/12: NIP-29 group chat / thread / reply (11 defensive — no client builder today)
+// Kind 7 (reaction) is dual-natured: an h-tagged kind-7 is a GROUP reaction (bound-npub, handled
+// here via isSpaceContentKind); an untagged kind-7 is a blind feed vote and stays on the blind
+// path. DM gift wraps (1059) are gated separately in RejectEvent (ephemeral-signed, PoW branch).
+// DISJOINT from blindContentKinds (42/1311/9/11/12 appear in neither), so token routing between
+// the two chains is unambiguous by construction.
+//
+// Deliberately EXCLUDED (never token-taxed): every control-plane kind — 30311 channel create/edit,
+// 9007/9002/9008/9009 group management, 9021 join request (a joiner has no wallet yet — taxing it
+// would brick enrollment into spaces), 9022 leave, 9000/9001 add/remove, 30079 key delivery,
+// 30078 settings/invite docs, profiles/reports/lists, and the 9011 binding.
+var spaceContentKinds = map[int]struct{}{
+	42:   {}, // NIP-28 channel message (defensive)
+	1311: {}, // NIP-53 live chat message
+	9:    {}, // NIP-29 group chat
+	11:   {}, // NIP-29 group thread (defensive)
+	12:   {}, // NIP-29 group reply
+}
+
+// isSpaceContentKind reports whether the event is member SPACE content: one of the channel/group
+// message kinds, or an h-tagged kind-7 (a group reaction — the h tag scopes it to a group, which is
+// also what GroupGuard keys on). An untagged kind-7 is a blind feed vote, NOT space content.
+func isSpaceContentKind(event *nostr.Event) bool {
+	if _, ok := spaceContentKinds[event.Kind]; ok {
+		return true
+	}
+	if event.Kind == 7 {
+		_, hasH := tagValue(event, "h")
+		return hasH
+	}
+	return false
+}
+
 // maxTokenPairsPerEvent caps how many DISTINCT per-post tokens the relay will verify for one blind
 // post, bounding RSA-verification CPU per event (finding #73). It sits above any realistic weight-
 // priced cost (an event is already bounded to MaxEventBytes / MaxTagsPerEvent) yet blocks an event
@@ -206,7 +251,13 @@ type Membership struct {
 	// never mutated, so they need no lock (mirrors postingIssuers/bindingIssuers).
 	pictureWriteIssuers []*rsa.PublicKey
 	audioWriteIssuers   []*rsa.PublicKey
-	store               membership.Store
+	// spaceWriteIssuers (tokens-everywhere): the ONLY key set accepted for SPACE-WRITE tokens — the
+	// blind tokens attached to bound-npub space content (see spaceContentKinds) and DM gift wraps.
+	// Deliberately NO fallback to postingIssuers/issuers: a space token is a distinct domain, and a
+	// token-tagged space event with this unset is rejected exactly as today (the client never
+	// attaches without the advertised capability). Set once at construction; never mutated.
+	spaceWriteIssuers []*rsa.PublicKey
+	store             membership.Store
 	kinds          map[int]struct{}
 	minPoW         int // NIP-13 difficulty required on gift wraps; 0 disables DMs
 	enrollPoW      int // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
@@ -227,6 +278,13 @@ type Membership struct {
 	// bearer-token events exactly as before (token 0 need not equal event.pubkey), so this is a
 	// deliberate, clients-first migration flip — mirrors blindRequired. Guarded by mu for hot-reload.
 	holderProofRequired bool
+	// spaceTokensRequired (tokens-everywhere): when true, member space content (spaceContentKinds +
+	// DM gift wraps) MUST carry space-write tokens, closing the last unmetered write surfaces —
+	// group chat (9/11/12) has NO per-npub rate window at all today, and channel/DM windows are
+	// coarse. Control-plane kinds (join/leave/add/remove/metadata/key-delivery/settings) are never
+	// token-taxed. Ships DARK (false): tokenless space content admits exactly as before. Guarded by
+	// mu for hot-reload; a clients-first flip like blindRequired.
+	spaceTokensRequired bool
 }
 
 func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int, minPoW, enrollPoW int) *Membership {
@@ -282,6 +340,25 @@ func (m *Membership) postingKeys() []*rsa.PublicKey {
 // set leaves that domain on the general posting keys. Call once at construction.
 func (m *Membership) SetPictureWriteIssuers(issuers []*rsa.PublicKey) { m.pictureWriteIssuers = issuers }
 func (m *Membership) SetAudioWriteIssuers(issuers []*rsa.PublicKey)   { m.audioWriteIssuers = issuers }
+
+// SetSpaceWriteIssuers supplies the SPACE-WRITE token key set (tokens-everywhere): the domain that
+// meters bound-npub space content + DM wraps. An empty/nil set keeps token-tagged space events
+// rejected (no fallback — see the field doc). Call once at construction.
+func (m *Membership) SetSpaceWriteIssuers(issuers []*rsa.PublicKey) { m.spaceWriteIssuers = issuers }
+
+// SetSpaceTokensRequired toggles the space-write token requirement (tokens-everywhere): when true,
+// member space content must pay space-write tokens. false (the default) ships dark — tokenless
+// space content admits exactly as before. A deliberate clients-first flip, mirroring
+// SetBlindRequired: enable only once the community's clients attach space tokens (they do when the
+// NIP-11 capability advertises it). Safe at construction and on hot-reload.
+func (m *Membership) SetSpaceTokensRequired(v bool) {
+	m.mu.Lock()
+	m.spaceTokensRequired = v
+	m.mu.Unlock()
+}
+
+// UpdateSpaceTokensRequired is an alias used on SIGHUP hot-reload.
+func (m *Membership) UpdateSpaceTokensRequired(v bool) { m.SetSpaceTokensRequired(v) }
 
 // postingKeysForDomain returns the key set to verify a blind post against, routed by its relay-visible
 // stiq_dom claim: the per-media write issuers for `picture`/`audio` when configured, else the general
@@ -387,9 +464,18 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	if event.Kind == KindMembershipBinding {
 		return m.handleBinding(event)
 	}
-	// Gift wraps are ephemeral-signed — admit via PoW regardless of membership.
+	// Gift wraps are ephemeral-signed — admit via PoW regardless of membership. Tokens-everywhere:
+	// the wrap may ADDITIONALLY carry space-write tokens (proofs bound to the wrap's own ephemeral
+	// pubkey), and must when spaceTokensRequired — the tokens prove a member's spam budget paid for
+	// the DM without identifying the sender, closing the "PoW alone meters DMs" gap. PoW is checked
+	// FIRST (cheap, and it must not SPEND tokens for a wrap that then fails PoW — that would burn an
+	// honest retry's budget), then the token gate; both are required. Membership still can't gate a
+	// wrap, by design.
 	if event.Kind == KindGiftWrap {
-		return m.handlePoW(event, m.minPoW)
+		if reject, msg := m.handlePoW(event, m.minPoW); reject {
+			return true, msg
+		}
+		return m.gateSpaceTokens(event)
 	}
 	// Credential-exchange mailbox events are likewise ephemeral-signed (the sender is unbound
 	// during enrollment), admitted via a typically-lower enroll PoW.
@@ -407,6 +493,25 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	// read-meter could never complete end-to-end.
 	if event.Kind == KindUnlockRequest || event.Kind == KindUnlockResponse {
 		return m.handlePoW(event, m.enrollDifficulty())
+	}
+	// Space content (tokens-everywhere): member channel/group content stays bound-npub-signed (role
+	// gating + attribution) but must ALSO pay blind space-write tokens once the community requires
+	// them. Routed BEFORE the blind-token branch below: a token-tagged space kind verifies via the
+	// all-proofs space chain (its shape — npub signer, N proofs for N tokens — is structurally
+	// incompatible with handleBlindPost's token-0-signs-the-event chain), then falls through to the
+	// normal organizer/bound-npub admission, which still applies (tokens are additive, never a
+	// membership bypass). Tokenless space content with the requirement OFF admits exactly as today.
+	// Kind 7 is dual-natured (blind feed vote vs h-tagged group reaction) and kind 7 IS a blind
+	// content kind, so an h-tagged kind-7 keeps its LEGACY routing (blind path / blindRequired)
+	// until space tokens are actually enforced. Without this guard, a bound member in any group
+	// could h-tag feed votes to slip past blindRequired + the token budget + the rate limiter
+	// (kind 7 → catNone) while the feature is dark — a vote-inflation channel. Once enforcement is
+	// on, an h-tagged reaction pays space tokens instead: metered either way, never free.
+	if isSpaceContentKind(event) && (event.Kind != 7 || m.spaceTokensEnforced()) {
+		if reject, msg := m.gateSpaceTokens(event); reject {
+			return true, msg
+		}
+		return m.admitAttributed(event)
 	}
 	// Blind post (PLAN.md §3.6 generalized to all content): an allow-listed content kind signed
 	// by a throwaway key and carrying a per-post anti-spam token. Admit iff the token verifies
@@ -429,10 +534,15 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	if blindReq && isBlindContentKind(event.Kind) {
 		return true, reason(codeTokenRequired, "blocked: this community requires a posting token for this content")
 	}
-	// Organizer keys are privileged: admitted without a bound credential so the organizer can
-	// publish moderation config (roster, limits, tag policy). Still subject to the kind
-	// allow-list. The ConfigHolder gate (next in the reject chain) further restricts which
-	// `stiq:` config `d` tags they may write.
+	return m.admitAttributed(event)
+}
+
+// admitAttributed is the bound-npub admission tail shared by ordinary attributed kinds and
+// (post-token-gate) space content: organizer keys are privileged — admitted without a bound
+// credential so the organizer can publish moderation config (roster, limits, tag policy), still
+// subject to the kind allow-list (the ConfigHolder gate further restricts `stiq:` config `d`
+// tags); bound members are admitted for allow-listed kinds; everyone else is refused.
+func (m *Membership) admitAttributed(event *nostr.Event) (reject bool, msg string) {
 	m.mu.RLock()
 	_, isOrg := m.organizers[event.PubKey]
 	m.mu.RUnlock()
@@ -716,6 +826,128 @@ func (m *Membership) checkHolderProof(event *nostr.Event, creds []membership.Cre
 func hasToken(event *nostr.Event) bool {
 	_, ok := tagValue(event, tagToken)
 	return ok
+}
+
+// spaceTokensEnforced reports whether the space-write token requirement is live: the operator
+// flipped spaceTokensRequired AND supplied the space-write issuer keys. Both are needed — the flag
+// without keys could never be satisfied and would brick every space.
+func (m *Membership) spaceTokensEnforced() bool {
+	m.mu.RLock()
+	required := m.spaceTokensRequired
+	m.mu.RUnlock()
+	return required && len(m.spaceWriteIssuers) > 0
+}
+
+// gateSpaceTokens is the tokens-everywhere admission gate for member space content (channel/group
+// messages, h-tagged group reactions, DM gift wraps). It is ADDITIVE: the caller still runs the
+// normal admission for the event's shape afterwards (bound-npub tail, or the gift-wrap PoW gate).
+//
+//   - No tokens attached: admit when enforcement is off (dark — byte-identical to today); reject
+//     with codeSpaceTokenRequired when on.
+//   - Tokens attached: they MUST verify against the space-write issuer keys and carry a FULL
+//     all-proofs stiq_spend chain, then be spent — junk tokens are never a free rider (a token-
+//     tagged event short-circuits the per-npub rate limiter, so unverified tokens would otherwise
+//     be a rate-limit bypass). With no space keys configured a token-tagged space event is
+//     rejected, mirroring how handleBlindPost's kind gate rejected these before this feature.
+//
+// The space chain differs from the blind chain in exactly one structural rule: the event is signed
+// by the member's npub (or the wrap's ephemeral key) — NO token equals event.pubkey — so EVERY
+// token carries an explicit proof (len(proofs) == len(tokens)), each a BIP-340 signature over
+// spendMessage(event.pubkey) under that token's x-only pubkey. There is no dark/bearer mode for
+// this chain: it is born holder-bound (no legacy clients exist to migrate).
+//
+// NOTE on spend timing: like handleBlindPost, tokens are spent here (membership runs before the
+// GroupGuard role checks), so an event later refused by GroupGuard has still paid. The client
+// prevents that (it knows its roles before posting), matching the blind path's semantics.
+func (m *Membership) gateSpaceTokens(event *nostr.Event) (reject bool, msg string) {
+	if !hasToken(event) {
+		if m.spaceTokensEnforced() {
+			return true, reason(codeSpaceTokenRequired, "blocked: this community requires a space token for this content")
+		}
+		return false, ""
+	}
+	if len(m.spaceWriteIssuers) == 0 {
+		return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d does not accept tokens here", event.Kind))
+	}
+	m.mu.RLock()
+	bytesPerToken := m.bytesPerToken
+	m.mu.RUnlock()
+	need := TokenCost(event, bytesPerToken)
+
+	creds := extractCredentials(event)
+	if len(creds) == 0 {
+		return true, reason(codeTokenMalformed, "blocked: malformed space token")
+	}
+	// De-duplicate by TokenID BEFORE any RSA verification, exactly like handleBlindPost (findings
+	// #36/#73): a token repeated N times counts once and is verified once.
+	distinct := make([]membership.Credential, 0, len(creds))
+	seen := make(map[string]struct{}, len(creds))
+	for _, cred := range creds {
+		id := membership.TokenID(cred.Token)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		distinct = append(distinct, cred)
+	}
+	if len(distinct) > maxTokenPairsPerEvent {
+		return true, reason(codeTooManyTokens, fmt.Sprintf("blocked: too many distinct tokens (%d, max %d)", len(distinct), maxTokenPairsPerEvent))
+	}
+	ids := make([]string, 0, len(distinct))
+	for _, cred := range distinct {
+		if !membership.VerifyAny(m.spaceWriteIssuers, cred) {
+			return true, reason(codeTokenInvalid, "blocked: invalid space token")
+		}
+		ids = append(ids, membership.TokenID(cred.Token))
+	}
+	if len(ids) < need {
+		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids)))
+	}
+	// The all-proofs holder chain — verified BEFORE spending so a failed proof never burns a token.
+	if reject, msg := checkAllSpendProofs(event, creds); reject {
+		return true, msg
+	}
+	if err := m.store.SpendAllForEvent(ids[:need], event.ID); err != nil {
+		if errors.Is(err, membership.ErrTokenSpent) {
+			return true, reason(codeTokenSpent, "blocked: token already spent")
+		}
+		return true, reason(codeRecordTokenError, "error: could not record token")
+	}
+	return false, ""
+}
+
+// checkAllSpendProofs verifies the tokens-everywhere spend-proof chain: EVERY positional token i
+// must carry a stiq_spend proof at proofs[i] — a BIP-340 signature over spendMessage(event.pubkey)
+// under that token's x-only pubkey — because the event's signer is the member's npub (or a DM
+// wrap's ephemeral key), never a token. Contrast checkHolderProof (blind path), where token 0 IS
+// the signer and is proof-free. Strict counting closes the free-byte channel exactly as there:
+// stiq_spend tags are weight-exempt, so the RAW tag count (spendTagCount — including undecodable
+// base64 padding) must equal the token count, and every proof must decode and verify. O(n): one
+// schnorr verify per token, positionally paired — never an any-proof-matches-any-token search.
+func checkAllSpendProofs(event *nostr.Event, creds []membership.Credential) (reject bool, msg string) {
+	if len(creds) > maxTokenPairsPerEvent {
+		return true, reason(codeHolderProofInvalid, "blocked: too many holder proofs")
+	}
+	proofs := extractSpendProofs(event)
+	if spendTagCount(event) != len(creds) || len(proofs) != len(creds) {
+		return true, reason(codeHolderProofInvalid, "blocked: space proof count mismatch")
+	}
+	evPub, err := hex.DecodeString(event.PubKey)
+	if err != nil || len(evPub) != 32 {
+		return true, reason(codeHolderProofInvalid, "blocked: malformed event pubkey")
+	}
+	digest := spendMessage(evPub)
+	for i, cred := range creds {
+		pub, err := schnorr.ParsePubKey(cred.Token)
+		if err != nil {
+			return true, reason(codeHolderProofInvalid, "blocked: invalid token holder pubkey")
+		}
+		sig, err := schnorr.ParseSignature(proofs[i])
+		if err != nil || !sig.Verify(digest[:], pub) {
+			return true, reason(codeHolderProofInvalid, "blocked: invalid token holder proof")
+		}
+	}
+	return false, ""
 }
 
 func (m *Membership) handleBinding(event *nostr.Event) (reject bool, msg string) {

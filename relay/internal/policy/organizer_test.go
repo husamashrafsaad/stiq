@@ -575,13 +575,14 @@ func TestModLimitsWeeklyCapAcrossDays(t *testing.T) {
 	}
 }
 
-// TestRejectCodesVersionIsThree pins the machine-readable reject-code vocabulary version at 3 from
-// inside the policy package (the NIP-11 advertisement in relayapp is pinned separately). A client
-// switches on this exact number to decide whether it can trust the code-table retryable decision,
-// so an accidental revert/bump must fail loudly here.
-func TestRejectCodesVersionIsThree(t *testing.T) {
-	if RejectCodesVersion != 3 {
-		t.Fatalf("RejectCodesVersion = %d, want 3 (v3: organizer content/permission + group codes)", RejectCodesVersion)
+// TestRejectCodesVersionIsFour pins the machine-readable reject-code vocabulary version at 4 from
+// inside the policy package (the NIP-11 advertisement in relayapp is pinned separately). v4 added
+// codeSpaceTokenRequired (tokens-everywhere). A client switches on this exact number to decide
+// whether it can trust the code-table retryable decision, so an accidental revert/bump must fail
+// loudly here.
+func TestRejectCodesVersionIsFour(t *testing.T) {
+	if RejectCodesVersion != 4 {
+		t.Fatalf("RejectCodesVersion = %d, want 4 (v4: space-token code)", RejectCodesVersion)
 	}
 }
 

@@ -10,7 +10,7 @@ import {decodeGradient, type GradientSpec} from '../../../media/gradient';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {decodeNameHeader} from '../../../profile/displayName';
 import {paragraphAlign} from '../../../ui/textDirection';
-import {colors} from '../../tokens';
+import {colors, DENSE_MAX_FONT_SCALE} from '../../tokens';
 import {npubFor, shortNpub, relTimeShort} from './format';
 import {resolveAuthor} from '../../../blind/identity';
 
@@ -48,9 +48,9 @@ export function CommentThread({
               <GradientAvatar gradient={gradient} seed={npub} size={32} radius={6} />
               <View style={s.bodyWrap}>
                 <View style={s.authorRow}>
-                  {name ? <Text style={s.authorName} numberOfLines={1}>{name}</Text> : null}
-                  <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(npub, 10, 4)}</Text>
-                  <Text style={s.time}>{relTimeShort(node.event.created_at)}</Text>
+                  {name ? <Text style={s.authorName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text> : null}
+                  <Text style={s.authorNpub} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(npub, 10, 4)}</Text>
+                  <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relTimeShort(node.event.created_at)}</Text>
                 </View>
                 {/* Comment body is user content → align to its first-strong direction. */}
                 <Text style={[s.content, paragraphAlign(body)]}>{body}</Text>
@@ -65,7 +65,7 @@ export function CommentThread({
                       {text: 'Hide', style: 'destructive', onPress: () => onModerate(node.event.id, author.pubkey, 'hide')},
                     ])
                   }>
-                  <Text style={s.modAction}>Hide</Text>
+                  <Text style={s.modAction} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Hide</Text>
                 </Pressable>
               </View>
             )}

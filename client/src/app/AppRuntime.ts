@@ -24,7 +24,11 @@ import {
   MEDIA_PURPOSES,
   type MediaPurpose,
 } from '../blind/mediaWallets';
-import {BlindSigner, BlindTokensExhausted} from '../blind/blindSigner';
+import {SpaceWallet, spaceWalletStorageKeys} from '../blind/spaceWallet';
+import {buildSpaceTokenTags} from '../blind/spaceProofs';
+import type {Token} from '../blind/wallet';
+import {BlindSigner, BlindTokensExhausted, type MediaTokenRouter} from '../blind/blindSigner';
+import {detectImageType} from '../media/image';
 import {
   setActiveCommunityKey,
   decodeCommunityKey,
@@ -47,9 +51,10 @@ import {
   isUnattributedBlindPost,
   warmAuthorResolutionCold,
 } from '../blind/identity';
-import {runTokenDraw} from '../blind/drawExchange';
+import {runTokenDraw, type DrawPurpose} from '../blind/drawExchange';
+import {base64ToBytes} from '../util/base64';
 import {runReadUnlock} from '../blind/readUnlock';
-import {setBytesPerToken} from '../blind/tokenCost';
+import {setBytesPerToken, tokenCost} from '../blind/tokenCost';
 import {currentEpoch} from '../blind/protocol';
 import {detectDoubleSpends} from '../blind/doubleSpend';
 import {buildSpendWitness, parseSpendWitness, verifySpendWitness} from '../blind/spendWitness';
@@ -586,6 +591,16 @@ export interface AppRuntimeDeps {
    */
   drawTokensNow?: () => Promise<boolean>;
   /**
+   * Open a fresh dedicated Tor socket to the ACTIVE relay for a token draw (tokens-everywhere).
+   * Provided by the host (which owns the Tor manager + active relay URL), mirroring the `connect`
+   * factory the host passes to {@link unlockContentEpoch}/{@link ensureWriteEpoch} — but exposed as a
+   * dep so the runtime can stock the AUXILIARY wallets (space-write, media-write) from
+   * {@link stockAuxiliaryWallets} and the space pre-sign hook without a connect arg threaded through
+   * every publish. Absent in tests / non-Tor builds → the auxiliary sweep and on-demand space draw
+   * are simply skipped (the wallets stay at whatever the proactive path last stocked).
+   */
+  connectForDraw?: () => RelaySocket;
+  /**
    * Fetch the active relay's NIP-11 information document (parsed JSON) over Tor. Provided by the
    * host, which owns the Tor manager + the active relay URL and converts it to the http(s) NIP-11
    * endpoint (`Accept: application/nostr+json`). The runtime calls it ONCE per relay (re)connect to
@@ -849,6 +864,24 @@ const MINT_PROBE_BLOB: Event = {
   created_at: 0,
 };
 
+/**
+ * Sniff whether a media-blob payload (base64) is an IMAGE by its leading magic bytes — the picture
+ * vs audio split the Phase-4d media router keys on. Decodes only the first few bytes (enough for
+ * every image magic number), so it never materializes the whole payload. Any decode failure or
+ * non-image magic ⇒ false (treated as audio), which is the safe default: an audio blob paying from
+ * the audio wallet, or (if that domain is off) from the post wallet.
+ */
+function payloadLooksLikeImage(base64Payload: string): boolean {
+  // 16 base64 chars decode to 12 bytes — enough for the longest magic (RIFF/WEBP at offset 8..11).
+  const head = base64Payload.slice(0, 16);
+  if (head.length < 16) return false;
+  try {
+    return detectImageType(base64ToBytes(head)) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export class AppRuntime {
   /**
    * The active identity. Reassigned on a community switch (each community binds its own KeyRing
@@ -887,6 +920,11 @@ export class AppRuntime {
    *  to the active slot in lock-step with the posting/read wallets and only drawn/spent once token
    *  domain separation + content sealing are on. Null on builds without secure storage. */
   private mediaWallets: Map<MediaPurpose, EpochWallet> | null = null;
+  /** Blind SPACE-WRITE-token wallet (tokens-everywhere — SHIPS DARK). Meters bound-npub space content
+   *  (channels/groups/DMs); a separate metered pool from posting/read/media, rebound to the active
+   *  slot in lock-step and only drawn/spent once the relay advertises `space_tokens_required`. Null on
+   *  builds without secure storage. */
+  private spaceWallet: SpaceWallet | null = null;
   /** The organizer's announced CURRENT content epoch (kind-30078 stiq:content-epoch) — the window new
    *  posts seal under (censorable reads, #4). Null until the organizer runs content sealing. Read by
    *  {@link ensureWriteEpoch} to provision the write key so seal-on-write works. */
@@ -1105,6 +1143,20 @@ export class AppRuntime {
    */
   private readonly _spaceKeyCache = new Map<string, Uint8Array>();
   private readonly _spaceEpoch = new Map<string, number>();
+  /**
+   * Per-space snapshot of the last-seen member set (from the relay's 39002 list), for the
+   * censorable-space-reads rekey (tokens-everywhere): when a member DISAPPEARS from a private space
+   * we OWN, we rotate the SpaceKey so the departed member can't read future messages — closing the
+   * gap where a VOLUNTARY leaver (9022, which unlike a kick never triggered a rotation) kept the
+   * current key. Session-only (rebuilt from the relay's 39002 stream); cleared on switch/wipe.
+   */
+  private readonly _spaceMemberSnapshot = new Map<string, Set<string>>();
+  /**
+   * Pubkeys we ALREADY rotated the key away from (via {@link rotateSpaceKey}) this session, per
+   * space. The 39002-shrink rekey skips these so a kick — which rotates immediately in
+   * kickGroupMember — never double-rotates when its resulting member-list shrink arrives.
+   */
+  private readonly _rotatedOut = new Map<string, Set<string>>();
   /**
    * Decrypted-PLAINTEXT cache for private-space messages (finding #4), keyed by event id. A NIP-44
    * decrypt of an immutable event always yields the same plaintext, so we run decryptForSpace at most
@@ -1547,7 +1599,11 @@ export class AppRuntime {
       // Four per-media budgets (asks #3/#4, ship dark) — rebound per-slot in rebuildIdentity in
       // lock-step with the posting/read wallets; only drawn/spent once domain separation + sealing on.
       this.mediaWallets = makeMediaWallets(deps.secureStorage);
-      this.contentSigner = new BlindSigner(this.identity, this.wallet);
+      // Space-write wallet (tokens-everywhere, dark) — rebound per-slot in rebuildIdentity in
+      // lock-step with the other wallets; only drawn/spent once the relay requires space tokens.
+      this.spaceWallet = new SpaceWallet(deps.secureStorage);
+      this.identity.setPreSignHook(unsigned => this.spaceTokenTagsFor(unsigned));
+      this.contentSigner = new BlindSigner(this.identity, this.wallet, u => this.routeMediaToken(u));
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
       this.keyRing = new KeyRing(deps.secureStorage);
@@ -1820,6 +1876,11 @@ export class AppRuntime {
     this.mediaWallets = this.deps.secureStorage
       ? makeMediaWallets(this.deps.secureStorage, this.activeSlotId ?? '')
       : null;
+    // The space-write wallet is per-account for the same reasons; rebind it to the active slot in
+    // lock-step. Its K_spacewrite fingerprint is bound later in loadActiveCommunityPolicy.
+    this.spaceWallet = this.deps.secureStorage
+      ? new SpaceWallet(this.deps.secureStorage, this.activeSlotId ?? '')
+      : null;
     // Bind the private-space E2E key store to the active ACCOUNT too, so store/load/hydrate of space
     // keys read the current slot's namespace — an account never decrypts a private space that a sibling
     // account (or a prior identity) joined. Cleared to the legacy layout when un-enrolled.
@@ -1828,7 +1889,14 @@ export class AppRuntime {
     // swap (enrollment / community switch) never leaves it signing with a stale, wrong-slot identity
     // (which would read no key → "no key enrolled" on the next post) or spending the wrong wallet.
     this.contentSigner =
-      this.identity && this.wallet ? new BlindSigner(this.identity, this.wallet) : null;
+      this.identity && this.wallet
+        ? new BlindSigner(this.identity, this.wallet, u => this.routeMediaToken(u))
+        : null;
+    // Install the space-token pre-sign hook on the fresh identity (tokens-everywhere, dark). Bound
+    // in lock-step so a slot swap never leaves it spending the wrong slot's space wallet. The hook
+    // returns null for every non-space kind and whenever enforcement is off, so signing is unchanged
+    // until an operator flips space_tokens_required.
+    this.identity?.setPreSignHook(unsigned => this.spaceTokenTagsFor(unsigned));
   }
 
   /**
@@ -2204,6 +2272,232 @@ export class AppRuntime {
   /** How many unspent posting tokens the wallet holds (0 when not blind / not enrolled). */
   async walletBalance(): Promise<number> {
     return this.wallet ? this.wallet.count() : 0;
+  }
+
+  // ── WalletHub: the ONE scheduler for every AUXILIARY token domain (tokens-everywhere) ─────────
+  //
+  // The posting wallet keeps its own proactive + low-water + on-exhaustion machinery (drawTokens /
+  // feedSigner / maybeRefillWallet) untouched. The auxiliary domains — space-write, and the media
+  // WRITE domains — are stocked by ONE pass here so the device does the least work: a single
+  // sequential sweep over only the ACTIVE domains (gated by relay caps), each drawing over the same
+  // caller-supplied Tor connect factory, each below its own low-water line. Inactive domains cost
+  // nothing (no draw, no socket). Pre-stocking ahead of need is also the SECURE choice: it breaks
+  // the timing correlation a just-in-time draw would create between a credential-authenticated draw
+  // and the later (blind) spend. Read domains stay lazy (drawn on unlock) — unchanged.
+
+  /** Space-write batch: smaller than posting (a member sends fewer channel/group/DM messages than
+   *  feed posts+votes+comments), still enough that one sweep lasts a good while. */
+  private static readonly SPACE_DRAW_BATCH = 50;
+  /** Media-write batch: media is the rarest write, so the smallest batch. */
+  private static readonly MEDIA_DRAW_BATCH = 25;
+  /** Below this many tokens an auxiliary wallet is topped up on the next sweep. */
+  private static readonly AUX_LOW_WATER = 10;
+
+  /** Guards the auxiliary sweep so overlapping relay syncs / foregrounds don't stack draws. */
+  private _auxStockInFlight = false;
+
+  /**
+   * Top up every ACTIVE auxiliary token wallet that has fallen below its low-water line, in one
+   * background sweep. Called from the host on relay sync/foreground alongside the posting top-up,
+   * with a fresh Tor `connect` factory. A no-op (draws nothing, opens no socket) for a domain whose
+   * relay capability is off — so with today's caps this returns immediately. Never throws into the
+   * caller; a failed domain is retried on the next sweep.
+   */
+  async stockAuxiliaryWallets(connect: () => RelaySocket): Promise<void> {
+    if (this._auxStockInFlight) return;
+    this._auxStockInFlight = true;
+    try {
+      const caps = this._relayCaps.enforcedFlags;
+      // Build the active-domain worklist. Each entry names its wallet, purpose, and batch size.
+      const jobs: {wallet: EpochWallet | null; purpose: DrawPurpose; batch: number}[] = [];
+      if (caps.spaceTokensRequired) {
+        jobs.push({wallet: this.spaceWallet, purpose: 'space-write', batch: AppRuntime.SPACE_DRAW_BATCH});
+      }
+      const media = this._relayCaps.mediaWriteDomains;
+      if (media.picture) {
+        jobs.push({wallet: this.mediaWallets?.get('picture-write') ?? null, purpose: 'picture-write', batch: AppRuntime.MEDIA_DRAW_BATCH});
+      }
+      if (media.audio) {
+        jobs.push({wallet: this.mediaWallets?.get('audio-write') ?? null, purpose: 'audio-write', batch: AppRuntime.MEDIA_DRAW_BATCH});
+      }
+      // Sequential (not parallel): one Tor round-trip at a time is gentler on the device and the
+      // circuit, and these are background top-ups with no user waiting. Each is independently
+      // low-water-gated so a well-stocked domain is skipped for free.
+      for (const job of jobs) {
+        if (!job.wallet) continue;
+        try {
+          if ((await job.wallet.count()) >= AppRuntime.AUX_LOW_WATER) continue;
+          await this.drawForWallet(connect, job.wallet, job.purpose, job.batch);
+        } catch {
+          // best-effort per domain — a later sweep retries
+        }
+      }
+    } finally {
+      this._auxStockInFlight = false;
+    }
+  }
+
+  /**
+   * Draw `count` tokens of `purpose` into `wallet` from the organizer over Tor. The generalized core
+   * of {@link drawTokens} (which stays the posting-specific entry point, adding drainPendingPosts):
+   * blinds under the purpose's issuer key (space-write / media-write, falling back to the enrollment
+   * key), presents the K_enroll credential, and deposits the batch. WRITE purposes only — never
+   * attaches a reader-auth, so these draws stay anonymous exactly like posting draws.
+   */
+  private async drawForWallet(
+    connect: () => RelaySocket,
+    wallet: EpochWallet,
+    purpose: DrawPurpose,
+    count: number,
+  ): Promise<{ok: boolean; drawn: number; error?: string}> {
+    if (!this.identity || !this.communities) return {ok: false, drawn: 0, error: 'not enrolled'};
+    const active = await this.communities.active();
+    if (!active?.organizerPubkey) return {ok: false, drawn: 0, error: 'no organizer mailbox'};
+    const credential = await this.identity.credential();
+    if (!credential) return {ok: false, drawn: 0, error: 'no membership credential'};
+    const epoch = currentEpoch();
+    const res = await runTokenDraw({
+      connect,
+      community: {
+        relayUrl: active.relayUrl,
+        issuerPublicKey: active.issuerPublicKey ?? '',
+        organizerPubkey: active.organizerPubkey,
+        postIssuerPublicKey: active.postIssuerPublicKey,
+        readIssuerPublicKey: active.readIssuerPublicKey,
+        picWriteIssuerPublicKey: active.picWriteIssuerPublicKey,
+        picReadIssuerPublicKey: active.picReadIssuerPublicKey,
+        audWriteIssuerPublicKey: active.audWriteIssuerPublicKey,
+        audReadIssuerPublicKey: active.audReadIssuerPublicKey,
+        spaceWriteIssuerPublicKey: active.spaceWriteIssuerPublicKey,
+      },
+      purpose,
+      blindRsa: new RealBlindRsa(),
+      credential,
+      epoch,
+      count,
+      powDifficulty: this._relayCaps.enrollPow,
+      capsSchemaVersion: this._relayCaps.schemaVersion,
+    });
+    if (!res.ok) return {ok: false, drawn: 0, error: res.error};
+    await wallet.add(epoch, res.tokens);
+    return {ok: true, drawn: res.tokens.length};
+  }
+
+  /**
+   * The bound-npub SPACE content kinds that pay space-write tokens under enforcement — MUST match
+   * the relay's spaceContentKinds + h-tagged-kind-7 rule (policy/membership.go). Channel messages
+   * (1311/42), group chat/thread/reply (9/11/12), and an h-tagged group reaction (kind 7). An
+   * UNTAGGED kind 7 is a blind feed vote and stays on the blind path.
+   */
+  private static isSpaceContentKind(unsigned: {kind: number; tags?: string[][]}): boolean {
+    switch (unsigned.kind) {
+      case 42:
+      case 1311:
+      case 9:
+      case 11:
+      case 12:
+        return true;
+      case 7:
+        return (unsigned.tags ?? []).some(t => t[0] === 'h');
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * The pre-sign hook installed on {@link Identity} (tokens-everywhere, SHIPS DARK). For a bound-npub
+   * SPACE content kind, when the relay requires space tokens, it spends the weight-priced cost from
+   * the space wallet (drawing a fresh batch over Tor and retrying once if the wallet is short — the
+   * same invisible safety net as feedSigner) and returns the all-proofs token chain bound to the
+   * member's npub. Returns null for every other kind, and whenever enforcement is off, so signing is
+   * byte-identical until an operator flips `space_tokens_required`.
+   *
+   * The event stays npub-signed (roles + attribution intact); the tokens prove the spam price was
+   * paid without revealing whose. Attaches BEFORE finalize (Identity.sign appends these tags, so
+   * they're covered by the id + signature; the proofs bind to the member pubkey, fixed up front).
+   *
+   * FAIL-LOUD on genuine exhaustion (organizer allowance spent): throws so the write surfaces as
+   * failed rather than posting tokenless (which the relay would reject anyway). Mirrors a feed post.
+   */
+  private async spaceTokenTagsFor(unsigned: {kind: number; content?: string; tags?: string[][]}): Promise<string[][] | null> {
+    if (!this._relayCaps.enforcedFlags.spaceTokensRequired) return null;
+    if (!AppRuntime.isSpaceContentKind(unsigned)) return null;
+    if (!this.spaceWallet || !this.identity) return null;
+    const need = tokenCost(unsigned.content ?? '', unsigned.tags ?? [], this._relayCaps.enforcedFlags.bytesPerToken);
+    const tokens = await this.spendSpaceTokens(need);
+    const {pubkey} = await this.identity.info();
+    return buildSpaceTokenTags(tokens, pubkey);
+  }
+
+  /**
+   * Spend `need` space-write tokens, drawing a fresh batch over Tor and retrying once when the wallet
+   * is short (the invisible safety net feedSigner uses). Throws on genuine exhaustion (organizer
+   * allowance spent) so the write surfaces as failed rather than going out tokenless. Shared by the
+   * space content pre-sign hook and the DM-wrap token attach.
+   */
+  private async spendSpaceTokens(need: number): Promise<Token[]> {
+    if (!this.spaceWallet) throw new Error('space wallet unavailable');
+    let tokens = await this.spaceWallet.spendMany(need);
+    if (!tokens) {
+      // Wallet short: draw a fresh batch over a dedicated Tor socket, then retry the spend once. The
+      // connect factory throws when the relay isn't up yet — treat that as "couldn't draw" (the
+      // exhaustion error below then surfaces the failed send) rather than crashing the sign path.
+      try {
+        const connect = this.deps.connectForDraw;
+        if (connect) {
+          await this.drawForWallet(connect, this.spaceWallet, 'space-write', AppRuntime.SPACE_DRAW_BATCH);
+          tokens = await this.spaceWallet.spendMany(need);
+        }
+      } catch {
+        // no draw socket available — fall through to the exhaustion error
+      }
+    }
+    if (!tokens) throw new Error('out of space tokens (organizer allowance spent) — message not sent');
+    return tokens;
+  }
+
+  /**
+   * DM-wrap token attach (tokens-everywhere, SHIPS DARK). Passed to {@link Identity.sealDM}/
+   * {@link Identity.sealDmReaction}, which forward it to mineGiftWrap AFTER minting the wrap's
+   * ephemeral key: it spends the weight-priced cost of the wrap from the space wallet and returns the
+   * all-proofs token chain bound to the WRAP's ephemeral pubkey (the wrap's own signer), so the DM
+   * pays the same anti-spam price as any space write while staying unattributable — the tokens prove
+   * a member paid, never who. Returns [] (no tags) whenever enforcement is off, so DMs are unchanged.
+   */
+  private dmTokenAttach = async (
+    wrapPubkeyHex: string,
+    weighable: {content: string; tags: string[][]},
+  ): Promise<string[][]> => {
+    if (!this._relayCaps.enforcedFlags.spaceTokensRequired || !this.spaceWallet) return [];
+    const need = tokenCost(weighable.content, weighable.tags, this._relayCaps.enforcedFlags.bytesPerToken);
+    const tokens = await this.spendSpaceTokens(need);
+    return buildSpaceTokenTags(tokens, wrapPubkeyHex);
+  };
+
+  /**
+   * Media token router injected into {@link BlindSigner} (Phase 4d, SHIPS DARK). For a kind-30351
+   * media blob, when the relay advertises the matching media WRITE domain, returns that domain's
+   * dedicated wallet + `stiq_dom` value so the blob's tokens are drawn under (and verified against)
+   * the picture/audio write key instead of the general posting key — letting the organizer meter and
+   * price media independently of text. Returns null for a non-blob event, a domain the relay hasn't
+   * advertised, or a missing wallet — the post wallet then pays with no `stiq_dom`, byte-identical.
+   * The blind signer already falls back to the post wallet if the chosen media wallet is empty, so a
+   * media draught never blocks posting.
+   */
+  private routeMediaToken(unsigned: {kind: number; content?: string}): ReturnType<MediaTokenRouter> {
+    if (unsigned.kind !== KIND_MEDIA_BLOB || !this.mediaWallets) return null;
+    const domains = this._relayCaps.mediaWriteDomains;
+    // Sniff the payload: a media blob's content is the base64 media buffer. Image magic ⇒ picture,
+    // anything else ⇒ audio (the only two media modalities the composer produces).
+    const isPicture = payloadLooksLikeImage(unsigned.content ?? '');
+    if (isPicture) {
+      if (!domains.picture) return null;
+      const wallet = this.mediaWallets.get('picture-write');
+      return wallet ? {wallet, domain: 'picture'} : null;
+    }
+    if (!domains.audio) return null;
+    const wallet = this.mediaWallets.get('audio-write');
+    return wallet ? {wallet, domain: 'audio'} : null;
   }
 
   /**
@@ -2688,6 +2982,10 @@ export class AppRuntime {
         this.mediaWallets.get(purpose)?.setKeyFingerprint(key ? walletKeyFingerprint(key) : undefined);
       }
     }
+    // Bind the space-write wallet to K_spacewrite the same way (fall back to the enrollment key for a
+    // single-key deployment). Dark today (nothing draws/spends it until the relay requires space tokens).
+    const spaceKey = active?.spaceWriteIssuerPublicKey ?? active?.issuerPublicKey;
+    this.spaceWallet?.setKeyFingerprint(spaceKey ? walletKeyFingerprint(spaceKey) : undefined);
     this.verifyCommunityProvisioning();
     // Keep the blind layer's synchronous in-memory key in lock-step with the ACTIVE community, so
     // blind posts encrypt/attribute under the current community's key — never a stale one after a
@@ -5742,6 +6040,11 @@ export class AppRuntime {
    */
   private async rotateSpaceKey(groupId: string, removed: string): Promise<void> {
     if (!this.identity) return;
+    // Record the departure so the 39002-shrink rekey (maybeRekeyOnMemberLeave) doesn't rotate AGAIN
+    // when the relay's resulting member-list update arrives — a kick rotates here immediately.
+    let out = this._rotatedOut.get(groupId);
+    if (!out) this._rotatedOut.set(groupId, (out = new Set()));
+    out.add(removed);
     const prevEpoch = await currentSpaceEpoch(groupId);
     const newEpoch = Math.max(0, prevEpoch) + 1;
     const newKey = mintGroupKey();
@@ -5760,6 +6063,43 @@ export class AppRuntime {
       } catch {
         // a single member's delivery failing must not abort the rotation
       }
+    }
+  }
+
+  /**
+   * Censorable space reads (tokens-everywhere): rotate the SpaceKey when a member DISAPPEARS from a
+   * private space we own, so a VOLUNTARY leaver (9022 — which, unlike a kick, never triggered a
+   * rotation) can't read messages sent after they left. Driven by the relay's 39002 member-list
+   * stream: we diff the new list against the last snapshot and rotate away from anyone who vanished.
+   *
+   * OWNER-ONLY, deliberately: two admins rotating concurrently mint divergent keys (the documented
+   * limitation on {@link rotateSpaceKey}). The owner is the single converging authority — an owner
+   * re-key is exactly the "clean resolution" that path describes — so only the owner rekeys on a
+   * leave; an admin observing the shrink defers to the owner. A member already rotated out by a kick
+   * this session is skipped (kickGroupMember rotated immediately), so a kick never double-rotates.
+   *
+   * SHIPS SAFE: the first 39002 for a space only seeds the snapshot (no prior set → no "left" diff),
+   * so opening a space never spuriously rekeys. A no-op for public spaces / spaces we don't own /
+   * spaces we hold no key for.
+   */
+  private maybeRekeyOnMemberLeave(event: Event): void {
+    const groupId = event.tags.find(t => t[0] === 'd')?.[1];
+    if (!groupId || !this.myPubkey) return;
+    const nextMembers = new Set(groupMembersOf(this.deps.store, groupId));
+    const prev = this._spaceMemberSnapshot.get(groupId);
+    this._spaceMemberSnapshot.set(groupId, nextMembers);
+    // No prior snapshot ⇒ this is the first 39002 we've seen; seed only, never rekey.
+    if (!prev) return;
+    // Only the OWNER rekeys, and only for a private/encrypted space we actually hold a key for.
+    if (!this.isGroupOwner(groupId)) return;
+    if (!(this.isPrivateSpace(groupId) || isEncryptedSpace(groupId))) return;
+    if (!this.outgoingSpaceKey(groupId)) return;
+    const rotatedOut = this._rotatedOut.get(groupId);
+    for (const pk of prev) {
+      if (pk === this.myPubkey || nextMembers.has(pk)) continue; // still present (or us)
+      if (rotatedOut?.has(pk)) continue; // already rotated away from (a kick) — don't double-rotate
+      // A member left and we haven't rekeyed them out yet — rotate now (best-effort, background).
+      void this.rotateSpaceKey(groupId, pk).catch(() => {});
     }
   }
 
@@ -6702,7 +7042,7 @@ export class AppRuntime {
       const framed = inviteWire ? encodeInviteHeader(text, inviteWire) : text;
       const body = encodeIdentityHeader(framed, this.displayNames.getMyName(), this.gradients.myWire());
       // Capability-driven DM PoW (C4): mine to the relay's advertised dm_pow (caps fallback = DM_POW_DIFFICULTY).
-      const sealed = await this.identity.sealDM(peerPubkey, body, replyTo, this._relayCaps.dmPow); // mines PoW (can take a while)
+      const sealed = await this.identity.sealDM(peerPubkey, body, replyTo, this._relayCaps.dmPow, this.dmTokenAttach); // mines PoW (can take a while)
       wrap = sealed.wrap;
       echo.rumorId = sealed.rumorId;
     } catch {
@@ -6741,7 +7081,7 @@ export class AppRuntime {
     await this.saveDmReactions();
     await this.refreshInbox(true);
     try {
-      const wrap = await this.identity.sealDmReaction(peerPubkey, targetRumorId, e, this._relayCaps.dmPow); // mines PoW (C4 capability-driven)
+      const wrap = await this.identity.sealDmReaction(peerPubkey, targetRumorId, e, this._relayCaps.dmPow, this.dmTokenAttach); // mines PoW (C4 capability-driven)
       this.deps.store.save(wrap);
       await this.outbox.add(wrap);
       await this.deliver(wrap);
@@ -7021,6 +7361,8 @@ export class AppRuntime {
     clearItemCache();
     this._spaceKeyCache.clear();
     this._spaceEpoch.clear();
+    this._spaceMemberSnapshot.clear(); // per-space member snapshot is per-community (leave-rekey)
+    this._rotatedOut.clear();
     this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext with the space keys
     this._spaceKeyDeliveryMeta.clear();
     this.uploadedMedia.clear();
@@ -7241,6 +7583,11 @@ export class AppRuntime {
       await rm(mw.epoch);
       await rm(mw.keyfp);
     }
+    // Space-write wallet (tokens-everywhere, ships dark — usually empty). Same three keys.
+    const sw = spaceWalletStorageKeys(slotId);
+    await rm(sw.tokens);
+    await rm(sw.epoch);
+    await rm(sw.keyfp);
     await rm(outboxKey(slotId)); // pending optimistic sends
     await rm(pendingComposeKey(slotId)); // durable recovery queue of token-exhausted compose intents
     await rm(pictureSpendKey(slotId)); // picture-allowance spend
@@ -7320,6 +7667,7 @@ export class AppRuntime {
     if (this.mediaWallets) {
       for (const w of this.mediaWallets.values()) await w.clear(); // media budgets (dark), same rule
     }
+    await this.spaceWallet?.clear(); // space-write budget (dark) — never inherit a sibling's stash
     // Enroll writes the secret key + credential + relay under the slot's namespace.
     await this.identity!.enroll(session.secretKey, session.relayUrl, session.credential);
     await this.keyRing?.addSlot(slot); // registers the slot AND marks it active
@@ -7996,6 +8344,7 @@ export class AppRuntime {
     // auto-approve sweep for spaces I administer.
     if (event.kind === GroupKind.Members) {
       this.reconcileMyJoinRequests(event);
+      this.maybeRekeyOnMemberLeave(event);
     }
     if (event.kind === GroupKind.Pending || event.kind === GroupKind.JoinRequest) {
       const gid = event.kind === GroupKind.Pending ? stateGroupId(event) : eventGroupId(event);

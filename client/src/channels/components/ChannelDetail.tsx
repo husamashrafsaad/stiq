@@ -21,7 +21,7 @@ import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {ReactionSlots} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
-import {colors} from '../../ui/theme';
+import {colors, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 
 /** The viewer's relationship to the channel — drives the destructive action's label. */
 export type ChannelRelationship = 'owner' | 'group' | 'following' | 'none';
@@ -233,8 +233,8 @@ export function ChannelDetail({
       {/* ── Header ── */}
       <View style={s.header}>
         <GradientAvatar gradient={headerGradient} seed={channel.id} size={72} shape={shape} style={s.headerAvatar} />
-        <Text style={s.name}>{channel.name}</Text>
-        <Text style={s.headerSub}>{headerSub}</Text>
+        <Text style={s.name} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{channel.name}</Text>
+        <Text style={s.headerSub} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{headerSub}</Text>
         {!!channel.about && <Text style={s.about}>{channel.about}</Text>}
       </View>
 
@@ -245,13 +245,13 @@ export function ChannelDetail({
             style={s.collapseHead}
             onPress={() => setEditExpanded(e => !e)}
             accessibilityLabel={editExpanded ? 'collapse edit channel' : 'expand edit channel'}>
-            <Text style={s.eyebrowFlush}>EDIT CHANNEL</Text>
-            <Text style={s.collapseChevron}>{editExpanded ? '▴' : '▾'}</Text>
+            <Text style={s.eyebrowFlush} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>EDIT CHANNEL</Text>
+            <Text style={s.collapseChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{editExpanded ? '▴' : '▾'}</Text>
           </Pressable>
 
           {editExpanded && (
             <View style={s.collapseBody}>
-              <Text style={s.fieldLabel}>Name</Text>
+              <Text style={s.fieldLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Name</Text>
               <TextInput
                 style={s.input}
                 value={name}
@@ -260,12 +260,12 @@ export function ChannelDetail({
                 placeholderTextColor={colors.textMuted}
               />
 
-              <Text style={[s.fieldLabel, s.fieldLabelGap]}>Colour</Text>
+              <Text style={[s.fieldLabel, s.fieldLabelGap]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Colour</Text>
               <GradientMaker value={grad} onChange={onGradChange} previewSize={76} />
 
-              <Text style={[s.fieldLabel, s.fieldLabelGap]}>Reactions</Text>
+              <Text style={[s.fieldLabel, s.fieldLabelGap]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Reactions</Text>
               <ReactionSlots value={reactions} onChange={onReactionsChange} />
-              <Text style={s.helper}>
+              <Text style={s.helper} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 Fill a slot with any emoji to offer it as a one-tap reaction on every post in this channel. Empty slots = no reaction.
               </Text>
             </View>
@@ -276,8 +276,8 @@ export function ChannelDetail({
       {/* ── Admins (owner-only; channels) — promote by npub / demote with ✕ ── */}
       {showAdmins && (
         <View style={s.card}>
-          <Text style={s.eyebrow}>ADMINS · {admins.length + 1}</Text>
-          <Text style={s.helper}>
+          <Text style={s.eyebrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>ADMINS · {admins.length + 1}</Text>
+          <Text style={s.helper} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             {channelType === 'open'
               ? 'Admins post to this community and help moderate it. Add one by npub; ✕ to remove.'
               : 'Admins help moderate this channel. Add one by npub; ✕ to remove.'}
@@ -286,19 +286,19 @@ export function ChannelDetail({
             <View style={s.memberRow}>
               <GradientAvatar gradient={channel.gradient} seed={safeNpubEncode(channel.owner)} size={32} shape="circle" style={s.memberAvatar} />
               <View style={s.memberText}>
-                <Text style={s.memberName} numberOfLines={1}>{shortNpub(channel.owner)}</Text>
+                <Text style={s.memberName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(channel.owner)}</Text>
               </View>
-              <Text style={s.rolePill}>Owner</Text>
+              <Text style={s.rolePill} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Owner</Text>
             </View>
             {admins.map(pk => (
               <View key={pk} style={s.memberRow}>
                 <GradientAvatar seed={safeNpubEncode(pk)} size={32} shape="circle" style={s.memberAvatar} />
                 <View style={s.memberText}>
-                  <Text style={s.memberName} numberOfLines={1}>{shortNpub(pk)}</Text>
+                  <Text style={s.memberName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(pk)}</Text>
                 </View>
-                <Text style={s.rolePill}>Admin</Text>
+                <Text style={s.rolePill} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Admin</Text>
                 <Pressable hitSlop={8} onPress={() => removeAdmin(pk)} accessibilityLabel={`demote-admin-${pk}`}>
-                  <Text style={s.adminRemove}>✕</Text>
+                  <Text style={s.adminRemove} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>
                 </Pressable>
               </View>
             ))}
@@ -315,7 +315,7 @@ export function ChannelDetail({
               accessibilityLabel="add-admin-npub"
             />
             <Pressable style={s.adminAddBtn} onPress={addAdmin} accessibilityLabel="add-admin">
-              <Text style={s.adminAddBtnText}>Add</Text>
+              <Text style={s.adminAddBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Add</Text>
             </Pressable>
           </View>
         </View>
@@ -324,7 +324,7 @@ export function ChannelDetail({
       {/* ── Members (groups only) ── */}
       {showMembers && (
         <View style={s.card}>
-          <Text style={s.eyebrow}>MEMBERS · {count ?? members.length}</Text>
+          <Text style={s.eyebrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>MEMBERS · {count ?? members.length}</Text>
           <View style={s.roster}>
             {members.map(mb => {
               const isYou = !!isOwner && mb.pubkey === channel.owner;
@@ -335,17 +335,17 @@ export function ChannelDetail({
                   onPress={onOpenOwner ? () => onOpenOwner(mb.pubkey) : undefined}>
                   <GradientAvatar gradient={mb.gradient} seed={safeNpubEncode(mb.pubkey)} size={32} shape="circle" style={s.memberAvatar} />
                   <View style={s.memberText}>
-                    <Text style={s.memberName} numberOfLines={1}>{mb.name || shortNpub(mb.pubkey)}</Text>
-                    <Text style={s.memberNpub} numberOfLines={1}>{shortNpub(mb.pubkey)}</Text>
+                    <Text style={s.memberName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{mb.name || shortNpub(mb.pubkey)}</Text>
+                    <Text style={s.memberNpub} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(mb.pubkey)}</Text>
                   </View>
-                  {isYou && <Text style={s.youTag}>you</Text>}
-                  {!!mb.role && <Text style={s.rolePill}>{mb.role}</Text>}
+                  {isYou && <Text style={s.youTag} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>you</Text>}
+                  {!!mb.role && <Text style={s.rolePill} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{mb.role}</Text>}
                 </Pressable>
               );
             })}
           </View>
           {count != null && count > members.length && (
-            <Text style={s.moreLink}>+ {count - members.length} more members</Text>
+            <Text style={s.moreLink} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>+ {count - members.length} more members</Text>
           )}
         </View>
       )}
@@ -353,23 +353,23 @@ export function ChannelDetail({
       {/* ── Owner profile (preserved behavior — broadcast channels are owner-voiced) ── */}
       {!showMembers && onOpenOwner && (
         <Pressable style={s.linkRow} onPress={() => onOpenOwner(channel.owner)}>
-          <Text style={s.linkRowLabel}>{shortNpub(channel.owner)}</Text>
-          <Text style={s.linkRowAction}>View profile ›</Text>
+          <Text style={s.linkRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(channel.owner)}</Text>
+          <Text style={s.linkRowAction} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>View profile ›</Text>
         </Pressable>
       )}
 
       {/* ── Save to embed ── */}
       {onSaveToEmbed && (
         <Pressable style={s.saveEmbedRow} onPress={onSaveToEmbed} accessibilityLabel="save channel to embed">
-          <Text style={s.saveEmbedLabel}>Save channel to embed</Text>
-          <Text style={s.saveEmbedAction}>Save ›</Text>
+          <Text style={s.saveEmbedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save channel to embed</Text>
+          <Text style={s.saveEmbedAction} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save ›</Text>
         </Pressable>
       )}
 
       {/* ── Actions ── */}
       <View style={s.actions}>
         <Pressable style={s.muteRow} onPress={handleMuteToggle}>
-          <Text style={s.muteLabel}>🔕 Mute notifications</Text>
+          <Text style={s.muteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔕 Mute notifications</Text>
           <Switch
             value={muted}
             onValueChange={handleMuteToggle}
@@ -380,7 +380,7 @@ export function ChannelDetail({
 
         {hasLeaveAction && (
           <Pressable style={s.leaveBtn} onPress={handleLeavePress}>
-            <Text style={s.leaveBtnText}>{LEAVE_LABEL[rel]}</Text>
+            <Text style={s.leaveBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{LEAVE_LABEL[rel]}</Text>
           </Pressable>
         )}
       </View>

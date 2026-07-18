@@ -6,7 +6,7 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
-import {colors, ctType, ctSpace} from '../../tokens';
+import {colors, ctType, ctSpace, DENSE_MAX_FONT_SCALE} from '../../tokens';
 
 export function MessageFooter({
   time,
@@ -31,16 +31,16 @@ export function MessageFooter({
         {leading}
         {comment && (
           <Pressable onPress={comment.onPress} hitSlop={8}>
-            <Text style={s.comment}>{comment.label}</Text>
+            <Text style={s.comment} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{comment.label}</Text>
           </Pressable>
         )}
       </View>
       <View style={s.right}>
         {trailing}
-        <Text style={s.time}>{time}</Text>
+        <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{time}</Text>
         {onMenu && (
           <Pressable hitSlop={8} onPress={onMenu} accessibilityLabel="message actions">
-            <Text style={s.menuDots}>⋯</Text>
+            <Text style={s.menuDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
           </Pressable>
         )}
       </View>

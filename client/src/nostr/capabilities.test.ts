@@ -35,6 +35,7 @@ describe('parseRelayCapabilities', () => {
       bytesPerToken: 256,
       contentEncryption: true,
       readAuthRequired: true,
+      spaceTokensRequired: false,
     });
     expect(caps.purposeKeyFingerprints).toEqual({posting: 'aaa', binding: 'bbb', read: 'ccc'});
     expect(caps.issuerKeys).toEqual({});

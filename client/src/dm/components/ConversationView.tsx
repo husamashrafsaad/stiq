@@ -15,7 +15,7 @@ import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notificat
 import {blockPeer, unblockPeer, useBlocklist} from '../blocklist';
 import type {Conversation} from '../conversations';
 import type {DirectMessage} from '../dm';
-import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
 import {BackButton} from '../../ui/BackButton';
@@ -292,15 +292,15 @@ export function ConversationView({
         <Pressable style={s.identity} onPress={openDetail} accessibilityLabel="open-dm-detail">
           <GradientAvatar gradient={peerGradient} seed={npub} size={32} shape="circle" />
           <View style={s.peerText}>
-            <Text style={s.peerName} numberOfLines={1}>{name}</Text>
-            <Text style={s.peerNpub} numberOfLines={1}>{shortNpub(npub)}</Text>
+            <Text style={s.peerName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text>
+            <Text style={s.peerNpub} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(npub)}</Text>
           </View>
         </Pressable>
         <Pressable onPress={toggleSearch} hitSlop={8} style={s.searchBtn} accessibilityLabel="search-dm">
-          <Text style={[s.searchIcon, searchOpen && s.searchIconOn]}>🔍</Text>
+          <Text style={[s.searchIcon, searchOpen && s.searchIconOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔍</Text>
         </Pressable>
         <Pressable onPress={openDetail} hitSlop={8} style={s.moreBtn} accessibilityLabel="dm-menu">
-          <Text style={s.moreDots}>⋯</Text>
+          <Text style={s.moreDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
         </Pressable>
       </View>
 
@@ -318,7 +318,7 @@ export function ConversationView({
           />
           <SearchTimeButton selection={timeSel} onPress={() => setTimeSheetOpen(true)} />
           <Pressable style={s.searchClose} onPress={toggleSearch} hitSlop={8} accessibilityLabel="cancel-search">
-            <Text style={s.searchCloseText}>✕</Text>
+            <Text style={s.searchCloseText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>
           </Pressable>
         </View>
       )}
@@ -328,11 +328,11 @@ export function ConversationView({
           scroll-to-end, on open and as messages arrive. */}
       <View style={s.transcriptWrap}>
       {isEmpty ? (
-        <Text style={s.emptyState}>
+        <Text style={s.emptyState} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           🔒 This is the start of your encrypted conversation with {name}.
         </Text>
       ) : invertedData.length === 0 ? (
-        <Text style={s.emptyState}>No messages match “{searchText.trim()}”.</Text>
+        <Text style={s.emptyState} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No messages match “{searchText.trim()}”.</Text>
       ) : (
         <FlatList
           ref={listRef}
@@ -378,9 +378,9 @@ export function ConversationView({
           re-renders only the composer, not the (potentially long) transcript above. */}
       {blocked ? (
         <View style={s.blockedFooter}>
-          <Text style={s.blockedText}>🚫 You blocked this user. </Text>
+          <Text style={s.blockedText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🚫 You blocked this user. </Text>
           <Pressable onPress={handleUnblock} hitSlop={6}>
-            <Text style={s.blockedUnblock}>Unblock</Text>
+            <Text style={s.blockedUnblock} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Unblock</Text>
           </Pressable>
         </View>
       ) : (
@@ -406,11 +406,11 @@ export function ConversationView({
         <View style={s.savedWrap}>
           <View style={s.savedCard}>
             <View style={s.savedHeader}>
-              <Text style={s.savedHeaderLabel}>SAVED · TAP TO EMBED</Text>
-              <Text style={s.savedHeaderCount}>{saved.length} saved</Text>
+              <Text style={s.savedHeaderLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>SAVED · TAP TO EMBED</Text>
+              <Text style={s.savedHeaderCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{saved.length} saved</Text>
             </View>
             {saved.length === 0 ? (
-              <Text style={s.savedEmpty}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
+              <Text style={s.savedEmpty} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
             ) : (
               <ScrollView style={s.savedList}>
                 {saved.map(item => {
@@ -423,9 +423,9 @@ export function ConversationView({
                   const snippet = isSpace ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                   return (
                     <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)} accessibilityRole="button" accessibilityLabel={`${title}, tap to embed`}>
-                      <Text style={s.savedRowLabel}>{label}</Text>
-                      <Text style={s.savedRowTitle} numberOfLines={1}>{title}</Text>
-                      {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
+                      <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
+                      <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{title}</Text>
+                      {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{snippet}</Text> : null}
                     </Pressable>
                   );
                 })}
@@ -433,7 +433,7 @@ export function ConversationView({
             )}
           </View>
           <Pressable style={s.savedDone} onPress={() => setSavedOpen(false)}>
-            <Text style={s.savedDoneText}>Done</Text>
+            <Text style={s.savedDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
           </Pressable>
         </View>
       </Modal>
@@ -454,8 +454,8 @@ export function ConversationView({
         <View style={s.reactMenuWrap}>
           <View style={s.savedCard}>
             <View style={s.savedHeader}>
-              <Text style={s.savedHeaderLabel}>WHO REACTED</Text>
-              <Text style={s.savedHeaderCount}>{whoFor?.reactions?.reduce((n, t) => n + t.count, 0) ?? 0}</Text>
+              <Text style={s.savedHeaderLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>WHO REACTED</Text>
+              <Text style={s.savedHeaderCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{whoFor?.reactions?.reduce((n, t) => n + t.count, 0) ?? 0}</Text>
             </View>
             <ScrollView style={s.savedList}>
               {(whoFor?.reactions ?? []).flatMap(t =>
@@ -467,15 +467,15 @@ export function ConversationView({
                       size={26}
                       shape="circle"
                     />
-                    <Text style={s.reactorName} numberOfLines={1}>{pk === selfPubkey ? 'You' : name}</Text>
-                    <Text style={s.reactorEmoji}>{t.emoji}</Text>
+                    <Text style={s.reactorName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{pk === selfPubkey ? 'You' : name}</Text>
+                    <Text style={s.reactorEmoji} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{t.emoji}</Text>
                   </View>
                 )),
               )}
             </ScrollView>
           </View>
           <Pressable style={s.savedDone} onPress={() => setWhoFor(null)}>
-            <Text style={s.savedDoneText}>Done</Text>
+            <Text style={s.savedDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
           </Pressable>
         </View>
       </Modal>
@@ -490,14 +490,14 @@ export function ConversationView({
 
           <View style={s.sheetHead}>
             <GradientAvatar gradient={peerGradient} seed={npub} size={72} shape="circle" style={s.sheetAvatar} />
-            <Text style={s.sheetName}>{name}</Text>
-            <Text style={s.sheetNpub}>{shortNpub(npub)}</Text>
-            <Text style={s.sheetEncrypted}>🔒 Messages are end-to-end encrypted.</Text>
+            <Text style={s.sheetName} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text>
+            <Text style={s.sheetNpub} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(npub)}</Text>
+            <Text style={s.sheetEncrypted} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔒 Messages are end-to-end encrypted.</Text>
           </View>
 
           <View style={s.sheetActions}>
             <View style={s.muteRow}>
-              <Text style={s.muteLabel}>🔕 Mute notifications</Text>
+              <Text style={s.muteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔕 Mute notifications</Text>
               <Switch
                 value={muted}
                 onValueChange={handleMuteToggle}
@@ -508,17 +508,17 @@ export function ConversationView({
 
             {onOpenProfile && (
               <Pressable style={s.profileRow} onPress={handleOpenProfile} accessibilityLabel="view-profile">
-                <Text style={s.profileLabel}>👤 View profile</Text>
+                <Text style={s.profileLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>👤 View profile</Text>
               </Pressable>
             )}
 
             {blocked ? (
               <Pressable style={s.dangerRow} onPress={handleUnblock}>
-                <Text style={s.unblockLabel}>Unblock user</Text>
+                <Text style={s.unblockLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Unblock user</Text>
               </Pressable>
             ) : (
               <Pressable style={s.dangerRow} onPress={handleBlock}>
-                <Text style={s.blockLabel}>🚫 Block user</Text>
+                <Text style={s.blockLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🚫 Block user</Text>
               </Pressable>
             )}
           </View>
@@ -663,7 +663,7 @@ const DmBubble = React.memo(function DmBubble({
           senderSeed={mine ? undefined : peerSeed}
         />
         {mine && statusIcon ? (
-          <Text style={[s.status, item.status === 'failed' && s.statusFailed]}>{statusIcon}</Text>
+          <Text style={[s.status, item.status === 'failed' && s.statusFailed]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{statusIcon}</Text>
         ) : null}
       </View>
     </SwipeToReply>

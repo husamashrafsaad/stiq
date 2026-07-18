@@ -6,7 +6,7 @@
  */
 import React from 'react';
 import {Pressable, StyleSheet, Text} from 'react-native';
-import {colors, radius, type as typeScale, weight} from './theme';
+import {colors, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from './theme';
 import {isActive, selectionLabel, type TimeSelection} from './timeframe';
 
 export interface SearchTimeButtonProps {
@@ -23,8 +23,8 @@ export function SearchTimeButton({selection, onPress}: SearchTimeButtonProps): R
       accessibilityRole="button"
       accessibilityLabel="search-time-frame"
       style={[s.btn, active && s.btnActive]}>
-      <Text style={[s.icon, active && s.textActive]}>📅</Text>
-      <Text style={[s.label, active && s.textActive]} numberOfLines={1}>
+      <Text style={[s.icon, active && s.textActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>📅</Text>
+      <Text style={[s.label, active && s.textActive]} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
         {selectionLabel(selection)}
       </Text>
     </Pressable>

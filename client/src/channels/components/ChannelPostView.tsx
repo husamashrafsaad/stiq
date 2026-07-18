@@ -21,7 +21,7 @@ import {decodeGradient, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {BackButton} from '../../ui/BackButton';
 import {decodeNameHeader} from '../../profile/displayName';
-import {colors} from '../../ui/theme';
+import {colors, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {CommentComposer} from '../../feed/components/CommentComposer';
 import {SendProgress} from '../../feed/components/SendProgress';
 import type {SendStatus} from '../../nostr/outbox';
@@ -164,23 +164,23 @@ function Comment({
         <GradientAvatar gradient={gradient} seed={npub} size={avatarSize} shape="circle" style={s.avatar} />
         <View style={s.commentBody}>
           <View style={s.commentMeta}>
-            <Text style={reply ? s.replyName : s.commentName} numberOfLines={1}>{name}</Text>
+            <Text style={reply ? s.replyName : s.commentName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text>
             {isAuthor && (
               <View style={s.authorBadge}>
-                <Text style={s.authorBadgeText}>Author</Text>
+                <Text style={s.authorBadgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Author</Text>
               </View>
             )}
-            <Text style={s.commentTime}>{relativeTime(node.event.created_at)}</Text>
+            <Text style={s.commentTime} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relativeTime(node.event.created_at)}</Text>
           </View>
           {/* MessageBody renders the comment text + any embedded reference card. */}
           <View style={s.commentText}>
             <MessageBody content={text} onLookupEvent={onLookupEvent} onOpenRef={onOpenRef} />
           </View>
           <View style={s.controlsRow}>
-            <Text style={s.controlReply}>Reply</Text>
+            <Text style={s.controlReply} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Reply</Text>
             {!reply && childCount > 0 && (
               <Pressable onPress={() => setExpanded(v => !v)} hitSlop={6}>
-                <Text style={s.controlToggle}>
+                <Text style={s.controlToggle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   {expanded ? '▾' : '▸'} {childCount} {childCount === 1 ? 'reply' : 'replies'}
                 </Text>
               </Pressable>
@@ -188,7 +188,7 @@ function Comment({
             <View style={s.controlsSpacer} />
             <SendProgress status={status} reason={reason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
             <Pressable onPress={onMenu} hitSlop={6} accessibilityLabel="comment-more">
-              <Text style={s.controlMore}>⋯</Text>
+              <Text style={s.controlMore} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
             </Pressable>
           </View>
           {!reply && expanded && childCount > 0 && (
@@ -274,31 +274,31 @@ export function ChannelPostView({
       <ScrollView style={s.flex} contentContainerStyle={s.content}>
         {/* ── The post ── */}
         <View style={s.post}>
-          {isPinned && <Text style={s.pinned}>📌 Pinned</Text>}
+          {isPinned && <Text style={s.pinned} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>📌 Pinned</Text>}
 
           {showAuthor && (
             <View style={s.postHeader}>
               <GradientAvatar gradient={gradient} seed={npub} size={30} shape="circle" style={s.avatar} />
               <View style={s.authorText}>
-                {name ? <Text style={s.authorName} numberOfLines={1}>{name}</Text> : null}
-                <Text style={s.authorNpub} numberOfLines={1}>{shortNpub(npub, 12, 4)}</Text>
+                {name ? <Text style={s.authorName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text> : null}
+                <Text style={s.authorNpub} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(npub, 12, 4)}</Text>
               </View>
             </View>
           )}
 
           <MessageBody content={message.content} onLookupEvent={onGetEvent} onOpenRef={onOpenRef} />
           {!promoted && <ReactionChips reactions={tallies} onReact={onReact} />}
-          <Text style={s.time}>{relativeTime(message.created_at)}</Text>
+          <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relativeTime(message.created_at)}</Text>
         </View>
 
         {/* ── Replies-off notice / Comments ── */}
         {!repliesEnabled ? (
-          <Text style={s.repliesOff}>🔕 Replies are turned off for this post.</Text>
+          <Text style={s.repliesOff} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔕 Replies are turned off for this post.</Text>
         ) : (
           <View style={s.commentsSection}>
             <View style={s.commentsHeader}>
-              <Text style={s.commentsLabel}>COMMENTS</Text>
-              <Text style={s.commentsCount}>{commentCount}</Text>
+              <Text style={s.commentsLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>COMMENTS</Text>
+              <Text style={s.commentsCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{commentCount}</Text>
               <View style={s.commentsRule} />
             </View>
             {thread.length > 0 ? (
@@ -326,7 +326,7 @@ export function ChannelPostView({
                 />
               ))
             ) : (
-              <Text style={s.noReplies}>No replies yet.</Text>
+              <Text style={s.noReplies} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No replies yet.</Text>
             )}
           </View>
         )}

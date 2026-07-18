@@ -7,7 +7,7 @@ import React from 'react';
 import {Pressable, StyleSheet, Text, View} from 'react-native';
 import type {GradientSpec} from '../../../media/gradient';
 import {GradientAvatar, type AvatarShape} from '../../../ui/GradientAvatar';
-import {colors, ctType, ctRadius, ctAvatar, ctWeight} from '../../tokens';
+import {colors, ctType, ctRadius, ctAvatar, ctWeight, DENSE_MAX_FONT_SCALE} from '../../tokens';
 
 export function SpaceHeader({
   leading,
@@ -43,8 +43,8 @@ export function SpaceHeader({
         accessibilityLabel={bodyAccessibilityLabel}>
         <GradientAvatar gradient={gradient} seed={seed} size={avatarSize} shape={shape} radius={ctRadius.avatarMd} />
         <View style={s.text}>
-          <Text style={s.name} numberOfLines={1}>{name}</Text>
-          <Text style={s.sub} numberOfLines={1}>{subtitle}</Text>
+          <Text style={s.name} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text>
+          <Text style={s.sub} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{subtitle}</Text>
         </View>
       </Pressable>
       {trailing}
@@ -76,7 +76,7 @@ const s = StyleSheet.create({
 export function SpaceBackButton({onPress}: {onPress: () => void}): React.JSX.Element {
   return (
     <Pressable onPress={onPress} accessibilityLabel="back" style={back.btn} hitSlop={6}>
-      <Text style={back.glyph}>‹</Text>
+      <Text style={back.glyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>‹</Text>
     </Pressable>
   );
 }
@@ -96,7 +96,7 @@ const back = StyleSheet.create({
 /** The grey pill used for the "Owner" / "Joined" status badge in a header's trailing slot. */
 export function StatusPill({label}: {label: string}): React.JSX.Element {
   return (
-    <View style={pill.badge}><Text style={pill.text}>{label}</Text></View>
+    <View style={pill.badge}><Text style={pill.text} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text></View>
   );
 }
 

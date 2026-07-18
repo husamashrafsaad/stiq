@@ -64,6 +64,21 @@ export class Identity {
     this.credSigItem = slotId ? credSigKey(slotId) : LEGACY_CRED_SIG_ITEM;
   }
 
+  /**
+   * Optional pre-sign tag hook (tokens-everywhere, SHIPS DARK). When set, {@link sign} calls it with
+   * the unsigned event and appends whatever tags it returns BEFORE finalizing — so the tags are
+   * covered by the event id + signature. AppRuntime injects one that attaches an all-proofs
+   * space-write token chain for bound-npub SPACE content kinds (channel/group messages) once the
+   * relay requires it; for every other kind (profiles, reports, lists, config, key delivery) the
+   * hook returns null and signing is byte-identical. Null hook (the default) ⇒ no behaviour change.
+   */
+  private preSignHook: ((unsigned: UnsignedEvent) => Promise<string[][] | null>) | null = null;
+
+  /** Install (or clear) the pre-sign tag hook. AppRuntime rebinds it in lock-step with the identity. */
+  setPreSignHook(hook: ((unsigned: UnsignedEvent) => Promise<string[][] | null>) | null): void {
+    this.preSignHook = hook;
+  }
+
   /** Persist the on-device key, bound relay, and membership credential. */
   async enroll(
     secretKey: Uint8Array,
@@ -97,7 +112,13 @@ export class Identity {
     return {token: base64ToBytes(token), signature: base64ToBytes(sig)};
   }
 
-  sign(unsigned: UnsignedEvent): Promise<Event> {
+  async sign(unsigned: UnsignedEvent): Promise<Event> {
+    if (this.preSignHook) {
+      const extra = await this.preSignHook(unsigned);
+      if (extra && extra.length > 0) {
+        unsigned = {...unsigned, tags: [...(unsigned.tags ?? []), ...extra]};
+      }
+    }
     return this.store.sign(unsigned);
   }
 
@@ -120,6 +141,9 @@ export class Identity {
     text: string,
     replyTo?: string,
     powDifficulty: number = DM_POW_DIFFICULTY,
+    // Tokens-everywhere (dark): forwarded to mineGiftWrap so a DM wrap pays space-write tokens under
+    // enforcement. Absent (the default) ⇒ no token tags, byte-identical DMs.
+    attachTokens?: (wrapPubkeyHex: string, weighable: {content: string; tags: string[][]}) => Promise<string[][]>,
   ): Promise<{wrap: Event; rumorId: string}> {
     const {seal, rumorId} = await this.store.useSecretKey(sk => createDmSeal(sk, peerPubkey, text, replyTo));
     // SHIP-DARK FMD eval seam (T18-S7). This is the SINGLE flag-guarded branch: with FMD_EVAL_ENABLED
@@ -129,7 +153,7 @@ export class Identity {
     // flag-guarded fmdExtraTagsFor choke point. The decoy cover-set (subscriptionPlan.ts) stays the
     // shipping DM metadata defense regardless.
     const extraTags = FMD_EVAL_ENABLED ? fmdExtraTagsFor(evalRecipientFmdPk(peerPubkey)) : undefined;
-    const wrap = await mineGiftWrap(seal, peerPubkey, powDifficulty, extraTags);
+    const wrap = await mineGiftWrap(seal, peerPubkey, powDifficulty, extraTags, attachTokens);
     return {wrap, rumorId};
   }
 
@@ -144,9 +168,10 @@ export class Identity {
     targetRumorId: string,
     emoji: string,
     powDifficulty: number = DM_POW_DIFFICULTY,
+    attachTokens?: (wrapPubkeyHex: string, weighable: {content: string; tags: string[][]}) => Promise<string[][]>,
   ): Promise<Event> {
     const {seal} = await this.store.useSecretKey(sk => createDmReactionSeal(sk, peerPubkey, targetRumorId, emoji));
-    return mineGiftWrap(seal, peerPubkey, powDifficulty);
+    return mineGiftWrap(seal, peerPubkey, powDifficulty, undefined, attachTokens);
   }
 
   /**

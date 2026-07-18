@@ -12,7 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StyleSheet, Text, View} from 'react-native';
+import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
@@ -412,6 +412,14 @@ function App(): React.JSX.Element {
   // relay closure, so the AppState handler (defined in the outer effect) reaches them via this ref,
   // the same pattern as applyTorPrefsRef. Null (and never invoked) when the flag is off.
   const torDormancyRef = useRef<{enter: () => void; exit: () => void} | null>(null);
+  // Wall-clock ms at which the app last went to 'background', or null when foregrounded. iOS suspends
+  // the process within seconds of backgrounding, FREEZING the 30s grace timer that drives
+  // torDormancyRef.enter() — so on iOS dormancy frequently never enters at all. The AppState 'active'
+  // handler and exit() live in DIFFERENT closure scopes (outer effect vs setup()'s relay closure), so
+  // this ref is how exit() learns how long we were actually suspended. Set even pre-enrollment
+  // (harmless); read-and-cleared by the 'active' branch. See exit() for how the elapsed drives one
+  // forced relay bounce past RESUME_STALE_SOCKET_MS.
+  const backgroundedAtRef = useRef<number | null>(null);
 
   // T4-S4 instrumentation: cold/resume-to-usable timing anchor. Initialized to the cold path at
   // mount (≈ app launch); the AppState 'active' handler re-anchors it to 'resume' before a
@@ -1395,7 +1403,16 @@ function App(): React.JSX.Element {
             void runtimeRef.current?.refreshFeed();
           }
         }
+        // Consumed by exit()/the legacy branch above (both read backgroundedAtRef via closure while
+        // they run); clear AFTER so the next 'active' without an intervening 'background' can't reuse a
+        // stale suspension length. null ⇒ foregrounded.
+        backgroundedAtRef.current = null;
       } else if (nextState === 'background') {
+        // Stamp the moment we backgrounded so exit()/the legacy resume can measure the real suspension
+        // length (iOS freezes timers seconds in, so the grace timer's own clock can't be trusted). Set
+        // BEFORE the pre-enrollment early-return — harmless, and keeps the background/active stamp
+        // symmetric no matter which branch consumed it.
+        backgroundedAtRef.current = Date.now();
         // Park relay-driven deferred emits while nothing is on screen (a full snapshot build + tree
         // render per burst is wasted battery in the background); foreground flushes one coalesced
         // emit. Set BEFORE the pre-enrollment early-return so onboarding backgrounds park too.
@@ -1440,6 +1457,13 @@ function App(): React.JSX.Element {
           clearTimeout(backgroundGraceTimer);
           backgroundGraceTimer = undefined;
         }
+        // GRACE PERIOD is platform-tuned. Android: 30s (the process keeps running backgrounded; the
+        // only cost of waiting is battery). iOS: 20s — the process only stays alive as long as the
+        // native "stiq.tor.quiesce" UIBackgroundTask assertion (StiqTor.swift), and measured grants
+        // are ~25s (sim, 2026-07-18: begin→expired 26s); a 30s timer fires AFTER the assertion
+        // expires, i.e. never while genuinely backgrounded. 20s fits the grant with margin so the
+        // designed quiesce actually runs on iOS; a quick app-switch back within 20s still cancels it.
+        const graceMs = Platform.OS === 'ios' ? 20_000 : 30_000;
         if (TOR_DORMANCY) {
           // T4: after the grace period, idle Tor DORMANT (daemon kept alive, relay closed, reconnect
           // paused) instead of force-killing it. desiredConnected stays TRUE throughout dormancy —
@@ -1449,7 +1473,7 @@ function App(): React.JSX.Element {
           backgroundGraceTimer = setTimeout(() => {
             backgroundGraceTimer = undefined;
             torDormancyRef.current?.enter();
-          }, 30_000);
+          }, graceMs);
         } else {
           // ── Legacy background teardown (byte-identical to pre-T4) ──
           // After a grace period, stop Tor so WorkManager owns background connectivity.
@@ -1457,7 +1481,7 @@ function App(): React.JSX.Element {
           backgroundGraceTimer = setTimeout(() => {
             backgroundGraceTimer = undefined;
             teardownTor();
-          }, 30_000);
+          }, graceMs);
         }
       }
     });
@@ -1574,6 +1598,12 @@ function App(): React.JSX.Element {
       // anti-spam token. Until then it's a no-op.
       let doDrawTokens: (() => Promise<boolean>) | null = null;
 
+      // Set in startRelay (where the Tor manager + active relay URL are live); lets the runtime open a
+      // fresh dedicated draw socket to stock the AUXILIARY token wallets (space-write, media-write)
+      // and cover an on-demand space-token spend. Until then it's a no-op (auxiliary domains ship
+      // dark, so the runtime simply skips stocking them).
+      let connectForDrawFn: (() => ReturnType<typeof createTorRelaySocket>) | null = null;
+
       const runtime = new AppRuntime({
         secureStorage,
         store,
@@ -1589,6 +1619,13 @@ function App(): React.JSX.Element {
         createStore: makeStore,
         // Transparent on-demand token top-up: called when a blind write finds the wallet empty.
         drawTokensNow: () => doDrawTokens?.() ?? Promise.resolve(false),
+        // Fresh draw socket for the auxiliary token wallets (tokens-everywhere). Late-bound: throws
+        // until startRelay wires the Tor manager + active relay URL, so the runtime's callers (which
+        // guard/try-catch) simply skip auxiliary stocking while dark or pre-connect.
+        connectForDraw: () => {
+          if (!connectForDrawFn) throw new Error('draw socket unavailable (relay not connected)');
+          return connectForDrawFn();
+        },
         // Close the live relay BEFORE a switch swaps identity/store, so no in-flight write lands in
         // the incoming community's store or gets signed with the new npub. The runtime reconnects
         // afterwards via forceRelayReconnectRef (see handleSwitchCommunity).
@@ -2114,6 +2151,10 @@ function App(): React.JSX.Element {
       };
       // The runtime forces a draw through this when a write finds the wallet empty (invisible retry).
       doDrawTokens = () => drawTokens(true);
+      // Late-bind the auxiliary-wallet draw socket now that the Tor manager + active relay URL are
+      // live (tokens-everywhere). Reads activeRelayUrl fresh at call time so a community switch draws
+      // against the current relay. Inert until the relay advertises space/media token requirements.
+      connectForDrawFn = () => createTorRelaySocket(manager, activeRelayUrl);
 
       // Read-meter unlock bridge (C7, ships dark): the tapped locked-post affordance calls this to
       // spend a read-token and unlock its content epoch over a FRESH dedicated Tor socket (same
@@ -2228,6 +2269,13 @@ function App(): React.JSX.Element {
       // well over a minute to carry its first frame, and giving up too early just churns circuits
       // and never lets a slow-but-working rendezvous complete.
       const RELAY_DATA_TIMEOUT_MS = 90_000;
+      // How long a background/suspension window must exceed before exit() stops trusting the cached
+      // relay socket and forces one reconnect. iOS suspends the process (freezing the dormancy grace
+      // timer AND NWPathMonitor) so a long suspension can silently kill the relay WS on the SAME
+      // network with no StiqTorNetworkChange event to bounce it. 60s is comfortably above the OS
+      // picker windows (<60s — see LOCK_ON_BACKGROUND note) so a photo pick never trips it, and well
+      // under the 90s RELAY_DATA_TIMEOUT_MS watchdog we're trying to pre-empt.
+      const RESUME_STALE_SOCKET_MS = 60_000;
       const startRelay = (): void => {
         if (relay !== null || !manager.isLive()) {
           return;
@@ -2585,6 +2633,12 @@ function App(): React.JSX.Element {
               void runtime
                 .ensureWriteEpoch(() => createTorRelaySocket(manager, relayUrl))
                 .catch(() => {});
+              // Tokens-everywhere: stock the AUXILIARY token wallets (space-write, media-write) in
+              // one background sweep, so channel/group/DM writes and media attaches never block on a
+              // draw. A no-op for any domain the relay doesn't require — inert with today's caps.
+              void runtime
+                .stockAuxiliaryWallets(() => createTorRelaySocket(manager, relayUrl))
+                .catch(() => {});
             }
             // T1: TTL push-registration heartbeat (debounced ~hourly inside). Flag-gated → inert off.
             if (PUSH_UNIFIEDPUSH) {
@@ -2724,7 +2778,24 @@ function App(): React.JSX.Element {
           torActive(); // native SIGNAL ACTIVE
         }
         suppressReconnect = false;
-        const bounce = networkChangedWhileDormant;
+        // Decide whether to force a relay bounce. Two independent reasons:
+        //  (1) networkChangedWhileDormant — a Wi-Fi↔cellular switch we deliberately ignored while
+        //      dormant; the socket is on the wrong network. (unchanged)
+        //  (2) !wasDormant AND a long suspension — the iOS belt-and-braces. iOS suspends the process
+        //      seconds into backgrounding, freezing the 30s grace timer so enter() NEVER RAN (hence
+        //      !wasDormant). A >60s suspension can silently kill the relay WS, and because
+        //      NWPathMonitor was frozen too there is no StiqTorNetworkChange to bounce it — doResume
+        //      would then see the stale-cached isLive()===true + a non-null relay and do nothing,
+        //      leaving a dead feed until the 90s RELAY_DATA_TIMEOUT_MS watchdog fires. One forced
+        //      bounce beats waiting that out. The OS image/document/camera picker also backgrounds the
+        //      app, but those windows are <60s (see the LOCK_ON_BACKGROUND note above) so this never
+        //      fires for a photo pick. (doResume already applies `bounce` to both the relay===null and
+        //      relay!==null cases, so nothing downstream needs to change.)
+        const backgroundedAt = backgroundedAtRef.current;
+        const suspendedMs = backgroundedAt === null ? 0 : Date.now() - backgroundedAt;
+        const bounce =
+          networkChangedWhileDormant ||
+          (!wasDormant && suspendedMs > RESUME_STALE_SOCKET_MS);
         networkChangedWhileDormant = false;
         resumeFromDormant(bounce);
       };
@@ -3565,6 +3636,18 @@ function App(): React.JSX.Element {
 function AppWithBoundary(): React.JSX.Element {
   return (
     <ErrorBoundary>
+      {/* Make the system status bar read as an extension of the dark Stiq page (like
+          Telegram/WhatsApp) rather than an opaque black strip. Mounted once at the root so it
+          covers every screen — splash, onboarding, lock, and the feed shell — and every platform:
+          • Android: backgroundColor paints the status-bar strip colors.bg (#111111). This mirrors
+            the android:statusBarColor set on AppTheme (values/styles.xml), which additionally paints
+            it correctly on the very first native frame before React mounts (no black flash).
+          • iOS: backgroundColor is a no-op (the bar is a transparent overlay and the #111111 root
+            SafeAreaView already shows through), but barStyle="light-content" forces the
+            clock/battery/wifi icons light so they're legible on the dark page regardless of the
+            device's light/dark setting — the app is dark-only. UIViewControllerBasedStatusBarAppearance
+            is NO in Info.plist, so this sets the style app-wide. */}
+      <StatusBar barStyle="light-content" backgroundColor={colors.bg} translucent={false} />
       <App />
     </ErrorBoundary>
   );

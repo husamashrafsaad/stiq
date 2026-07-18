@@ -186,22 +186,34 @@ export async function mineGiftWrap(
   recipientPubkey: string,
   difficulty: number,
   extraTags?: string[][],
+  // Tokens-everywhere (SHIPS DARK): after the ephemeral wrap key is minted, this callback (when
+  // present) returns space-write token tags — an all-proofs stiq_spend chain bound to the wrap's OWN
+  // ephemeral pubkey — so a DM pays the same anti-spam price as any space write while staying
+  // unattributable. It is given the wrap's pubkey and the weighable {content, tags} (BEFORE the token
+  // tags, which are weight-exempt) so it can price the wrap. Absent ⇒ no token tags, DMs unchanged.
+  attachTokens?: (wrapPubkeyHex: string, weighable: {content: string; tags: string[][]}) => Promise<string[][]>,
 ): Promise<Event> {
   const ephemeralSecretKey = generateSecretKey();
+  const wrapPubkey = getPublicKey(ephemeralSecretKey);
   const conversationKey = nip44.utils.getConversationKey(ephemeralSecretKey, recipientPubkey);
   const placeholder = '0'.repeat(NONCE_WIDTH);
+  const content = nip44.encrypt(JSON.stringify(seal), conversationKey);
+  const baseTags = [
+    ['p', recipientPubkey],
+    ['nonce', placeholder, String(difficulty)],
+    ...(extraTags ?? []),
+  ] as string[][];
+  // Space tokens (dark): priced over content + the base tags (token tags are weight-exempt), then
+  // appended so they trail the nonce — `indexOf(placeholder)` below still lands on the nonce.
+  const tokenTags = attachTokens ? await attachTokens(wrapPubkey, {content, tags: baseTags}) : [];
   const unsigned = {
     kind: Kind.GiftWrap,
-    pubkey: getPublicKey(ephemeralSecretKey),
+    pubkey: wrapPubkey,
     created_at: randomPastTimestamp(),
-    content: nip44.encrypt(JSON.stringify(seal), conversationKey),
+    content,
     // The nonce value starts as a zero-padded placeholder; mining only rewrites these digits.
-    // extraTags (if any) trail the nonce, so `indexOf(placeholder)` still lands on the nonce.
-    tags: [
-      ['p', recipientPubkey],
-      ['nonce', placeholder, String(difficulty)],
-      ...(extraTags ?? []),
-    ] as string[][],
+    // extraTags + tokenTags (if any) trail the nonce, so `indexOf(placeholder)` still lands on it.
+    tags: [...baseTags, ...tokenTags] as string[][],
   };
 
   // NIP-01 serialization. Everything up to and including the nonce is ASCII (hex keys, digits),

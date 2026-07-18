@@ -5,7 +5,7 @@
 import React, {useState} from 'react';
 import {FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
 import type {Conversation} from '../conversations';
-import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
 import {shortenNpub} from '../../util/npub';
@@ -41,17 +41,17 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
     <View style={s.root}>
       {/* Header */}
       <View style={s.header}>
-        <Text style={s.heading}>Messages</Text>
+        <Text style={s.heading} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Messages</Text>
         {onNewConversation && (
           <Pressable style={s.newBtn} onPress={() => setNewPeerModal(true)}>
-            <Text style={s.newBtnText}>✏️ New</Text>
+            <Text style={s.newBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️ New</Text>
           </Pressable>
         )}
       </View>
 
       {conversations.length === 0 ? (
         <View style={s.empty}>
-          <Text style={s.emptyText}>No messages yet.</Text>
+          <Text style={s.emptyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No messages yet.</Text>
         </View>
       ) : (
         <FlatList
@@ -68,13 +68,13 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
                 <View style={s.rowText}>
                   {name ? (
                     <>
-                      <Text style={s.peer} numberOfLines={1}>{name}</Text>
-                      <Text style={s.peerNpub} numberOfLines={1}>{shortNpub(item.peerNpub)}</Text>
+                      <Text style={s.peer} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text>
+                      <Text style={s.peerNpub} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(item.peerNpub)}</Text>
                     </>
                   ) : (
-                    <Text style={s.peer} numberOfLines={1}>{shortNpub(item.peerNpub)}</Text>
+                    <Text style={s.peer} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(item.peerNpub)}</Text>
                   )}
-                  <Text style={s.preview} numberOfLines={1}>{item.preview}</Text>
+                  <Text style={s.preview} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.preview}</Text>
                 </View>
               </Pressable>
             );
@@ -86,7 +86,7 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
       <Modal visible={newPeerModal} animationType="slide" transparent presentationStyle="overFullScreen">
         <View style={s.modalOverlay}>
           <View style={s.modalCard}>
-            <Text style={s.modalTitle}>New conversation</Text>
+            <Text style={s.modalTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>New conversation</Text>
             <TextInput
               style={s.modalInput}
               placeholder="Paste npub or hex pubkey…"
@@ -98,10 +98,10 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
             />
             <View style={s.modalActions}>
               <Pressable style={s.modalCancel} onPress={() => setNewPeerModal(false)}>
-                <Text style={s.modalCancelText}>Cancel</Text>
+                <Text style={s.modalCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
               </Pressable>
               <Pressable style={s.modalConfirm} onPress={startNew}>
-                <Text style={s.modalConfirmText}>Start</Text>
+                <Text style={s.modalConfirmText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Start</Text>
               </Pressable>
             </View>
           </View>

@@ -142,12 +142,12 @@ describe('C4 — capability-driven PoW', () => {
     // Fallback: caps never negotiated → dmPow = DM_POW_DIFFICULTY.
     const {runtime} = await enrolled(() => capsDoc({dm_pow: 9}));
     await runtime.sendDM(peer, 'before caps');
-    expect(sealSpy).toHaveBeenLastCalledWith(peer, expect.any(String), undefined, DM_POW_DIFFICULTY);
+    expect(sealSpy).toHaveBeenLastCalledWith(peer, expect.any(String), undefined, DM_POW_DIFFICULTY, expect.any(Function));
 
     // Advertised: after negotiation dmPow = 9.
     await runtime.onRelayConnected();
     await runtime.sendDM(peer, 'after caps');
-    expect(sealSpy).toHaveBeenLastCalledWith(peer, expect.any(String), undefined, 9);
+    expect(sealSpy).toHaveBeenLastCalledWith(peer, expect.any(String), undefined, 9, expect.any(Function));
     runtime.dispose();
   });
 });

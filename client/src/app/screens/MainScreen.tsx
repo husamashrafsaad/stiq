@@ -34,7 +34,7 @@ import {JumpButton} from '../../ui/JumpButton';
 import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {relTime, relTimeShort} from '../../ui/relTime';
-import {colors, space, radius, type as typeScale, fontSerif, weight} from '../../ui/theme';
+import {colors, space, radius, type as typeScale, fontSerif, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 import {Icon} from '../../ui/icons';
@@ -1621,7 +1621,7 @@ export function MainScreen({
       <View style={styles.qsortGroup}>
         {sorts.map((mode: SortMode) => (
           <Pressable key={mode} style={styles.qsort} onPress={() => onSelectSort(mode)}>
-            <Text style={[styles.qsortText, activeSort === mode && styles.qsortTextActive]}>
+            <Text style={[styles.qsortText, activeSort === mode && styles.qsortTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               {mode === 'hot' ? 'Rising' : mode === 'new' ? 'New' : 'Top'}
             </Text>
             {activeSort === mode && <View style={styles.qsortUnderline} />}
@@ -1632,13 +1632,13 @@ export function MainScreen({
         <Pressable
           style={[styles.qchip, selectedTags.length === 0 && styles.qchipActive]}
           onPress={() => { setSelectedTags([]); void AsyncStorage.setItem(TAGS_STORAGE_KEY, '[]'); }}>
-          <Text style={[styles.qchipText, selectedTags.length === 0 && styles.qchipTextActive]}>All</Text>
+          <Text style={[styles.qchipText, selectedTags.length === 0 && styles.qchipTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>All</Text>
         </Pressable>
         {orderedTags.map(({tag: t}) => {
           const active = selectedTags.includes(t);
           return (
             <Pressable key={t} style={[styles.qchip, active && styles.qchipActive]} onPress={() => toggleTag(t)}>
-              <Text style={[styles.qchipText, active && styles.qchipTextActive]}>{t}</Text>
+              <Text style={[styles.qchipText, active && styles.qchipTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{t}</Text>
             </Pressable>
           );
         })}
@@ -1654,8 +1654,8 @@ export function MainScreen({
       <Pressable style={styles.composer} onPress={startNewPost}>
         <GradientAvatar gradient={myGradient} seed={currentUserPubkey ?? ''} size={30} />
         <View style={styles.cfield}>
-          <Text style={styles.ctext} numberOfLines={1}>Share an idea…</Text>
-          <Text style={{fontSize: 15, color: colors.textMuted}}>✎</Text>
+          <Text style={styles.ctext} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Share an idea…</Text>
+          <Text style={{fontSize: 15, color: colors.textMuted}} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✎</Text>
         </View>
       </Pressable>
     </View>
@@ -1694,7 +1694,7 @@ export function MainScreen({
   // (and a tap target) shown while more items remain — not the primary mechanism.
   const loadMoreFooter = hasMoreFeed ? (
     <Pressable style={styles.loadMoreBtn} onPress={loadMore} hitSlop={8}>
-      <Text style={styles.loadMoreText}>Load more</Text>
+      <Text style={styles.loadMoreText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Load more</Text>
     </Pressable>
   ) : null;
 
@@ -1942,8 +1942,8 @@ export function MainScreen({
             <>
               <View style={styles.headerLeft}>
                 <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
-                  <Text style={styles.stiqTitle}>
-                    Stiq<Text style={styles.stiqDot}>.</Text>
+                  <Text style={styles.stiqTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    Stiq<Text style={styles.stiqDot} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>.</Text>
                   </Text>
                 </Pressable>
                 {/* M7: quiet "background sync" legibility — present only while a relay sync round is
@@ -1951,8 +1951,8 @@ export function MainScreen({
                     intentional rather than the app being laggy. No icon libs: a plain muted dot. */}
                 {tab === 'feed' && syncing && (
                   <View style={styles.syncPill} accessibilityLabel="Syncing">
-                    <Text style={styles.syncDot}>●</Text>
-                    <Text style={styles.syncPillText}>Syncing…</Text>
+                    <Text style={styles.syncDot} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>●</Text>
+                    <Text style={styles.syncPillText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Syncing…</Text>
                   </View>
                 )}
               </View>
@@ -1977,7 +1977,7 @@ export function MainScreen({
                     <View><Icon name="🔔" size={17}/></View>
                     {notifUnreadCount > 0 && (
                       <View style={styles.nbadge}>
-                        <Text style={styles.nbadgeText}>
+                        <Text style={styles.nbadgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                           {notifUnreadCount > 99 ? '99+' : notifUnreadCount}
                         </Text>
                       </View>
@@ -2116,7 +2116,7 @@ export function MainScreen({
           style={[styles.banner, styles.bannerOff]}
           onPress={() => setSettingsOpen(true)}
           android_ripple={{color: '#ffffff14'}}>
-          <Text style={styles.bannerText}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
+          <Text style={styles.bannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
         </Pressable>
       )}
       {/* Primary Feed/Channels/Log navigation now lives in the floating <BottomDock> (rendered near the
@@ -2269,11 +2269,11 @@ export function MainScreen({
                     setJumpDir('down');
                   }
                 }}>
-                <Text style={styles.jumpLabel}>{jumpDir === 'down' ? 'Comments' : 'Post'}</Text>
-                <Text style={styles.jumpArrow}>{jumpDir === 'down' ? '↓' : '↑'}</Text>
+                <Text style={styles.jumpLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{jumpDir === 'down' ? 'Comments' : 'Post'}</Text>
+                <Text style={styles.jumpArrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{jumpDir === 'down' ? '↓' : '↑'}</Text>
               </Pressable>
               <Pressable style={styles.appbarMore} onPress={() => setDetailMenuOpen(true)} hitSlop={6} accessibilityRole="button" accessibilityLabel="post details">
-                <Text style={styles.appbarMoreText}>⋯</Text>
+                <Text style={styles.appbarMoreText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
               </Pressable>
             </View>
           </View>
@@ -2356,12 +2356,12 @@ export function MainScreen({
                     onPress={() => onVote(openPost.id, openPost.authorPubkey, 'up')}
                     hitSlop={6}
                     accessibilityLabel="upvote">
-                    <Text style={[styles.pvVoteGlyph, detailVoted && styles.pvVoteOnText]}>✦</Text>
-                    <Text style={[styles.pvVoteText, detailVoted && styles.pvVoteOnText]}>{detailScoreText}</Text>
+                    <Text style={[styles.pvVoteGlyph, detailVoted && styles.pvVoteOnText]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✦</Text>
+                    <Text style={[styles.pvVoteText, detailVoted && styles.pvVoteOnText]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailScoreText}</Text>
                   </Pressable>
                   <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
                     <Icon name="💬" size={14} />
-                    <Text style={styles.detailReplies}>{`${livePost.commentCount ?? 0}`}</Text>
+                    <Text style={styles.detailReplies} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{`${livePost.commentCount ?? 0}`}</Text>
                   </View>
                 </View>
               );
@@ -2382,15 +2382,15 @@ export function MainScreen({
                         <Pressable onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))} hitSlop={6} accessibilityRole="button" accessibilityLabel="View author profile">
                           <GradientAvatar gradient={detailGrad} seed={openPost.author} size={22} />
                         </Pressable>
-                        {detailName ? <Text style={styles.dtName} numberOfLines={1}>{detailName}</Text> : null}
+                        {detailName ? <Text style={styles.dtName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailName}</Text> : null}
                         {/* npub shrinks (from the middle) so the date is NEVER clipped. */}
-                        <Text style={styles.dtSub} numberOfLines={1} ellipsizeMode="middle">{detailNpub}</Text>
-                        <Text style={styles.dtWhen} numberOfLines={1}>{`· ${detailWhen}`}</Text>
+                        <Text style={styles.dtSub} numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailNpub}</Text>
+                        <Text style={styles.dtWhen} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{`· ${detailWhen}`}</Text>
                         <View style={styles.spacer} />
                         {detailCounters}
                         {lblMeta && (
                           <View style={[styles.dLabel, {backgroundColor: lblMeta.bg}]}>
-                            <Text style={[styles.dLabelText, {color: lblMeta.color}]}>{lblMeta.text}</Text>
+                            <Text style={[styles.dLabelText, {color: lblMeta.color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{lblMeta.text}</Text>
                           </View>
                         )}
                       </View>
@@ -2398,7 +2398,7 @@ export function MainScreen({
                       {openPost.tags.length > 0 && (
                         <View style={styles.pvTags}>
                           {openPost.tags.map(t => (
-                            <Text key={t} style={styles.pvTag}>{t}</Text>
+                            <Text key={t} style={styles.pvTag} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{t}</Text>
                           ))}
                         </View>
                       )}
@@ -2412,16 +2412,16 @@ export function MainScreen({
                         hitSlop={6}>
                         <GradientAvatar gradient={detailGrad} seed={openPost.author} size={38} />
                         <View style={styles.bylineId}>
-                          <Text style={styles.bylineName} numberOfLines={1}>{detailName || detailNpub}</Text>
+                          <Text style={styles.bylineName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailName || detailNpub}</Text>
                           <View style={styles.bylineSub}>
                             {detailName ? (
                               <>
                                 {/* npub shrinks (from the middle) so the date is NEVER clipped. */}
-                                <Text style={styles.bylineNpub} numberOfLines={1} ellipsizeMode="middle">{detailNpub}</Text>
-                                <Text style={styles.bylineWhen} numberOfLines={1}>{`· ${detailWhen}`}</Text>
+                                <Text style={styles.bylineNpub} numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailNpub}</Text>
+                                <Text style={styles.bylineWhen} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{`· ${detailWhen}`}</Text>
                               </>
                             ) : (
-                              <Text style={styles.bylineWhen} numberOfLines={1}>{detailWhen}</Text>
+                              <Text style={styles.bylineWhen} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailWhen}</Text>
                             )}
                           </View>
                         </View>
@@ -2429,7 +2429,7 @@ export function MainScreen({
                         {detailCounters}
                         {lblMeta && (
                           <View style={[styles.dLabel, {backgroundColor: lblMeta.bg}]}>
-                            <Text style={[styles.dLabelText, {color: lblMeta.color}]}>{lblMeta.text}</Text>
+                            <Text style={[styles.dLabelText, {color: lblMeta.color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{lblMeta.text}</Text>
                           </View>
                         )}
                       </Pressable>
@@ -2443,7 +2443,7 @@ export function MainScreen({
                       {openPost.tags.length > 0 && (
                         <View style={styles.pvTags}>
                           {openPost.tags.map(t => (
-                            <Text key={t} style={styles.pvTag}>{t}</Text>
+                            <Text key={t} style={styles.pvTag} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{t}</Text>
                           ))}
                         </View>
                       )}
@@ -2463,7 +2463,7 @@ export function MainScreen({
                         <View style={styles.noteTop}>
                           <View style={styles.noteLabelRow}>
                             <Icon name="📌" size={11}/>
-                            <Text style={styles.noteLabel}>EDITING AUTHOR'S NOTE</Text>
+                            <Text style={styles.noteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>EDITING AUTHOR'S NOTE</Text>
                           </View>
                         </View>
                         <TextInput
@@ -2477,12 +2477,12 @@ export function MainScreen({
                           placeholderTextColor={colors.textMuted}
                         />
                         <View style={styles.noteActions}>
-                          <Text style={styles.noteCount}>
+                          <Text style={styles.noteCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                             {authorNoteMax > 0 ? `${noteDraft.length} / ${authorNoteMax}` : `${noteDraft.length}`}
                           </Text>
                           <View style={styles.noteBtnRow}>
                             <Pressable style={[styles.noteBtn, styles.noteBtnGhost]} onPress={() => setNoteEditing(false)}>
-                              <Text style={styles.noteBtnGhostText}>Cancel</Text>
+                              <Text style={styles.noteBtnGhostText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
                             </Pressable>
                             <Pressable
                               style={[styles.noteBtn, styles.noteBtnPrimary]}
@@ -2490,7 +2490,7 @@ export function MainScreen({
                                 onSetPinnedComment?.(openPost.id, openPost.authorPubkey, openPost.kind, noteDraft.trim());
                                 setNoteEditing(false);
                               }}>
-                              <Text style={styles.noteBtnPrimaryText}>Save note</Text>
+                              <Text style={styles.noteBtnPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save note</Text>
                             </Pressable>
                           </View>
                         </View>
@@ -2500,12 +2500,12 @@ export function MainScreen({
                         <View style={styles.noteTop}>
                           <View style={styles.noteLabelRow}>
                             <Icon name="📌" size={11}/>
-                            <Text style={styles.noteLabel}>AUTHOR'S NOTE</Text>
+                            <Text style={styles.noteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>AUTHOR'S NOTE</Text>
                           </View>
                           {isAuthor && onSetPinnedComment && (
                             <Pressable style={styles.noteEdit} onPress={() => { setNoteDraft(noteText ?? ''); setNoteEditing(true); }}>
                               <Icon name="✏️" size={12}/>
-                              <Text style={styles.noteEditText}>{noteText ? 'Edit' : 'Add note'}</Text>
+                              <Text style={styles.noteEditText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{noteText ? 'Edit' : 'Add note'}</Text>
                             </Pressable>
                           )}
                         </View>
@@ -2516,14 +2516,14 @@ export function MainScreen({
                         )}
                         {isAuthor && (
                           <View style={styles.noteFoot}>
-                            <Text style={styles.noteFootStrong}>You</Text>
+                            <Text style={styles.noteFootStrong} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>You</Text>
                             <View style={{width: 3, height: 3, borderRadius: 1.5, backgroundColor: colors.textMuted}} />
-                            <Text style={styles.noteFootText}>only you can edit this note</Text>
+                            <Text style={styles.noteFootText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>only you can edit this note</Text>
                           </View>
                         )}
                         {pinnedHistory && pinnedHistory.history.length > 0 && (
                           <Pressable onPress={() => setHistoryModalOpen(true)}>
-                            <Text style={styles.pinnedHistoryToggle}>
+                            <Text style={styles.pinnedHistoryToggle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                               {`View prior edits (${pinnedHistory.history.length})`}
                             </Text>
                           </Pressable>
@@ -2538,8 +2538,8 @@ export function MainScreen({
                 <View
                   style={styles.commentsHead}
                   onLayout={e => { detailHeaderHeightRef.current = e.nativeEvent.layout.y; }}>
-                  <Text style={styles.commentsEyebrow}>COMMENTS</Text>
-                  <Text style={styles.commentsNum}>{countComments(threadNodes)}</Text>
+                  <Text style={styles.commentsEyebrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>COMMENTS</Text>
+                  <Text style={styles.commentsNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{countComments(threadNodes)}</Text>
                   <View style={styles.commentsRule} />
                 </View>
               </View>
@@ -2548,7 +2548,7 @@ export function MainScreen({
           />
           {lockedSet.has(openPost.id) ? (
             <View style={styles.lockedComposer}>
-              <Text style={styles.lockedComposerText}>🔒 This thread is locked. No new comments.</Text>
+              <Text style={styles.lockedComposerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔒 This thread is locked. No new comments.</Text>
             </View>
           ) : (
             onComment && (
@@ -2586,33 +2586,33 @@ export function MainScreen({
                     <View style={styles.aSheetIcon}>
                       <Icon name="🔗" size={16}/>
                     </View>
-                    <Text style={styles.aSheetText}>{detailCopied ? 'Copied ✓' : 'Copy link'}</Text>
+                    <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailCopied ? 'Copied ✓' : 'Copy link'}</Text>
                   </Pressable>
                   {onToggleBookmark && (
                     <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); onToggleBookmark(openPost.id); }}>
                       <View style={styles.aSheetIcon}>
                         <Icon name={bookmarkedSet.has(openPost.id) ? '✅' : '🔖'} size={16}/>
                       </View>
-                      <Text style={styles.aSheetText}>{bookmarkedSet.has(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
+                      <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{bookmarkedSet.has(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
                     </Pressable>
                   )}
                   <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); /* TODO wire mute */ }}>
                     <View style={styles.aSheetIcon}>
                       <Icon name="🔕" size={16}/>
                     </View>
-                    <Text style={styles.aSheetText}>Mute this author</Text>
+                    <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Mute this author</Text>
                   </Pressable>
                   {onReportPost && (
                     <Pressable style={[styles.aSheetItem, styles.aSheetItemLast]} onPress={() => { setDetailMenuOpen(false); onReportPost(openPost.id, openPost.authorPubkey); }}>
                       <View style={styles.aSheetIcon}>
                         <Icon name="🚩" size={16}/>
                       </View>
-                      <Text style={[styles.aSheetText, styles.aSheetDanger]}>Report</Text>
+                      <Text style={[styles.aSheetText, styles.aSheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Report</Text>
                     </Pressable>
                   )}
                 </View>
                 <Pressable style={styles.aSheetCancel} onPress={() => setDetailMenuOpen(false)}>
-                  <Text style={styles.aSheetCancelText}>Cancel</Text>
+                  <Text style={styles.aSheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
                 </Pressable>
               </Pressable>
             </Pressable>
@@ -2626,15 +2626,15 @@ export function MainScreen({
             <Pressable style={styles.histBack} onPress={() => setHistoryModalOpen(false)}>
               <Pressable style={styles.histSheet} onPress={() => {}}>
                 <View style={styles.histHead}>
-                  <Text style={styles.histHeadTitle}>AUTHOR'S NOTE · PRIOR EDITS</Text>
-                  <Text style={styles.histHeadNum}>
+                  <Text style={styles.histHeadTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>AUTHOR'S NOTE · PRIOR EDITS</Text>
+                  <Text style={styles.histHeadNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {pinnedHistory ? `${pinnedHistory.history.length} earlier` : ''}
                   </Text>
                 </View>
                 <ScrollView style={styles.histList} contentContainerStyle={styles.histListContent}>
                   {pinnedHistory?.latest && (
                     <View style={styles.histItem}>
-                      <Text style={styles.histTsCurrent}>
+                      <Text style={styles.histTsCurrent} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                         CURRENT · {new Date(pinnedHistory.latest.created_at * 1000).toLocaleString()}
                       </Text>
                       <Text style={styles.histText}>{labelInlineMedia(pinnedHistory.latest.content)}</Text>
@@ -2642,13 +2642,13 @@ export function MainScreen({
                   )}
                   {[...(pinnedHistory?.history ?? [])].reverse().map(ev => (
                     <View key={ev.id} style={styles.histItem}>
-                      <Text style={styles.histTs}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
+                      <Text style={styles.histTs} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{new Date(ev.created_at * 1000).toLocaleString()}</Text>
                       <Text style={styles.histText}>{labelInlineMedia(ev.content)}</Text>
                     </View>
                   ))}
                 </ScrollView>
                 <Pressable style={styles.histDone} onPress={() => setHistoryModalOpen(false)}>
-                  <Text style={styles.histDoneText}>Done</Text>
+                  <Text style={styles.histDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
                 </Pressable>
               </Pressable>
             </Pressable>
@@ -2686,7 +2686,9 @@ export function MainScreen({
                   accessibilityLabel={`Filter ${label}`}
                   style={[styles.channelFilterChip, channelFilter === key && styles.channelFilterChipActive]}
                   onPress={() => setChannelFilter(key)}>
-                  <Text style={[styles.channelFilterText, channelFilter === key && styles.channelFilterTextActive]}>
+                  <Text
+                    style={[styles.channelFilterText, channelFilter === key && styles.channelFilterTextActive]}
+                    maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     {label}
                   </Text>
                 </Pressable>
@@ -2694,10 +2696,10 @@ export function MainScreen({
             </ScrollView>
             <View style={styles.channelHeaderActions}>
               <Pressable style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
-                <Text style={styles.channelNewDmIcon}>✏️</Text>
+                <Text style={styles.channelNewDmIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️</Text>
               </Pressable>
               <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
-                <Text style={styles.newChannelText}>+ New</Text>
+                <Text style={styles.newChannelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>+ New</Text>
               </Pressable>
             </View>
           </View>
@@ -2930,7 +2932,7 @@ export function MainScreen({
             <BackButton label="Back" onPress={closeOpenChannelView} size="sm" />
           </View>
           <View style={styles.channelLoadingWrap}>
-            <Text style={styles.channelLoadingText}>Opening channel…</Text>
+            <Text style={styles.channelLoadingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Opening channel…</Text>
           </View>
         </View>
       )}
@@ -3507,7 +3509,7 @@ const ChannelList = React.memo(function ChannelList({
     if (item._kind === 'header') {
       return (
         <View style={styles.channelSection}>
-          <Text style={styles.channelSectionText}>{item.label}</Text>
+          <Text style={styles.channelSectionText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.label}</Text>
         </View>
       );
     }
@@ -3518,25 +3520,25 @@ const ChannelList = React.memo(function ChannelList({
         onPress={item.onPress}>
         <GradientAvatar gradient={item.gradient} seed={item.seed} size={44} shape={item.shape} />
         <View style={styles.channelRowBody}>
-          <Text style={styles.channelName} numberOfLines={1}>{item.name}</Text>
+          <Text style={styles.channelName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.name}</Text>
           {item.preview ? (
-            <Text style={styles.channelAbout} numberOfLines={1}>{item.preview}</Text>
+            <Text style={styles.channelAbout} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.preview}</Text>
           ) : null}
         </View>
         <View style={styles.channelRowRight}>
           {isRun ? (
             <>
               {item.badge ? (
-                <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText}>{item.badge}</Text></View>
+                <View style={styles.ownerBadge}><Text style={styles.ownerBadgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.badge}</Text></View>
               ) : null}
-              {item.lastAt > 0 ? <Text style={styles.channelTime}>{relTime(item.lastAt, 'short-days')}</Text> : null}
+              {item.lastAt > 0 ? <Text style={styles.channelTime} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relTime(item.lastAt, 'short-days')}</Text> : null}
             </>
           ) : (
             <>
-              {item.lastAt > 0 ? <Text style={styles.channelTime}>{relTime(item.lastAt, 'short-days')}</Text> : null}
+              {item.lastAt > 0 ? <Text style={styles.channelTime} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relTime(item.lastAt, 'short-days')}</Text> : null}
               {item.unread > 0 ? (
                 <View style={styles.unreadBadge}>
-                  <Text style={styles.unreadBadgeText}>{item.unread > 99 ? '99+' : item.unread}</Text>
+                  <Text style={styles.unreadBadgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.unread > 99 ? '99+' : item.unread}</Text>
                 </View>
               ) : null}
             </>
@@ -3549,7 +3551,7 @@ const ChannelList = React.memo(function ChannelList({
   if (items.length === 0) {
     return (
       <View style={styles.empty}>
-        <Text style={styles.emptyText}>
+        <Text style={styles.emptyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           {filter === 'dms' ? 'No direct messages yet.' : 'No channels yet. Tap + New to create one.'}
         </Text>
       </View>
@@ -3575,7 +3577,6 @@ const ChannelList = React.memo(function ChannelList({
     />
   );
 });
-
 
 // ── SearchBar (design "Expanding search") ─────────────────────────────────────
 // Pill field (🔍 lead icon, border brightens on focus) + accent "Cancel" text button, entering at
@@ -3649,11 +3650,12 @@ function SearchBar({
           autoFocus
           returnKeyType="search"
           onSubmitEditing={() => { if (timer.current) clearTimeout(timer.current); onCommitRef.current(draft); }}
+          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
         />
       </View>
       {showTimeFrame && <SearchTimeButton selection={timeSel} onPress={onOpenTimeSheet} />}
       <Pressable onPress={onCancel} hitSlop={8} accessibilityLabel="cancel-search">
-        <Text style={styles.sCancel}>Cancel</Text>
+        <Text style={styles.sCancel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
       </Pressable>
     </Animated.View>
   );

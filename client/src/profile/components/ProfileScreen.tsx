@@ -4,24 +4,24 @@
  */
 import React, {useEffect, useState} from 'react';
 import {
+  Alert,
   FlatList,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
-  ToastAndroid,
   View,
 } from 'react-native';
-import Clipboard from '@react-native-clipboard/clipboard';
 import type {Profile, ProfileIdea} from '../profile';
 import type {FeedItem} from '../../feed/feed';
 import {MAX_DISPLAY_NAME} from '../displayName';
 import {shortenNpub} from '../../util/npub';
+import {copySensitive} from '../../util/clipboard';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
-import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 
 export interface ProfileScreenProps {
   profile: Profile;
@@ -42,13 +42,13 @@ function shortNpub(npub: string): string {
 
 function NpubChip({npub}: {npub: string}): React.JSX.Element {
   const copyNpub = (): void => {
-    Clipboard.setString(npub);
-    ToastAndroid.showWithGravity('Copied!', ToastAndroid.SHORT, ToastAndroid.BOTTOM);
+    copySensitive(npub);
+    Alert.alert('Copied!');
   };
   return (
     <Pressable style={s.npubChip} onPress={copyNpub} hitSlop={4}>
-      <Text style={s.npubChipText}>{shortNpub(npub)}</Text>
-      <Text style={s.npubCopyIcon}> ⎘</Text>
+      <Text style={s.npubChipText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(npub)}</Text>
+      <Text style={s.npubCopyIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}> ⎘</Text>
     </Pressable>
   );
 }
@@ -78,13 +78,13 @@ type ListItem =
 function NameConflictBanner({onRename}: {onRename: () => void}): React.JSX.Element {
   return (
     <View style={s.conflictCard}>
-      <Text style={s.conflictTitle}>⚠  Someone claimed this name first</Text>
-      <Text style={s.conflictBody}>
+      <Text style={s.conflictTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⚠  Someone claimed this name first</Text>
+      <Text style={s.conflictBody} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
         Another member was already using this name before you, so to everyone else in the community
         you're shown as your npub, not your name. Picking a different one fixes it.
       </Text>
       <Pressable style={s.conflictBtn} onPress={onRename}>
-        <Text style={s.conflictBtnText}>Pick a different name</Text>
+        <Text style={s.conflictBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Pick a different name</Text>
       </Pressable>
     </View>
   );
@@ -147,7 +147,7 @@ export function ProfileScreen({
   const saveGradient = (): void => {
     onSetGradient?.(gradDraft);
     setSavedGradient(gradDraft);
-    ToastAndroid.showWithGravity('Gradient saved', ToastAndroid.SHORT, ToastAndroid.BOTTOM);
+    Alert.alert('Gradient saved');
   };
 
   // The gradient editor is shown only on the viewer's own profile.
@@ -195,7 +195,7 @@ export function ProfileScreen({
                   style={s.avatarWrap}>
                   <GradientAvatar gradient={shownGradient} seed={profile.npub} size={80} ring />
                   {editable && onSetGradient && (
-                    <View style={s.editBadge}><Text style={s.editBadgeText}>✏️</Text></View>
+                    <View style={s.editBadge}><Text style={s.editBadgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️</Text></View>
                   )}
                 </Pressable>
 
@@ -212,14 +212,15 @@ export function ProfileScreen({
                       autoFocus
                       returnKeyType="done"
                       onSubmitEditing={saveName}
+                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                     />
                     <Pressable style={s.nameSaveBtn} onPress={saveName}>
-                      <Text style={s.nameSaveText}>Save</Text>
+                      <Text style={s.nameSaveText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save</Text>
                     </Pressable>
                   </View>
                 ) : (
                   <View style={s.nameRow}>
-                    <Text style={s.name}>{savedName.trim() || 'Anonymous member'}</Text>
+                    <Text style={s.name} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{savedName.trim() || 'Anonymous member'}</Text>
                   </View>
                 )}
 
@@ -241,18 +242,18 @@ export function ProfileScreen({
                 {/* Stats row */}
                 <View style={s.statsCard}>
                   <View style={s.statCell}>
-                    <Text style={s.statNum}>{profile.posts.length}</Text>
-                    <Text style={s.statLabel}>POSTS</Text>
+                    <Text style={s.statNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{profile.posts.length}</Text>
+                    <Text style={s.statLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>POSTS</Text>
                   </View>
                   <View style={s.statDivider} />
                   <View style={s.statCell}>
-                    <Text style={s.statNum}>{ideaCount ?? '—'}</Text>
-                    <Text style={s.statLabel}>IDEAS</Text>
+                    <Text style={s.statNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{ideaCount ?? '—'}</Text>
+                    <Text style={s.statLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>IDEAS</Text>
                   </View>
                   <View style={s.statDivider} />
                   <View style={s.statCell}>
-                    <Text style={s.statNum}>{profile.channels.length}</Text>
-                    <Text style={s.statLabel}>CHANNELS</Text>
+                    <Text style={s.statNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{profile.channels.length}</Text>
+                    <Text style={s.statLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>CHANNELS</Text>
                   </View>
                 </View>
 
@@ -262,27 +263,27 @@ export function ProfileScreen({
                     <Pressable
                       style={[s.actionBtn, s.actionBtnPrimary]}
                       onPress={() => { setNameDraft(savedName); setEditing(true); }}>
-                      <Text style={s.actionBtnPrimaryText}>Edit profile</Text>
+                      <Text style={s.actionBtnPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Edit profile</Text>
                     </Pressable>
                     <Pressable style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {
-                      Clipboard.setString(profile.npub);
-                      ToastAndroid.showWithGravity('Copied!', ToastAndroid.SHORT, ToastAndroid.BOTTOM);
+                      copySensitive(profile.npub);
+                      Alert.alert('Copied!');
                     }}>
-                      <Text style={s.actionBtnSecondaryText}>Share npub</Text>
+                      <Text style={s.actionBtnSecondaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Share npub</Text>
                     </Pressable>
                   </View>
                 ) : (
                   <View style={s.actionsRow}>
                     {onOpenDM && (
                       <Pressable style={[s.actionBtn, s.actionBtnPrimary]} onPress={() => onOpenDM(profile.pubkey)}>
-                        <Text style={s.actionBtnPrimaryText}>Message</Text>
+                        <Text style={s.actionBtnPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Message</Text>
                       </Pressable>
                     )}
                     <Pressable style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {
-                      Clipboard.setString(profile.npub);
-                      ToastAndroid.showWithGravity('Copied!', ToastAndroid.SHORT, ToastAndroid.BOTTOM);
+                      copySensitive(profile.npub);
+                      Alert.alert('Copied!');
                     }}>
-                      <Text style={s.actionBtnSecondaryText}>Share npub</Text>
+                      <Text style={s.actionBtnSecondaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Share npub</Text>
                     </Pressable>
                   </View>
                 )}
@@ -296,12 +297,12 @@ export function ProfileScreen({
             return (
               <View style={s.gradientCard}>
                 <View style={s.gradCardHeader}>
-                  <Text style={s.sectionTitleInline}>IDENTITY GRADIENT</Text>
+                  <Text style={s.sectionTitleInline} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>IDENTITY GRADIENT</Text>
                   <Pressable hitSlop={8} onPress={() => setGradOpen(false)}>
-                    <Text style={s.gradCollapse}>Done</Text>
+                    <Text style={s.gradCollapse} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
                   </Pressable>
                 </View>
-                <Text style={s.gradHelp}>
+                <Text style={s.gradHelp} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   This gradient is how the community recognizes you — no name, no face. Make it
                   yours; change it whenever you like.
                 </Text>
@@ -311,7 +312,7 @@ export function ProfileScreen({
                 <Pressable
                   style={[s.gradSetBtn, !dirty && s.gradSetBtnDisabled]}
                   onPress={dirty ? saveGradient : undefined}>
-                  <Text style={s.gradSetBtnText}>{dirty ? 'Save gradient' : 'Saved'}</Text>
+                  <Text style={s.gradSetBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{dirty ? 'Save gradient' : 'Saved'}</Text>
                 </Pressable>
               </View>
             );
@@ -320,7 +321,7 @@ export function ProfileScreen({
           if (item._type === 'channel-section') {
             return (
               <View>
-                <Text style={s.sectionTitle}>ACTIVE IN</Text>
+                <Text style={s.sectionTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>ACTIVE IN</Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.channelScroll}>
                   {profile.channels.map(ch => (
                     <Pressable
@@ -329,7 +330,7 @@ export function ProfileScreen({
                       onPress={() => onOpenChannel(ch.id)}
                       android_ripple={{color: '#ffffff08'}}>
                       <GradientAvatar gradient={ch.gradient} seed={ch.id} size={40} radius={radius.md} />
-                      <Text style={s.channelCardName} numberOfLines={2}>{ch.name}</Text>
+                      <Text style={s.channelCardName} numberOfLines={2} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{ch.name}</Text>
                     </Pressable>
                   ))}
                 </ScrollView>
@@ -398,7 +399,7 @@ export function ProfileScreen({
                 numberOfLines={2}>
                 {item.item.content}
               </Text>
-              <Text style={s.postCardMeta}>
+              <Text style={s.postCardMeta} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 {new Date(item.item.createdAt * 1000).toLocaleDateString(undefined, {
                   month: 'short', day: 'numeric',
                 })}

@@ -39,7 +39,7 @@ import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {PostInteractions} from '../interactions';
-import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
+import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 import {
   ensureSavedEmbedsLoaded,
@@ -377,14 +377,14 @@ export function ChannelView({
       style={[s.subBtn, subscribed && s.subBtnActive]}
       hitSlop={6}
       onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
-      <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]}>{subscribed ? 'Joined' : 'Join'}</Text>
+      <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{subscribed ? 'Joined' : 'Join'}</Text>
     </Pressable>
   ) : onSubscribe || onUnsubscribe ? (
     <Pressable
       style={[s.subBtn, subscribed && s.subBtnActive]}
       hitSlop={6}
       onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
-      <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]}>{subscribed ? '✓' : '+ Sub'}</Text>
+      <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{subscribed ? '✓' : '+ Sub'}</Text>
     </Pressable>
   ) : null;
 
@@ -511,7 +511,7 @@ export function ChannelView({
           showAuthor={isOpen}
           authorName={isOpen ? getAuthorName?.(item.pubkey) : undefined}
           authorGradient={isOpen ? getAuthorGradient?.(item.pubkey) : undefined}
-          authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge}>ADMIN</Text> : undefined}
+          authorTrailing={isOpen && adminSet.has(item.pubkey) ? <Text style={s.adminBadge} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>ADMIN</Text> : undefined}
           status={sendStatus?.get(item.id)}
           reason={sendReasons?.get(item.id)}
           onRetry={onRetry ? row.onRetry : undefined}
@@ -579,7 +579,7 @@ export function ChannelView({
       />
       {isOpen && (
         <View style={s.openBanner}>
-          <Text style={s.openBannerText} numberOfLines={1}>
+          <Text style={s.openBannerText} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             🌐 Open · anyone can join · {adminCount} admin{adminCount === 1 ? '' : 's'}
           </Text>
         </View>
@@ -587,7 +587,7 @@ export function ChannelView({
 
       {messages.length === 0 ? (
         <View style={s.empty}>
-          <Text style={s.emptyText}>No broadcasts yet.</Text>
+          <Text style={s.emptyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No broadcasts yet.</Text>
         </View>
       ) : (
         <View style={s.feedWrap}>
@@ -618,9 +618,9 @@ export function ChannelView({
         <>
           {editingId && (
             <View style={s.editingBar}>
-              <Text style={s.editingText}>✏️ Editing broadcast</Text>
+              <Text style={s.editingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️ Editing broadcast</Text>
               <Pressable onPress={cancelEdit} hitSlop={8}>
-                <Text style={s.editingCancel}>Cancel</Text>
+                <Text style={s.editingCancel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
               </Pressable>
             </View>
           )}
@@ -656,7 +656,7 @@ export function ChannelView({
         </>
       ) : (
         <View style={s.readOnlyFooter}>
-          <Text style={s.readOnlyText}>
+          <Text style={s.readOnlyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             {isOpen
               ? "🔒 Only admins can post here — you'll get every broadcast."
               : "🔕 Only the owner can post here — you'll get every broadcast."}
@@ -670,11 +670,11 @@ export function ChannelView({
         <View style={s.sheetWrap}>
           <View style={s.savedCard}>
           <View style={s.savedHeader}>
-            <Text style={s.savedHeaderLabel}>SAVED · TAP TO EMBED</Text>
-            <Text style={s.savedHeaderCount}>{savedEmbeds.length} saved</Text>
+            <Text style={s.savedHeaderLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>SAVED · TAP TO EMBED</Text>
+            <Text style={s.savedHeaderCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{savedEmbeds.length} saved</Text>
           </View>
           {savedEmbeds.length === 0 ? (
-            <Text style={s.savedEmpty}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
+            <Text style={s.savedEmpty} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Nothing saved yet. Use a post's ⋯ → “Save to embed later”.</Text>
           ) : (
             <ScrollView style={s.savedList}>
               {savedEmbeds.map(item => {
@@ -688,12 +688,12 @@ export function ChannelView({
                 return (
                   <View key={item.id} style={s.savedRow}>
                     <Pressable style={s.savedRowBody} onPress={() => embedSaved(item)}>
-                      <Text style={s.savedRowLabel}>{label}</Text>
-                      <Text style={s.savedRowTitle} numberOfLines={1}>{title}</Text>
+                      <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
+                      <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{title}</Text>
                       {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
                     </Pressable>
                     <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(item.id)} accessibilityRole="button" accessibilityLabel="remove saved embed">
-                      <Text style={s.savedRemove}>✕</Text>
+                      <Text style={s.savedRemove} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>
                     </Pressable>
                   </View>
                 );
@@ -702,7 +702,7 @@ export function ChannelView({
           )}
           </View>
           <Pressable style={s.sheetCancel} onPress={() => setSavedSheetOpen(false)}>
-            <Text style={s.sheetCancelText}>Done</Text>
+            <Text style={s.sheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
           </Pressable>
         </View>
       </Modal>

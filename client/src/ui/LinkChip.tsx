@@ -8,7 +8,7 @@
 import React, {useState} from 'react';
 import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
-import {colors, radius, space, type as typeScale} from './theme';
+import {colors, radius, space, type as typeScale, DENSE_MAX_FONT_SCALE} from './theme';
 import {fonts} from './typography';
 import {openSafeLink} from './safeLink';
 import {Icon} from './icons';
@@ -54,10 +54,10 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
         accessibilityLabel={`link ${text}`}>
         <View style={s.icTile}><Icon name="🔗" size={15}/></View>
         <View style={s.bubbleId}>
-          <Text style={s.bubbleTitle} numberOfLines={1}>{text}</Text>
-          <Text style={s.bubbleHost} numberOfLines={1}>{prettyDomain(cleaned)}</Text>
+          <Text style={s.bubbleTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{text}</Text>
+          <Text style={s.bubbleHost} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{prettyDomain(cleaned)}</Text>
         </View>
-        <Text style={s.chevron}>›</Text>
+        <Text style={s.chevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
       </Pressable>
 
       <Modal visible={dialog} transparent animationType="fade" onRequestClose={() => setDialog(false)}>
@@ -65,11 +65,11 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
           <Pressable style={s.dialog} onPress={() => {}}>
             <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
               <Icon name="🔗" size={typeScale.body}/>
-              <Text style={s.dialogDomain}>{prettyDomain(cleaned)}</Text>
+              <Text style={s.dialogDomain} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{prettyDomain(cleaned)}</Text>
             </View>
             <View style={[s.badge, badge.style, {flexDirection: 'row', alignItems: 'center', gap: 6}]}>
               <Icon name={badge.icon} size={typeScale.micro}/>
-              <Text style={s.badgeText}>{badge.text}</Text>
+              <Text style={s.badgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{badge.text}</Text>
             </View>
             {homograph.suspicious && (
               <View style={{flexDirection: 'row', alignItems: 'flex-start', gap: 6}}>
@@ -80,18 +80,18 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
               </View>
             )}
             <Text style={s.dialogUrl} selectable numberOfLines={4}>{cleaned}</Text>
-            {trackersRemoved && <Text style={s.note}>Tracking parameters removed.</Text>}
+            {trackersRemoved && <Text style={s.note} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Tracking parameters removed.</Text>}
             <View style={s.actions}>
               <Pressable
                 style={[s.actionBtn, s.actionSecondary]}
                 onPress={() => { Clipboard.setString(cleaned); setCopied(true); }}>
-                <Text style={s.actionSecondaryText}>{copied ? 'Copied ✓' : trackersRemoved ? 'Copy clean' : 'Copy'}</Text>
+                <Text style={s.actionSecondaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{copied ? 'Copied ✓' : trackersRemoved ? 'Copy clean' : 'Copy'}</Text>
               </Pressable>
               <Pressable
                 style={[s.actionBtn, s.actionPrimary, info.kind === 'invalid' && s.actionDisabled]}
                 disabled={info.kind === 'invalid'}
                 onPress={openWeb}>
-                <Text style={s.actionPrimaryText}>Open</Text>
+                <Text style={s.actionPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Open</Text>
               </Pressable>
             </View>
           </Pressable>
