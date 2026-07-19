@@ -769,4 +769,104 @@ describe('runTokenDraw — token domain separation (#3/#4/#29)', () => {
     expect(readReq.credToken).toBe(postReq.credToken);
     expect(readReq.credSig).toBe(postReq.credSig);
   });
+
+  // T1.5/F7: the swk write-gate (hasDomainSepKeys, drawExchange.ts:~471) used to EXCLUDE `post`, so a
+  // domain-sep community missing its dedicated post key silently fell back to blinding under K_enroll
+  // — the organizer signs with K_post, finalize() then fails RFC-9474 verification, and feed posting
+  // bricks with no diagnosis. This section proves: (1) the same gate already protected space-write
+  // (untested until now), and (2) `post` gets the identical protection as of this fix.
+  describe('C5 write-gate (T1.5/F7): missing purpose key under domain-sep fails clean, never mis-blinds', () => {
+    it('space-write purpose + domain-sep community missing swk → errors, never blinds/connects', async () => {
+      const org = organizer();
+      const rec = new RecordingBlindRsa();
+      const domainSepNoSwk: Community = {
+        relayUrl: ONION,
+        issuerPublicKey: 'K_ENROLL',
+        organizerPubkey: org.pub,
+        postIssuerPublicKey: 'K_POST', // proves domain sep is on (at least one OTHER purpose key)
+        // spaceWriteIssuerPublicKey intentionally ABSENT
+      };
+      const result = await runTokenDraw({
+        // A connect that throws proves the gate returns BEFORE any socket is opened / token blinded.
+        connect: () => {
+          throw new Error('write-gate must not open a socket');
+        },
+        attempts: 1,
+        community: domainSepNoSwk,
+        blindRsa: rec,
+        credential,
+        epoch: 1,
+        count: 3,
+        purpose: 'space-write',
+        powDifficulty: 0,
+        timeoutMs: 5_000,
+      });
+      expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite'});
+      expect(rec.blindedUnder).toEqual([]); // nothing was blinded under the enroll/post key
+    });
+
+    it('blinds space-write tokens under K_spacewrite and sends purpose:space-write when swk IS present', async () => {
+      const org = organizer();
+      const socket = new FakeRelaySocket();
+      const rec = new RecordingBlindRsa();
+      const withSwk: Community = {
+        relayUrl: ONION,
+        issuerPublicKey: 'K_ENROLL',
+        organizerPubkey: org.pub,
+        spaceWriteIssuerPublicKey: 'K_SPACEWRITE',
+      };
+      const resultP = runTokenDraw({
+        connect: () => socket,
+        attempts: 1,
+        community: withSwk,
+        blindRsa: rec,
+        credential,
+        epoch: 1,
+        count: 2,
+        purpose: 'space-write',
+        powDifficulty: 0,
+        timeoutMs: 5_000,
+      });
+      await tick();
+      socket.simulateOpen();
+      await tick();
+      const {subId, request} = readSent(socket);
+      expect(rec.blindedUnder).toEqual(['K_SPACEWRITE', 'K_SPACEWRITE']);
+      expect(readPayload(org.sk, request).purpose).toBe('space-write');
+      socket.emitEvent(subId, craftResponse(org.sk, request).event);
+      expect((await resultP).ok).toBe(true);
+    });
+
+    it('F7 FIX: post purpose + domain-sep community missing pk → errors, never blinds/connects (previously excluded)', async () => {
+      // Before T1.5, `post` was explicitly excluded from this gate (`drawPurpose !== 'post'`), so this
+      // exact scenario — domain sep clearly ON (a READ key present) but the dedicated POST key absent —
+      // silently fell back to blinding under K_ENROLL. This test proves the carve-out is gone: the draw
+      // now fails clean, before ever opening a socket or blinding under the wrong key.
+      const org = organizer();
+      const rec = new RecordingBlindRsa();
+      const domainSepNoPk: Community = {
+        relayUrl: ONION,
+        issuerPublicKey: 'K_ENROLL',
+        organizerPubkey: org.pub,
+        readIssuerPublicKey: 'K_READ', // proves domain sep is on (at least one OTHER purpose key)
+        // postIssuerPublicKey intentionally ABSENT — the exact F7 scenario
+      };
+      const result = await runTokenDraw({
+        connect: () => {
+          throw new Error('write-gate must not open a socket');
+        },
+        attempts: 1,
+        community: domainSepNoPk,
+        blindRsa: rec,
+        credential,
+        epoch: 1,
+        count: 3,
+        // purpose omitted → defaults to 'post'
+        powDifficulty: 0,
+        timeoutMs: 5_000,
+      });
+      expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite'});
+      expect(rec.blindedUnder).toEqual([]); // nothing was blinded under the enroll key
+    });
+  });
 });

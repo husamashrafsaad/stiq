@@ -36,6 +36,12 @@ const ORG_SK = new Uint8Array(32).fill(11);
 const ORG_PUB = getPublicKey(ORG_SK);
 const ISSUER = 'aXNz'; // the posting/enroll issuer key of the test community
 const ISSUER_FP = walletKeyFingerprint(ISSUER);
+// T1.4/F6: a rotated posting key + a dedicated space-write key, used by the rotation-safe /
+// re-sync / space-write drift tests below.
+const NEW_POST_KEY = Buffer.from('rotated-post-key').toString('base64');
+const NEW_POST_FP = walletKeyFingerprint(NEW_POST_KEY);
+const SPACE_KEY = Buffer.from('space-write-key').toString('base64');
+const SPACE_KEY_FP = walletKeyFingerprint(SPACE_KEY);
 
 const v3 = (): Community => ({relayUrl: RELAY, issuerPublicKey: ISSUER, organizerPubkey: ORG_PUB, communityKey: CK});
 
@@ -80,9 +86,11 @@ async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
   return (await ring.getActiveSlotId()) ?? communityId(RELAY);
 }
 
-/** Seed the active community's blind-posting wallet so a real post can spend a token. */
-async function seedWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
-  const wallet = new EpochWallet(secure, await slotIdFor(secure), ISSUER_FP);
+/** Seed the active community's blind-posting wallet, stamped under a SPECIFIC issuer-key fingerprint
+ *  — lets a test seed tokens AFTER a key rotation/re-sync, once the runtime wallet has rebound to a
+ *  NEW fingerprint (the default `seedWallet` below always stamps the fixture's original ISSUER_FP). */
+async function seedWalletFp(secure: InMemorySecureStorage, fp: string, n = 5): Promise<void> {
+  const wallet = new EpochWallet(secure, await slotIdFor(secure), fp);
   // Real holder-bound keypairs (P3): these tokens are spent + posted blind by the runtime.
   await wallet.add(
     0,
@@ -90,6 +98,27 @@ async function seedWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
       const {q, Q} = newTokenKeypair();
       return {token: Q, sig: new Uint8Array(32), secret: q};
     }),
+  );
+}
+
+/** Seed the active community's blind-posting wallet so a real post can spend a token. */
+async function seedWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
+  return seedWalletFp(secure, ISSUER_FP, n);
+}
+
+/** Drain the fire-and-forget promise chain handleIncomingEvent kicks off (mirrors
+ *  AppRuntime.mirrors.test.ts's helper of the same name). */
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+}
+
+/** A kind-30078 `d=stiq:token-keys` doc signed by the active organizer (ORG_SK) — the live re-sync
+ *  path a client adopts new/rotated purpose keys from (T1.4/F6). `fields` uses the short wire keys
+ *  (`pk`, `swk`, …) exactly like the join code / organizer's publishTokenKeys. */
+function tokenKeysDoc(fields: Record<string, string>, createdAt = 1000): Event {
+  return finalizeEvent(
+    {kind: 30078, created_at: createdAt, tags: [['d', 'stiq:token-keys']], content: JSON.stringify(fields)},
+    ORG_SK,
   );
 }
 
@@ -259,6 +288,84 @@ describe('C5 — domain-separation verification', () => {
     await expect(runtime.post('unchanged')).resolves.toBeUndefined();
     expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
     runtime.dispose();
+  });
+
+  // T1.4/F6 — rotation-safe SET compare: the relay advertises each domain as an ARRAY of currently
+  // valid fingerprints (a rotation runs the OLD and NEW key in parallel), and a wallet key is stale
+  // iff it matches NONE of them — never "differs from entry[0]".
+  describe('T1.4/F6 — rotation-safe fingerprint SET compare + space-write coverage', () => {
+    it('(a) ROTATION OVERLAP: a wallet key matching a NON-FIRST array entry is NOT flagged stale', async () => {
+      const {runtime, secure, published} = await enrolled(() =>
+        capsDoc({schema_version: AT, issuer_key_fingerprints: {posting: [NEW_POST_FP, ISSUER_FP]}}),
+      );
+      await runtime.onRelayConnected(); // ISSUER_FP is the SECOND entry — must still match
+      await seedWallet(secure);
+      published.length = 0;
+      await expect(runtime.post('mid-rotation overlap still posts')).resolves.toBeUndefined();
+      expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
+      runtime.dispose();
+    });
+
+    it('(b) STALE: a wallet key matching NO entry in the array IS flagged and blocks mis-blinding', async () => {
+      const wrongA = walletKeyFingerprint('SOME-OTHER-KEY-A');
+      const wrongB = walletKeyFingerprint('SOME-OTHER-KEY-B');
+      const {runtime} = await enrolled(() =>
+        capsDoc({schema_version: AT, issuer_key_fingerprints: {posting: [wrongA, wrongB]}}),
+      );
+      await runtime.onRelayConnected(); // ISSUER_FP matches NEITHER entry → genuinely stale
+      await expect(runtime.post('should be blocked')).rejects.toThrow(
+        'community mis-provisioned — update your invite',
+      );
+      runtime.dispose();
+    });
+
+    it('(c) RE-SYNC: a posting-key mismatch clears once a live stiq:token-keys doc adopts the matching key (not a permanent brick)', async () => {
+      const {runtime, secure, published} = await enrolled(() =>
+        capsDoc({schema_version: AT, issuer_key_fingerprints: {posting: [NEW_POST_FP]}}),
+      );
+      await runtime.onRelayConnected(); // today's key (ISSUER_FP) matches nothing yet → blocked
+      await expect(runtime.post('blocked before resync')).rejects.toThrow(
+        'community mis-provisioned — update your invite',
+      );
+
+      // The organizer republishes stiq:token-keys with the rotated posting key (`pk`) — the live
+      // re-sync path (T1.4/F6): this must land WITHOUT a restart or re-enrollment.
+      runtime.handleIncomingEvent(tokenKeysDoc({pk: NEW_POST_KEY}));
+      await flushMicrotasks();
+
+      // The runtime wallet is now bound to NEW_POST_FP — seed tokens under THAT fingerprint.
+      await seedWalletFp(secure, NEW_POST_FP);
+      published.length = 0;
+      await expect(runtime.post('should post now')).resolves.toBeUndefined();
+      expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
+      runtime.dispose();
+    });
+
+    it('(d) F6 CLOSED: a stale SPACE-WRITE key is now caught (previously had no fingerprint field at all)', async () => {
+      // The community carries no dedicated spaceWriteIssuerPublicKey, so it falls back to the
+      // enrollment key (ISSUER_FP) — but the relay advertises a DIFFERENT space-write set. Before
+      // T1.4 this sailed straight through (no spaceWrite field existed to compare against).
+      const {runtime} = await enrolled(() =>
+        capsDoc({schema_version: AT, issuer_key_fingerprints: {space_write: [SPACE_KEY_FP]}}),
+      );
+      await runtime.onRelayConnected();
+      await expect(runtime.post('space-write key mismatch blocks posting too')).rejects.toThrow(
+        'community mis-provisioned — update your invite',
+      );
+      runtime.dispose();
+    });
+
+    it('(d) MATCH: the relay advertising the community’s own (fallback-to-enroll) space-write fingerprint does NOT block', async () => {
+      const {runtime, secure, published} = await enrolled(() =>
+        capsDoc({schema_version: AT, issuer_key_fingerprints: {space_write: [ISSUER_FP]}}),
+      );
+      await runtime.onRelayConnected();
+      await seedWallet(secure);
+      published.length = 0;
+      await expect(runtime.post('space-write key matches, posts fine')).resolves.toBeUndefined();
+      expect(isBlind(published.find(e => e.kind === 1)!)).toBe(true);
+      runtime.dispose();
+    });
   });
 });
 

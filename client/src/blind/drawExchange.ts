@@ -458,17 +458,20 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   ) {
     return {ok: false, error: 'community mis-provisioned — update your invite'};
   }
-  // C5 write-gate (token draw pipeline): a WRITE-family domain-sep purpose — space-write or
-  // media-write — whose dedicated issuer key is missing while the community clearly runs domain
-  // separation (it carries at least one other purpose key). Under domain sep the enrollment-key
-  // fallback in issuerKeyForPurpose would blind under the WRONG key, so the organizer's unblinded
-  // signature fails RFC-9474 verification in finalize() with an opaque "invalid signature" and the
-  // wallet silently never fills — the exact failure that broke every space-write once
-  // space_tokens_required went on. Fail cleanly and diagnosably instead; the member refreshes the key
-  // live from the stiq:token-keys org-config doc. `post` keeps the legacy single-key fallback, and a
-  // single-issuer-key community carries no purpose keys so this never fires there.
+  // C5 write-gate (token draw pipeline, T1.5/F7 — now covers `post` too): a WRITE-family domain-sep
+  // purpose — post, space-write, or media-write — whose dedicated issuer key is missing while the
+  // community clearly runs domain separation (it carries at least one other purpose key). Under
+  // domain sep the enrollment-key fallback in issuerKeyForPurpose would blind under the WRONG key, so
+  // the organizer's unblinded signature fails RFC-9474 verification in finalize() with an opaque
+  // "invalid signature" and the wallet silently never fills — the exact failure that broke every
+  // space-write once space_tokens_required went on, and (F7) the IDENTICAL failure for `post` once
+  // domain sep is on and a member's invite/token-keys sync predates the dedicated post key. `post`
+  // used to be EXCLUDED here (fell back to the enroll key and mis-blinded silently, bricking feed
+  // posting) — that carve-out is now removed. Fail cleanly and diagnosably instead; the member
+  // refreshes the key live from the stiq:token-keys org-config doc. A single-issuer-key community
+  // carries NO purpose keys at all, so hasDomainSepKeys is false and this never fires there — the
+  // legacy single-key fallback stays byte-identical.
   if (
-    drawPurpose !== 'post' &&
     !isReadPurpose(drawPurpose) &&
     hasDomainSepKeys(opts.community) &&
     !purposeIssuerKey(opts.community, drawPurpose)

@@ -23,7 +23,7 @@ import {startMailbox, isOnionRelayUrl} from './mailbox.mjs';
 import {issueInviteCredential, normalizeEntry, summarizeInvite} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
-import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, fetchEvents, encodeNpub, decodeNpub, verifyReaderAuth} from './organizer-nostr.mjs';
+import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, publishWithRetry, fetchEvents, encodeNpub, decodeNpub, verifyReaderAuth} from './organizer-nostr.mjs';
 import {buildArchive, collectArtifactPaths} from './archive.mjs';
 import {SPACE_OFFER_D_PREFIX, latestOffersByGid, newestOfferOf, resolveOfferedGroup, offeredGroupFromOffer} from './log-offer.mjs';
 
@@ -2568,6 +2568,12 @@ const server = createServer(async (req, res) => {
           enabled: !!cfg?.content_encryption && !!cfg?.read_auth_required,
           organizerEnforcing: READ_AUTH,
         },
+        // T1.6 (fixes F8): last outcome of the stiq:token-keys fleet broadcast (publishTokenKeys,
+        // defined below), so an operator can see whether it actually reached the relay instead of
+        // trusting a fire-and-forget publish. `attempted:false` while domainSeparation is on just
+        // means it hasn't resolved yet this run (the startup/flip broadcast is still retrying) —
+        // reload in a few seconds.
+        tokenKeysPublish: {...tokenKeysPublishStatus},
       };
     };
 
@@ -3039,7 +3045,8 @@ async function publishContentEpoch() {
 
 // Publish the community's issuer PUBLIC keys on boot so ALREADY-ENROLLED members converge to any
 // purpose key added after they enrolled — notably swk/space-write — AND so a member who enrolled from
-// a SHORT (key-less) join code picks up all seven live. Fire-and-forget; never blocks startup.
+// a SHORT (key-less) join code picks up all seven live. Fire-and-forget; never blocks startup — see
+// publishTokenKeys itself for the bounded retry that runs before this settles.
 publishTokenKeys().catch(e => console.error('[organizer] token-keys publish failed:', e?.message || e));
 // Broadcast every purpose-specific issuer PUBLIC key as a kind-30078 config doc (d=stiq:token-keys),
 // applied by the client like any other org-config d-tag. WHY: an issuer key used to reach a member
@@ -3051,6 +3058,18 @@ publishTokenKeys().catch(e => console.error('[organizer] token-keys publish fail
 // codes) — safe to publish. Only meaningful under domain separation; with it off every purpose key
 // equals the enrollment key and members already fall back to it correctly, so there is nothing to
 // distribute.
+//
+// (T1.6, fixes F8) This is the ONE mechanism that keeps the whole fleet's issuer keys in sync, so a
+// single-attempt fire-and-forget publish silently no-opping (a relay hiccup, a Tor blip) reproduces
+// the swk incident for every domain at once. It must therefore actually confirm delivery: retry with
+// capped exponential backoff until the relay's OK frame accepts (or exhaust a bounded number of
+// attempts — never loop forever), and record the terminal outcome so an operator can see it on the
+// dashboard (Activation tab, via buildActivationState → tokenKeysPublish) as well as in the server
+// log — instead of the previous "logs on failure, silent on success, tried exactly once" behavior.
+// Callers (startup above, and the /api/activation POST handler) stay fire-and-forget so a slow/
+// unreachable relay never delays startup or the HTTP response; only this function's own await chain
+// (bounded to a handful of attempts/seconds) waits, and it never throws.
+let tokenKeysPublishStatus = {attempted: false, ok: null, attempts: 0, message: '', at: null};
 async function publishTokenKeys() {
   if (!TOKEN_DOMAIN_SEP) return;
   const event = signConfig('stiq:token-keys', [], JSON.stringify({
@@ -3063,8 +3082,20 @@ async function publishTokenKeys() {
     ark: audReadKey.pubB64,
     swk: spaceWriteKey.pubB64,
   }));
-  const result = await publish(event, RELAY_WS);
-  if (!result.ok) console.error('[organizer] token-keys publish failed:', result.message);
+  const result = await publishWithRetry(event, RELAY_WS);
+  tokenKeysPublishStatus = {
+    attempted: true,
+    ok: result.ok,
+    attempts: result.attempts,
+    message: result.message,
+    at: Date.now(),
+  };
+  if (result.ok) {
+    console.log(`[organizer] token-keys published after ${result.attempts} attempt(s): ${result.message}`);
+  } else {
+    console.error(`[organizer] token-keys publish FAILED after ${result.attempts} attempt(s): ${result.message}`);
+  }
+  return result;
 }
 
 // Drive epoch rotation from the relay firehose: count sealed posts and roll K_E every

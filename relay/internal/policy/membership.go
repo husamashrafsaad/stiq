@@ -239,17 +239,21 @@ type Membership struct {
 	issuers []*rsa.PublicKey
 	// bindingIssuers, when non-empty, is the ONLY key set accepted for a kind-9011 membership
 	// binding, enforcing token domain separation (finding #16). Empty ⇒ handleBinding falls back to
-	// issuers (backward compatible). Set once at construction; never mutated, so it needs no lock.
+	// issuers (backward compatible). Mutex-guarded (m.mu): hot-reloadable on SIGHUP via
+	// UpdateBindingIssuers (T1.1) so the enforced key set can never lag a config-file key rotation —
+	// before T1.1 this was "set once at construction, never mutated" (finding F5), the same
+	// advertise-vs-enforce shape that originally bricked space-write.
 	bindingIssuers []*rsa.PublicKey
 	// postingIssuers, when non-empty, is the ONLY key set accepted for a per-post blind token
 	// (handleBlindPost) — the posting half of token domain separation (finding #16), symmetric to
-	// bindingIssuers. Empty ⇒ handleBlindPost falls back to issuers (backward compatible). Set once at
-	// construction; never mutated, so it needs no lock.
+	// bindingIssuers. Empty ⇒ handleBlindPost falls back to issuers (backward compatible). Mutex-
+	// guarded (m.mu): hot-reloadable on SIGHUP via UpdatePostingIssuers (T1.1) — see bindingIssuers.
 	postingIssuers []*rsa.PublicKey
 	// pictureWriteIssuers / audioWriteIssuers extend posting-token domain separation to media (asks
 	// #3/#4): when non-empty, a blind post whose stiq_dom tag claims that domain must verify against
-	// THIS key set. Empty ⇒ that domain falls back to postingIssuers/issuers. Set once at construction;
-	// never mutated, so they need no lock (mirrors postingIssuers/bindingIssuers).
+	// THIS key set. Empty ⇒ that domain falls back to postingIssuers/issuers. Mutex-guarded (m.mu):
+	// hot-reloadable on SIGHUP via UpdatePictureWriteIssuers/UpdateAudioWriteIssuers (T1.1) — see
+	// bindingIssuers.
 	pictureWriteIssuers []*rsa.PublicKey
 	audioWriteIssuers   []*rsa.PublicKey
 	// spaceWriteIssuers (tokens-everywhere): the ONLY key set accepted for SPACE-WRITE tokens — the
@@ -306,14 +310,40 @@ func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int
 // SetBindingIssuers restricts kind-9011 membership-binding verification to a DISTINCT key set,
 // separate from the per-post/read/draw token issuers, so a plentiful posting token can no longer be
 // presented as a scarce membership-binding credential (finding #16). An empty/nil set leaves the
-// legacy behaviour (binding verifies against the general issuers). Call once at construction.
+// legacy behaviour (binding verifies against the general issuers). Safe at construction and on
+// hot-reload (mutex-guarded, mirroring SetSpaceWriteIssuers) so the enforced key set can track a
+// SIGHUP config reload (T1.1).
 func (m *Membership) SetBindingIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
 	m.bindingIssuers = issuers
+	m.mu.Unlock()
+}
+
+// UpdateBindingIssuers re-supplies the binding-issuer key set on SIGHUP hot-reload (T1.1, finding
+// F5), so the ENFORCED kind-9011 verification key never diverges from whatever the operator has
+// configured in binding_issuer_public_keys — mirrors UpdateSpaceWriteIssuers. Before this, binding
+// was "construction-only": a SIGHUP that rotated the config-file key left enforcement on the STALE
+// key in memory while any advertised fingerprint (T1.3) reflected the fresh config.
+func (m *Membership) UpdateBindingIssuers(issuers []*rsa.PublicKey) {
+	m.SetBindingIssuers(issuers)
+}
+
+// BindingIssuers returns the currently ENFORCED kind-9011 binding-issuer key set (raw, pre-fallback
+// — empty when no dedicated binding issuer is configured). Exported so the capabilities regression
+// test (T1.2) can assert the advertised NIP-11 `issuer_key_fingerprints.binding` never drifts from
+// what Membership actually enforces, both at construction and after a SIGHUP reload. Safe to call
+// concurrently with UpdateBindingIssuers.
+func (m *Membership) BindingIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.bindingIssuers
 }
 
 // bindingKeys returns the key set to verify a kind-9011 binding against: the dedicated binding
 // issuers when configured, else the general issuers (backward compatible).
 func (m *Membership) bindingKeys() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if len(m.bindingIssuers) > 0 {
 		return m.bindingIssuers
 	}
@@ -323,14 +353,40 @@ func (m *Membership) bindingKeys() []*rsa.PublicKey {
 // SetPostingIssuers restricts per-post blind-token verification (handleBlindPost) to a DISTINCT key
 // set, separate from the membership-binding issuers, so a scarce enrollment credential can no longer
 // be presented as a plentiful posting token and vice-versa (finding #16). An empty/nil set leaves the
-// legacy behaviour (posting verifies against the general issuers). Call once at construction.
+// legacy behaviour (posting verifies against the general issuers). Safe at construction and on
+// hot-reload (mutex-guarded, mirroring SetSpaceWriteIssuers) so the enforced key set can track a
+// SIGHUP config reload (T1.1).
 func (m *Membership) SetPostingIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
 	m.postingIssuers = issuers
+	m.mu.Unlock()
+}
+
+// UpdatePostingIssuers re-supplies the posting-issuer key set on SIGHUP hot-reload (T1.1, finding
+// F5), so the ENFORCED per-post token verification key never diverges from whatever the operator has
+// configured in posting_issuer_public_keys — mirrors UpdateSpaceWriteIssuers. Before this, posting
+// was "construction-only": a SIGHUP that rotated the config-file key left enforcement on the STALE
+// key in memory while any advertised fingerprint (T1.3) reflected the fresh config.
+func (m *Membership) UpdatePostingIssuers(issuers []*rsa.PublicKey) {
+	m.SetPostingIssuers(issuers)
+}
+
+// PostingIssuers returns the currently ENFORCED per-post token issuer key set (raw, pre-fallback —
+// empty when no dedicated posting issuer is configured). Exported so the capabilities regression
+// test (T1.2) can assert the advertised NIP-11 `issuer_key_fingerprints.posting` never drifts from
+// what Membership actually enforces, both at construction and after a SIGHUP reload. Safe to call
+// concurrently with UpdatePostingIssuers.
+func (m *Membership) PostingIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.postingIssuers
 }
 
 // postingKeys returns the key set to verify a per-post blind token against: the dedicated posting
 // issuers when configured, else the general issuers (backward compatible).
 func (m *Membership) postingKeys() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if len(m.postingIssuers) > 0 {
 		return m.postingIssuers
 	}
@@ -339,11 +395,56 @@ func (m *Membership) postingKeys() []*rsa.PublicKey {
 
 // SetPictureWriteIssuers / SetAudioWriteIssuers restrict a blind post that CLAIMS the picture/audio
 // media domain (via its stiq_dom tag) to a DISTINCT posting-token key set (asks #3/#4). An empty/nil
-// set leaves that domain on the general posting keys. Call once at construction.
+// set leaves that domain on the general posting keys. Safe at construction and on hot-reload
+// (mutex-guarded, mirroring SetSpaceWriteIssuers) so the enforced key set can track a SIGHUP config
+// reload (T1.1).
 func (m *Membership) SetPictureWriteIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
 	m.pictureWriteIssuers = issuers
+	m.mu.Unlock()
 }
-func (m *Membership) SetAudioWriteIssuers(issuers []*rsa.PublicKey) { m.audioWriteIssuers = issuers }
+
+// UpdatePictureWriteIssuers re-supplies the picture-write issuer key set on SIGHUP hot-reload (T1.1,
+// finding F5) — mirrors UpdateSpaceWriteIssuers. Before this, the media domains were
+// "construction-only": activating media via a SIGHUP-only config+capability flip left enforcement
+// with zero (or stale) keys in memory while capabilities advertised the domain from live config.
+func (m *Membership) UpdatePictureWriteIssuers(issuers []*rsa.PublicKey) {
+	m.SetPictureWriteIssuers(issuers)
+}
+
+// PictureWriteIssuers returns the currently ENFORCED picture-write issuer key set (raw, pre-fallback
+// — empty when unconfigured). Exported so the capabilities regression test (T1.2) can assert the
+// advertised NIP-11 `issuer_key_fingerprints.picture` never drifts from what Membership actually
+// enforces, both at construction and after a SIGHUP reload. Safe to call concurrently with
+// UpdatePictureWriteIssuers.
+func (m *Membership) PictureWriteIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.pictureWriteIssuers
+}
+
+func (m *Membership) SetAudioWriteIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
+	m.audioWriteIssuers = issuers
+	m.mu.Unlock()
+}
+
+// UpdateAudioWriteIssuers re-supplies the audio-write issuer key set on SIGHUP hot-reload (T1.1,
+// finding F5) — see UpdatePictureWriteIssuers.
+func (m *Membership) UpdateAudioWriteIssuers(issuers []*rsa.PublicKey) {
+	m.SetAudioWriteIssuers(issuers)
+}
+
+// AudioWriteIssuers returns the currently ENFORCED audio-write issuer key set (raw, pre-fallback —
+// empty when unconfigured). Exported so the capabilities regression test (T1.2) can assert the
+// advertised NIP-11 `issuer_key_fingerprints.audio` never drifts from what Membership actually
+// enforces, both at construction and after a SIGHUP reload. Safe to call concurrently with
+// UpdateAudioWriteIssuers.
+func (m *Membership) AudioWriteIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.audioWriteIssuers
+}
 
 // SetSpaceWriteIssuers supplies the SPACE-WRITE token key set (tokens-everywhere): the domain that
 // meters bound-npub space content + DM wraps. An empty/nil set keeps token-tagged space events
@@ -363,6 +464,25 @@ func (m *Membership) UpdateSpaceWriteIssuers(issuers []*rsa.PublicKey) {
 	m.SetSpaceWriteIssuers(issuers)
 }
 
+// SpaceWriteIssuers returns the currently ENFORCED space-write issuer key set. Exported so the
+// capabilities regression test (T1.2) can assert the advertised NIP-11
+// `issuer_key_fingerprints.space_write` never drifts from what Membership actually enforces, both
+// at construction and after a SIGHUP reload. Safe to call concurrently with UpdateSpaceWriteIssuers.
+func (m *Membership) SpaceWriteIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.spaceWriteIssuers
+}
+
+// EnrollIssuers returns the general enrollment/draw issuer key set — the fallback key set for
+// posting/binding when their own dedicated lists are empty. It is construction-only: unlike the
+// four domain-separated sets above, general issuer_public_keys are NOT part of T1.1's hot-reload
+// table (see relay.go's Reloader.Apply and main.go's restart-only field list) — this getter exists
+// purely so the T1.2 capabilities regression test can cover the "enroll" domain with the same
+// advertised-equals-enforced comparison as the reloadable domains. Never mutated after
+// NewMembership, so no lock is needed.
+func (m *Membership) EnrollIssuers() []*rsa.PublicKey { return m.issuers }
+
 // SetSpaceTokensRequired toggles the space-write token requirement (tokens-everywhere): when true,
 // member space content must pay space-write tokens. false (the default) ships dark — tokenless
 // space content admits exactly as before. A deliberate clients-first flip, mirroring
@@ -381,15 +501,23 @@ func (m *Membership) UpdateSpaceTokensRequired(v bool) { m.SetSpaceTokensRequire
 // stiq_dom claim: the per-media write issuers for `picture`/`audio` when configured, else the general
 // posting keys. A post with no domain tag (or a domain whose media issuers aren't configured) verifies
 // exactly as today — so this is byte-identical until an operator supplies the media write keys.
+//
+// Snapshots pictureWriteIssuers/audioWriteIssuers under ONE RLock/RUnlock, then falls through to
+// postingKeys() (which takes its own separate RLock) — never nesting two RLock acquisitions in the
+// same call, which sync.RWMutex does not guarantee is safe against a concurrent writer.
 func (m *Membership) postingKeysForDomain(dom string) []*rsa.PublicKey {
+	m.mu.RLock()
+	pictureWriteIssuers := m.pictureWriteIssuers
+	audioWriteIssuers := m.audioWriteIssuers
+	m.mu.RUnlock()
 	switch dom {
 	case domainPicture:
-		if len(m.pictureWriteIssuers) > 0 {
-			return m.pictureWriteIssuers
+		if len(pictureWriteIssuers) > 0 {
+			return pictureWriteIssuers
 		}
 	case domainAudio:
-		if len(m.audioWriteIssuers) > 0 {
-			return m.audioWriteIssuers
+		if len(audioWriteIssuers) > 0 {
+			return audioWriteIssuers
 		}
 	}
 	return m.postingKeys()

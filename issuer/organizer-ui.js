@@ -1406,6 +1406,24 @@ async function loadActivation() {
   var media = document.getElementById('act-media');
   var ce = document.getElementById('act-ce');
 
+  // Fleet key-sync status (T1.6, fixes F8): publishTokenKeys() broadcasts every purpose key at
+  // startup and on each flip below; this reflects whether that broadcast actually reached the relay
+  // (retried with backoff) rather than assuming a fire-and-forget publish landed. Independent of the
+  // relay-config readable/writable gate below, so render it even on the early-return path.
+  var tkNote = document.getElementById('act-tokenkeys-note');
+  if (tkNote) {
+    var tk = d.tokenKeysPublish || {};
+    if (!d.domainSeparation) {
+      tkNote.textContent = '○ Domain separation is off — every purpose key already equals the enrollment key, so there is nothing to broadcast.';
+    } else if (!tk.attempted) {
+      tkNote.textContent = '… publishing this run — reload this tab in a few seconds to see the result.';
+    } else if (tk.ok) {
+      tkNote.textContent = '● Broadcast confirmed by the relay (' + tk.attempts + ' attempt' + (tk.attempts === 1 ? '' : 's') + ').';
+    } else {
+      tkNote.textContent = '⚠ Broadcast FAILED after ' + tk.attempts + ' attempt' + (tk.attempts === 1 ? '' : 's') + ': ' + tk.message + ' — flip a switch below or restart the organizer to retry.';
+    }
+  }
+
   // If the dashboard can't read/write the relay config (e.g. a dev box), disable every toggle.
   if (!d.configReadable || !d.configWritable) {
     unavail.textContent = !d.configReadable
@@ -1463,6 +1481,12 @@ async function toggleActivation(field, checked) {
     okEl.textContent = 'Saved — relay ' + (d.reloaded ? 'reloaded live.' : 'will apply on its next restart.');
     okEl.style.display = 'block';
     loadActivation();
+    // The token-keys re-broadcast this flip triggers (T1.6) retries with backoff in the background
+    // and hadn't necessarily landed by the time the response above returned — re-poll a couple of
+    // times so the "Fleet key-sync" status line updates without the operator leaving and reopening
+    // this tab.
+    setTimeout(loadActivation, 3000);
+    setTimeout(loadActivation, 9000);
   } catch (e) {
     errEl.textContent = String(e.message || e);
     errEl.style.display = 'block';

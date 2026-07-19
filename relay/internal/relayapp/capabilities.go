@@ -27,7 +27,8 @@ import (
 //	                "holder_proof_required": <bool> },
 //	  "pow": { "enroll": <int>, "dm": <int> },
 //	  "token_domain_sep": <bool>,
-//	  "issuer_key_fingerprints": { "enroll": [<string>...], "posting": [...], "binding": [...] },
+//	  "issuer_key_fingerprints": { "enroll": [<string>...], "posting": [...], "binding": [...],
+//	                               "space_write": [...], "picture": [...], "audio": [...] },
 //	  "issuer_keys": { "enroll": <string>, "posting": <string>, "read": <string> },
 //	  "allowed_kinds": [<int>...],
 //	  "reject_codes_version": <int>,
@@ -95,6 +96,19 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 			"binding": keyFingerprints(cfg.BindingIssuerPublicKeys),
 			// Space-write token keys (tokens-everywhere) — empty until the operator supplies them.
 			"space_write": keyFingerprints(cfg.SpaceWriteIssuerPublicKeys),
+			// Media write-issuer keys (T1.3, enables F6): the relay already holds picture/audio
+			// write issuers whenever the operator configures them (SetPictureWriteIssuers /
+			// SetAudioWriteIssuers in relay.go, hot-reloadable per T1.1) — fingerprint them
+			// UNCONDITIONALLY here, same as posting/binding/space_write above, independent of
+			// media_write_domains' MediaTokensEnabled gate below. This is deliberate: a client's
+			// drift-detector needs to tell "this domain's key rotated under me" apart from "this
+			// domain was never configured" regardless of whether the operator has also flipped the
+			// advertisement bool, so the fingerprint set must always reflect what's actually
+			// enforced. Empty ([]) until the operator supplies the corresponding media write keys.
+			// `read` is deliberately NOT added this phase — it is organizer-verified (not
+			// relay-verified), and its provenance lands in Phase 5/T5.2 (see Appendix A / NB-6).
+			"picture": keyFingerprints(cfg.PictureWriteIssuerPublicKeys),
+			"audio":   keyFingerprints(cfg.AudioWriteIssuerPublicKeys),
 		},
 		// issuer_keys carries the RAW base64-encoded SPKI DER for the first configured key in each
 		// list (not a fingerprint) so a v2-onboarding client can pin/verify it directly:

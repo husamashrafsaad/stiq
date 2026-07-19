@@ -78,10 +78,29 @@ export interface RelayCapabilities {
    * or predates it) → media blobs keep paying from the post wallet, byte-identical to today.
    */
   mediaWriteDomains: {picture: boolean; audio: boolean};
-  /** Fingerprints of the relay's purpose keys (base64/hex), when advertised. */
+  /**
+   * Fingerprints of the relay's purpose keys, when advertised — ONE ARRAY PER DOMAIN (T1.4/F6,
+   * rotation-safe per Fable B3). The relay advertises each domain as a live-valid SET of
+   * `"sha256:"+hex(SPKI)` fingerprints — a key rotation runs the OLD and NEW key in parallel for an
+   * overlap window, so every array entry is a currently-valid issuer key for that domain. A client
+   * wallet key is stale iff it prefix-matches NONE of the entries — never "differs from entry[0]"
+   * (a first-entry-only check would hard-block every client mid-rotation, recreating the swk incident
+   * from inside its own fix). Covers the relay-enforced WRITE domains this phase: `posting` (K_post),
+   * `spaceWrite` (K_spacewrite), `picture`/`audio` (the two media WRITE-issuer domains, T1.3).
+   * `enroll`/`binding` are advertised too but stay OBSERVED ONLY (never draw-gated — NB-7): a mismatch
+   * there is descriptive, not blocking. `read` is UNCHANGED (single string, NOT yet widened to a set)
+   * — its provenance leg is deferred to Phase 5 (T5.2); see TOKEN_FIXING_PLAN.md's T1.3 EXECUTION
+   * SEQUENCING note. Every array is normalized to bare lowercase hex (the `sha256:` prefix stripped);
+   * absent/malformed → undefined, never `[]`, so a caller's truthiness check (`fps.posting &&`) still
+   * works exactly like the pre-widening single-string shape.
+   */
   purposeKeyFingerprints: {
-    posting?: string;
-    binding?: string;
+    enroll?: string[];
+    posting?: string[];
+    binding?: string[];
+    spaceWrite?: string[];
+    picture?: string[];
+    audio?: string[];
     read?: string;
   };
   /**
@@ -241,20 +260,47 @@ function numArrayOrUndef(v: unknown): number[] | undefined {
 }
 
 /**
- * Normalize one advertised issuer/purpose-key fingerprint to bare lowercase hex.
+ * Normalize ONE advertised fingerprint entry — an algorithm-prefixed string (`"sha256:<hex>"`) or a
+ * bare hex string — to bare lowercase hex. Strips a leading `algo:` prefix if present. Returns
+ * undefined for anything that isn't a non-empty string.
+ */
+function normFingerprintEntry(v: unknown): string | undefined {
+  if (typeof v !== 'string' || v.length === 0) return undefined;
+  const colon = v.indexOf(':');
+  return (colon >= 0 ? v.slice(colon + 1) : v).toLowerCase();
+}
+
+/**
+ * Normalize a SINGLE advertised issuer/purpose-key fingerprint field — today only `read` uses this
+ * shape (its rotation-safe SET widening is deferred to Phase 5; see {@link normFingerprintSet} for the
+ * T1.4 array version every other domain now uses).
  *
  * The live relay advertises each fingerprint as a NON-EMPTY ARRAY of algorithm-prefixed strings —
  * `["sha256:<64-hex>"]` — where `<hex>` is the FULL sha256 of the same base64-DER-SPKI string the
  * community/join code carries. Older/synthetic docs use a bare string. Accept either: take the first
- * string of an array, strip a leading `algo:` prefix, and lowercase. The client's
- * {@link walletKeyFingerprint} is a 16-hex TRUNCATION of that same hash, so verifyCommunityProvisioning
- * compares by PREFIX — a full-length relay hash still matches. Returns undefined for anything else.
+ * string of an array. The client's {@link walletKeyFingerprint} is a 16-hex TRUNCATION of that same
+ * hash, so verifyCommunityProvisioning compares by PREFIX — a full-length relay hash still matches.
  */
 function normFingerprint(v: unknown): string | undefined {
   const s = Array.isArray(v) ? v.find(x => typeof x === 'string' && x.length > 0) : v;
-  if (typeof s !== 'string' || s.length === 0) return undefined;
-  const colon = s.indexOf(':');
-  return (colon >= 0 ? s.slice(colon + 1) : s).toLowerCase();
+  return normFingerprintEntry(s);
+}
+
+/**
+ * Normalize an advertised fingerprint field to the FULL SET of currently-valid entries for that
+ * domain (T1.4/F6 — rotation-safe drift detection, Fable B3). The relay advertises each domain as a
+ * NON-EMPTY ARRAY of algorithm-prefixed strings; a rotation runs the OLD and NEW key in parallel for
+ * an overlap window, so EVERY entry — not just entry[0] — is a currently-valid issuer key and must be
+ * normalized, or set-membership (the whole point of T1.4) silently degrades back to an entry[0]-only
+ * compare and a mid-rotation client gets hard-blocked (the swk incident, recreated from inside its own
+ * fix). A bare string (an older/synthetic doc) normalizes to a single-entry array so callers never
+ * special-case the shape. Returns undefined (never `[]`) when nothing survives, so a truthiness check
+ * (`fps.posting &&`) still suffices.
+ */
+function normFingerprintSet(v: unknown): string[] | undefined {
+  const raw = Array.isArray(v) ? v : v !== undefined ? [v] : [];
+  const out = raw.map(normFingerprintEntry).filter((s): s is string => s !== undefined);
+  return out.length > 0 ? out : undefined;
 }
 
 /** A non-empty string, else undefined. Maps `''` (relay's "no such purpose key") to undefined so
@@ -355,15 +401,22 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
       };
     }
 
-    // Issuer-key fingerprints: the live relay advertises them under `issuer_key_fingerprints`
-    // (keys posting/binding/enroll, values `["sha256:<hex>"]` arrays); older/synthetic docs use
-    // `purpose_key_fingerprints` with bare strings. Accept either container; normFingerprint reconciles
-    // the shape. The client only verifies `posting` and `read` (the relay carries no `read` key yet).
+    // Issuer-key fingerprints: the live relay advertises them under `issuer_key_fingerprints` (keys
+    // enroll/posting/binding/space_write today, + picture/audio once T1.3 lands; values
+    // `["sha256:<hex>"]` arrays); older/synthetic docs use `purpose_key_fingerprints` with bare
+    // strings. Accept either container. T1.4/F6: every domain except `read` is now normalized to the
+    // FULL SET of advertised entries (normFingerprintSet) so a rotation-overlap key is never mistaken
+    // for stale; `read` stays the single-entry shape (its provenance leg is deferred to Phase 5 — see
+    // the field doc on purposeKeyFingerprints).
     const fpBlock = stiq.issuer_key_fingerprints ?? stiq.purpose_key_fingerprints;
     if (isObject(fpBlock)) {
       caps.purposeKeyFingerprints = {
-        posting: normFingerprint(fpBlock.posting),
-        binding: normFingerprint(fpBlock.binding),
+        enroll: normFingerprintSet(fpBlock.enroll),
+        posting: normFingerprintSet(fpBlock.posting),
+        binding: normFingerprintSet(fpBlock.binding),
+        spaceWrite: normFingerprintSet(fpBlock.space_write),
+        picture: normFingerprintSet(fpBlock.picture),
+        audio: normFingerprintSet(fpBlock.audio),
         read: normFingerprint(fpBlock.read),
       };
     }

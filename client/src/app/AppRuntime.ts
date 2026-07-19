@@ -1165,11 +1165,27 @@ export class AppRuntime {
    *  read key or read metering is off. */
   private activeReadKeyFp: string | undefined;
   /**
-   * Set (by verifyCommunityProvisioning) when the relay ADVERTISED a purpose-key fingerprint that the
-   * active community's posting/read key does not match — a stale/mis-provisioned invite (C5). While
-   * set, feedSigner refuses to sign so posting fails LOUDLY with this message instead of every blind
-   * post silently failing at the relay. Undefined whenever caps advertise no fingerprints (fallback),
-   * so today's behaviour is byte-identical until a relay actually advertises domain separation.
+   * Fingerprint of the active community's SPACE-WRITE-token issuer key (`spaceWriteIssuerPublicKey`,
+   * falling back to `issuerPublicKey`), compared against the relay's advertised `spaceWrite`
+   * fingerprint SET (C5/T1.4 — fixes F6: space-write previously had NO fingerprint field at all, so a
+   * stale key sailed straight through undetected). Undefined when the community carries neither key.
+   */
+  private activeSpaceWriteKeyFp: string | undefined;
+  /** Fingerprint of the active community's PICTURE-WRITE-token issuer key, compared against the
+   *  relay's advertised `picture` fingerprint SET (C5/T1.4, T1.3's media leg). Media-READ has no
+   *  consumption path anywhere (F12) and is intentionally NOT tracked here. */
+  private activePictureWriteKeyFp: string | undefined;
+  /** Fingerprint of the active community's AUDIO-WRITE-token issuer key, compared against the relay's
+   *  advertised `audio` fingerprint SET (C5/T1.4, T1.3's media leg). */
+  private activeAudioWriteKeyFp: string | undefined;
+  /**
+   * Set (by verifyCommunityProvisioning) when the relay ADVERTISED a purpose-key fingerprint SET that
+   * the active community's posting/space-write/media/read key does not match — a stale/mis-provisioned
+   * invite (C5). While set, feedSigner refuses to sign so posting fails LOUDLY with this message
+   * instead of every blind post silently failing at the relay. Undefined whenever caps advertise no
+   * fingerprints (fallback), so today's behaviour is byte-identical until a relay actually advertises
+   * domain separation. Self-heals (T1.4/F6): a live `stiq:token-keys` re-sync that adopts a matching
+   * key clears this on the next verify — never a permanent brick (see rebindPurposeKeyFingerprints).
    */
   private _communityKeyError: string | undefined;
   private inbox: Conversation[] = [];
@@ -3170,48 +3186,11 @@ export class AppRuntime {
     // v3: the shared community key rides in the community record (per-community secret). Re-read it
     // on every switch so a blind-posting consumer always sees the ACTIVE community's key.
     this.activeCommunityKey = active?.communityKey;
-    // Bind the active community's posting-token issuer-key fingerprint onto the (already-rebuilt)
-    // wallet. This is the SINGLE authoritative point where the active community — and thus its
-    // posting key — is resolved for every entry path (cold init, community switch, enroll), so it's
-    // where the wallet learns which issuer key its tokens must match. A domain-sep cutover or key
-    // rotation changes this fingerprint, and the wallet then discards the now-unspendable batch on
-    // its next load so the normal top-up redraws under the current key. Absent community ⇒ undefined
-    // ⇒ reconciliation disabled (nothing to post against).
-    const postKey = active?.postIssuerPublicKey ?? active?.issuerPublicKey;
-    this.activePostKeyFp = postKey ? walletKeyFingerprint(postKey) : undefined;
-    this.wallet?.setKeyFingerprint(this.activePostKeyFp);
-    // C5 — remember the READ-token issuer-key fingerprint too, then verify BOTH against the relay's
-    // advertised purpose-key fingerprints. This is the single authoritative point where the active
-    // community's keys are resolved, so it's where a stale/mis-provisioned invite is caught. (Re-checked
-    // from onRelayConnected once caps arrive, since the first resolution runs before the NIP-11 fetch.)
-    const readKey = active?.readIssuerPublicKey;
-    this.activeReadKeyFp = readKey ? walletKeyFingerprint(readKey) : undefined;
-    // Bind the read wallet to the active community's K_read fingerprint so a K_read rotation /
-    // domain-sep cutover self-heals the same way the posting wallet does (discard the stale batch,
-    // redraw on the next unlock). Absent read key ⇒ undefined ⇒ reconciliation disabled. (Dark today.)
-    this.readWallet?.setKeyFingerprint(this.activeReadKeyFp);
-    // Bind each of the four media wallets to its own community issuer-key fingerprint, the same way —
-    // a per-media key rotation / domain-sep cutover self-heals (discard stale batch, redraw on next
-    // use). Each falls back to the enrollment key when the community carries no key for that media
-    // domain (single-key deployment), matching how the draw blinds. Absent ⇒ undefined ⇒ reconciliation
-    // off. Dark today (nothing draws/spends these until sealing is on).
-    if (this.mediaWallets) {
-      const mediaKeyByPurpose: Record<MediaPurpose, string | undefined> = {
-        'picture-write': active?.picWriteIssuerPublicKey ?? active?.issuerPublicKey,
-        'picture-read': active?.picReadIssuerPublicKey ?? active?.issuerPublicKey,
-        'audio-write': active?.audWriteIssuerPublicKey ?? active?.issuerPublicKey,
-        'audio-read': active?.audReadIssuerPublicKey ?? active?.issuerPublicKey,
-      };
-      for (const purpose of MEDIA_PURPOSES) {
-        const key = mediaKeyByPurpose[purpose];
-        this.mediaWallets.get(purpose)?.setKeyFingerprint(key ? walletKeyFingerprint(key) : undefined);
-      }
-    }
-    // Bind the space-write wallet to K_spacewrite the same way (fall back to the enrollment key for a
-    // single-key deployment). Dark today (nothing draws/spends it until the relay requires space tokens).
-    const spaceKey = active?.spaceWriteIssuerPublicKey ?? active?.issuerPublicKey;
-    this.spaceWallet?.setKeyFingerprint(spaceKey ? walletKeyFingerprint(spaceKey) : undefined);
-    this.verifyCommunityProvisioning();
+    // Bind every per-purpose wallet's issuer-key fingerprint from the just-resolved active community,
+    // then re-run the C5 domain-separation check. Extracted (T1.4/F6) so the IDENTICAL rebind can also
+    // run from a live `stiq:token-keys` re-sync (see handleIncomingEvent's TOKEN_KEYS_D_TAG handling),
+    // not just full community resolution — reads `this.activeCommunity`, already set above.
+    this.rebindPurposeKeyFingerprints();
     // Keep the blind layer's synchronous in-memory key in lock-step with the ACTIVE community, so
     // blind posts encrypt/attribute under the current community's key — never a stale one after a
     // switch. (Replaces the pre-silo global loadCommunityKey(): master carries the key per-community.)
@@ -3235,10 +3214,75 @@ export class AppRuntime {
   }
 
   /**
-   * C5 — domain-separation verification. Compare the active community's posting/read issuer-key
-   * fingerprints against the relay's ADVERTISED purpose-key fingerprints and flag a mis-provisioned
-   * invite. Runs at the two points where either input can change: community resolution
-   * (loadActiveCommunityPolicy) and a caps refresh (onRelayConnected).
+   * (Re)bind every per-purpose wallet's issuer-key fingerprint from the ACTIVE community record, then
+   * re-run the C5 domain-separation check. Reads `this.activeCommunity` — the caller must have already
+   * set/updated it. Runs from THREE points where the active community's keys can change:
+   *   1. Full community resolution (loadActiveCommunityPolicyInner — cold init, community switch).
+   *   2. A caps refresh (verifyCommunityProvisioning is also re-run directly from onRelayConnected,
+   *      but the keys themselves don't change there, only the relay's advertised fingerprints).
+   *   3. (T1.4/F6) A live `stiq:token-keys` re-sync (handleIncomingEvent's TOKEN_KEYS_D_TAG case),
+   *      so a member whose invite was mis-provisioned SELF-HEALS the moment the organizer republishes
+   *      a corrected key — no restart, no re-enrollment. Without this, a stale/mis-provisioned C5
+   *      block would be a PERMANENT brick until the next cold start, exactly the failure mode F6/F8
+   *      warn against ("the whole mechanism silently no-ops → clients never converge").
+   */
+  private rebindPurposeKeyFingerprints(): void {
+    const active = this.activeCommunity;
+    // Bind the active community's posting-token issuer-key fingerprint onto the (already-rebuilt)
+    // wallet. This is the SINGLE authoritative point where the active community — and thus its
+    // posting key — is resolved for every entry path, so it's where the wallet learns which issuer
+    // key its tokens must match. A domain-sep cutover or key rotation changes this fingerprint, and
+    // the wallet then discards the now-unspendable batch on its next load so the normal top-up
+    // redraws under the current key. Absent community ⇒ undefined ⇒ reconciliation disabled.
+    const postKey = active?.postIssuerPublicKey ?? active?.issuerPublicKey;
+    this.activePostKeyFp = postKey ? walletKeyFingerprint(postKey) : undefined;
+    this.wallet?.setKeyFingerprint(this.activePostKeyFp);
+    // C5 — remember the READ-token issuer-key fingerprint too, then verify ALL of them against the
+    // relay's advertised purpose-key fingerprints. This is the single authoritative point where the
+    // active community's keys are resolved, so it's where a stale/mis-provisioned invite is caught.
+    const readKey = active?.readIssuerPublicKey;
+    this.activeReadKeyFp = readKey ? walletKeyFingerprint(readKey) : undefined;
+    // Bind the read wallet to the active community's K_read fingerprint so a K_read rotation /
+    // domain-sep cutover self-heals the same way the posting wallet does (discard the stale batch,
+    // redraw on the next unlock). Absent read key ⇒ undefined ⇒ reconciliation disabled. (Dark today.)
+    this.readWallet?.setKeyFingerprint(this.activeReadKeyFp);
+    // T1.4/F6: track the two media WRITE-issuer fingerprints the relay actually verifies (matching
+    // mediaWriteDomains / the `stiq_dom` picture|audio vocabulary) so C5 can catch a stale key on
+    // these domains too. Media-READ has no consumption path anywhere (F12) and stays out of scope.
+    const pictureKey = active?.picWriteIssuerPublicKey ?? active?.issuerPublicKey;
+    this.activePictureWriteKeyFp = pictureKey ? walletKeyFingerprint(pictureKey) : undefined;
+    const audioKey = active?.audWriteIssuerPublicKey ?? active?.issuerPublicKey;
+    this.activeAudioWriteKeyFp = audioKey ? walletKeyFingerprint(audioKey) : undefined;
+    // Bind each of the four media wallets to its own community issuer-key fingerprint, the same way —
+    // a per-media key rotation / domain-sep cutover self-heals (discard stale batch, redraw on next
+    // use). Each falls back to the enrollment key when the community carries no key for that media
+    // domain (single-key deployment), matching how the draw blinds. Absent ⇒ undefined ⇒ reconciliation
+    // off. Dark today (nothing draws/spends these until sealing is on).
+    if (this.mediaWallets) {
+      const mediaKeyByPurpose: Record<MediaPurpose, string | undefined> = {
+        'picture-write': pictureKey,
+        'picture-read': active?.picReadIssuerPublicKey ?? active?.issuerPublicKey,
+        'audio-write': audioKey,
+        'audio-read': active?.audReadIssuerPublicKey ?? active?.issuerPublicKey,
+      };
+      for (const purpose of MEDIA_PURPOSES) {
+        const key = mediaKeyByPurpose[purpose];
+        this.mediaWallets.get(purpose)?.setKeyFingerprint(key ? walletKeyFingerprint(key) : undefined);
+      }
+    }
+    // Bind the space-write wallet to K_spacewrite the same way (fall back to the enrollment key for a
+    // single-key deployment). Dark today (nothing draws/spends it until the relay requires space tokens).
+    const spaceKey = active?.spaceWriteIssuerPublicKey ?? active?.issuerPublicKey;
+    this.activeSpaceWriteKeyFp = spaceKey ? walletKeyFingerprint(spaceKey) : undefined;
+    this.spaceWallet?.setKeyFingerprint(this.activeSpaceWriteKeyFp);
+    this.verifyCommunityProvisioning();
+  }
+
+  /**
+   * C5 — domain-separation verification. Compare the active community's per-purpose issuer-key
+   * fingerprints against the relay's ADVERTISED purpose-key fingerprint SETS and flag a mis-provisioned
+   * invite. Runs at the points where either input can change: community resolution / a live
+   * stiq:token-keys re-sync (both via rebindPurposeKeyFingerprints) and a caps refresh (onRelayConnected).
    *
    * FINGERPRINT WIRE-FORMAT CONTRACT (see CLIENT_C5_FINGERPRINT_CONTRACT.md): the relay's advertised
    * `purpose_key_fingerprints.{posting,read,binding}` MUST equal
@@ -3250,6 +3294,13 @@ export class AppRuntime {
    * HARD block below is schema-gated: it cannot fire until the relay advertises a schemaVersion that
    * GUARANTEES this format.
    *
+   * ROTATION-SAFE SET COMPARE (T1.4/F6, pinned shape — Fable B3): the relay advertises each domain as
+   * an ARRAY of fingerprints — a rotation runs the OLD and NEW issuer key in parallel for an overlap
+   * window, and every array entry is a currently-valid key. A wallet key is STALE iff it prefix-matches
+   * NONE of the advertised entries for that domain — matching ANY entry (not only the first) means the
+   * wallet is fine, just mid-rotation overlap. A first-entry-only equality check would hard-block every
+   * client mid-rotation, recreating the swk incident from inside its own fix.
+   *
    * SCHEMA GATE / SHIP-AHEAD SAFETY: a fingerprint mismatch (or a read-metered relay + rk-less invite)
    * only sets `_communityKeyError` — and thus only blocks posting — when
    * `caps.schemaVersion >= CAPS_SCHEMA_PURPOSE_FINGERPRINTS`. Below that threshold (which includes
@@ -3259,22 +3310,53 @@ export class AppRuntime {
    * premature, relay-triggered posting outage impossible: enforcement can't activate until the relay
    * pins the format via its advertised schema.
    *
+   * NOT A PERMANENT BRICK (T1.4/F6): this recomputes `reason` fresh on every call rather than latching
+   * — so once rebindPurposeKeyFingerprints adopts a corrected key (a live stiq:token-keys re-sync),
+   * the very next post() call succeeds with no restart or re-enrollment.
+   *
    * ANONYMITY: this only compares PUBLIC issuer-key fingerprints — it never touches the blind-posting
    * secret, the community key, or which key blinds/signs a token.
    */
   private verifyCommunityProvisioning(): void {
     const fps = this._relayCaps.purposeKeyFingerprints;
     const enforce = this._relayCaps.schemaVersion >= CAPS_SCHEMA_PURPOSE_FINGERPRINTS;
-    // The relay advertises the FULL sha256 hex of the issuer key; walletKeyFingerprint (activePostKeyFp /
-    // activeReadKeyFp) is the same hash TRUNCATED to 16 hex. So the client fingerprint must be a PREFIX
-    // of the relay's — never exact-equal for the live 64-hex form. (An older relay that advertised a
-    // 16-hex value compares as full equality, since the client fp is then the whole string.)
+    // The relay advertises the FULL sha256 hex of the issuer key; the client fingerprint (e.g.
+    // activePostKeyFp) is the same hash TRUNCATED to 16 hex. So the client fingerprint must be a
+    // PREFIX of a relay entry — never exact-equal for the live 64-hex form. (An older relay that
+    // advertised a 16-hex value compares as full equality, since the client fp is then the whole
+    // string.) `client` is stale iff it prefix-matches NONE of `entries` — see the doc above.
+    const staleAgainstSet = (entries: string[] | undefined, client: string): boolean => {
+      if (!entries || entries.length === 0) return false; // relay advertised nothing for this domain
+      return !entries.some(relay => relay.slice(0, client.length) === client);
+    };
+    // The pre-T1.4 single-string compare, kept ONLY for `read` (unchanged/deferred — see the field doc
+    // on purposeKeyFingerprints).
     const fpMismatch = (relay: string, client: string): boolean =>
       relay.slice(0, client.length) !== client;
     // The specific mis-provisioning found, if any (undefined = correctly provisioned).
     let reason: string | undefined;
-    if (fps.posting && this.activePostKeyFp && fpMismatch(fps.posting, this.activePostKeyFp)) {
-      reason = `posting-key fingerprint mismatch (invite ${this.activePostKeyFp} != relay ${fps.posting})`;
+    if (fps.posting && this.activePostKeyFp && staleAgainstSet(fps.posting, this.activePostKeyFp)) {
+      reason = `posting-key fingerprint mismatch (invite ${this.activePostKeyFp} not in relay set [${fps.posting.join(', ')}])`;
+    } else if (
+      fps.spaceWrite &&
+      this.activeSpaceWriteKeyFp &&
+      staleAgainstSet(fps.spaceWrite, this.activeSpaceWriteKeyFp)
+    ) {
+      // F6's headline gap: space-write previously had NO fingerprint field to compare against at all,
+      // so a stale key sailed straight through undetected. Now caught exactly like posting.
+      reason = `space-write-key fingerprint mismatch (invite ${this.activeSpaceWriteKeyFp} not in relay set [${fps.spaceWrite.join(', ')}])`;
+    } else if (
+      fps.picture &&
+      this.activePictureWriteKeyFp &&
+      staleAgainstSet(fps.picture, this.activePictureWriteKeyFp)
+    ) {
+      reason = `picture-write-key fingerprint mismatch (invite ${this.activePictureWriteKeyFp} not in relay set [${fps.picture.join(', ')}])`;
+    } else if (
+      fps.audio &&
+      this.activeAudioWriteKeyFp &&
+      staleAgainstSet(fps.audio, this.activeAudioWriteKeyFp)
+    ) {
+      reason = `audio-write-key fingerprint mismatch (invite ${this.activeAudioWriteKeyFp} not in relay set [${fps.audio.join(', ')}])`;
     } else if (fps.read && this.activeReadKeyFp && fpMismatch(fps.read, this.activeReadKeyFp)) {
       reason = `read-key fingerprint mismatch (invite ${this.activeReadKeyFp} != relay ${fps.read})`;
     } else if (fps.read && this.activeReadKeyFp === undefined) {
@@ -8779,7 +8861,18 @@ export class AppRuntime {
         // the patch via communities.upsert, and drawForWallet reads the fresh record from
         // communities.active() on its next draw — so the member's wallet fills on the next send with
         // no re-enrollment.
-        return parseTokenKeysEvent(content);
+        const v = parseTokenKeysEvent(content);
+        if (!v) return null;
+        // T1.4/F6 — mirror MIRRORS_D_TAG below: merge the new keys into the in-memory active
+        // community record SYNCHRONOUSLY (not just the async persisted upsert the caller kicks off),
+        // so handleIncomingEvent can immediately rebindPurposeKeyFingerprints() with the FRESH keys.
+        // This is what makes a mis-provisioned/stale-key C5 block self-heal the moment the organizer
+        // republishes a corrected `stiq:token-keys` doc, instead of staying bricked until the next
+        // restart or community switch (F6/F8 — "trigger a re-sync… do not hard-brick").
+        if (this.activeCommunity) {
+          this.activeCommunity = {...this.activeCommunity, ...v};
+        }
+        return v;
       }
       default:
         return null;
@@ -8915,6 +9008,13 @@ export class AppRuntime {
         // same live-adoption path a user add/mute takes.
         if (d === MIRRORS_D_TAG && this.activeCommunity) {
           this.pushMirrorsLive();
+        }
+        // T1.4/F6 — a live stiq:token-keys re-sync just updated this.activeCommunity's purpose keys
+        // (applyOrgConfig, above): rebind every wallet's fingerprint and re-run C5 now, with the FRESH
+        // keys, so a member whose invite was mis-provisioned self-heals the moment the organizer
+        // republishes a corrected key set — not a permanent brick.
+        if (d === TOKEN_KEYS_D_TAG) {
+          this.rebindPurposeKeyFingerprints();
         }
         this.emit();
         return;
