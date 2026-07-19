@@ -513,6 +513,19 @@ func categorize(event *nostr.Event) category {
 	// These are signed by bound npubs, so per-user attribution applies. (finding #40)
 	case 9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9021, 9022:
 		return catChannel
+	// 31923 (event doc): bound-npub, host-signed, and republished on every edit / cancel / approval
+	// (the host-authoritative going count lives in its tags), so a busy event legitimately rewrites
+	// it dozens of times a day. The channel/management window (50/day default) fits that cadence;
+	// the posts window (20/day) would choke approvals. Registered explicitly because an
+	// uncategorized kind is silently unlimited (finding #40's lesson).
+	case 31923:
+		return catChannel
+	// 31925 (event interested RSVP) is deliberately catNone, mirroring kind 7 reactions: on a blind
+	// community it rides the token path (priced per publish, limiter-exempt like every blind post);
+	// on a non-blind community it is addressable per (pubkey, d), so repeat toggles replace rather
+	// than accumulate. Listed here so the omission reads as a decision, not a gap.
+	case 31925:
+		return catNone
 	case 1059:
 		return catDM
 	case kindEnrollRequest, kindDrawRequest, kindUnlockRequest:

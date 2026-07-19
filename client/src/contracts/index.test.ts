@@ -31,6 +31,8 @@ import {
   KIND_VOICE_MESSAGE,
   KIND_VOICE_COMMENT,
   KIND_SPEND_WITNESS,
+  KIND_EVENT,
+  KIND_EVENT_RSVP,
   Kind,
   PostState,
   FEED_KINDS,
@@ -115,13 +117,17 @@ describe('contract kind lists — pinned membership (feed REQ + ingest gate + st
   it('FEED_KINDS pins the feed-content list (the pre-consolidation set + the P4 witness 1986)', () => {
     // 1986 (KIND_SPEND_WITNESS) is added so the feed REQ pulls the double-spend witness and the
     // firehose ingest accepts it; it rides the firehose but is never rendered (see FEED_STORE_READ_KINDS).
-    expect(FEED_KINDS).toEqual([1, 7, 1111, 1984, 1986, 30023, 1068, 1018, 1222, 1244, 1311, 30311]);
+    // 31923/31925 (events surface): the event doc + interested RSVP ride the firehose exactly like
+    // the channel-definition kind (an embed must upgrade live for members who merely SEE it) but,
+    // like 1986/1311/30311, are NEVER in the store-read set — an event is an embed, not a feed item.
+    expect(FEED_KINDS).toEqual([1, 7, 1111, 1984, 1986, 30023, 1068, 1018, 1222, 1244, 1311, 30311, 31923, 31925]);
   });
 
   it('SUBSCRIBED_KINDS = FEED_KINDS plus the firehose-only kinds (DMs, config, key delivery)', () => {
-    // Same SET as the original hand-written events.ts list, order-independent (+ the P4 witness 1986).
+    // Same SET as the original hand-written events.ts list, order-independent (+ the P4 witness 1986
+    // + the events surface's 31923/31925).
     expect([...SUBSCRIBED_KINDS].sort((a, b) => a - b)).toEqual(
-      [1, 7, 1018, 1059, 1068, 1111, 1222, 1244, 1311, 1984, 1986, 30023, 30078, 30079, 30311],
+      [1, 7, 1018, 1059, 1068, 1111, 1222, 1244, 1311, 1984, 1986, 30023, 30078, 30079, 30311, 31923, 31925],
     );
     // Every feed kind is admitted by the ingest gate, plus exactly the three firehose extras.
     for (const k of FEED_KINDS) {
@@ -147,16 +153,17 @@ describe('contract kind lists — pinned membership (feed REQ + ingest gate + st
     expect(FEED_STORE_READ_KINDS).toEqual([1, 30023, 1068, 1222, 7, 1111, 1018, 1984, 10000]);
   });
 
-  it('FEED_STORE_READ_KINDS = FEED_KINDS + MuteList − {voice-reply 1244, LiveChat 1311, LiveActivity 30311, witness 1986}', () => {
+  it('FEED_STORE_READ_KINDS = FEED_KINDS + MuteList − {voice-reply 1244, LiveChat 1311, LiveActivity 30311, witness 1986, events 31923/31925}', () => {
     // The store-read set is a DIFFERENT job from the feed REQ: it ADDS MuteList and OMITS the NIP-53
-    // live kinds, the voice reply, and the P4 double-spend witness (all ride the firehose but are not
-    // rendered from the store scan). Prove that relationship as a set so it can't silently drift into
-    // (or out of) the feed REQ list.
+    // live kinds, the voice reply, the P4 double-spend witness, and the events surface's doc + RSVP
+    // (all ride the firehose but are not rendered from the store scan — an event is an EMBED inside
+    // a post, never a feed item; events/eventsStore.ts reads 31923/31925 itself). Prove that
+    // relationship as a set so it can't silently drift into (or out of) the feed REQ list.
     const set = new Set(FEED_STORE_READ_KINDS);
     expect(set.has(Kind.MuteList)).toBe(true); // added vs FEED_KINDS
-    const omittedFromStoreRead = [KIND_VOICE_COMMENT, Kind.LiveChat, Kind.LiveActivity, KIND_SPEND_WITNESS];
+    const omittedFromStoreRead = [KIND_VOICE_COMMENT, Kind.LiveChat, Kind.LiveActivity, KIND_SPEND_WITNESS, KIND_EVENT, KIND_EVENT_RSVP];
     for (const omitted of omittedFromStoreRead) {
-      expect(set.has(omitted)).toBe(false); // 1244 / 1311 / 30311 / 1986 omitted from the store-read scan
+      expect(set.has(omitted)).toBe(false); // 1244 / 1311 / 30311 / 1986 / 31923 / 31925 omitted from the store-read scan
       expect(FEED_KINDS).toContain(omitted); // ...but each IS on the feed REQ list
     }
     const expected = new Set([...FEED_KINDS, Kind.MuteList]);

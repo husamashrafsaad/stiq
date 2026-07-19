@@ -66,6 +66,14 @@ var DefaultAllowedKinds = []int{
 	// aggregate — they merely moved out of the kind-1 body — so max_event_bytes (512KB, set by
 	// deploy/stiq-up.sh to clear a ~267KB voice note) already covers the largest blob.
 	30351,
+	// 31923 (NIP-52 calendar event doc): addressable, signed by the HOST's bound npub — attribution
+	// is the point (an event has an organizer). Content is the event's PUBLIC fields only; the exact
+	// address / entry notes / stream link ride encrypted DMs post-approval, so the relay never sees
+	// them. Edits/cancel/going-count bumps are addressable republishes of the same (pubkey, d).
+	// 31925 (event "interested" RSVP): the reaction of the events surface — rides the BLIND token
+	// path when blind_required (see policy.blindContentKinds), so the relay never learns who is
+	// interested in what; counts are a client-side tally deduped per real author.
+	31923, 31925,
 	9, 11, 12,
 	9000, 9001, 9002, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9021, 9022,
 	39000, 39001, 39002, 39003, 39004, 39005,
