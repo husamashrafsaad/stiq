@@ -909,6 +909,15 @@ interface PendingChannelEditWrite extends PendingWriteBase {
   type: 'channelEdit';
   channelId: string;
   originalId: string;
+  /**
+   * Set when this edit IS promoteChannelPost's in-place "promoted" marker (T4.3) rather than a plain
+   * author edit — the feed-post id `withPromotedTag` appends as `['promoted', promotedFeedId]`.
+   * Folding the promote edit onto this SAME variant (instead of a bespoke direct `identity.sign()`)
+   * gives it the full durable treatment for free: optimistic placeholder, 'failed'+Retry+calm-reason
+   * on a space-token drought, and re-signing via drainPendingPosts — previously this second sign had
+   * none of that and could throw uncaught once space_tokens_required is on. Absent for a normal edit.
+   */
+  promotedFeedId?: string;
 }
 
 /** A durably-recoverable GROUP chat message (NIP-29 kind-9 into `groupId`, see postToGroup).
@@ -928,6 +937,9 @@ interface PendingGroupEditWrite extends PendingWriteBase {
   type: 'groupEdit';
   groupId: string;
   originalId: string;
+  /** Set when this edit is promoteChannelPost's in-place "promoted" marker (T4.3) — see
+   *  {@link PendingChannelEditWrite.promotedFeedId}, same reason, same mechanism. */
+  promotedFeedId?: string;
 }
 
 /** A durably-recoverable GROUP threaded reply (kind-12) to `parentId` (see replyToGroupMessage).
@@ -6133,8 +6145,7 @@ export class AppRuntime {
     // NO recordOwnPostOrder: that key only feeds buildFeed's sortAt, to undo the bucket-fuzzed
     // created_at a BLIND post gets. A broadcast's created_at is unfuzzed and channelMessages sorts on
     // it directly, so a broadcast has nothing to correct for.
-    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
-    await this.signPendingWrite(intent);
+    await this.queuePendingWrite(intent);
   }
 
   /**
@@ -6156,8 +6167,7 @@ export class AppRuntime {
       cid: this.activeCid,
       slotId: this.activeSlotId,
     };
-    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
-    await this.signPendingWrite(intent);
+    await this.queuePendingWrite(intent);
   }
 
   /** Owner: edit a channel's metadata/gradient by re-publishing the same `d` (latest-wins). */
@@ -7278,8 +7288,7 @@ export class AppRuntime {
       cid: this.activeCid,
       slotId: this.activeSlotId,
     };
-    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
-    await this.signPendingWrite(intent);
+    await this.queuePendingWrite(intent);
   }
 
   /** Author edit of one of your group messages — position-preserving (folds over the original at read
@@ -7296,8 +7305,7 @@ export class AppRuntime {
       cid: this.activeCid,
       slotId: this.activeSlotId,
     };
-    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
-    await this.signPendingWrite(intent);
+    await this.queuePendingWrite(intent);
   }
 
   /** Send a threaded reply (kind 12) to a parent message in a group. Durable (T0.3) via the
@@ -7314,8 +7322,7 @@ export class AppRuntime {
       cid: this.activeCid,
       slotId: this.activeSlotId,
     };
-    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
-    await this.signPendingWrite(intent);
+    await this.queuePendingWrite(intent);
   }
 
   /** Pending join requests for a group (admins act on these). */
@@ -7811,6 +7818,14 @@ export class AppRuntime {
   /**
    * React to a DM message (by its shared rumor id) with an emoji — a NIP-17 gift-wrapped kind-7 to
    * the peer, PoW-mined like a message. Shown optimistically; the peer sees it after delivery.
+   *
+   * On failure (T4.3) the optimistic reaction is rolled back AND the error is RE-THROWN — a DM
+   * reaction has no draft/Retry to preserve (unlike a message), but it must not vanish with zero
+   * feedback either. Previously this swallowed the error silently: the tap would revert with no
+   * explanation, the one reaction path Phase 0 left that way while channel/group reactions (via
+   * signOptimisticWrite) already surfaced theirs. Rethrowing routes it through the SAME caller
+   * (App.tsx's runWrite) every other reaction/vote failure uses, for the same calm one-shot Alert —
+   * consistent treatment, not a bespoke silent one.
    */
   async reactToDM(peerPubkey: string, targetRumorId: string, emoji: string): Promise<void> {
     const e = emoji.trim();
@@ -7826,12 +7841,14 @@ export class AppRuntime {
       this.deps.store.save(wrap);
       await this.outbox.add(wrap);
       await this.deliver(wrap);
-    } catch {
-      // Seal/mine failed before reaching the relay — roll back the optimistic reaction.
+    } catch (err) {
+      // Seal/mine/token-draw failed before reaching the relay — roll back the optimistic reaction,
+      // then surface it (see doc above) rather than swallowing it.
       const i = this.myDmReactions.findIndex(r => r.targetRumorId === targetRumorId && r.emoji === e);
       if (i >= 0) this.myDmReactions.splice(i, 1);
       await this.saveDmReactions();
       await this.refreshInbox(true);
+      throw err;
     }
   }
 
@@ -9674,7 +9691,26 @@ export class AppRuntime {
     // placeholder — and the real event it becomes — sort by when you actually posted, not by the
     // bucket-fuzzed wire created_at. Local-only; see recordOwnPostOrder / _ownPostOrder.
     this.recordOwnPostOrder(intent.id);
-    this.renderPlaceholder(intent.id, unsigned);
+    await this.queuePendingWrite(intent, unsigned);
+  }
+
+  /**
+   * Shared tail of every {@link PendingWrite} send (T4.3): render the optimistic placeholder, then
+   * hand the intent to {@link signPendingWrite} for the draw+sign — which owns the ENTIRE durable
+   * treatment (silo guard, 'failed'+Retry+calm-reason on a BlindTokensExhausted drought, queueing for
+   * drainPendingPosts, same-event outbox retry on a relay reject). Every send type in the union
+   * (post/comment/pinned/channel broadcast+edit/group post+edit+reply) used to repeat this exact two-
+   * line sequence at its own call site — copy-pasted, not shared, which is how F2/F3 happened (one
+   * copy got the fix, the others didn't). Routing every call site through this ONE method means a
+   * future write type inherits the full treatment by construction instead of by remembering to copy
+   * it right.
+   *
+   * `unsigned`, when passed, is used AS-IS for the placeholder instead of re-deriving it via
+   * {@link unsignedForPending} — post() already builds its unsigned template once (to size/attach
+   * media) and reuses it here rather than paying to rebuild an identical one.
+   */
+  private async queuePendingWrite(intent: PendingWrite, unsigned?: UnsignedEvent): Promise<void> {
+    this.renderPlaceholder(intent.id, unsigned ?? this.unsignedForPending(intent));
     await this.signPendingWrite(intent);
   }
 
@@ -10054,7 +10090,9 @@ export class AppRuntime {
       return buildChannelMessage(intent.channelId, this.withMyName(intent.content));
     }
     if (intent.type === 'channelEdit') {
-      return buildChannelMessageEdit(intent.channelId, intent.originalId, this.withMyName(intent.content));
+      const edit = buildChannelMessageEdit(intent.channelId, intent.originalId, this.withMyName(intent.content));
+      // promoteChannelPost's in-place marker (T4.3) — see PendingChannelEditWrite.promotedFeedId.
+      return intent.promotedFeedId ? withPromotedTag(edit, intent.promotedFeedId) : edit;
     }
     if (intent.type === 'group') {
       const {enc} = this.outgoingSeal(intent.groupId);
@@ -10062,7 +10100,8 @@ export class AppRuntime {
     }
     if (intent.type === 'groupEdit') {
       const {enc} = this.outgoingSeal(intent.groupId);
-      return buildGroupChatEdit(intent.groupId, intent.originalId, this.withMyName(intent.content), enc);
+      const edit = buildGroupChatEdit(intent.groupId, intent.originalId, this.withMyName(intent.content), enc);
+      return intent.promotedFeedId ? withPromotedTag(edit, intent.promotedFeedId) : edit;
     }
     if (intent.type === 'groupReply') {
       const {enc} = this.outgoingSeal(intent.groupId);
@@ -10155,6 +10194,16 @@ export class AppRuntime {
    * (possibly edited) content as a feed post, then edits the original channel message in place so it
    * carries the final text + a `['promoted', <feedId>]` marker — framing it as "shared to the feed"
    * and routing taps to the discussion. Author-only (the UI gates the action on isMine).
+   *
+   * BOTH signatures are durable (T4.3). Step 1 (the feed post) rides signOptimisticWrite, same as
+   * vote(). Step 2 (the in-place edit) used to be a bespoke, uncaught `identity.sign()` — the one
+   * write in this method NOT covered by Phase 0's channel/group hardening, even though it is the SAME
+   * bound-npub edit signature as a plain editChannelMessage/editGroupMessage and can throw
+   * BlindTokensExhausted the same way once space_tokens_required is on. It now queues on the SAME
+   * 'channelEdit'/'groupEdit' PendingWrite variant those use (via the promotedFeedId field), so a
+   * drought here gets the identical optimistic-placeholder + 'failed'+Retry+calm-reason + drainPendingPosts
+   * treatment instead of throwing uncaught with the promotion half-done (a published feed post whose
+   * source message never got its marker, and no way to retry just that half).
    */
   async promoteChannelPost(
     message: Event,
@@ -10170,21 +10219,24 @@ export class AppRuntime {
     // author publishing their OWN words to the public feed is a deliberate choice, same display +
     // mechanism as a public channel. The one hard rule: the in-place EDIT of the private source
     // must re-seal under the space key — a plaintext write into an E2E space is hidden by
-    // decrypt-on-read (the message would vanish). Resolve the edit template (and the seal) FIRST,
-    // fail-closed BEFORE the public post goes out, so a keyless space never half-promotes.
-    let editTemplate: ReturnType<typeof buildChannelMessageEdit> | null = null;
+    // decrypt-on-read (the message would vanish). Resolve WHICH durable edit shape this source
+    // message needs FIRST, fail-closed BEFORE the public post goes out, so a keyless space never
+    // half-promotes — mirrors editChannelMessage/editGroupMessage's own fail-closed pre-check
+    // (unsignedForPending re-derives the real seal fresh at sign time; this is only the early gate).
+    let channelId: string | undefined;
+    let groupId: string | undefined;
     if (message.kind === Kind.LiveChat) {
       const coord = messageChannelId(message);
-      if (coord) editTemplate = buildChannelMessageEdit(coord, message.id, body);
+      if (!coord) return;
+      channelId = coord;
     } else if (message.kind === GroupKind.Chat) {
       const gid = eventGroupId(message);
-      if (gid) {
-        const {enc, blocked} = this.outgoingSeal(gid);
-        if (blocked) throw new Error('this space is still unlocking — try again shortly');
-        editTemplate = buildGroupChatEdit(gid, message.id, body, enc);
-      }
+      if (!gid) return;
+      if (this.outgoingSeal(gid).blocked) throw new Error('this space is still unlocking — try again shortly');
+      groupId = gid;
+    } else {
+      return;
     }
-    if (!editTemplate) return;
     // 1) Publish the canonical feed thread (article if titled, else a plain note). Build the UNSIGNED
     // template FIRST and render it optimistically via signOptimisticWrite — mirrors post()'s
     // publish-durability fix (#3/#5): promoting must not block on a Tor blind-token draw.
@@ -10193,9 +10245,30 @@ export class AppRuntime {
       : buildPost(body, tags, this.mediaForContent(content), contentWarning);
     const feedEvent = await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
     if (!feedEvent) return; // silo guard dropped it (switched community/account mid-draw)
-    // 2) Edit the source channel/group message in place: final text + the promoted marker.
-    const promoteEdit = await this.identity.sign(withPromotedTag(editTemplate, feedEvent.id));
-    await this.publishOptimistic(promoteEdit);
+    // 2) Edit the source channel/group message in place: final text + the promoted marker. Queues on
+    // the durable pipeline exactly like a plain author edit — see this method's doc.
+    const editIntent: PendingChannelEditWrite | PendingGroupEditWrite = channelId
+      ? {
+          type: 'channelEdit',
+          id: this.localComposeId(),
+          channelId,
+          originalId: message.id,
+          content,
+          promotedFeedId: feedEvent.id,
+          cid: this.activeCid,
+          slotId: this.activeSlotId,
+        }
+      : {
+          type: 'groupEdit',
+          id: this.localComposeId(),
+          groupId: groupId!,
+          originalId: message.id,
+          content,
+          promotedFeedId: feedEvent.id,
+          cid: this.activeCid,
+          slotId: this.activeSlotId,
+        };
+    await this.queuePendingWrite(editIntent);
   }
 
   async vote(postId: string, authorPubkey: string, direction: VoteDirection): Promise<void> {
@@ -10239,8 +10312,7 @@ export class AppRuntime {
       slotId: this.activeSlotId,
     };
     this.recordOwnPostOrder(intent.id);
-    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
-    await this.signPendingWrite(intent);
+    await this.queuePendingWrite(intent);
   }
 
   /**
@@ -10268,8 +10340,7 @@ export class AppRuntime {
       slotId: this.activeSlotId,
     };
     this.recordOwnPostOrder(intent.id);
-    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
-    await this.signPendingWrite(intent);
+    await this.queuePendingWrite(intent);
     this.accountPictures(content);
   }
 

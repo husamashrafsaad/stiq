@@ -24,7 +24,7 @@ import {InMemoryEventStore, SwappableEventStore} from '../nostr/store';
 import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
-import {walletKeyFingerprint} from '../blind/wallet';
+import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
 import {SpaceWallet} from '../blind/spaceWallet';
 import {newTokenKeypair} from '../blind/holderProof';
 import {Kind} from '../nostr/events';
@@ -85,6 +85,20 @@ async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
  *  channel/group write's own bound-npub signature can spend a space-write token. */
 async function seedSpaceWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
   const wallet = new SpaceWallet(secure, await slotIdFor(secure), ISSUER_FP);
+  await wallet.add(
+    0,
+    Array.from({length: n}, () => {
+      const {q, Q} = newTokenKeypair();
+      return {token: Q, sig: new Uint8Array(32), secret: q};
+    }),
+  );
+}
+
+/** Seed the active community's POST wallet (feedSigner's blind wallet — distinct from the space-write
+ *  wallet above) so a feed post/comment/vote's own blind signature can spend a posting token. Needed
+ *  for promoteChannelPost's step 1 (the feed post rides feedSigner, not the space-write chain). */
+async function seedWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
+  const wallet = new EpochWallet(secure, await slotIdFor(secure), ISSUER_FP);
   await wallet.add(
     0,
     Array.from({length: n}, () => {
@@ -332,6 +346,103 @@ describe('group writes — durable placeholder + failed/Retry under space_tokens
     const snap = runtime.getSnapshot();
     expect(snap.sendStatus.has(id!)).toBe(false); // the retried placeholder id is gone, swapped for real
     expect([...snap.sendStatus.values()]).not.toContain('failed');
+    runtime.dispose();
+  });
+});
+
+/**
+ * promoteChannelPost's SECOND sign (T4.3) — the in-place "promoted" edit on the source channel/group
+ * message. Before this fix it was a bespoke direct `identity.sign()` with no placeholder/catch at all
+ * (unlike its own step 1, the feed post, which already rides signOptimisticWrite): a space-token
+ * drought here threw uncaught, leaving a published feed post whose source message never got marked
+ * promoted and no way to retry just that half. It now queues on the SAME 'channelEdit'/'groupEdit'
+ * PendingWrite variant a plain author edit uses (via the promotedFeedId field), so it inherits the
+ * identical durable treatment these tests already pin for editChannelMessage/editGroupMessage above.
+ */
+describe("promoteChannelPost's in-place edit — durable on space-token exhaustion (T4.3)", () => {
+  /** A minimal already-existing channel/group message to promote — the author's own prior send. */
+  const sourceMessage = (kind: number, coordTagValue: string): Event => ({
+    id: 'src0' + '0'.repeat(60),
+    pubkey: 'x'.repeat(64),
+    created_at: 1000,
+    kind,
+    tags: kind === Kind.LiveChat ? [['a', coordTagValue, '', 'root']] : [['h', coordTagValue]],
+    content: 'original message',
+    sig: '',
+  });
+
+  it('a CHANNEL promote: the feed post lands, but the in-place edit is durably queued (not a silent uncaught throw) on exhaustion', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    // Step 1 (the feed post) rides feedSigner/the POSTING wallet — seed it so it succeeds. Step 2
+    // (the in-place edit) rides the space-write chain — its wallet stays EMPTY so it exhausts.
+    await seedWallet(secure);
+
+    const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
+    await expect(runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    await flush();
+
+    const feedPost = published.find(e => e.kind === Kind.Post);
+    expect(feedPost).toBeDefined(); // step 1 succeeded — never blocked by step 2's later exhaustion
+    expect(feedPost!.content).toContain('promoted content');
+    expect(published.some(e => e.kind === Kind.LiveChat)).toBe(false); // edit NOT half-published
+
+    // Step 2 is visible + retryable — never a silent drop of the promotion.
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+    const reason = snap.sendReasons.get(id!);
+    expect(reason).toBeTruthy();
+    expect(reason!.toLowerCase()).not.toMatch(/token|allowance|draw/);
+    runtime.dispose();
+  });
+
+  it('a CHANNEL promote edit drains once space tokens arrive, carrying the promoted marker to the real feed post', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    await seedWallet(secure);
+
+    const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
+    await expect(runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    await flush();
+    const feedPost = published.find(e => e.kind === Kind.Post);
+    expect(feedPost).toBeDefined();
+
+    await seedSpaceWallet(secure);
+    await runtime.refreshFeed(); // drainPendingPosts runs from here
+    await flush();
+
+    const edits = published.filter(e => e.kind === Kind.LiveChat);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.tags).toContainEqual(['e', source.id, '', 'edit']);
+    expect(edits[0]!.tags).toContainEqual(['promoted', feedPost!.id]);
+    const snap = runtime.getSnapshot();
+    expect(placeholderId(snap)).toBeUndefined(); // placeholder swapped for the real edit
+    runtime.dispose();
+  });
+
+  it('a GROUP promote: durable on exhaustion (feed post lands, edit queued) and drains with the promoted marker', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    await seedWallet(secure);
+
+    const source = sourceMessage(GroupKind.Chat, GROUP_ID);
+    await expect(runtime.promoteChannelPost(source, 'promoted group content')).rejects.toThrow();
+    await flush();
+
+    const feedPost = published.find(e => e.kind === Kind.Post);
+    expect(feedPost).toBeDefined();
+    expect(published.some(e => e.kind === GroupKind.Chat)).toBe(false);
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+
+    await seedSpaceWallet(secure);
+    await runtime.refreshFeed();
+    await flush();
+
+    const edits = published.filter(e => e.kind === GroupKind.Chat);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.tags).toContainEqual(['promoted', feedPost!.id]);
     runtime.dispose();
   });
 });
