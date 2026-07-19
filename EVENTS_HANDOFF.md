@@ -41,8 +41,15 @@ token carries no exact address (inspect the inserted `stiq:event:` payload); cov
 on tap.
 
 **Round-2 fixes (2026-07-20):** date/time are real picker sheets + timezone is a dropdown; the
-description opens the app's main RichEditor; the cover image opens the pixel studio (publish mints
-it a media blob so the doc/embed carry a compact ref); Copy card is now "Add to my embeds"
-(insertable from every composer's 🔖 picker, including the feed post composer).
+cover image opens the pixel studio (publish mints it a media blob so the doc/embed carry a compact
+ref); Copy card is now "Add to my embeds" (insertable from every composer's 🔖 picker, including
+the feed post composer).
+
+**Round-3 fixes (2026-07-20, fd011ca):** the description now opens the REAL post editor
+(ComposerScreen body-only: rich blocks, Aa sheet, links, 🔖 embeds, pictures, voice, tables —
+no title, article word ceiling only, no floor, no tweet mode); publish blob-splits description
+media like a post body. Channel auto-add is closed guest-side: an approve frame naming a channel
+now auto-subscribes the guest to it (walkthrough: set auto-add target = "a channel I run", approve
+a guest, check the channel appears in their Channels tab).
 
 Delete this file when the walkthrough passes.
