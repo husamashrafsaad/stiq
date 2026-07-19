@@ -436,8 +436,9 @@ export interface MainScreenProps {
   onGetInvited?: (groupId: string) => {p: string; by: string; at: number}[];
   /** Incoming invitation cards for the top of the Channels inbox. */
   spaceInvites?: import('../AppRuntime').IncomingSpaceInvite[];
-  /** Spaces the viewer asked to join (accepted invite or manual request) but isn't a MEMBER of yet —
-   *  a non-actionable "Joining…" row for the Accept→39002 gap, rendered below the invitation cards. */
+  /** Spaces the viewer asked to join (accepted invite or manual request) but isn't a MEMBER of yet.
+   *  No longer rendered here (the "Joining…" row was removed) — kept on the prop surface because
+   *  the pending state still drives the space-embed CTA elsewhere. */
   joiningSpaces?: import('../AppRuntime').JoiningSpace[];
   /** Accept an incoming invite (consent moment — membership only lands on the admin's approve). */
   onAcceptSpaceInvite?: (groupId: string) => void;
@@ -673,7 +674,6 @@ export function MainScreen({
   onRevokeInvite,
   onGetInvited,
   spaceInvites = [],
-  joiningSpaces = [],
   onAcceptSpaceInvite,
   onDismissSpaceInvite,
   onDeleteGroup,
@@ -3060,25 +3060,6 @@ export function MainScreen({
               </View>
             );
           })}
-          {/* "Joining…" rows: covers the Accept→39002 gap where an accepted invite (or a manual
-              request) has left BOTH the invitation-card list above (accepted entries are filtered
-              out) and the members-only inbox below (not a member yet) — so without this the space
-              is simply gone from the screen for a few seconds with zero feedback. Non-actionable;
-              disappears automatically once membership lands (reconcileMyJoinRequests → re-emit). */}
-          {joiningSpaces.map(js => (
-            <View key={js.groupId} style={styles.joiningRow}>
-              <GradientAvatar
-                seed={js.groupId}
-                size={32}
-                shape={js.kindWord === 'Group chat' ? 'hexagon' : 'diamond'}
-              />
-              <View style={styles.joiningText}>
-                <Text style={styles.joiningName} numberOfLines={1}>{js.name ?? 'A private space'}</Text>
-                <Text style={styles.joiningSub} numberOfLines={1}>{js.kindWord} · Joining… · waiting for approval</Text>
-              </View>
-              <Text style={styles.joiningGlyph} accessibilityLabel={`joining-${js.groupId}`}>⏳</Text>
-            </View>
-          ))}
           <ChannelList
             channels={searchActive ? channels.filter(c => listMatches([c.name, c.about])) : channels}
             groups={searchActive ? groups.filter(g => listMatches([g.name])) : groups}
@@ -4508,20 +4489,6 @@ const styles = StyleSheet.create({
   invDecline: {flex: 1, borderWidth: 1, borderColor: colors.borderLight, borderRadius: 999, paddingVertical: 9, alignItems: 'center'},
   invDeclineText: {color: colors.textSecondary, fontSize: 13.5, fontWeight: '600'},
   invCaption: {fontSize: 11.5, color: colors.textMuted, marginTop: 9},
-  // "Joining…" row (Task A) — same card family as the invitation card above (muted/70%-opacity
-  // reading, no actions), so an accepted-but-not-yet-member space still shows SOMETHING between
-  // Accept and the relay's 39002 landing instead of just vanishing from the list.
-  joiningRow: {
-    flexDirection: 'row', alignItems: 'center', gap: 11,
-    marginHorizontal: 12, marginTop: 8, marginBottom: 4,
-    paddingVertical: 10, paddingHorizontal: 14,
-    backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.borderLight,
-    borderRadius: 14, opacity: 0.7,
-  },
-  joiningText: {flex: 1, minWidth: 0},
-  joiningName: {fontSize: 14, fontWeight: '600', color: colors.textPrimary},
-  joiningSub: {fontSize: 11.5, color: colors.textMuted, marginTop: 2},
-  joiningGlyph: {fontSize: 15},
   // Locked preview (membership handoff) — redlines from design_handoff_membership/SPEC.md §1.
   pvRoot: {flex: 1, backgroundColor: colors.bg},
   pvHeader: {borderBottomWidth: 1, borderBottomColor: colors.border},
