@@ -238,11 +238,23 @@ export class EpochWallet {
   /**
    * Deposit already-drawn tokens (e.g. from the Tor batch draw, which unblinds a whole batch at
    * once) into the wallet for `epoch`. Returns the new total held.
+   *
+   * IDEMPOTENT by token value (F10): each `t.token` (`Q`) comes from a fresh CSPRNG BIP-340 keypair
+   * minted once per token (see holderProof.newTokenKeypair) — the ONLY way this method ever sees the
+   * same `Q` twice is a caller re-depositing a batch it already added (the durable draw-marker
+   * recovery path replays the organizer's stored response and re-finalizes it deterministically if a
+   * kill lands between a prior `add()` and the marker being cleared — see AppRuntime.resumeStagedDraw
+   * / drawStaging.ts). Skipping an already-held token makes `add()` safe to call more than once with
+   * the same batch, which recovery depends on to never double-credit the wallet.
    */
   async add(epoch: number, tokens: Token[]): Promise<number> {
     await this.hydrate();
+    const existing = new Set(this.held.map(h => h.t));
     for (const t of tokens) {
-      this.held.push({t: bytesToBase64(t.token), s: bytesToBase64(t.sig), e: epoch, k: bytesToBase64(t.secret)});
+      const tb64 = bytesToBase64(t.token);
+      if (existing.has(tb64)) continue; // already held — a recovery replay, not a fresh token
+      existing.add(tb64);
+      this.held.push({t: tb64, s: bytesToBase64(t.sig), e: epoch, k: bytesToBase64(t.secret)});
     }
     this.epoch = epoch;
     await this.persist(true);

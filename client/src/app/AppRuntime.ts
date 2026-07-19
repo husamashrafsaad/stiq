@@ -51,7 +51,8 @@ import {
   isUnattributedBlindPost,
   warmAuthorResolutionCold,
 } from '../blind/identity';
-import {runTokenDraw, type DrawPurpose} from '../blind/drawExchange';
+import {runTokenDraw, resumeTokenDraw, type DrawPurpose, type DrawMarker} from '../blind/drawExchange';
+import {saveDrawMarker, loadDrawMarker, clearDrawMarker} from '../blind/drawStaging';
 import {base64ToBytes, bytesToBase64} from '../util/base64';
 import {runReadUnlock} from '../blind/readUnlock';
 import {setBytesPerToken, tokenCost} from '../blind/tokenCost';
@@ -2417,6 +2418,9 @@ export class AppRuntime {
     if (!credential) {
       return {ok: false, drawn: 0, error: 'no membership credential'};
     }
+    // F10: resume any batch a prior kill left signed-but-unstaged BEFORE starting a fresh draw — a
+    // fresh draw's own marker would otherwise silently overwrite (and strand) the old one.
+    await this.resumeStagedDraw('post', this.wallet, connect);
     const epoch = currentEpoch();
     const res = await runTokenDraw({
       connect,
@@ -2447,13 +2451,96 @@ export class AppRuntime {
       capsSchemaVersion: this._relayCaps.schemaVersion,
       attempts: opts?.attempts,
       timeoutMs: opts?.timeoutMs,
+      // F10 durable draw staging: persist a recovery marker before the mailbox round-trip.
+      onMarker: marker => this.stageDrawMarker('post', marker),
     });
-    if (!res.ok) return {ok: false, drawn: 0, error: res.error};
+    if (!res.ok) {
+      // Terminal (organizer/relay rejected, or exhausted every attempt without a definitive answer is
+      // NOT terminal — see below): only clear the marker when there is nothing left to recover.
+      if (!res.timedOut) await this.clearStagedDraw('post');
+      return {ok: false, drawn: 0, error: res.error};
+    }
     await this.wallet.add(epoch, res.tokens);
+    // Reconciled into the wallet — safe to drop the marker now (F10 step 3: persist-then-clear).
+    await this.clearStagedDraw('post');
     // Publish-durability FIX — a fresh batch just landed: retry anything queued by post()'s catch
     // while the wallet was exhausted (see drainPendingPosts).
     void this.drainPendingPosts();
     return {ok: true, drawn: res.tokens.length};
+  }
+
+  /**
+   * F10 durable draw staging — the three small helpers `drawTokens`/`drawForWallet`/
+   * `unlockContentEpoch`'s read-draw share. `resumeStagedDraw` is called at the TOP of every draw
+   * entry point (opportunistically, before that call's OWN fresh draw): if a prior call staged a
+   * marker but the process died before reconciling it into the wallet, this replays the SAME signed
+   * request + reply key (the organizer already stored — and charged the epoch quota for — its
+   * response, so replaying never re-draws or re-charges) and finalizes using the marker's stored
+   * secrets, exactly mirroring the normal draw's own persist-then-clear ordering. Best-effort and
+   * silent on the happy path (no marker → one cheap SecureStorage read, no-op).
+   */
+  private async resumeStagedDraw(
+    purpose: DrawPurpose,
+    wallet: EpochWallet,
+    connect: () => RelaySocket,
+  ): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    const storage = this.deps.secureStorage;
+    const namespace = this.activeSlotId ?? '';
+    let marker: DrawMarker | null;
+    try {
+      marker = await loadDrawMarker(storage, namespace, purpose);
+    } catch {
+      return;
+    }
+    if (!marker) return;
+    try {
+      const res = await resumeTokenDraw(marker, {
+        connect,
+        blindRsa: new RealBlindRsa(),
+        capsSchemaVersion: this._relayCaps.schemaVersion,
+      });
+      if (!res.ok) {
+        if (!res.timedOut) {
+          // Terminal (organizer/relay rejected it, or the epoch allowance shrank under it) — nothing
+          // left to recover, so clear rather than retry forever against a batch that can never
+          // resolve. Logged (not silently swallowed): if the organizer HAD already signed+charged this
+          // batch (a genuine reject, not the no-charge cap case), that quota spend has no client-side
+          // refund path — same class as the relay-side spend-then-reject gap (F1) — so this must be
+          // observable, even though there is nothing more this code can do about it.
+          log.warn('draw', `abandoning unrecoverable staged ${purpose} draw: ${res.error}`);
+          await clearDrawMarker(storage, namespace, purpose);
+        }
+        // timedOut → still might resolve; leave the marker for the next opportunity.
+        return;
+      }
+      await wallet.add(marker.epoch, res.tokens);
+      await clearDrawMarker(storage, namespace, purpose);
+    } catch (e) {
+      // Never let a resume failure block the caller's own fresh draw attempt.
+      log.warn('draw', `staged ${purpose} draw resume threw: ${(e as Error)?.message ?? e}`);
+    }
+  }
+
+  /** Persist a draw-in-flight marker for `purpose`, best-effort (see DrawOptions.onMarker). */
+  private async stageDrawMarker(purpose: DrawPurpose, marker: DrawMarker): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      await saveDrawMarker(this.deps.secureStorage, this.activeSlotId ?? '', purpose, marker);
+    } catch {
+      // Best-effort — a failed stage only means a kill in the next few seconds isn't recoverable, no
+      // worse than before this fix existed.
+    }
+  }
+
+  /** Clear `purpose`'s draw-in-flight marker, best-effort. */
+  private async clearStagedDraw(purpose: DrawPurpose): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      await clearDrawMarker(this.deps.secureStorage, this.activeSlotId ?? '', purpose);
+    } catch {
+      // best-effort
+    }
   }
 
   /** How many unspent posting tokens the wallet holds (0 when not blind / not enrolled). */
@@ -2542,6 +2629,8 @@ export class AppRuntime {
     if (!active?.organizerPubkey) return {ok: false, drawn: 0, error: 'no organizer mailbox'};
     const credential = await this.identity.credential();
     if (!credential) return {ok: false, drawn: 0, error: 'no membership credential'};
+    // F10: resume any batch a prior kill left staged for this exact purpose before drawing a fresh one.
+    await this.resumeStagedDraw(purpose, wallet, connect);
     const epoch = currentEpoch();
     const res = await runTokenDraw({
       connect,
@@ -2564,9 +2653,14 @@ export class AppRuntime {
       count,
       powDifficulty: this._relayCaps.enrollPow,
       capsSchemaVersion: this._relayCaps.schemaVersion,
+      onMarker: marker => this.stageDrawMarker(purpose, marker),
     });
-    if (!res.ok) return {ok: false, drawn: 0, error: res.error};
+    if (!res.ok) {
+      if (!res.timedOut) await this.clearStagedDraw(purpose);
+      return {ok: false, drawn: 0, error: res.error};
+    }
     await wallet.add(epoch, res.tokens);
+    await this.clearStagedDraw(purpose);
     return {ok: true, drawn: res.tokens.length};
   }
 
@@ -2784,6 +2878,8 @@ export class AppRuntime {
     if (!token) {
       const credential = await this.identity.credential();
       if (!credential) return {ok: false, error: 'no membership credential'};
+      // F10: resume any batch a prior kill left staged before drawing a fresh read batch.
+      await this.resumeStagedDraw('read', this.readWallet, connect);
       const drawEpoch = currentEpoch();
       // Censorable reads (#4): under read-auth enforcement, prove our npub on the read draw so the
       // organizer can refuse a read-REVOKED member. A member-signed reader-auth (kind 9028) that rides
@@ -2823,9 +2919,15 @@ export class AppRuntime {
         count: AppRuntime.READ_DRAW_BATCH,
         powDifficulty: this._relayCaps.enrollPow,
         capsSchemaVersion: this._relayCaps.schemaVersion,
+        // F10 durable draw staging: persist a recovery marker before the mailbox round-trip.
+        onMarker: marker => this.stageDrawMarker('read', marker),
       });
-      if (!drawn.ok) return {ok: false, error: drawn.error};
+      if (!drawn.ok) {
+        if (!drawn.timedOut) await this.clearStagedDraw('read');
+        return {ok: false, error: drawn.error};
+      }
       await this.readWallet.add(drawEpoch, drawn.tokens);
+      await this.clearStagedDraw('read');
       token = await this.readWallet.spend();
       if (!token) return {ok: false, error: 'no read tokens available (organizer allowance spent)'};
     }
