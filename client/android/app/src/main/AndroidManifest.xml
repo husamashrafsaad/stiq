@@ -14,6 +14,14 @@
          Not auto-granted; the app requests it via ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS. -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
+    <!-- Event reminders (events/reminders.ts): exact AlarmManager triggers so a "2 hours before"
+         reminder fires at the minute, not whenever Doze deigns. USE_EXACT_ALARM is auto-granted
+         for calendar/alarm functionality on API 33+ (this build is sideloaded, not Play-reviewed);
+         SCHEDULE_EXACT_ALARM covers API 31/32 where it is granted by default. If either is absent
+         or revoked, AlarmManager silently downgrades to inexact delivery — reminders still fire. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
+
     <!-- Voice messages (NIP-A0): record audio for inline voice notes -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
