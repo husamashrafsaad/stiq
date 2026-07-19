@@ -1197,6 +1197,14 @@ export class AppRuntime {
   private readonly _spaceKeyCache = new Map<string, Uint8Array>();
   private readonly _spaceEpoch = new Map<string, number>();
   /**
+   * Bumped whenever a space key lands in `_spaceKeyCache` (create/rotate/delivery/hydrate — all
+   * funnel through cacheSpaceKeyInMemory). Folded into snapshot `storeVersions.groups` so a key
+   * arriving AFTER a sealed space rendered invalidates the group-view memos: the store's chat events
+   * were already there, but versionOf() never moves on a key unwrap, so an open private space stayed
+   * "No messages yet." until an unrelated write bumped it (on-device Garden Pink bug).
+   */
+  private _spaceKeysVersion = 0;
+  /**
    * Per-space snapshot of the last-seen member set (from the relay's 39002 list), for the
    * censorable-space-reads rekey (tokens-everywhere): when a member DISAPPEARS from a private space
    * we OWN, we rotate the SpaceKey so the departed member can't read future messages — closing the
@@ -1563,9 +1571,15 @@ export class AppRuntime {
   /**
    * Kinds a group view depends on (#6): the wire content kinds `subscribeGroup` requests off the
    * relay — chat(9)/thread(11)/reply(12)/reaction(7), App.tsx's `chatFilter` — PLUS the moderation
-   * kinds getGroupMessages self-invalidates on (report/mute-list/space-settings). Broader than
-   * getGroupMessages' own cache key on purpose: MainScreen's group view composes messages + replies
-   * + reactions together, so its invalidation signal must cover all three content kinds too.
+   * kinds getGroupMessages self-invalidates on (report/mute-list/space-settings) PLUS every
+   * membership kind the Manage page derives from: the relay-generated roster state
+   * (39000-39004 metadata/admins/members/roles/pending) AND the local membership ops
+   * (9000/9001/9021/9022) whose optimistic publish must re-render the roster overlay instantly.
+   * Without the membership kinds, an admin's open Manage page never saw an incoming approve echo
+   * (39002) or even its OWN optimistic approve (9000 insert) — the on-device "requests/members
+   * frozen while the group is open" bug. Broader than getGroupMessages' own cache key on purpose:
+   * MainScreen's group view composes messages + replies + reactions + roster together, so its
+   * invalidation signal must cover them all.
    */
   private static readonly GROUP_VIEW_KINDS: readonly number[] = [
     GroupKind.Chat,
@@ -1575,6 +1589,15 @@ export class AppRuntime {
     Kind.Report,
     Kind.MuteList,
     Kind.AppData,
+    GroupKind.Metadata,
+    GroupKind.Admins,
+    GroupKind.Members,
+    GroupKind.Roles,
+    GroupKind.Pending,
+    GroupKind.AddUser,
+    GroupKind.RemoveUser,
+    GroupKind.JoinRequest,
+    GroupKind.LeaveRequest,
   ];
 
   /**
@@ -4025,7 +4048,7 @@ export class AppRuntime {
       pinnedPostIds,
       storeVersions: {
         channels: this.storeVersionOf(AppRuntime.CHANNEL_VIEW_KINDS) ?? 0,
-        groups: this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0,
+        groups: (this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0) + this._spaceKeysVersion,
         identity: this._identityVersion,
         thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
         config: this.storeVersionOf(AppRuntime.CONFIG_VIEW_KINDS) ?? 0,
@@ -4083,7 +4106,7 @@ export class AppRuntime {
       // comparing this idle snapshot against the next real one still sees a true, monotonic signal.
       storeVersions: {
         channels: this.storeVersionOf(AppRuntime.CHANNEL_VIEW_KINDS) ?? 0,
-        groups: this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0,
+        groups: (this.storeVersionOf(AppRuntime.GROUP_VIEW_KINDS) ?? 0) + this._spaceKeysVersion,
         identity: this._identityVersion,
         thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
         config: this.storeVersionOf(AppRuntime.CONFIG_VIEW_KINDS) ?? 0,
@@ -5992,6 +6015,7 @@ export class AppRuntime {
 
   /** Put a key into the in-memory cache + track the highest epoch (synchronous side). */
   private cacheSpaceKeyInMemory(spaceId: string, epoch: number, key: Uint8Array): void {
+    if (!this._spaceKeyCache.has(`${spaceId}:${epoch}`)) this._spaceKeysVersion++;
     this._spaceKeyCache.set(`${spaceId}:${epoch}`, key);
     const cur = this._spaceEpoch.get(spaceId);
     if (cur === undefined || epoch > cur) this._spaceEpoch.set(spaceId, epoch);
