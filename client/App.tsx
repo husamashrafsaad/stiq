@@ -1977,33 +1977,64 @@ function App(): React.JSX.Element {
           // touches blind-RSA. Fail closed on any mismatch, absence, or fetch error — never blind a
           // token against an unverified key. v1 codes (and any v2 code with `ik` inline) already
           // carry a non-empty issuerPublicKey and skip this entirely.
+          //
+          // RESILIENCE: this is the FIRST onion contact of the whole join and it runs immediately
+          // after the onion-auth Tor restart above — the coldest possible circuit (onion descriptor
+          // not yet fetched, no warm rendezvous). A single 30s shot failed often enough that members
+          // had to tap "Try again" 2-3 times before a warmed circuit let it through (each manual
+          // retry only worked because the prior attempt had warmed Tor's descriptor cache). The
+          // credential exchange BELOW already retries its socket 3x with a NEWNYM between tries; the
+          // enroll-key fetch that GATES it now does the same, so a cold-circuit blip self-heals
+          // automatically instead of dead-ending at "Couldn't connect". A key MISMATCH/absence is a
+          // definitive verdict (stale invite or hostile relay), never a transport blip — it still
+          // fails closed on the first try and is never retried into acceptance.
+          const ENROLL_KEY_FETCH_ATTEMPTS = 4;
+          const ENROLL_KEY_FETCH_BACKOFF_MS = 2_000;
           let resolvedCommunity: Community = community;
           if (!community.issuerPublicKey) {
             if (!community.cid) {
               return {ok: false, error: 'this join code is missing identity information'};
             }
-            try {
-              const infoUrl = community.relayUrl.replace(/^ws/, 'http');
-              const {text} = await torFetchText(manager, {
-                url: infoUrl,
-                headers: {Accept: 'application/nostr+json'},
-              });
-              const caps = parseRelayCapabilities(JSON.parse(text) as unknown);
-              const enrollKey = caps.issuerKeys.enroll;
-              if (!enrollKey || !enrollKeyMatchesCid(enrollKey, community.cid)) {
-                return {
-                  ok: false,
-                  error: 'could not verify this community’s issuer key — the invite may be stale',
-                };
+            const infoUrl = community.relayUrl.replace(/^ws/, 'http');
+            let lastFetchError = 'could not reach this community to verify its issuer key';
+            let resolved = false;
+            for (let attempt = 0; attempt < ENROLL_KEY_FETCH_ATTEMPTS && !resolved; attempt++) {
+              // Happy path (Tor already live) resolves instantly; only a mid-NEWNYM churn waits here.
+              if (!(await waitForTor(60_000))) {
+                lastFetchError = 'Tor is still connecting — could not verify this community’s issuer key';
+              } else {
+                try {
+                  const {text} = await torFetchText(manager, {
+                    url: infoUrl,
+                    headers: {Accept: 'application/nostr+json'},
+                  });
+                  const caps = parseRelayCapabilities(JSON.parse(text) as unknown);
+                  const enrollKey = caps.issuerKeys.enroll;
+                  if (!enrollKey || !enrollKeyMatchesCid(enrollKey, community.cid)) {
+                    // Definitive: retrying a mismatch would only launder a stale/hostile key.
+                    return {
+                      ok: false,
+                      error: 'could not verify this community’s issuer key — the invite may be stale',
+                    };
+                  }
+                  resolvedCommunity = {...community, issuerPublicKey: enrollKey};
+                  resolved = true;
+                } catch (e) {
+                  // Network / timeout / partial cold-circuit read — transient; rotate + retry.
+                  lastFetchError = `could not reach this community to verify its issuer key: ${
+                    e instanceof Error ? e.message : String(e)
+                  }`;
+                }
               }
-              resolvedCommunity = {...community, issuerPublicKey: enrollKey};
-            } catch (e) {
-              return {
-                ok: false,
-                error: `could not reach this community to verify its issuer key: ${
-                  e instanceof Error ? e.message : String(e)
-                }`,
-              };
+              if (!resolved && attempt < ENROLL_KEY_FETCH_ATTEMPTS - 1) {
+                // Fresh rendezvous for the next try (the onion descriptor stays cached, so the retry
+                // is warmer); the short backoff gives NEWNYM time to land, mirroring the exchange.
+                requestNewTorCircuit();
+                await new Promise<void>(r => setTimeout(r, ENROLL_KEY_FETCH_BACKOFF_MS));
+              }
+            }
+            if (!resolved) {
+              return {ok: false, error: lastFetchError};
             }
           }
 
