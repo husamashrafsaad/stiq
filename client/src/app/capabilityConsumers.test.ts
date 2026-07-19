@@ -24,7 +24,7 @@ import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
 import {newTokenKeypair} from '../blind/holderProof';
 import {getBytesPerToken, setBytesPerToken} from '../blind/tokenCost';
 import {CAPS_SCHEMA_PURPOSE_FINGERPRINTS} from '../nostr/capabilities';
-import {clearRecentLogs, getRecentLogs} from '../util/log';
+import {clearRecentLogs, getRecentLogs, log} from '../util/log';
 import {DM_POW_DIFFICULTY, ENROLL_POW_DIFFICULTY} from '../config';
 import type {Community} from '../onboarding/community';
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
@@ -382,6 +382,98 @@ describe('weight-pricing — driven by caps.enforcedFlags.bytesPerToken', () => 
     const {runtime} = await enrolled(() => ({})); // no bytes_per_token advertised
     await runtime.onRelayConnected();
     expect(getBytesPerToken()).toBe(0);
+    runtime.dispose();
+  });
+});
+
+describe('T5.1/F18 — AppSnapshot.tokenStatus (wallet counts + C5 drift wiring)', () => {
+  const AT = CAPS_SCHEMA_PURPOSE_FINGERPRINTS;
+
+  beforeEach(() => clearRecentLogs());
+
+  it('wallet counts start at zero and populate after refreshTokenWalletCounts()', async () => {
+    const {runtime, secure} = await enrolled(() => ({}));
+    expect(runtime.getSnapshot().tokenStatus.wallets).toEqual({
+      post: 0,
+      read: 0,
+      pictureWrite: 0,
+      pictureRead: 0,
+      audioWrite: 0,
+      audioRead: 0,
+      spaceWrite: 0,
+    });
+
+    await seedWallet(secure, 7);
+    const counts = await runtime.refreshTokenWalletCounts();
+    expect(counts.post).toBe(7);
+    expect(runtime.getSnapshot().tokenStatus.wallets.post).toBe(7);
+    // The six pooled auxiliary purposes were never seeded — stay zero, not undefined/NaN.
+    expect(runtime.getSnapshot().tokenStatus.wallets.spaceWrite).toBe(0);
+    expect(runtime.getSnapshot().tokenStatus.wallets.read).toBe(0);
+    runtime.dispose();
+  });
+
+  it('wallet row view pairs each count with whether its relay gate is on (post always active)', async () => {
+    const {runtime, secure} = await enrolled(() =>
+      capsDoc({enforced: {space_tokens_required: true}}),
+    );
+    await runtime.onRelayConnected();
+    await seedWallet(secure, 3);
+    await runtime.refreshTokenWalletCounts();
+    const rows = runtime.getSnapshot().tokenStatus.walletRows;
+    expect(rows.find(r => r.purpose === 'post')).toMatchObject({count: 3, active: true});
+    expect(rows.find(r => r.purpose === 'spaceWrite')).toMatchObject({count: 0, active: true});
+    expect(rows.find(r => r.purpose === 'audioRead')).toMatchObject({active: false}); // no consumer (F12)
+    runtime.dispose();
+  });
+
+  it('domain table MATCHES via the real relay wire format (array + sha256: prefix) → ok, no communityKeyError', async () => {
+    const relayFull = `sha256:${ISSUER_FP}${'0'.repeat(48)}`;
+    const {runtime} = await enrolled(() =>
+      capsDoc({schema_version: AT, issuer_key_fingerprints: {posting: [relayFull]}}),
+    );
+    await runtime.onRelayConnected();
+    const snap = runtime.getSnapshot();
+    const posting = snap.tokenStatus.domains.find(d => d.domain === 'posting');
+    expect(posting).toMatchObject({
+      advertised: true,
+      relayKeyCount: 1,
+      walletFingerprint: ISSUER_FP,
+      verdict: 'ok',
+    });
+    expect(snap.tokenStatus.communityKeyError).toBeUndefined();
+    runtime.dispose();
+  });
+
+  it('domain table flags STALE on a genuine mismatch, mirroring the same reason as communityKeyError', async () => {
+    const wrongFp = walletKeyFingerprint('SOME-OTHER-KEY');
+    const {runtime} = await enrolled(() =>
+      capsDoc({schema_version: AT, purpose_key_fingerprints: {posting: wrongFp}}),
+    );
+    await runtime.onRelayConnected();
+    const snap = runtime.getSnapshot();
+    const posting = snap.tokenStatus.domains.find(d => d.domain === 'posting');
+    expect(posting).toMatchObject({verdict: 'stale', walletFingerprint: ISSUER_FP});
+    expect(snap.tokenStatus.communityKeyError).toBe('community mis-provisioned — update your invite');
+    runtime.dispose();
+  });
+
+  it('domain table reads UNKNOWN (not stale) when the relay is silent on a domain — caps fallback', async () => {
+    const {runtime} = await enrolled(() => ({})); // no stiq-capabilities block at all
+    await runtime.onRelayConnected();
+    const domains = runtime.getSnapshot().tokenStatus.domains;
+    expect(domains.every(d => d.verdict === 'unknown')).toBe(true);
+    expect(domains.find(d => d.domain === 'posting')).toMatchObject({advertised: false, relayKeyCount: 0});
+    runtime.dispose();
+  });
+
+  it('recentFailures mirrors the diagnostic log ring buffer, newest-first, non-token scopes excluded', async () => {
+    const {runtime} = await enrolled(() => ({}));
+    log.warn('wallet', 'space-write write exhausted its space-write tokens — queued for retry');
+    log.info('relay', 'NOTICE: unrelated — must not appear (wrong scope)');
+    const failures = runtime.getSnapshot().tokenStatus.recentFailures;
+    expect(failures[0]).toMatchObject({scope: 'wallet', message: expect.stringContaining('exhausted')});
+    expect(failures.some(f => f.scope === 'relay')).toBe(false);
     runtime.dispose();
   });
 });

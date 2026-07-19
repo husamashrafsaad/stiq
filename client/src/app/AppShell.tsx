@@ -241,6 +241,12 @@ export interface AppShellProps {
   onCheckForUpdate?: () => Promise<import('../update/updater').UpdateInfo | null>;
   /** Download the offered APK over Tor, verify its signer/version, and launch the OS install prompt. */
   onInstallUpdate?: (info: import('../update/updater').UpdateInfo) => Promise<void>;
+  /** Token/economy status (T5.1/F18) — forwarded through MainScreen to the `__DEV__`-gated Settings
+   *  → Diagnostics → Token status screen. See AppRuntime.ts's AppSnapshot.tokenStatus doc. */
+  tokenStatus?: import('./tokenEconomyStatus').TokenEconomyStatus;
+  /** Force-refresh the per-purpose wallet counts backing tokenStatus (an async SecureStorage read) —
+   *  called when the token-status screen opens / the user taps refresh. */
+  onRefreshTokenStatus?: () => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: TagPolicy;
   /** Organizer-defined post labels. */
@@ -505,6 +511,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           apkUpdatesEnabled={props.apkUpdatesEnabled}
           onCheckForUpdate={props.onCheckForUpdate}
           onInstallUpdate={props.onInstallUpdate}
+          tokenStatus={props.tokenStatus}
+          onRefreshTokenStatus={props.onRefreshTokenStatus}
           tagPolicy={props.tagPolicy}
           labels={props.labels}
           postRules={props.postRules}

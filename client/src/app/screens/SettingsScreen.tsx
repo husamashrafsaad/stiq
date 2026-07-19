@@ -41,6 +41,8 @@ import {ConnectionSheet, MODE_LABEL} from './ConnectionSheet';
 import {RelaysSheet} from './RelaysSheet';
 import type {RelaysSnapshot} from '../../communities/communityStore';
 import {SyncDebugScreen} from './SyncDebugScreen';
+import {TokenStatusScreen} from './TokenStatusScreen';
+import type {TokenEconomyStatus} from '../tokenEconomyStatus';
 import {ReliabilitySheet} from './ReliabilitySheet';
 import {classifyOem, getDeviceVendorInfo, isIgnoringBatteryOptimizations} from '../../power/reliability';
 
@@ -134,6 +136,17 @@ export interface SettingsScreenProps {
   onCheckForUpdate?: () => Promise<UpdateInfo | null>;
   /** Download the offered APK over Tor, verify its signer/version, and launch the OS install prompt. */
   onInstallUpdate?: (info: UpdateInfo) => Promise<void>;
+  /**
+   * Token/economy status (T5.1/F18): per-purpose wallet counts, the C5 per-domain provisioning
+   * (drift) verdict, and recent token-relevant diagnostic log entries. Drives the `__DEV__`-gated
+   * "Token status" diagnostics row/screen below — absent entirely from a member build's visible
+   * surface. See AppRuntime.ts's AppSnapshot.tokenStatus doc for exactly what it contains (read-only,
+   * no secrets).
+   */
+  tokenStatus?: TokenEconomyStatus;
+  /** Force-refresh the per-purpose wallet counts backing tokenStatus (an async SecureStorage read) —
+   *  called when the token-status screen opens / the user taps refresh. */
+  onRefreshTokenStatus?: () => void;
 }
 
 export function SettingsScreen({
@@ -173,6 +186,8 @@ export function SettingsScreen({
   apkUpdatesEnabled,
   onCheckForUpdate,
   onInstallUpdate,
+  tokenStatus,
+  onRefreshTokenStatus,
 }: SettingsScreenProps): React.JSX.Element {
   const [clearing, setClearing] = useState(false);
   // Fine-grained "Manage cached data" sub-sheet (type toggles + date-range presets).
@@ -208,6 +223,8 @@ export function SettingsScreen({
   const [reliabilityExempt, setReliabilityExempt] = useState<boolean | null>(null);
   // Dev-only sync diagnostics sub-screen (never rendered in a member build — see __DEV__ gate below).
   const [syncDebugOpen, setSyncDebugOpen] = useState(false);
+  // Dev-only token/economy status sub-screen (T5.1/F18 — same __DEV__ gate as sync diagnostics).
+  const [tokenStatusOpen, setTokenStatusOpen] = useState(false);
   const [connectionPrefs, setConnectionPrefs] = useState<TorConnectionPrefs>(DEFAULT_TOR_PREFS);
 
   // ── App updates (T9, APK_UPDATES) ──
@@ -233,6 +250,7 @@ export function SettingsScreen({
     onGetBlossomEndpoint,
     onGetPreferredBrowser,
     onListBrowsers,
+    onRefreshTokenStatus,
   });
   cbs.current = {
     onGetConnectionPrefs,
@@ -241,6 +259,7 @@ export function SettingsScreen({
     onGetBlossomEndpoint,
     onGetPreferredBrowser,
     onListBrowsers,
+    onRefreshTokenStatus,
   };
 
   useEffect(() => {
@@ -298,6 +317,17 @@ export function SettingsScreen({
       void cbs.current.onListBrowsers().then(setBrowsers).catch(() => setBrowsers([]));
     }
   }, [visible]);
+
+  // Refresh the token/economy wallet counts (T5.1/F18) each time the token-status sub-screen opens —
+  // gated on tokenStatusOpen (not the outer `visible`) so it fires exactly when that screen is shown,
+  // not on every Settings-modal open. Reads the callback via the ref (see cbs above) rather than
+  // depending on it directly: App.tsx recreates onRefreshTokenStatus as a fresh inline arrow on every
+  // emit, and this screen's own refresh calls emit() again — depending on the callback directly would
+  // re-run this effect on every relay-sync tick while the sub-screen stays open.
+  useEffect(() => {
+    if (!tokenStatusOpen) return;
+    cbs.current.onRefreshTokenStatus?.();
+  }, [tokenStatusOpen]);
 
   // PIN verification dialog — shown when the user tries to disable PIN lock
   const [pinDialogVisible, setPinDialogVisible] = useState(false);
@@ -802,6 +832,12 @@ export function SettingsScreen({
                 onPress={() => setSyncDebugOpen(true)}
                 c={c}
               />
+              <NavRow
+                label="Token status 🔧"
+                value="Wallets · drift · failures"
+                onPress={() => setTokenStatusOpen(true)}
+                c={c}
+              />
             </>
           )}
 
@@ -1016,6 +1052,18 @@ export function SettingsScreen({
       {/* Sync diagnostics — dev builds only (read-only view over the reconcile-stats ring buffer) */}
       {__DEV__ && (
         <SyncDebugScreen visible={syncDebugOpen} onClose={() => setSyncDebugOpen(false)} c={c} />
+      )}
+
+      {/* Token/economy status — dev builds only (T5.1/F18: read-only wallet counts + C5 drift +
+          recent token-relevant failures). Absent entirely from a member build. */}
+      {__DEV__ && (
+        <TokenStatusScreen
+          visible={tokenStatusOpen}
+          onClose={() => setTokenStatusOpen(false)}
+          status={tokenStatus}
+          onRefresh={onRefreshTokenStatus}
+          c={c}
+        />
       )}
 
       {/* PIN verification dialog — shown when disabling PIN lock. Gated on PIN_LOCK_UI as

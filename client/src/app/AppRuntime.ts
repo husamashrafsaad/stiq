@@ -24,6 +24,14 @@ import {
   type MediaPurpose,
   type PoolPurpose,
 } from '../blind/tokenPool';
+import {
+  computeDomainStatuses,
+  computeWalletRows,
+  filterTokenFailures,
+  EMPTY_TOKEN_WALLET_COUNTS,
+  type TokenEconomyStatus,
+  type TokenWalletCounts,
+} from './tokenEconomyStatus';
 import {buildSpaceTokenTags} from '../blind/spaceProofs';
 import type {Token} from '../blind/wallet';
 import {BlindSigner, BlindTokensExhausted, type MediaTokenRouter} from '../blind/blindSigner';
@@ -88,7 +96,7 @@ import {
 import {sendJitterMs} from '../timing/sendJitter';
 import {parseRejection, isRetryable} from '../nostr/rejection';
 import {clearFeedSnapshot} from '../nostr/feedSnapshot';
-import {log} from '../util/log';
+import {log, getRecentLogs} from '../util/log';
 import {KeyStore, type SecureStorage, type UnsignedEvent} from '../keys/keystore';
 import {multiGet} from '../keys/nativeKeystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
@@ -814,6 +822,18 @@ export interface AppSnapshot {
    * sync UI is on screen behind the lock gate.
    */
   syncing: boolean;
+  /**
+   * Token/economy status (T5.1/F18) — per-purpose wallet counts, the C5 per-domain provisioning
+   * (drift) verdict, and the most recent token-relevant diagnostic log entries. Read-only and
+   * consumed ONLY by the `__DEV__`-gated Settings → Diagnostics → Token status screen; every other
+   * screen may ignore this field. Contains no secrets: counts, PUBLIC issuer-key fingerprints
+   * (already advertised by the relay / carried in the invite), domain names, and calm failure
+   * messages only — see tokenEconomyStatus.ts's module doc. Wallet counts reflect the last
+   * refreshTokenWalletCounts() call (an async SecureStorage read, cached — see _tokenWalletCounts);
+   * the drift verdict and recent-failures slice are recomputed fresh on every snapshot from
+   * already-in-memory state, so they never lag behind a wallet-count refresh.
+   */
+  tokenStatus: TokenEconomyStatus;
 }
 
 /**
@@ -1060,6 +1080,16 @@ export class AppRuntime {
    * unique rather than a divergent copy. Null on builds without secure storage.
    */
   private tokenPool: TokenPool | null = null;
+  /**
+   * Last-known per-purpose wallet counts (T5.1/F18) — the cached half of AppSnapshot.tokenStatus.
+   * getSnapshot() is synchronous but a wallet's count() is an async SecureStorage round-trip, so
+   * counts are refreshed out-of-band by {@link refreshTokenWalletCounts} (called by the `__DEV__`
+   * token-status screen on open / manual refresh) and cached here for every snapshot build to read
+   * cheaply in between. All-zero until the first refresh — accurate for a fresh runtime that hasn't
+   * drawn anything yet, and self-corrects the moment a screen requests one. Read-only diagnostics
+   * only: nothing else in the runtime consults this field.
+   */
+  private _tokenWalletCounts: TokenWalletCounts = EMPTY_TOKEN_WALLET_COUNTS;
   /** The organizer's announced CURRENT content epoch (kind-30078 stiq:content-epoch) — the window new
    *  posts seal under (censorable reads, #4). Null until the organizer runs content sealing. Read by
    *  {@link ensureWriteEpoch} to provision the write key so seal-on-write works. */
@@ -2549,6 +2579,59 @@ export class AppRuntime {
   /** How many unspent posting tokens the wallet holds (0 when not blind / not enrolled). */
   async walletBalance(): Promise<number> {
     return this.wallet ? this.wallet.count() : 0;
+  }
+
+  /**
+   * Force-refresh the per-purpose wallet counts (T5.1/F18) — the async half of
+   * AppSnapshot.tokenStatus (wallet counts need a SecureStorage round-trip; the rest of tokenStatus
+   * is already in-memory and always fresh — see buildTokenEconomyStatus). Read-only: calls the SAME
+   * EpochWallet.count() / TokenPool.get(purpose).count() every top-up sweep already uses — no draw,
+   * no spend, no wallet mutation of any kind. Mirrors walletBalance()'s existing semantics (a UI/status
+   * read, never a hot path) for the posting wallet, and extends it to the six TokenPool-pooled
+   * auxiliary purposes. The `__DEV__` token-status screen calls this on open and on manual refresh;
+   * getSnapshot() reads the cached result in between (_tokenWalletCounts) so a routine emit never pays
+   * a storage round-trip it didn't ask for.
+   */
+  async refreshTokenWalletCounts(): Promise<TokenWalletCounts> {
+    const [post, read, pictureWrite, pictureRead, audioWrite, audioRead, spaceWrite] = await Promise.all([
+      this.wallet ? this.wallet.count() : Promise.resolve(0),
+      this.tokenPool ? this.tokenPool.get(Purpose.Read).count() : Promise.resolve(0),
+      this.tokenPool ? this.tokenPool.get(Purpose.PictureWrite).count() : Promise.resolve(0),
+      this.tokenPool ? this.tokenPool.get(Purpose.PictureRead).count() : Promise.resolve(0),
+      this.tokenPool ? this.tokenPool.get(Purpose.AudioWrite).count() : Promise.resolve(0),
+      this.tokenPool ? this.tokenPool.get(Purpose.AudioRead).count() : Promise.resolve(0),
+      this.tokenPool ? this.tokenPool.get(Purpose.SpaceWrite).count() : Promise.resolve(0),
+    ]);
+    this._tokenWalletCounts = {post, read, pictureWrite, pictureRead, audioWrite, audioRead, spaceWrite};
+    this.emit();
+    return this._tokenWalletCounts;
+  }
+
+  /**
+   * Build AppSnapshot.tokenStatus (T5.1/F18) — read-only wallet/economy diagnostics. Wallet counts
+   * come from the last {@link refreshTokenWalletCounts} call (cached in _tokenWalletCounts); the
+   * per-domain C5 drift verdict and the recent-failures slice are recomputed fresh on every call from
+   * already-in-memory state (negotiated relay capabilities + this device's own per-domain key
+   * fingerprints + the diagnostic log ring buffer), so they never go stale between one wallet-count
+   * refresh and the next. Cheap (no storage, no store query, no network) — safe to call from both
+   * getSnapshot() and the idle/deferred-heavy snapshot path.
+   */
+  private buildTokenEconomyStatus(): TokenEconomyStatus {
+    const caps = this._relayCaps;
+    const domains = computeDomainStatuses(caps, {
+      posting: this.activePostKeyFp,
+      spaceWrite: this.activeSpaceWriteKeyFp,
+      picture: this.activePictureWriteKeyFp,
+      audio: this.activeAudioWriteKeyFp,
+      read: this.activeReadKeyFp,
+    });
+    return {
+      wallets: this._tokenWalletCounts,
+      walletRows: computeWalletRows(this._tokenWalletCounts, caps),
+      domains,
+      communityKeyError: this._communityKeyError,
+      recentFailures: filterTokenFailures(getRecentLogs()),
+    };
   }
 
   // ── WalletHub: the ONE scheduler for every AUXILIARY token domain (tokens-everywhere) ─────────
@@ -4322,6 +4405,7 @@ export class AppRuntime {
       },
       notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
       syncing: this.relaySyncing(),
+      tokenStatus: this.buildTokenEconomyStatus(),
     };
     this._lastSnapshot = snapshot;
     return snapshot;
@@ -4385,6 +4469,9 @@ export class AppRuntime {
       // false here regardless of the live relaySyncing() flag; the real build (unlock/deferred-heavy
       // lift) picks up the true value immediately.
       syncing: false,
+      // Cheap (no storage/store touch — see buildTokenEconomyStatus), so it costs nothing to keep
+      // real even behind the lock gate / off the splash critical path.
+      tokenStatus: this.buildTokenEconomyStatus(),
     };
   }
 
@@ -9816,6 +9903,10 @@ export class AppRuntime {
         // is NEVER lost — it's rendered, has a Retry, and its raw params are persisted per-account.
         // The calm reason (T0.3) rides along so feed/comment/channel/group exhaustion shows WHY, not
         // a bare "failed" — see sendReasonsSnapshot.
+        // T5.1/F18: a diagnostic-only line (the ring buffer already covers draw-resume/C5/media
+        // events — this was the one gap, since exhaustion previously only ever THREW, never logged).
+        // Purely additive: no effect on the durable-queue behavior below.
+        log.warn('wallet', `${intent.type ?? 'post'} write exhausted its ${e.purpose ?? 'post'} tokens — queued for retry`);
         this.awaitingSign.set(intent.id, {status: 'failed', reason: e.message});
         this._awaitingSignVersion++;
         if (!this.pendingPosts.some(p => p.id === intent.id)) this.pendingPosts.push(intent);

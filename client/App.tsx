@@ -41,6 +41,7 @@ import {Toast} from './src/ui/Toast';
 import {SplashScreen} from './src/app/screens/SplashScreen';
 import {colors, radius, space, type as typeScale, weight} from './src/ui/theme';
 import {AppRuntime, type AppSnapshot} from './src/app/AppRuntime';
+import {EMPTY_TOKEN_STATUS} from './src/app/tokenEconomyStatus';
 import {isCurrentInitAttempt} from './src/app/initAttempt';
 import {MAX_JOIN_CODE_LEN, enrollKeyMatchesCid} from './src/onboarding/join';
 import {urlHost, getQueryParam} from './src/util/url';
@@ -248,6 +249,7 @@ const INITIAL: AppSnapshot = {
   pinnedPostIds: [],
   storeVersions: {channels: 0, groups: 0, identity: 0, thread: 0, config: 0},
   syncing: false,
+  tokenStatus: EMPTY_TOKEN_STATUS,
 };
 
 /**
@@ -3600,6 +3602,11 @@ function App(): React.JSX.Element {
                 : Promise.resolve()
           : undefined
       }
+      // T5.1/F18: __DEV__-gated wallet/economy diagnostics (Settings → Diagnostics → Token status).
+      // tokenStatus is a plain snapshot field (always cheap to read); the refresh callback triggers
+      // the one async piece (per-purpose wallet counts) on the screen's open/manual-refresh.
+      tokenStatus={snapshot.tokenStatus}
+      onRefreshTokenStatus={() => { void runtimeRef.current?.refreshTokenWalletCounts(); }}
     />
     <RemovalSheet
       visible={!!pendingRemoval}

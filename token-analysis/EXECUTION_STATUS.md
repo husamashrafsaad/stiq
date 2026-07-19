@@ -10,18 +10,18 @@ Branch `worktree-token-pathway-analysis` (off master @fdff7ec). All work committ
 | f275c91 | **Phase 1** — generalize swk hardening across all domains | F5,F6,F7,F8 | 3 trees green; regression test proven to bite |
 | fdd0118 | **Phase 2 + 3.1** — per-purpose draw budget + durable draw staging | F9,F10 | client 108 token tests; issuer 27/27 |
 | 27fb07e | **T4.1** — centralize token wire constants | F13 | tsc0; 112 token tests |
+| 30c1821 | **T4.3** — unify all sends on the durable path; fix promoteChannelPost + reactToDM silent tails | F1/F2/F3 tail | tsc0; 79 durable/reaction tests |
+| d71af9d | **T4.2** — purpose-indexed TokenPool over EpochWallet (core + staging zero-diff) | — | tsc0; 116 token tests |
+| (this) | **T5.1** — `__DEV__` token/economy status surface (counts + drift verdict + failures) | F18 | tsc0; 50 tests |
 
-**10 of 18 findings resolved** — every HIGH prod-live (F1–F4) and HIGH structural (F5,F6,F9,F10) one.
+**13 of 18 findings resolved** — every HIGH prod-live (F1–F4) and HIGH structural (F5,F6,F9,F10), plus the F1/F2/F3 tails, F13, F18.
 
 Key correctness guarantees added: relay commits a token to the spent-set only after ALL reject hooks pass (F1, verified against khatru v0.19.1); channel/group/DM exhaustion keeps a visible retryable placeholder instead of vanishing (F2/F3); every issuer key set hot-reloads + client drift-detect is rotation-safe over fingerprint SETS so no domain can repeat swk on a flag flip (F5/F6); per-purpose draw buckets keyed by resolved signing-key fingerprint close the domain-sep-off 7× hole (F9); a kill mid-draw no longer loses a paid batch (F10).
 
 ## STAGED (specified, not built) — recommended next tranche
 | Task | Finding | Why deferred | Where |
 |---|---|---|---|
-| **T3.2** expiry / per-epoch signing keys → bounded spent-set | F11 | Pruning is only safe *with* expiry (else replay hole); needs coordinated rotation deploy | design in `T3.2_EXPIRY_EPOCH_DESIGN.md` |
-| **T4.2** canonical purpose+epoch-indexed `TokenPool` | — | Large refactor; plan says migrate one domain at a time with review | plan T4.2 |
-| **T4.3** unify all sends onto DM-grade failure/retry (+ `promoteChannelPost`) | F1/F2/F3 tail | Large; force-landing a send-stack rewrite unattended risks the just-stabilized prod paths | plan T4.3 |
-| **T5.1** wallet/economy status surface (`__DEV__` first) | F18 | Additive feature; benefits from your UI steer | plan T5.1 |
+| **T3.2** expiry / per-epoch signing keys → bounded spent-set | F11 | Pruning is only safe *with* expiry (else replay hole); needs coordinated rotation deploy + regenerating keys wrong = mass brick. Pairs with T4.2 (done) for its client epoch-awareness | design in `T3.2_EXPIRY_EPOCH_DESIGN.md` |
 | **T5.2** non-feed decrypt paths | F14 | Prereq for the content_encryption flip (which is OFF) | plan T5.2 |
 | **T5.3** media dead-path cleanup (decide-first) | F12 | Needs a product decision (never-block-posting vs per-domain pricing) | plan T5.3 |
 | **T5.4** fingerprint-pin live token-keys | F16 | Small; touches the key-adoption path just changed — do with care | plan T5.4 |
