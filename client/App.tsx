@@ -11,7 +11,7 @@
  * RelayClient supplies `publish` + cache updates. Here those native pieces are absent, so
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
-import React, {useCallback, useEffect, useRef, useState} from 'react';
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
@@ -65,6 +65,9 @@ import {buildFeedSnapshot, saveFeedSnapshot, loadFeedSnapshot} from './src/nostr
 import {prefetchPriorityContent} from './src/nostr/prefetch';
 import {communityId, CommunityStore} from './src/communities/communityStore';
 import {setJoinStateResolver} from './src/channels/spaceCta';
+import {setEventLiveResolver} from './src/events/eventCardState';
+import {setReminderStorage} from './src/events/reminders';
+import type {EventsApi} from './src/events/api';
 import {toRetentionPolicy} from './src/moderation/organizerConfig';
 import {randomizedSyncPeriodMinutes, SYNC_FLEX_MINUTES} from './src/background/syncSchedule';
 import {pushEnabled, buildRegistration, registerWithWatcher, registerApp, getDistributor, getEndpoint, hasUnifiedPushModule} from './src/push/unifiedPush';
@@ -541,6 +544,10 @@ function App(): React.JSX.Element {
 
     // Created once and shared by the bridge cache, the encrypted store, and the runtime.
     const secureStorage = tryCreateSecureStorage();
+    // Event reminders persist their records through the same storage (provider-registration
+    // idiom, like setNotificationProvider below) — without this, scheduled reminders still fire
+    // but getReminder/listReminders read back empty after a restart.
+    setReminderStorage(secureStorage);
 
     // A fresh/additive join may target an auth-gated onion that is not active yet. While that
     // exchange is pending, its join-code credential must win over the active-community resolver.
@@ -1753,6 +1760,9 @@ function App(): React.JSX.Element {
       // surfaces — DM/group/channel/comments/feed — so the state is resolved through this one
       // registered seam instead of a prop threaded through all of them; see channels/spaceCta.ts).
       setJoinStateResolver(gid => runtime.joinRequestStateFor(gid));
+      // Live event-card state (counts / status / viewer RSVP) for every stiq:event: embed — the
+      // same one-seam pattern (events/eventCardState.ts): both render pipelines read it at paint.
+      setEventLiveResolver(coordinate => runtime.eventLive(coordinate));
 
       // Which relay this device talks to: the active community's relay (set at enrollment),
       // falling back to the build-time default before the user has joined anything.
@@ -2910,6 +2920,9 @@ function App(): React.JSX.Element {
         void notifee.createChannel({id: 'dm', name: 'Direct Messages'});
         void notifee.createChannel({id: 'channel', name: 'Channel Broadcasts'});
         void notifee.createChannel({id: 'comment', name: 'Comment Replies'});
+        // Event reminders (events/reminders.ts lazily ensures this too — created here so the
+        // channel exists in system settings before the first reminder is ever scheduled).
+        void notifee.createChannel({id: 'event-reminder', name: 'Event Reminders'});
         // Titles are title-only (product lock — never body/npub/event content). The tap target
         // is embedded as a flat string-map data payload (encodeNavTarget) so a later tap can
         // route back to the right screen without the payload ever carrying message content.
@@ -3209,6 +3222,82 @@ function App(): React.JSX.Element {
     );
   }, []);
 
+  // The Events surface's ONE runtime seam (events/api.ts) — a stable facade whose closures
+  // dereference runtimeRef.current at call time, so it survives runtime swaps (community switch)
+  // without re-plumbing. MainScreen hands it to EventDetailHost / EventsOrganizerHost.
+  const eventsApi = useMemo<EventsApi>(() => ({
+    live: c => runtimeRef.current?.eventLive(c) ?? null,
+    doc: c => runtimeRef.current?.getEventDocView(c) ?? null,
+    myRsvp: c => runtimeRef.current?.myEventRsvpFor(c) ?? null,
+    token: c => runtimeRef.current?.eventEmbedTokenFor(c) ?? null,
+    myPubkey: () => runtimeRef.current?.getPubkey() ?? null,
+    viewerIdentity: () => {
+      const r = runtimeRef.current;
+      const pk = r?.getPubkey();
+      if (!r || !pk) return {name: '', npub: '', grad: ''};
+      const id = r.getIdentity(pk);
+      const name = id.name || `${id.npub.slice(0, 12)}…${id.npub.slice(-4)}`;
+      return {name, npub: id.npub, grad: id.gradient ?? ''};
+    },
+    channelsIRun: () => {
+      const r = runtimeRef.current;
+      const pk = r?.getPubkey();
+      if (!r || !pk) return [];
+      return r
+        .getSnapshot()
+        .channels.filter(ch => ch.owner === pk)
+        .map(ch => ({id: ch.id, label: ch.name?.startsWith('#') ? ch.name : `#${ch.name || 'channel'}`}));
+    },
+    forwardTargets: () => {
+      const r = runtimeRef.current;
+      if (!r) return {channels: [], groups: [], peers: []};
+      const snap = r.getSnapshot();
+      const pk = r.getPubkey();
+      return {
+        // Channels are owner-broadcast surfaces — only ones the viewer runs are sendable.
+        channels: snap.channels
+          .filter(ch => !!pk && ch.owner === pk)
+          .map(ch => ({id: ch.id, label: ch.name?.startsWith('#') ? ch.name : `#${ch.name || 'channel'}`})),
+        groups: snap.groups.map(g => ({id: g.id, label: g.name})),
+        peers: snap.inbox.map(conv => {
+          const id = r.getIdentity(conv.peer);
+          return {
+            pubkey: conv.peer,
+            name: id.name || `${id.npub.slice(0, 12)}…${id.npub.slice(-4)}`,
+            grad: id.gradient,
+          };
+        }),
+      };
+    },
+    toggleInterested: c => runtimeRef.current?.toggleEventInterested(c) ?? Promise.resolve(),
+    apply: (c, note) => runtimeRef.current?.applyToEvent(c, note) ?? Promise.resolve(),
+    withdraw: c => runtimeRef.current?.withdrawEventApplication(c) ?? Promise.resolve(),
+    joinWaitlist: c => runtimeRef.current?.joinEventWaitlist(c) ?? Promise.resolve(),
+    leaveWaitlist: c => runtimeRef.current?.leaveEventWaitlist(c) ?? Promise.resolve(),
+    forwardTo: async (target, text) => {
+      const r = runtimeRef.current;
+      if (!r) return;
+      if (target.kind === 'channel') await runWrite(r.postToChannel(target.id, text));
+      else if (target.kind === 'group') await runWrite(r.postToGroup(target.id, text));
+      else await r.sendDM(target.pubkey, text);
+    },
+    applications: c => runtimeRef.current?.eventApplicationsFor(c) ?? [],
+    guests: c => runtimeRef.current?.eventGuestsFor(c) ?? [],
+    waitlist: c => runtimeRef.current?.eventWaitlistFor(c) ?? [],
+    stats: c => runtimeRef.current?.eventStatsFor(c) ?? {interested: 0, pending: 0, going: 0, waitlist: 0},
+    approve: (c, pk) => runtimeRef.current?.approveEventApplicant(c, pk) ?? Promise.resolve(),
+    decline: (c, pk) => runtimeRef.current?.declineEventApplicant(c, pk) ?? Promise.resolve(),
+    undoDecision: (c, pk) => runtimeRef.current?.undoEventDecision(c, pk) ?? Promise.resolve(),
+    offerSpot: (c, npub) => runtimeRef.current?.offerEventSpot(c, npub) ?? Promise.resolve(),
+    messageAll: (c, message) => runtimeRef.current?.messageEventGuests(c, message) ?? Promise.resolve(0),
+    cancel: c => runtimeRef.current?.cancelEvent(c) ?? Promise.resolve(),
+    publish: (draft, opts) => runtimeRef.current?.publishEvent(draft, opts) ?? Promise.resolve(null),
+    listEntries: () => runtimeRef.current?.eventDrafts.list() ?? Promise.resolve([]),
+    getEntry: id => runtimeRef.current?.eventDrafts.get(id) ?? Promise.resolve(null),
+    saveEntry: entry => runtimeRef.current?.eventDrafts.save(entry) ?? Promise.resolve(),
+    removeEntry: id => runtimeRef.current?.eventDrafts.remove(id) ?? Promise.resolve(),
+  }), [runWrite]);
+
   // Retry from the init-timeout recovery screen: drop back to the splash and re-run the
   // init()-vs-timeout race (attemptInit, set on retryInitRef during setup()).
   const handleRetryInit = useCallback((): void => {
@@ -3467,6 +3556,7 @@ function App(): React.JSX.Element {
       onGetProfile={pubkey => runtimeRef.current?.getProfile(pubkey) ?? {
         pubkey, npub: '', channels: [], posts: [], ideaCount: 0, ideas: [],
       }}
+      events={eventsApi}
       onGetEvent={id => runtimeRef.current?.getEvent(id) ?? null}
       onGetEventScore={id => runtimeRef.current?.getEventScore(id) ?? {score: 0, myVote: null}}
       onGetChannelThread={messageId => runtimeRef.current?.getChannelThread(messageId) ?? []}

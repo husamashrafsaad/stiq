@@ -45,7 +45,9 @@ export type NavTarget =
   | {kind: 'dm'; peer: string}
   | {kind: 'channel'; channelId: string; channelType: 'public' | 'group'}
   | {kind: 'post'; rootId: string}
-  | {kind: 'group_requests'; groupId: string};
+  | {kind: 'group_requests'; groupId: string}
+  /** Event detail by 31923 coordinate — used by event reminders (events/reminders.ts). */
+  | {kind: 'event'; coordinate: string};
 
 /** The four notification-center sources (design filter chips: DMs / Channels / Comments / Posts). */
 export type NotifKind = 'dm' | 'channel' | 'reply' | 'post';
@@ -103,6 +105,8 @@ export function encodeNavTarget(t: NavTarget): Record<string, string> {
       return {kind: 'post', rootId: t.rootId};
     case 'group_requests':
       return {kind: 'group_requests', groupId: t.groupId};
+    case 'event':
+      return {kind: 'event', coordinate: t.coordinate};
   }
 }
 
@@ -130,6 +134,11 @@ export function decodeNavTarget(data: unknown): NavTarget | null {
     const groupId = d.groupId;
     if (typeof groupId !== 'string' || !groupId) return null;
     return {kind: 'group_requests', groupId};
+  }
+  if (d.kind === 'event') {
+    const coordinate = d.coordinate;
+    if (typeof coordinate !== 'string' || !coordinate) return null;
+    return {kind: 'event', coordinate};
   }
   return null;
 }

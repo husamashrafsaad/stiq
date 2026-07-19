@@ -76,6 +76,10 @@ import {CreateChannel} from '../../channels/components/CreateChannel';
 import {GroupView} from '../../channels/components/GroupView';
 import {parseSpaceEmbed, encodeSpaceEmbed} from '../../channels/spaceEmbed';
 import {saveChannelEmbed, saveSpaceEmbed} from '../../channels/savedEmbeds';
+import {parseEventEmbed} from '../../events/eventEmbed';
+import {EventDetailHost} from '../../events/components/EventDetailHost';
+import {EventsOrganizerHost} from '../../events/components/EventsOrganizerHost';
+import type {EventsApi} from '../../events/api';
 import {NewMessageScreen, type Contact} from '../../channels/components/NewMessageScreen';
 import type {GroupSummary, GroupState} from '../../channels/groups';
 import type {SendStatus} from '../../nostr/outbox';
@@ -136,7 +140,8 @@ type NavOrigin =
   | {kind: 'group'; groupId: string}
   | {kind: 'channel'; channelId: string}
   | {kind: 'post'; postId: string}
-  | {kind: 'dm'; peer: string};
+  | {kind: 'dm'; peer: string}
+  | {kind: 'event'; coordinate: string};
 
 type NavDestination =
   | {kind: 'notifications'}
@@ -145,7 +150,8 @@ type NavDestination =
   | {kind: 'group'; groupId: string}
   | {kind: 'post'; postId: string}
   | {kind: 'dm'; peer: string}
-  | {kind: 'channelPost'; postId: string};
+  | {kind: 'channelPost'; postId: string}
+  | {kind: 'event'; coordinate: string};
 
 /** Structural equality for two `NavDestination`s — same kind AND same identifying field. */
 function navDestinationsEqual(a: NavDestination, b: NavDestination): boolean {
@@ -158,6 +164,7 @@ function navDestinationsEqual(a: NavDestination, b: NavDestination): boolean {
     case 'post': return a.postId === (b as {postId: string}).postId;
     case 'dm': return a.peer === (b as {peer: string}).peer;
     case 'channelPost': return a.postId === (b as {postId: string}).postId;
+    case 'event': return a.coordinate === (b as {coordinate: string}).coordinate;
   }
 }
 
@@ -262,6 +269,8 @@ export interface MainScreenProps {
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => Profile;
+  /** The Events surface's one runtime seam (detail overlay + organizer flow; events/api.ts). */
+  events?: EventsApi;
   /** Look up a learned display name for a peer's hex pubkey (federation notifications path). */
   onGetDisplayName?: (pubkey: string) => string | undefined;
   onGetPinnedHistory?: (postId: string, postAuthor: string) => PinnedCommentHistory;
@@ -596,6 +605,7 @@ export function MainScreen({
   onComment,
   onSetPinnedComment,
   onGetProfile,
+  events,
   onGetDisplayName,
   onGetPinnedHistory,
   onGetLogPage,
@@ -849,6 +859,10 @@ export function MainScreen({
   // same closeOpenChannelView/closeOpenGroupView/closeOpenPostView/closeProfileView helpers below.
   /** Whether the moderator console (reports queue + bans) is open — moderators only. */
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
+  /** The open event detail's 31923 coordinate (embed tap / reminder tap / organizer preview). */
+  const [openEventCoord, setOpenEventCoord] = useState<string | null>(null);
+  /** The Events — Organizer flow (reached from Settings). */
+  const [eventsOrgOpen, setEventsOrgOpen] = useState(false);
   /** The live-derived notification center (bell). Items are snapshotted at open time. */
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifItems, setNotifItems] = useState<NotifItem[]>([]);
@@ -873,6 +887,8 @@ export function MainScreen({
   composerMounted.current ||= composerOpen;
   const notifMounted = useRef(false);
   notifMounted.current ||= notifOpen;
+  const eventsOrgMounted = useRef(false);
+  eventsOrgMounted.current ||= eventsOrgOpen;
 
   const openDrafts = async (): Promise<void> => {
     if (!draftStore) return;
@@ -1200,6 +1216,9 @@ export function MainScreen({
       case 'dm':
         setOpenPeer(origin.peer);
         break;
+      case 'event':
+        setOpenEventCoord(origin.coordinate);
+        break;
     }
   }, [onGetProfile, feed.items, onGetPostItem]);
 
@@ -1249,6 +1268,21 @@ export function MainScreen({
     const pushIfOrigin = (target: NavDestination): void => {
       if (origin) pushNavOriginRef.current(origin, target);
     };
+
+    // Self-contained `stiq:event:…` tokens (event cards) resolve FIRST for the same reason as
+    // spaces below: they never appear in any store the fallback logic scans. A raw 31923
+    // coordinate (a reminder tap, an organizer preview) opens the same overlay.
+    const eventRef = parseEventEmbed(id);
+    if (eventRef) {
+      pushIfOrigin({kind: 'event', coordinate: eventRef.coordinate});
+      setOpenEventCoord(eventRef.coordinate);
+      return;
+    }
+    if (/^31923:[0-9a-f]{64}:.+$/.test(id)) {
+      pushIfOrigin({kind: 'event', coordinate: id});
+      setOpenEventCoord(id);
+      return;
+    }
 
     // Self-contained `stiq:space:…` tokens (channel/private-group cards) resolve FIRST — they
     // never appear in the feed/channel-message/group-message stores the fallback logic below
@@ -1354,6 +1388,11 @@ export function MainScreen({
   const closeOpenChannelPostView = (): void => {
     const origin = openChannelPostId !== null ? popNavOriginIfMatches({kind: 'channelPost', postId: openChannelPostId}) : null;
     setOpenChannelPostId(null);
+    if (origin) restoreNavOrigin(origin);
+  };
+  const closeOpenEventView = (): void => {
+    const origin = openEventCoord !== null ? popNavOriginIfMatches({kind: 'event', coordinate: openEventCoord}) : null;
+    setOpenEventCoord(null);
     if (origin) restoreNavOrigin(origin);
   };
   // Closing a channel/group that was opened FROM a Log-tab hearth pick or a profile drill-in
@@ -2136,11 +2175,12 @@ export function MainScreen({
         // No openChannelPostId dep here — approximate as "still somewhere in a channel view";
         // closeOpenChannelPostView (its own dedicated close site) pops it precisely.
         case 'channelPost': onTarget = tab === 'channels' && openChannelId !== null; break;
+        case 'event': onTarget = openEventCoord === t.coordinate; break;
       }
       if (onTarget) break;
       stack.pop();
     }
-  }, [tab, openChannelId, openGroupId, openPost, openPeer, openProfile, notifOpen]);
+  }, [tab, openChannelId, openGroupId, openPost, openPeer, openProfile, notifOpen, openEventCoord]);
 
   const closeInnermostOverlay = (): boolean => {
     if (notifOpen) { setNotifOpen(false); return true; }
@@ -2185,6 +2225,9 @@ export function MainScreen({
         setOpenChannelId(null);
         setOpenGroupId(t.channelId);
       }
+    } else if (t.kind === 'event') {
+      // An event reminder fired — open the detail straight over whatever is showing.
+      setOpenEventCoord(t.coordinate);
     } else if (t.kind === 'group_requests') {
       // A pending-join-request row: open the group straight on its Manage page (the review queue).
       // openGroupInitialScreen seeds GroupView's screen state; the open-group effect resets it after.
@@ -2215,6 +2258,7 @@ export function MainScreen({
     t.kind === 'channel' ? (t.channelType === 'public' ? {kind: 'channel', channelId: t.channelId} : {kind: 'group', groupId: t.channelId}) :
     // A join-request row lands on the same group the origin stack tracks as a 'group' destination.
     t.kind === 'group_requests' ? {kind: 'group', groupId: t.groupId} :
+    t.kind === 'event' ? {kind: 'event', coordinate: t.coordinate} :
     {kind: 'post', postId: t.rootId};
 
   // Cold-start / background taps arrive as a pendingNav prop (App.tsx routes notifee's
@@ -2316,6 +2360,7 @@ export function MainScreen({
           }
         }}
         onOpenDrafts={() => { void openDrafts(); }}
+        onOpenYourEvents={events ? () => setEventsOrgOpen(true) : undefined}
         pinEnabled={pinEnabled}
         onSetPinEnabled={onSetPinEnabled}
         onVerifyPin={onVerifyPin}
@@ -2447,6 +2492,29 @@ export function MainScreen({
           setDraftList(list => [copy, ...list]);
         }}
       />}
+
+      {/* ── Events surface — the viewer's event detail (embed tap / reminder tap / preview) and
+          the Events — Organizer flow (reached from Settings). Both are always-mounted Modals with
+          the standard lazy-latch; both no-op without the runtime seam. */}
+      {events && (
+        <EventDetailHost
+          api={events}
+          coordinate={openEventCoord}
+          onClose={closeOpenEventView}
+          onOpenPeer={pk => {
+            setTab('feed');
+            setOpenPeer(pk);
+          }}
+        />
+      )}
+      {events && eventsOrgMounted.current && (
+        <EventsOrganizerHost
+          api={events}
+          visible={eventsOrgOpen}
+          onClose={() => setEventsOrgOpen(false)}
+          onPreview={coordinate => setOpenEventCoord(coordinate)}
+        />
+      )}
 
       {/* Full-page composer (No.1) — a slide-up editor. Lazy-mounted on first open (its RichEditor
           WebView subtree is the heaviest element here), then kept mounted so the slide-down close
@@ -2676,6 +2744,7 @@ export function MainScreen({
                         content={openPost.content}
                         onLookupEvent={onGetEvent}
                         onOpenNostrPost={openEmbed}
+                        eventDensity="Feed"
                       />
                       {/* FIX 5A: ONE horizontal row — avatar · name · npub · date · ✦ · 💬 */}
                       <View style={styles.dtMeta}>
@@ -2739,6 +2808,7 @@ export function MainScreen({
                         paragraphSpacing={15}
                         onLookupEvent={onGetEvent}
                         onOpenNostrPost={openEmbed}
+                        eventDensity="Feed"
                       />
                       {openPost.tags.length > 0 && (
                         <View style={styles.pvTags}>
