@@ -23,6 +23,7 @@ import Clipboard from '@react-native-clipboard/clipboard';
 import {copySensitive} from '../../util/clipboard';
 import type {Event} from 'nostr-tools/pure';
 import type {GroupMeta} from '../groups';
+import type {LogOffer} from '../logOffer';
 import type {PostInteractions} from '../interactions';
 import type {SendStatus} from '../../nostr/outbox';
 import type {GradientSpec} from '../../media/gradient';
@@ -120,6 +121,13 @@ export interface GroupViewProps {
   onDeny?: (pubkey: string) => void;
   onDelete?: () => void;
   onTransfer?: (pubkey: string) => void;
+  /** Owner-only: this group's current log offer (the community log picker's consent gate), or null/
+   *  undefined when none is live. Drives the Manage page's "Offer to community log" Switch. */
+  logOffer?: LogOffer | null;
+  /** Owner action: publish a live log offer built from this group's current name/gradient/flags. */
+  onSetLogOffer?: () => void;
+  /** Owner action: revoke this group's log offer (delists it from the community log picker). */
+  onRevokeLogOffer?: () => void;
   /**
    * Send a group chat message; `replyTo` quotes a parent message (swipe-to-reply). May return a
    * promise so the composer can await the outcome — a rejection restores the draft + reply target
@@ -598,6 +606,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     groupId, name, about, closed, isPrivate, gradient, broadcast = false, members, admins,
     pending = [], messages, currentUserPubkey, isMember, isAdmin, isOwner,
     onJoin, onLeave, onKick, onAddMember, onEditGroup, onApprove, onDeny, onDelete, onTransfer,
+    logOffer, onSetLogOffer, onRevokeLogOffer,
     joinQueue, invited = [], onInvitePeople, onRevokeInvite, shareToken,
     onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
     onOpenMember, onGetDisplayName,
@@ -1263,6 +1272,21 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               <Text style={s.sheetEditText}>Edit {broadcast ? 'channel' : 'group'}</Text>
             </Pressable>
           )}
+          {isOwner && isPrivate && onSetLogOffer && (
+            <View style={s.logOfferBlock}>
+              <View style={s.muteRow}>
+                <Text style={s.muteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Offer to community log</Text>
+                <Switch
+                  value={!!logOffer}
+                  onValueChange={on => (on ? onSetLogOffer() : onRevokeLogOffer?.())}
+                  trackColor={{true: colors.accent, false: colors.borderLight}}
+                  thumbColor={colors.onAccent}
+                  accessibilityLabel="log-offer-toggle"
+                />
+              </View>
+              <Text style={s.switchHint}>Lets the organizer feature this space in the community log.</Text>
+            </View>
+          )}
           {isOwner && onDelete ? (
             <Pressable style={s.leaveBtn} onPress={onDelete}>
               <Text style={s.leaveBtnText}>Delete {broadcast ? 'channel' : 'group'}</Text>
@@ -1784,6 +1808,7 @@ const s = StyleSheet.create({
   moreMembersText: {color: colors.accent, fontSize: 13, fontWeight: weight.semibold},
   muteRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: colors.surface, borderRadius: radius.md, paddingHorizontal: 14, paddingVertical: 12},
   muteLabel: {color: colors.textPrimary, fontSize: typeScale.body},
+  logOfferBlock: {marginTop: space.md, marginBottom: space.md},
   sheetEditBtn: {backgroundColor: colors.surface, borderRadius: radius.md, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.border},
   sheetEditText: {color: colors.textPrimary, fontSize: typeScale.body, fontWeight: weight.semibold},
   leaveBtn: {backgroundColor: colors.surface, borderRadius: radius.md, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.border},

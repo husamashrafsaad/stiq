@@ -3388,6 +3388,9 @@ function App(): React.JSX.Element {
       onEditGroup={(groupId, meta) => { void runtimeRef.current?.editGroup(groupId, meta); }}
       onGetSpaceSettings={(spaceId, kind) => runtimeRef.current?.getSpaceSettings(spaceId, kind) ?? null}
       onSetSpaceSettings={(spaceId, settings) => { void runtimeRef.current?.setSpaceSettings(spaceId, settings); }}
+      onGetLogOffer={groupId => runtimeRef.current?.getLogOffer(groupId) ?? null}
+      onSetLogOffer={groupId => { void runtimeRef.current?.setLogOffer(groupId); }}
+      onRevokeLogOffer={groupId => { void runtimeRef.current?.revokeLogOffer(groupId); }}
       onApproveJoin={(groupId, pubkey) => { void runtimeRef.current?.approveJoin(groupId, pubkey); }}
       onDenyJoin={(groupId, pubkey) => { void runtimeRef.current?.denyJoin(groupId, pubkey); }}
       onRequestToJoin={(groupId, note) => { runWrite(runtimeRef.current?.requestToJoin(groupId, note)); }}

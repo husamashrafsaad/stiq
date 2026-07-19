@@ -745,3 +745,61 @@ describe('saved PRIVATE SPACE embed picker (stiq:space token, not nevent)', () =
     expect(value).not.toContain('nevent');
   });
 });
+
+// Owner-consent gate for the community log picker (channels/logOffer.ts) — a Manage-page Switch
+// gated to owner + private + a wired handler; toggling it publishes/revokes the offer via the props
+// MainScreen wires from AppRuntime.{getLogOffer,setLogOffer,revokeLogOffer}.
+describe('Offer to community log (Manage page)', () => {
+  it('renders for an owner of a private space with the handler wired', () => {
+    const props = {...base(), isOwner: true, isPrivate: true, onSetLogOffer: jest.fn(), onRevokeLogOffer: jest.fn()};
+    const tree = render(props);
+    openManage(tree);
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'log-offer-toggle').length).toBeGreaterThan(0);
+    expect(allText(tree)).toContain('Offer to community log');
+  });
+
+  it('is absent for a non-owner, even when private and the handler is wired', () => {
+    const props = {...base(), isOwner: false, isPrivate: true, onSetLogOffer: jest.fn(), onRevokeLogOffer: jest.fn()};
+    const tree = render(props);
+    openManage(tree);
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'log-offer-toggle')).toHaveLength(0);
+  });
+
+  it('is absent for a non-private space, even for the owner', () => {
+    const props = {...base(), isOwner: true, isPrivate: false, onSetLogOffer: jest.fn(), onRevokeLogOffer: jest.fn()};
+    const tree = render(props);
+    openManage(tree);
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'log-offer-toggle')).toHaveLength(0);
+  });
+
+  it('is absent when no onSetLogOffer handler is wired', () => {
+    const props = {...base(), isOwner: true, isPrivate: true};
+    const tree = render(props);
+    openManage(tree);
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'log-offer-toggle')).toHaveLength(0);
+  });
+
+  it('the Switch value reflects the current logOffer prop', () => {
+    const offer = {v: 1 as const, gid: 'g1', n: 'Builders', g: '', pr: true, cl: false, bc: false, at: 1};
+    const on = render({...base(), isOwner: true, isPrivate: true, onSetLogOffer: jest.fn(), onRevokeLogOffer: jest.fn(), logOffer: offer});
+    openManage(on);
+    expect(on.root.findAll(n => n.props.accessibilityLabel === 'log-offer-toggle')[0]!.props.value).toBe(true);
+
+    const off = render({...base(), isOwner: true, isPrivate: true, onSetLogOffer: jest.fn(), onRevokeLogOffer: jest.fn(), logOffer: null});
+    openManage(off);
+    expect(off.root.findAll(n => n.props.accessibilityLabel === 'log-offer-toggle')[0]!.props.value).toBe(false);
+  });
+
+  it('toggling ON fires onSetLogOffer; toggling OFF fires onRevokeLogOffer', () => {
+    const props = {...base(), isOwner: true, isPrivate: true, onSetLogOffer: jest.fn(), onRevokeLogOffer: jest.fn()};
+    const tree = render(props);
+    openManage(tree);
+    const toggle = tree.root.findAll(n => n.props.accessibilityLabel === 'log-offer-toggle')[0]!;
+    act(() => { toggle.props.onValueChange(true); });
+    expect(props.onSetLogOffer).toHaveBeenCalledTimes(1);
+    expect(props.onRevokeLogOffer).not.toHaveBeenCalled();
+
+    act(() => { toggle.props.onValueChange(false); });
+    expect(props.onRevokeLogOffer).toHaveBeenCalledTimes(1);
+  });
+});

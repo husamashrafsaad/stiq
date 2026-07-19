@@ -295,6 +295,9 @@ export interface AppShellProps {
     kind: 'channel' | 'group',
   ) => {settings: import('../channels/spaceRules').SpaceSettings; at: number} | null;
   onSetSpaceSettings?: (spaceId: string, settings: import('../channels/spaceRules').SpaceSettings) => void;
+  onGetLogOffer?: (groupId: string) => import('../channels/logOffer').LogOffer | null;
+  onSetLogOffer?: (groupId: string) => void;
+  onRevokeLogOffer?: (groupId: string) => void;
   onApproveJoin?: (groupId: string, pubkey: string) => void;
   onDenyJoin?: (groupId: string, pubkey: string) => void;
   // ── Membership handoff (locked preview / review queue / accept-first invites) ──
@@ -530,6 +533,9 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onEditGroup={props.onEditGroup}
           onGetSpaceSettings={props.onGetSpaceSettings}
           onSetSpaceSettings={props.onSetSpaceSettings}
+          onGetLogOffer={props.onGetLogOffer}
+          onSetLogOffer={props.onSetLogOffer}
+          onRevokeLogOffer={props.onRevokeLogOffer}
           onApproveJoin={props.onApproveJoin}
           onDenyJoin={props.onDenyJoin}
           onRequestToJoin={props.onRequestToJoin}

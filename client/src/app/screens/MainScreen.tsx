@@ -392,6 +392,12 @@ export interface MainScreenProps {
   ) => {settings: import('../../channels/spaceRules').SpaceSettings; at: number} | null;
   /** Admin: publish a space's settings doc (rules + reactions/pinned). */
   onSetSpaceSettings?: (spaceId: string, settings: import('../../channels/spaceRules').SpaceSettings) => void;
+  /** Owner-only: a group's current log offer (the community log picker's consent gate), or null. */
+  onGetLogOffer?: (groupId: string) => import('../../channels/logOffer').LogOffer | null;
+  /** Owner action: publish a live log offer for a group (built from its current name/gradient/flags). */
+  onSetLogOffer?: (groupId: string) => void;
+  /** Owner action: revoke a group's log offer. */
+  onRevokeLogOffer?: (groupId: string) => void;
   /** Admin: approve / deny a pending join request. */
   onApproveJoin?: (groupId: string, pubkey: string) => void;
   onDenyJoin?: (groupId: string, pubkey: string) => void;
@@ -652,6 +658,9 @@ export function MainScreen({
   onEditGroup,
   onGetSpaceSettings,
   onSetSpaceSettings,
+  onGetLogOffer,
+  onSetLogOffer,
+  onRevokeLogOffer,
   onApproveJoin,
   onDenyJoin,
   onRequestToJoin,
@@ -1528,6 +1537,12 @@ export function MainScreen({
   );
   const openGroupSettings = useMemo(
     () => (openGroupId ? onGetSpaceSettings?.(openGroupId, 'group')?.settings : undefined),
+    [openGroupId, storeVersions.groups],
+  );
+  // Owner-only: whether this private group currently has a live log offer (community log picker's
+  // consent gate) — same kind-30078 store bucket as space settings, so the same version key applies.
+  const openLogOffer = useMemo(
+    () => (openGroupId ? onGetLogOffer?.(openGroupId) ?? null : null),
     [openGroupId, storeVersions.groups],
   );
   // Self-contained share token for the open group (quick sheet's Share row) — same codec every
@@ -3163,6 +3178,9 @@ export function MainScreen({
               pinnedMessageId: cur?.pinnedMessageId,
             });
           } : undefined}
+          logOffer={openLogOffer}
+          onSetLogOffer={onSetLogOffer ? () => onSetLogOffer(openGroupId) : undefined}
+          onRevokeLogOffer={onRevokeLogOffer ? () => onRevokeLogOffer(openGroupId) : undefined}
           onApprove={onApproveJoin ? pk => onApproveJoin(openGroupId, pk) : undefined}
           onDeny={onDenyJoin ? pk => onDenyJoin(openGroupId, pk) : undefined}
           onDelete={onDeleteGroup ? () => { onDeleteGroup(openGroupId); setOpenGroupId(null); } : undefined}

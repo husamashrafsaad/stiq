@@ -164,7 +164,7 @@ import {
 } from '../profile/displayName';
 import {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
-import {decodeGradient, gradientSpecEqual, randomGradient} from '../media/gradient';
+import {decodeGradient, encodeGradient, gradientSpecEqual, randomGradient} from '../media/gradient';
 import {
   buildIdentityBeacon,
   encodeProfilePayload,
@@ -238,6 +238,12 @@ import {
   DEFAULT_SPACE_RULE_SET,
   type SpaceSettings,
 } from '../channels/spaceRules';
+import {
+  buildLogOffer,
+  buildLogOfferRevoke,
+  currentLogOffer,
+  type LogOffer,
+} from '../channels/logOffer';
 import {spaceAutoHidden, type SpaceAutoModConfig} from '../moderation/spaceAutoModeration';
 import {loadJoinedGroups, saveJoinedGroups} from '../channels/groupMembership';
 import {
@@ -5239,6 +5245,49 @@ export class AppRuntime {
   async setSpaceSettings(spaceId: string, settings: SpaceSettings): Promise<void> {
     if (!this.identity) return;
     const event = await this.identity.sign(buildSpaceSettings(spaceId, settings));
+    await this.publishOptimistic(event);
+  }
+
+  /**
+   * The current log offer for a group — the owner-consent gate that lets a PRIVATE group be listed
+   * in the organizer dashboard's community log picker (GET /api/discover; see channels/logOffer.ts).
+   * Reads are keyed to the group's OWNER pubkey from cached relay state, so an impostor's doc can
+   * never be mistaken for the real offer. Returns null when the owner is unknown, no offer was ever
+   * published, or the latest doc is a revoke.
+   */
+  getLogOffer(groupId: string): LogOffer | null {
+    const owner = groupStateOf(this.deps.store, groupId)?.owner;
+    if (!owner) return null;
+    return currentLogOffer(this.deps.store, groupId, owner);
+  }
+
+  /**
+   * Owner action: publish a LIVE log offer for a group, built from its CURRENT name/gradient/
+   * private/closed/broadcast state — opts it into the community log picker. Owner-signed happens
+   * naturally (the caller's identity signs); the UI gates this action on isOwner.
+   */
+  async setLogOffer(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const st = groupStateOf(this.deps.store, groupId);
+    if (!st) return;
+    const event = await this.identity.sign(buildLogOffer({
+      gid: groupId,
+      name: st.name,
+      gradient: encodeGradient(st.gradient),
+      private: !!st.private,
+      closed: !!st.closed,
+      broadcast: !!st.broadcast,
+    }));
+    await this.publishOptimistic(event);
+  }
+
+  /**
+   * Owner action: revoke a group's log offer — republishes the SAME addressable `d` as a tombstone,
+   * which (NIP-33 latest-wins) supersedes any earlier live offer and delists the space.
+   */
+  async revokeLogOffer(groupId: string): Promise<void> {
+    if (!this.identity) return;
+    const event = await this.identity.sign(buildLogOfferRevoke(groupId));
     await this.publishOptimistic(event);
   }
 
