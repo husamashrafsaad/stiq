@@ -25,6 +25,7 @@ import {dirAlign, firstStrongDir} from '../../ui/textDirection';
 import type {ImageMeta} from '../../nostr/imeta';
 import {SPACE_EMBED_RE} from '../../channels/spaceEmbed';
 import {INVITE_LINK_RE} from '../../channels/invite';
+import {EVENT_EMBED_RE} from '../../events/eventEmbed';
 
 /** NIP-21/27: a nostr:npub…/nprofile… mention → a short @handle for the chip. */
 function mentionHandle(token: string): string {
@@ -52,6 +53,9 @@ export interface RichTextProps {
   onOpenNostrPost?: (id: string) => void;
   /** Tap a `stiq://channel/<id>` invite card → run the in-app accept-invite flow with the RAW url. */
   onOpenInviteLink?: (url: string) => void;
+  /** Density for a `stiq:event:` embed card — 'Feed' in feed post bodies (PostCard/post detail),
+   * 'Compact' (default) everywhere else (group messages, DMs, comments). */
+  eventDensity?: 'Feed' | 'Compact';
   /** Structured image metadata (NIP-94 `imeta`). Bare image URLs in the body are merged in. */
   imageMetas?: ImageMeta[];
   /** Vertical gap between paragraphs (design article body = 15). Ignored when clamped. */
@@ -85,7 +89,7 @@ const LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s]+)/g;
 // pattern has exactly one definition (bug #12 lesson: every detector must recognize the token, and
 // they must never drift from each other). All three render as trailing embed cards.
 const EMBED_RE = new RegExp(
-  `nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|${SPACE_EMBED_RE.source}|${INVITE_LINK_RE.source}`,
+  `nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|${SPACE_EMBED_RE.source}|${INVITE_LINK_RE.source}|${EVENT_EMBED_RE.source}`,
   'g',
 );
 
@@ -611,6 +615,7 @@ export function RichText({
   onLookupEvent,
   onOpenNostrPost,
   onOpenInviteLink,
+  eventDensity,
   imageMetas,
   paragraphSpacing,
   flow,
@@ -730,7 +735,7 @@ export function RichText({
         <ImagePlaceholderCard key={`img-${i}`} meta={m} />
       ))}
       {embeds.map((uri, i) => (
-        <NostrLinkPreview key={`em-${i}`} uri={uri} onLookup={onLookupEvent} onOpen={onOpenNostrPost} onOpenInvite={onOpenInviteLink} />
+        <NostrLinkPreview key={`em-${i}`} uri={uri} onLookup={onLookupEvent} onOpen={onOpenNostrPost} onOpenInvite={onOpenInviteLink} eventDensity={eventDensity} />
       ))}
 
       {/* External-link dialog (design .dlg) */}

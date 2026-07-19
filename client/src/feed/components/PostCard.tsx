@@ -178,6 +178,7 @@ export const PostCard = React.memo(function PostCard({
         imageMetas={item.images}
         onLookupEvent={onLookupEvent}
         onOpenNostrPost={onOpenNostrPost}
+        eventDensity="Feed"
       />
     );
   }, [item, cwRevealed, onLookupEvent, onOpenNostrPost, onUnlockContent]);

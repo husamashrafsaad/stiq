@@ -36,6 +36,7 @@ import {
 } from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
 import {withNostrScheme} from '../../channels/savedEmbeds';
+import {EVENT_EMBED_RE} from '../../events/eventEmbed';
 import {colors, radius} from '../../ui/theme';
 import {paragraphAlign} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -141,9 +142,13 @@ const SLIDE_MS = 260;
  */
 const PUBLISH_CEILING_MS = 2_000;
 
-/** True when the body carries an inserted reference/voice embed (so an embed-only body isn't "empty"). */
+/** True when the body carries an inserted reference/voice/event embed (so an embed-only body isn't "empty"). */
 function bodyHasEmbed(md: string): boolean {
-  return /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/i.test(md) || /\[\[voice:[^\]]+\]\]/.test(md);
+  return (
+    /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/i.test(md) ||
+    /\[\[voice:[^\]]+\]\]/.test(md) ||
+    new RegExp(EVENT_EMBED_RE.source).test(md)
+  );
 }
 
 /**
@@ -180,6 +185,7 @@ function previewText(md: string): string {
   return md
     .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice clip')
     .replace(/\[\[pic:[^\]]+\]\]/g, '🖼 picture')
+    .replace(new RegExp(EVENT_EMBED_RE.source, 'g'), '📅 event card')
     .replace(/nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/gi, '🔗 referenced post')
     // v2 blocks reduce to compact teaser lines (checked before the generic quote/bullet strips).
     .replace(/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/gm, '')
