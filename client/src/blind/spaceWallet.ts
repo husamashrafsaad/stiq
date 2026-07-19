@@ -11,7 +11,7 @@
  * The event stays signed by the member's real npub (role gating + attribution intact — or the
  * wrap's ephemeral key for DMs); the attached tokens prove the anti-spam price was paid without
  * revealing WHOSE tokens they are. Tokens are drawn over Tor via `runTokenDraw({purpose:
- * 'space-write'})` under the community's K_spacewrite (`spaceWriteIssuerPublicKey`, join-code
+ * Purpose.SpaceWrite})` under the community's K_spacewrite (`spaceWriteIssuerPublicKey`, join-code
  * `swk`), falling back to the single issuer key like every other domain. Space-write is a WRITE
  * purpose: its draws NEVER carry a reader-auth, so — exactly like posting-token draws — the
  * organizer cannot tell whose space tokens it signs and cannot selectively refuse them. Writing

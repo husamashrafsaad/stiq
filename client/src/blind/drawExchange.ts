@@ -50,7 +50,7 @@ import {sha256Hex} from '../util/hash';
 import {utf8ToBytes} from '@noble/hashes/utils.js';
 import type {RelaySocket} from '../nostr/socket';
 import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
-import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS} from '../contracts';
+import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS, Purpose} from '../contracts';
 import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import {newTokenKeypair} from './holderProof';
 import type {Token} from './wallet';
@@ -62,15 +62,16 @@ export {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE};
 /**
  * Which purpose a draw MINTS (token domain separation, asks #3/#4/#29). Each maps to its own issuer
  * key so a token from one domain can never be replayed in another. The string values are the WIRE
- * `purpose` the organizer's `signKeyByPurpose` map keys on — they MUST match verbatim.
+ * `purpose` the organizer's `signKeyByPurpose` map keys on — they MUST match verbatim. Sourced from
+ * the shared {@link Purpose} registry (contracts/index.ts, T4.1) so this union can never drift from it.
  */
-export type DrawPurpose = 'post' | 'read' | MediaPurpose | 'space-write';
+export type DrawPurpose = typeof Purpose.Post | typeof Purpose.Read | MediaPurpose | typeof Purpose.SpaceWrite;
 
 /** The READ-family purposes (content-read + media-read). These meter READING, so they carry a
  *  member-signed reader-auth under read-auth enforcement and are subject to the read-fingerprint gate;
  *  the WRITE-family (post / picture-write / audio-write) never does — writing stays blind. */
 function isReadPurpose(p: DrawPurpose): boolean {
-  return p === 'read' || p === 'picture-read' || p === 'audio-read';
+  return p === Purpose.Read || p === Purpose.PictureRead || p === Purpose.AudioRead;
 }
 
 /**
@@ -81,15 +82,15 @@ function isReadPurpose(p: DrawPurpose): boolean {
  */
 function purposeIssuerKey(community: Community, purpose: DrawPurpose): string | undefined {
   const byPurpose: Record<DrawPurpose, string | undefined> = {
-    post: community.postIssuerPublicKey,
-    read: community.readIssuerPublicKey,
-    'picture-write': community.picWriteIssuerPublicKey,
-    'picture-read': community.picReadIssuerPublicKey,
-    'audio-write': community.audWriteIssuerPublicKey,
-    'audio-read': community.audReadIssuerPublicKey,
+    [Purpose.Post]: community.postIssuerPublicKey,
+    [Purpose.Read]: community.readIssuerPublicKey,
+    [Purpose.PictureWrite]: community.picWriteIssuerPublicKey,
+    [Purpose.PictureRead]: community.picReadIssuerPublicKey,
+    [Purpose.AudioWrite]: community.audWriteIssuerPublicKey,
+    [Purpose.AudioRead]: community.audReadIssuerPublicKey,
     // Space-write (tokens-everywhere): meters bound-npub space content (channels/groups/DM wraps).
     // A WRITE purpose — isReadPurpose stays false, so its draws never carry reader-auth.
-    'space-write': community.spaceWriteIssuerPublicKey,
+    [Purpose.SpaceWrite]: community.spaceWriteIssuerPublicKey,
   };
   return byPurpose[purpose];
 }
@@ -149,13 +150,14 @@ export interface DrawOptions {
   /** Parsed community — MUST carry `organizerPubkey` (mailbox) and `issuerPublicKey`. */
   community: Community;
   /**
-   * Which purpose this draw mints (token domain separation, asks #3/#4/#29). Defaults to `'post'`.
-   *   • 'post' / 'picture-write' / 'audio-write' → WRITE tokens, blinded under K_post / K_picwrite /
-   *     K_audwrite; pay to publish (a post, or to attach a picture / audio clip). Never carry
-   *     reader-auth — writing stays blind + uncensorable.
-   *   • 'read' / 'picture-read' / 'audio-read' → READ tokens, blinded under K_read / K_picread /
-   *     K_audread; pay to UNLOCK sealed content (spent at kind 9026, see ../blind/readUnlock). Under
-   *     read-auth enforcement they carry a member-signed reader-auth (see `readerAuth`).
+   * Which purpose this draw mints (token domain separation, asks #3/#4/#29). Defaults to `Purpose.Post`.
+   *   • `post` / `picture-write` / `audio-write` (Purpose.Post / MediaPurpose) → WRITE tokens, blinded
+   *     under K_post / K_picwrite / K_audwrite; pay to publish (a post, or to attach a picture / audio
+   *     clip). Never carry reader-auth — writing stays blind + uncensorable.
+   *   • `read` / `picture-read` / `audio-read` (Purpose.Read / MediaPurpose) → READ tokens, blinded
+   *     under K_read / K_picread / K_audread; pay to UNLOCK sealed content (spent at kind 9026, see
+   *     ../blind/readUnlock). Under read-auth enforcement they carry a member-signed reader-auth (see
+   *     `readerAuth`).
    * When the community lacks the purpose key (domain separation off / older code), the draw falls back
    * to `issuerPublicKey`, so a single-key deployment draws byte-identically to before.
    */
@@ -426,7 +428,7 @@ function capFromResponse(data: DrawResponsePayload, schemaVersion: number): numb
 /** Blind `count` tokens and mine one signed draw request; reused verbatim by every attempt. */
 async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promise<DrawSession> {
   const {community, credential, epoch, count, blindRsa, powDifficulty} = opts;
-  const purpose: DrawPurpose = opts.purpose ?? 'post';
+  const purpose: DrawPurpose = opts.purpose ?? Purpose.Post;
 
   // Token domain separation (#3/#4/#29): blind each token under the issuer key the organizer will
   // sign it with, so the returned blind signature verifies under that key (K_post / K_read / the four
@@ -638,7 +640,7 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   // enroll/posting key and mint tokens the relay's read meter rejects. Fail cleanly rather than quietly
   // mis-blinding. Only fires for a READ-family purpose with a supplied readFingerprint and no matching
   // key; WRITE draws + caps fallback are untouched.
-  const drawPurpose: DrawPurpose = opts.purpose ?? 'post';
+  const drawPurpose: DrawPurpose = opts.purpose ?? Purpose.Post;
   if (
     isReadPurpose(drawPurpose) &&
     opts.readFingerprint &&

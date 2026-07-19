@@ -59,7 +59,17 @@ import {setBytesPerToken, tokenCost} from '../blind/tokenCost';
 import {currentEpoch, TAG_TOKEN, TAG_SIG} from '../blind/protocol';
 import {detectDoubleSpends} from '../blind/doubleSpend';
 import {buildSpendWitness, parseSpendWitness, verifySpendWitness} from '../blind/spendWitness';
-import {FEED_STORE_READ_KINDS, FEED_KINDS, KIND_SPEND_WITNESS, KIND_VOICE_MESSAGE, KIND_MEDIA_BLOB} from '../contracts';
+import {
+  FEED_STORE_READ_KINDS,
+  FEED_KINDS,
+  KIND_SPEND_WITNESS,
+  KIND_VOICE_MESSAGE,
+  KIND_MEDIA_BLOB,
+  KIND_READ_AUTH,
+  Purpose,
+  StiqDom,
+  isSpaceContentKind,
+} from '../contracts';
 import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import type {RelaySocket} from '../nostr/socket';
 import {
@@ -2420,7 +2430,7 @@ export class AppRuntime {
     }
     // F10: resume any batch a prior kill left signed-but-unstaged BEFORE starting a fresh draw — a
     // fresh draw's own marker would otherwise silently overwrite (and strand) the old one.
-    await this.resumeStagedDraw('post', this.wallet, connect);
+    await this.resumeStagedDraw(Purpose.Post, this.wallet, connect);
     const epoch = currentEpoch();
     const res = await runTokenDraw({
       connect,
@@ -2452,17 +2462,17 @@ export class AppRuntime {
       attempts: opts?.attempts,
       timeoutMs: opts?.timeoutMs,
       // F10 durable draw staging: persist a recovery marker before the mailbox round-trip.
-      onMarker: marker => this.stageDrawMarker('post', marker),
+      onMarker: marker => this.stageDrawMarker(Purpose.Post, marker),
     });
     if (!res.ok) {
       // Terminal (organizer/relay rejected, or exhausted every attempt without a definitive answer is
       // NOT terminal — see below): only clear the marker when there is nothing left to recover.
-      if (!res.timedOut) await this.clearStagedDraw('post');
+      if (!res.timedOut) await this.clearStagedDraw(Purpose.Post);
       return {ok: false, drawn: 0, error: res.error};
     }
     await this.wallet.add(epoch, res.tokens);
     // Reconciled into the wallet — safe to drop the marker now (F10 step 3: persist-then-clear).
-    await this.clearStagedDraw('post');
+    await this.clearStagedDraw(Purpose.Post);
     // Publish-durability FIX — a fresh batch just landed: retry anything queued by post()'s catch
     // while the wallet was exhausted (see drainPendingPosts).
     void this.drainPendingPosts();
@@ -2585,14 +2595,14 @@ export class AppRuntime {
       // Build the active-domain worklist. Each entry names its wallet, purpose, and batch size.
       const jobs: {wallet: EpochWallet | null; purpose: DrawPurpose; batch: number}[] = [];
       if (caps.spaceTokensRequired) {
-        jobs.push({wallet: this.spaceWallet, purpose: 'space-write', batch: AppRuntime.SPACE_DRAW_BATCH});
+        jobs.push({wallet: this.spaceWallet, purpose: Purpose.SpaceWrite, batch: AppRuntime.SPACE_DRAW_BATCH});
       }
       const media = this._relayCaps.mediaWriteDomains;
       if (media.picture) {
-        jobs.push({wallet: this.mediaWallets?.get('picture-write') ?? null, purpose: 'picture-write', batch: AppRuntime.MEDIA_DRAW_BATCH});
+        jobs.push({wallet: this.mediaWallets?.get(Purpose.PictureWrite) ?? null, purpose: Purpose.PictureWrite, batch: AppRuntime.MEDIA_DRAW_BATCH});
       }
       if (media.audio) {
-        jobs.push({wallet: this.mediaWallets?.get('audio-write') ?? null, purpose: 'audio-write', batch: AppRuntime.MEDIA_DRAW_BATCH});
+        jobs.push({wallet: this.mediaWallets?.get(Purpose.AudioWrite) ?? null, purpose: Purpose.AudioWrite, batch: AppRuntime.MEDIA_DRAW_BATCH});
       }
       // Sequential (not parallel): one Tor round-trip at a time is gentler on the device and the
       // circuit, and these are background top-ups with no user waiting. Each is independently
@@ -2665,27 +2675,6 @@ export class AppRuntime {
   }
 
   /**
-   * The bound-npub SPACE content kinds that pay space-write tokens under enforcement — MUST match
-   * the relay's spaceContentKinds + h-tagged-kind-7 rule (policy/membership.go). Channel messages
-   * (1311/42), group chat/thread/reply (9/11/12), and an h-tagged group reaction (kind 7). An
-   * UNTAGGED kind 7 is a blind feed vote and stays on the blind path.
-   */
-  private static isSpaceContentKind(unsigned: {kind: number; tags?: string[][]}): boolean {
-    switch (unsigned.kind) {
-      case 42:
-      case 1311:
-      case 9:
-      case 11:
-      case 12:
-        return true;
-      case 7:
-        return (unsigned.tags ?? []).some(t => t[0] === 'h');
-      default:
-        return false;
-    }
-  }
-
-  /**
    * The pre-sign hook installed on {@link Identity} (tokens-everywhere, SHIPS DARK). For a bound-npub
    * SPACE content kind, when the relay requires space tokens, it spends the weight-priced cost from
    * the space wallet (drawing a fresh batch over Tor and retrying once if the wallet is short — the
@@ -2702,7 +2691,7 @@ export class AppRuntime {
    */
   private async spaceTokenTagsFor(unsigned: {kind: number; content?: string; tags?: string[][]}): Promise<string[][] | null> {
     if (!this._relayCaps.enforcedFlags.spaceTokensRequired) return null;
-    if (!AppRuntime.isSpaceContentKind(unsigned)) return null;
+    if (!isSpaceContentKind(unsigned)) return null;
     if (!this.spaceWallet || !this.identity) return null;
     const need = tokenCost(unsigned.content ?? '', unsigned.tags ?? [], this._relayCaps.enforcedFlags.bytesPerToken);
     const tokens = await this.spendSpaceTokens(need);
@@ -2729,14 +2718,14 @@ export class AppRuntime {
       try {
         const connect = this.deps.connectForDraw;
         if (connect) {
-          await this.drawForWallet(connect, this.spaceWallet, 'space-write', AppRuntime.SPACE_DRAW_BATCH);
+          await this.drawForWallet(connect, this.spaceWallet, Purpose.SpaceWrite, AppRuntime.SPACE_DRAW_BATCH);
           tokens = await this.spaceWallet.spendMany(need);
         }
       } catch {
         // no draw socket available — fall through to the exhaustion error
       }
     }
-    if (!tokens) throw new BlindTokensExhausted('space-write');
+    if (!tokens) throw new BlindTokensExhausted(Purpose.SpaceWrite);
     return tokens;
   }
 
@@ -2814,12 +2803,12 @@ export class AppRuntime {
     const isPicture = payloadLooksLikeImage(unsigned.content ?? '');
     if (isPicture) {
       if (!domains.picture) return null;
-      const wallet = this.mediaWallets.get('picture-write');
-      return wallet ? {wallet, domain: 'picture'} : null;
+      const wallet = this.mediaWallets.get(Purpose.PictureWrite);
+      return wallet ? {wallet, domain: StiqDom.Picture} : null;
     }
     if (!domains.audio) return null;
-    const wallet = this.mediaWallets.get('audio-write');
-    return wallet ? {wallet, domain: 'audio'} : null;
+    const wallet = this.mediaWallets.get(Purpose.AudioWrite);
+    return wallet ? {wallet, domain: StiqDom.Audio} : null;
   }
 
   /**
@@ -2879,17 +2868,17 @@ export class AppRuntime {
       const credential = await this.identity.credential();
       if (!credential) return {ok: false, error: 'no membership credential'};
       // F10: resume any batch a prior kill left staged before drawing a fresh read batch.
-      await this.resumeStagedDraw('read', this.readWallet, connect);
+      await this.resumeStagedDraw(Purpose.Read, this.readWallet, connect);
       const drawEpoch = currentEpoch();
       // Censorable reads (#4): under read-auth enforcement, prove our npub on the read draw so the
-      // organizer can refuse a read-REVOKED member. A member-signed reader-auth (kind 9028) that rides
-      // INSIDE the NIP-44 draw payload — it is NEVER published to the relay. The posting draw
-      // (drawTokens) never signs one, so posting stays blind + uncensorable — the most a mod can do to
-      // a poster is ban (→ advisory mod-log). Absent under today's caps (flag false) → read draws stay
-      // anonymous, byte-identical to before.
+      // organizer can refuse a read-REVOKED member. A member-signed reader-auth (kind KIND_READ_AUTH)
+      // that rides INSIDE the NIP-44 draw payload — it is NEVER published to the relay. The posting
+      // draw (drawTokens) never signs one, so posting stays blind + uncensorable — the most a mod can
+      // do to a poster is ban (→ advisory mod-log). Absent under today's caps (flag false) → read
+      // draws stay anonymous, byte-identical to before.
       const readerAuth = this._relayCaps.enforcedFlags.readAuthRequired
         ? await this.identity.sign({
-            kind: 9028, // KIND_READ_AUTH — must match the organizer (issuer/organizer-server.mjs)
+            kind: KIND_READ_AUTH, // must match the organizer (issuer/organizer-server.mjs)
             created_at: Math.floor(Date.now() / 1000),
             tags: [['epoch', String(drawEpoch)]],
             content: '',
@@ -2908,7 +2897,7 @@ export class AppRuntime {
           postIssuerPublicKey: active.postIssuerPublicKey,
           readIssuerPublicKey: active.readIssuerPublicKey,
         },
-        purpose: 'read',
+        purpose: Purpose.Read,
         readerAuth,
         // C5 read-gate: fail cleanly if the relay advertises a read fingerprint but this invite has no
         // `rk` (would otherwise mis-blind under the enroll/posting key). Absent → no gate (dark path).
@@ -2920,14 +2909,14 @@ export class AppRuntime {
         powDifficulty: this._relayCaps.enrollPow,
         capsSchemaVersion: this._relayCaps.schemaVersion,
         // F10 durable draw staging: persist a recovery marker before the mailbox round-trip.
-        onMarker: marker => this.stageDrawMarker('read', marker),
+        onMarker: marker => this.stageDrawMarker(Purpose.Read, marker),
       });
       if (!drawn.ok) {
-        if (!drawn.timedOut) await this.clearStagedDraw('read');
+        if (!drawn.timedOut) await this.clearStagedDraw(Purpose.Read);
         return {ok: false, error: drawn.error};
       }
       await this.readWallet.add(drawEpoch, drawn.tokens);
-      await this.clearStagedDraw('read');
+      await this.clearStagedDraw(Purpose.Read);
       token = await this.readWallet.spend();
       if (!token) return {ok: false, error: 'no read tokens available (organizer allowance spent)'};
     }
@@ -3362,10 +3351,10 @@ export class AppRuntime {
     // off. Dark today (nothing draws/spends these until sealing is on).
     if (this.mediaWallets) {
       const mediaKeyByPurpose: Record<MediaPurpose, string | undefined> = {
-        'picture-write': pictureKey,
-        'picture-read': active?.picReadIssuerPublicKey ?? active?.issuerPublicKey,
-        'audio-write': audioKey,
-        'audio-read': active?.audReadIssuerPublicKey ?? active?.issuerPublicKey,
+        [Purpose.PictureWrite]: pictureKey,
+        [Purpose.PictureRead]: active?.picReadIssuerPublicKey ?? active?.issuerPublicKey,
+        [Purpose.AudioWrite]: audioKey,
+        [Purpose.AudioRead]: active?.audReadIssuerPublicKey ?? active?.issuerPublicKey,
       };
       for (const purpose of MEDIA_PURPOSES) {
         const key = mediaKeyByPurpose[purpose];

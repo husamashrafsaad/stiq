@@ -17,7 +17,7 @@
  * getter (see `fetchRelayCapabilities`); the anonymity-critical fetch lives at that call site.
  */
 import {DM_POW_DIFFICULTY, ENROLL_POW_DIFFICULTY, RELAY_SUPPORTS_NIP29} from '../config';
-import {FETCH_ONLY_KINDS, GROUP_KINDS, SUBSCRIBED_KINDS} from '../contracts';
+import {FETCH_ONLY_KINDS, GROUP_KINDS, SUBSCRIBED_KINDS, FingerprintKey, StiqDom} from '../contracts';
 
 export interface RelayCapabilities {
   /** stiq-capabilities schema version (0 when the block is absent). */
@@ -396,8 +396,8 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
     if (Array.isArray(stiq.media_write_domains)) {
       const domains = stiq.media_write_domains.filter((d): d is string => typeof d === 'string');
       caps.mediaWriteDomains = {
-        picture: domains.includes('picture'),
-        audio: domains.includes('audio'),
+        picture: domains.includes(StiqDom.Picture),
+        audio: domains.includes(StiqDom.Audio),
       };
     }
 
@@ -411,13 +411,13 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
     const fpBlock = stiq.issuer_key_fingerprints ?? stiq.purpose_key_fingerprints;
     if (isObject(fpBlock)) {
       caps.purposeKeyFingerprints = {
-        enroll: normFingerprintSet(fpBlock.enroll),
-        posting: normFingerprintSet(fpBlock.posting),
-        binding: normFingerprintSet(fpBlock.binding),
-        spaceWrite: normFingerprintSet(fpBlock.space_write),
-        picture: normFingerprintSet(fpBlock.picture),
-        audio: normFingerprintSet(fpBlock.audio),
-        read: normFingerprint(fpBlock.read),
+        enroll: normFingerprintSet(fpBlock[FingerprintKey.Enroll]),
+        posting: normFingerprintSet(fpBlock[FingerprintKey.Posting]),
+        binding: normFingerprintSet(fpBlock[FingerprintKey.Binding]),
+        spaceWrite: normFingerprintSet(fpBlock[FingerprintKey.SpaceWrite]),
+        picture: normFingerprintSet(fpBlock[FingerprintKey.Picture]),
+        audio: normFingerprintSet(fpBlock[FingerprintKey.Audio]),
+        read: normFingerprint(fpBlock[FingerprintKey.Read]),
       };
     }
 
@@ -430,9 +430,9 @@ export function parseRelayCapabilities(doc: unknown): RelayCapabilities {
     if (isObject(stiq.issuer_keys)) {
       const keys = stiq.issuer_keys;
       caps.issuerKeys = {
-        enroll: strOrUndef(keys.enroll),
-        posting: strOrUndef(keys.posting),
-        read: strOrUndef(keys.read),
+        enroll: strOrUndef(keys[FingerprintKey.Enroll]),
+        posting: strOrUndef(keys[FingerprintKey.Posting]),
+        read: strOrUndef(keys[FingerprintKey.Read]),
       };
     }
 

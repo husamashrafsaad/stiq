@@ -393,6 +393,110 @@ export const ATTR_NAME = 'nm';
 export const ATTR_GRAD = 'g';
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
+// Token wire contract (T4.1/F13) — purpose/domain vocabularies mirrored EXACTLY from the
+// issuer/relay (TOKEN_FIXING_PLAN.md Appendix A). THREE DISTINCT VOCABULARIES — do not conflate:
+//   • Purpose        — the client draw / issuer signing-key-selection string (the wire `purpose` at
+//                       blind/drawExchange.ts; organizer's `signKeyByPurpose` selects a key by it).
+//   • FingerprintKey — the relay's NIP-11 `issuer_key_fingerprints` (and `issuer_keys`) object keys,
+//                       snake_case. NOTE `Posting` (`'posting'`) ≠ purpose `Post` (`'post'`) — a
+//                       genuinely different spelling, not a typo (Appendix A).
+//   • StiqDom        — the `stiq_dom` tag VALUE on a media-blob post (the tag NAME itself is
+//                       {@link TAG_DOM} above).
+// Before this section each vocabulary was a bare literal re-typed at every call site — the one wire
+// constant this registry didn't already own (F13). Declared once here; every other module imports.
+// ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The WIRE `purpose` string a token draw requests (blind/drawExchange.ts `DrawRequestPayload.purpose`)
+ * and the key the organizer's `signKeyByPurpose` map selects a signing key by
+ * (organizer-server.mjs:1572) — values MUST match the organizer verbatim. Eight domains
+ * (TOKEN_PATHWAY_ANALYSIS.md Part 0): `Enroll` is the trust-root credential purpose (presented at
+ * every draw, never itself drawn — not wallet-pooled); the other seven are spendable, one WRITE/READ
+ * pair each for post/picture/audio plus `SpaceWrite` (tokens-everywhere: channel/group/DM content).
+ */
+export const Purpose = {
+  Enroll: 'enroll',
+  Post: 'post',
+  Read: 'read',
+  PictureWrite: 'picture-write',
+  PictureRead: 'picture-read',
+  AudioWrite: 'audio-write',
+  AudioRead: 'audio-read',
+  SpaceWrite: 'space-write',
+} as const;
+export type PurposeValue = (typeof Purpose)[keyof typeof Purpose];
+
+/**
+ * The relay's NIP-11 `issuer_key_fingerprints` / `issuer_keys` object keys (relay
+ * capabilities.go:89-98,153-164) — snake_case, a DISTINCT vocabulary from {@link Purpose} above (see
+ * the section note re: `Posting` vs `Post`). Read defensively off an untyped NIP-11 document
+ * (nostr/capabilities.ts) — TS cannot check a JSON property name against a type, so these exist to
+ * give that parsing ONE canonical string source rather than a hand-typed property access per field.
+ */
+export const FingerprintKey = {
+  Enroll: 'enroll',
+  Posting: 'posting',
+  Binding: 'binding',
+  SpaceWrite: 'space_write',
+  Picture: 'picture',
+  Audio: 'audio',
+  Read: 'read',
+} as const;
+
+/**
+ * `stiq_dom` media-routing values (relay membership.go:94-95) — the value carried by the
+ * {@link TAG_DOM} tag on a blind media-blob post, naming which media WRITE-issuer key set the relay
+ * verifies the attached tokens against. See blind/blindSigner.ts `MediaTokenRouter` /
+ * AppRuntime.routeMediaToken (the assignment site) and nostr/capabilities.ts `mediaWriteDomains` /
+ * `media_write_domains` (the relay-advertised counterpart these values are compared against).
+ */
+export const StiqDom = {
+  Picture: 'picture',
+  Audio: 'audio',
+} as const;
+export type StiqDomValue = (typeof StiqDom)[keyof typeof StiqDom];
+
+/**
+ * Kind of the member-signed reader-auth (censorable reads, #4) that rides INSIDE the NIP-44 read-draw
+ * payload — NEVER published to the relay as its own event. Must equal the organizer's
+ * `KIND_READ_AUTH` verbatim (issuer/organizer-server.mjs:294) or the organizer can't recover the
+ * signer's pubkey from it.
+ */
+export const KIND_READ_AUTH = 9028;
+
+/**
+ * The bound-npub SPACE content kinds that pay space-write tokens under enforcement (tokens-
+ * everywhere) — channel messages (1311; legacy 42) and group chat/thread/reply (9/11/12). MUST match
+ * the relay's spaceContentKinds (policy/membership.go:206) and the attributed-space set the ratelimit
+ * exempts (`ratelimit.go:544-548`). Kind-7 (reaction) is deliberately NOT a member of this plain list
+ * even though it's ALSO space content when h-tagged — see {@link isSpaceContentKind}, which folds in
+ * that one extra condition; an untagged kind-7 is a blind feed vote and must stay off this list.
+ */
+export const SPACE_CONTENT_KINDS: number[] = [
+  Kind.ChannelMessage, // 42    — legacy NIP-28 channel message
+  Kind.LiveChat, //       1311  — NIP-53 channel message
+  GroupKind.Chat, //      9     — NIP-29 group chat
+  GroupKind.Thread, //    11    — NIP-29 group thread
+  GroupKind.Reply, //     12    — NIP-29 group reply
+];
+
+/**
+ * True for a bound-npub SPACE content event that pays space-write tokens under enforcement — the
+ * client's mirror of the relay's spaceContentKinds + h-tagged-kind-7 rule ({@link SPACE_CONTENT_KINDS}
+ * doc; `ratelimit.go`'s `isAttributedSpaceContent`). An h-tagged kind-7 is a channel/group reaction and
+ * IS space content; an UNTAGGED kind-7 is a blind feed vote and stays false.
+ */
+export function isSpaceContentKind(unsigned: {kind: number; tags?: string[][]}): boolean {
+  if (SPACE_CONTENT_KINDS.includes(unsigned.kind)) {
+    return true;
+  }
+  if (unsigned.kind === Kind.Reaction) {
+    return (unsigned.tags ?? []).some(t => t[0] === 'h');
+  }
+  return false;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────────────────────
 // Scalars — protocol constants the client and relay/organizer must agree on.
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 

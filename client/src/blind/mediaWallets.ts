@@ -23,20 +23,26 @@
  */
 import {EpochWallet, walletStorageKeys, type WalletItemBase} from './wallet';
 import type {SecureStorage} from '../keys/keystore';
+import {Purpose} from '../contracts';
 
 /**
  * The four media token domains (asks #3/#4). The string values are the WIRE `purpose` carried on a
  * draw request and understood by the organizer's `signKeyByPurpose` map — they MUST match verbatim
- * (`picture-write` / `picture-read` / `audio-write` / `audio-read`).
+ * (`picture-write` / `picture-read` / `audio-write` / `audio-read`). Sourced from the shared
+ * {@link Purpose} registry (contracts/index.ts, T4.1) so this union can never drift from it.
  */
-export type MediaPurpose = 'picture-write' | 'picture-read' | 'audio-write' | 'audio-read';
+export type MediaPurpose =
+  | typeof Purpose.PictureWrite
+  | typeof Purpose.PictureRead
+  | typeof Purpose.AudioWrite
+  | typeof Purpose.AudioRead;
 
 /** All four media purposes, in a stable order (used to build/iterate the wallet map). */
 export const MEDIA_PURPOSES: readonly MediaPurpose[] = [
-  'picture-write',
-  'picture-read',
-  'audio-write',
-  'audio-read',
+  Purpose.PictureWrite,
+  Purpose.PictureRead,
+  Purpose.AudioWrite,
+  Purpose.AudioRead,
 ];
 
 /**
@@ -45,22 +51,22 @@ export const MEDIA_PURPOSES: readonly MediaPurpose[] = [
  * same store without ever colliding.
  */
 export const MEDIA_WALLET_ITEMS: Readonly<Record<MediaPurpose, WalletItemBase>> = {
-  'picture-write': {
+  [Purpose.PictureWrite]: {
     tokens: 'stiq.picwritewallet.tokens',
     epoch: 'stiq.picwritewallet.epoch',
     keyfp: 'stiq.picwritewallet.keyfp',
   },
-  'picture-read': {
+  [Purpose.PictureRead]: {
     tokens: 'stiq.picreadwallet.tokens',
     epoch: 'stiq.picreadwallet.epoch',
     keyfp: 'stiq.picreadwallet.keyfp',
   },
-  'audio-write': {
+  [Purpose.AudioWrite]: {
     tokens: 'stiq.audwritewallet.tokens',
     epoch: 'stiq.audwritewallet.epoch',
     keyfp: 'stiq.audwritewallet.keyfp',
   },
-  'audio-read': {
+  [Purpose.AudioRead]: {
     tokens: 'stiq.audreadwallet.tokens',
     epoch: 'stiq.audreadwallet.epoch',
     keyfp: 'stiq.audreadwallet.keyfp',
