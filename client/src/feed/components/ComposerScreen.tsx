@@ -108,6 +108,13 @@ export interface ComposerScreenProps {
   savedPosts?: {id: string; title: string; snippet: string; name?: string; gradient?: GradientSpec | null}[];
   /** Remove a post from the saved list (the ✕ on an Embed-picker row). */
   onRemoveSaved?: (id: string) => void;
+  /**
+   * Saved self-contained embed TOKENS (event cards — "Add to my embeds") offered in the same 🔖
+   * picker: tapping one inserts `uri` verbatim into the body, where it renders as a live card.
+   */
+  savedEmbedTokens?: {id: string; label: string; title: string; uri: string}[];
+  /** Remove a saved embed token (the ✕ on its picker row). */
+  onRemoveSavedToken?: (id: string) => void;
   /** When set, the composer is promoting a channel post to the feed — shows this banner. */
   promoteNote?: string;
   /** When set, shows a 🎙️ Voice insert that records an inline voice clip embedded into the body. */
@@ -263,6 +270,8 @@ export function ComposerScreen({
   myGradient,
   savedPosts = [],
   onRemoveSaved,
+  savedEmbedTokens = [],
+  onRemoveSavedToken,
   promoteNote,
   allowVoice,
   onOpenDrafts,
@@ -1212,12 +1221,32 @@ export function ComposerScreen({
           <Pressable style={s.savedBack} onPress={() => setSavedPickerOpen(false)}>
             <Pressable style={s.savedSheet} onPress={() => {}}>
               <View style={s.savedHead}>
-                <Text style={s.savedHeadTitle}>EMBED · TAP A SAVED POST</Text>
-                <Text style={s.savedHeadNum}>{savedPosts.length ? `${savedPosts.length} saved` : ''}</Text>
+                <Text style={s.savedHeadTitle}>EMBED · TAP TO INSERT</Text>
+                <Text style={s.savedHeadNum}>
+                  {savedPosts.length + savedEmbedTokens.length ? `${savedPosts.length + savedEmbedTokens.length} saved` : ''}
+                </Text>
               </View>
               <ScrollView style={s.savedList}>
-                {savedPosts.length === 0 ? (
-                  <Text style={s.savedEmpty}>No saved posts yet.{'\n'}Save any post or comment from its ⋯ menu to embed it later.</Text>
+                {savedEmbedTokens.map(se => (
+                  <View key={se.id} style={s.savedRow}>
+                    <Pressable
+                      style={s.savedRowMain}
+                      onPress={() => {
+                        edRef.current?.insertToken(se.uri);
+                        setSavedPickerOpen(false);
+                      }}>
+                      <Text style={s.savedKind}>{se.label}</Text>
+                      <Text style={s.savedTitle} numberOfLines={1}>{se.title}</Text>
+                    </Pressable>
+                    {onRemoveSavedToken && (
+                      <Pressable style={s.savedRemove} hitSlop={8} onPress={() => onRemoveSavedToken(se.id)} accessibilityLabel="remove-saved-embed">
+                        <Text style={s.savedRemoveText}>✕</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                ))}
+                {savedPosts.length === 0 && savedEmbedTokens.length === 0 ? (
+                  <Text style={s.savedEmpty}>Nothing saved yet.{'\n'}Save any post from its ⋯ menu, or add an event card from its Share sheet.</Text>
                 ) : (
                   savedPosts.map(sp => (
                     <View key={sp.id} style={s.savedRow}>

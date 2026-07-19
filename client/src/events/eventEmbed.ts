@@ -160,7 +160,10 @@ export function encodeEventEmbed(ref: {
   else if (cover.mode === 'none') wire.cm = 'n';
   const cg = encodeGradient(cover.gradient);
   if (cg) wire.cg = cg;
-  if (cover.image) wire.ci = cover.image.slice(0, MAX_PIC_LEN);
+  // A cover image only travels when it is COMPACT (a blob-backed `[[pic:…;STIQBLOB<id>]]` ref —
+  // publishEvent mints one). Slicing an inline-base64 token would ship un-decodable garbage, so an
+  // oversize token is dropped instead: the card falls back to the gradient until the doc resolves.
+  if (cover.image && cover.image.length <= MAX_PIC_LEN) wire.ci = cover.image;
   if (ref.capacityMode === 'limit') wire.km = 'l';
   else if (ref.capacityMode === 'count') wire.km = 'c';
   if (ref.capacityMode === 'limit' && typeof ref.capacity === 'number' && ref.capacity >= 1) {
@@ -219,7 +222,9 @@ export function parseEventEmbed(token: string): EventRef | null {
       const g = decodeGradient(wire.cg);
       if (g) ref.cover.gradient = g;
     }
-    if (typeof wire.ci === 'string' && wire.ci) ref.cover.image = wire.ci.slice(0, MAX_PIC_LEN);
+    // Mirror the encoder: an oversize (or sliced-by-an-old-encoder) image token cannot decode —
+    // drop it rather than hand renderers a truncated tail.
+    if (typeof wire.ci === 'string' && wire.ci && wire.ci.length <= MAX_PIC_LEN) ref.cover.image = wire.ci;
     if (wire.km === 'l') ref.capacityMode = 'limit';
     else if (wire.km === 'c') ref.capacityMode = 'count';
     if (

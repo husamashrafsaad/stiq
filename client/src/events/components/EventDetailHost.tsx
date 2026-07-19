@@ -2,8 +2,9 @@
  * EventDetailHost — mounts the viewer's event experience: the EventDetailScreen (pure VM
  * component) inside an always-mounted Modal, plus its sibling sheets (Apply / Share / Forward)
  * and every effectful wire: RSVP actions via {@link EventsApi}, reminders (events/reminders.ts),
- * the real .ics download (format.buildIcs → util/fileExport), Copy card (human text + the
- * self-contained stiq:event token), the map hand-off, and the Forward real-send picker.
+ * the real .ics download (format.buildIcs → util/fileExport), Add to embeds (bookmarks the
+ * self-contained stiq:event token into the saved-embeds picker every composer offers), the map
+ * hand-off, and the Forward real-send picker.
  *
  * MainScreen owns `coordinate` (which event is open); everything else is host-internal.
  */
@@ -19,7 +20,7 @@ import type {EventsApi} from '../api';
 import {detailEventFrom} from '../detailVm';
 import {EventDetailScreen} from './EventDetailScreen';
 import {ApplySheet, ShareSheet} from './EventSheets';
-import {buildIcs, copyCardText, fmtWhenFromIso} from '../format';
+import {buildIcs} from '../format';
 import {saveTextFile, sanitizeFileName} from '../../util/fileExport';
 import {
   cancelEventReminder,
@@ -28,28 +29,6 @@ import {
   scheduleEventReminder,
 } from '../reminders';
 import type {EventDetailVM, ReminderState, ReminderUnit} from '../types';
-
-/** Human copy-card text + the live token (paste-anywhere): the ONE composition for this event. */
-function copyPayloadFor(api: EventsApi, coordinate: string): string | null {
-  const doc = api.doc(coordinate);
-  if (!doc) return null;
-  const p = doc.public;
-  const w = fmtWhenFromIso(p.startsAt, p.tz);
-  const text = copyCardText({
-    title: p.title,
-    dateLabel: w.dateLabel,
-    timeLabel: w.timeLabel,
-    hasTime: !!p.startsAt && p.startsAt.includes('T'),
-    area: p.area,
-    description: p.description,
-    tag: p.tag,
-    external: p.external,
-    externalSource: p.externalSource,
-    externalLink: p.externalLink,
-  });
-  const token = api.token(coordinate);
-  return token ? `${text}\n${token}` : text;
-}
 
 export function EventDetailHost({
   api,
@@ -149,12 +128,10 @@ export function EventDetailHost({
     return ok;
   };
 
-  const copyCard = (): void => {
+  // Bookmark the card into the saved-embeds list — every composer's 🔖 Embed picker then offers
+  // it, and inserting it drops the self-contained live token into that draft.
+  const addToEmbeds = (): void => {
     if (!coordinate) return;
-    const payload = copyPayloadFor(api, coordinate);
-    if (payload) Clipboard.setString(payload);
-    // Also bookmark it in the saved-embeds picker, so every composer's embed button offers this
-    // card later (same affordance spaces get from their share flows).
     const token = api.token(coordinate);
     if (token) {
       void saveEventEmbed(
@@ -212,7 +189,7 @@ export function EventDetailHost({
                   void setReminderFor(n, unit);
                 },
                 onAddToCalendar: addToCalendar,
-                onCopyCard: copyCard,
+                onAddToEmbeds: addToEmbeds,
                 onForward: () => {
                   setShareOpen(false);
                   setForwardOpen(true);
@@ -261,7 +238,7 @@ export function EventDetailHost({
           <ShareSheet
             visible={shareOpen}
             onClose={() => setShareOpen(false)}
-            onCopyCard={copyCard}
+            onAddToEmbeds={addToEmbeds}
             onForward={() => {
               setShareOpen(false);
               setForwardOpen(true);

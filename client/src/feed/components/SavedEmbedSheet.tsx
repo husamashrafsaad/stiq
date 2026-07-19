@@ -49,13 +49,18 @@ export function SavedEmbedSheet({
           ) : (
             <ScrollView style={s.list}>
               {saved.map(item => {
-                // A SPACE embed (channel/private group) renders as a channel-card row — label + name,
-                // no post snippet — since getSummary resolves post ids, not space coordinates.
+                // A SPACE embed (channel/private group) and an EVENT embed render as label + name
+                // rows, no post snippet — getSummary resolves post ids, not coordinates.
                 const isSpace = item.kind === 30311 || item.kind === 39000;
-                const summary = isSpace ? undefined : getSummary?.(item.id);
-                const label = isSpace ? spaceEmbedLabel(item.kind!, item.private) : savedEmbedLabel(item);
-                const title = isSpace ? (item.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
-                const snippet = isSpace ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                const isEvent = item.kind === 31923;
+                const summary = isSpace || isEvent ? undefined : getSummary?.(item.id);
+                const label = isSpace ? spaceEmbedLabel(item.kind!, item.private) : isEvent ? 'EVENT' : savedEmbedLabel(item);
+                const title = isSpace
+                  ? item.name?.trim() || 'Saved space'
+                  : isEvent
+                  ? item.name?.trim() || 'Saved event'
+                  : summary?.name?.trim() || 'Saved post';
+                const snippet = isSpace || isEvent ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                 return (
                   <Pressable key={item.id} style={s.row} onPress={() => onPick(item)}>
                     <Text style={s.rowLabel}>{label}</Text>

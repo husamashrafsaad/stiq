@@ -4,12 +4,13 @@
  * ('list' | 'create' | 'manage') and wires the three pure screens (YourEventsScreen /
  * EventEditorScreen / ManageScreen) to the {@link EventsApi}: draft persistence, publish (+ the
  * auto-add group creation inside api.publish), the applications queue, guest/waitlist rosters,
- * message-all, the real .csv download, cancel, and Copy card.
+ * message-all, the real .csv download, cancel, and Add to embeds.
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {Modal, View, StyleSheet} from 'react-native';
-import Clipboard from '@react-native-clipboard/clipboard';
 import {colors} from '../../ui/theme';
+import type {PictureRules} from '../../feed/pictureRules';
+import {saveEventEmbed} from '../../channels/savedEmbeds';
 import type {EventsApi} from '../api';
 import type {EventDraftEntry} from '../drafts';
 import {newEventDraftId} from '../drafts';
@@ -17,7 +18,7 @@ import {detailEventFrom} from '../detailVm';
 import {YourEventsScreen} from './YourEventsScreen';
 import {EventEditorScreen} from './EventEditorScreen';
 import {ManageScreen} from './ManageScreen';
-import {copyCardText, fmtWhen, fmtWhenFromIso, whenLine} from '../format';
+import {fmtWhen, fmtWhenFromIso, whenLine} from '../format';
 import {buildGuestCsv} from '../format';
 import {saveTextFile, sanitizeFileName} from '../../util/fileExport';
 import type {DraftRowVM, EventDraft, ManageVM, PastRowVM, UpcomingRowVM} from '../types';
@@ -35,12 +36,17 @@ export function EventsOrganizerHost({
   visible,
   onClose,
   onPreview,
+  pictureRules,
+  picturesSpentBytes,
 }: {
   api: EventsApi;
   visible: boolean;
   onClose: () => void;
   /** "Preview ↗" — open the event detail overlay exactly as a guest sees it. */
   onPreview: (coordinate: string) => void;
+  /** Organizer picture limits — the editor's cover-image PictureComposer gate. */
+  pictureRules?: PictureRules;
+  picturesSpentBytes?: number;
 }): React.JSX.Element {
   const [screen, setScreen] = useState<OrgScreen>('list');
   const [entries, setEntries] = useState<EventDraftEntry[]>([]);
@@ -194,25 +200,29 @@ export function EventsOrganizerHost({
     setScreen('list');
   };
 
-  const copyCard = (draft: EventDraft): void => {
-    const w = draftWhen(draft);
-    const hidden = draft.hidden ?? {};
-    const text = copyCardText({
-      title: draft.title,
-      dateLabel: w.dateLabel,
-      timeLabel: w.timeLabel,
-      hasTime: !!(draft.rawTime || (draft.startsAt ?? '').includes('T')),
-      area: !hidden.loc ? draft.location?.area : undefined,
-      description: !hidden.desc ? draft.description : undefined,
-      tag: !hidden.tag ? draft.tag : undefined,
-      external: draft.external,
-      externalSource: draft.externalSource,
-      externalLink: draft.externalLink,
-    });
-    // A published event also carries its live token (paste-anywhere card); a pure draft has no
-    // coordinate yet, so its copy is the human text alone — exactly the DC's copyText.
-    const token = editing && !editing.draft.isDraft ? api.token(coordFor(editing)) : null;
-    Clipboard.setString(token ? `${text}\n${token}` : text);
+  /**
+   * "Add to my embeds" from the editor. The token's address must be the `d` the eventual publish
+   * keeps, so an unsaved brand-new event is persisted as a draft first (and stays the entry being
+   * edited — Save/Publish afterwards reuse the same id instead of minting a second record).
+   */
+  const addToEmbeds = async (draft: EventDraft): Promise<void> => {
+    let entry = editing;
+    if (!entry) {
+      const id = newEventDraftId();
+      entry = {id, updatedAt: Date.now(), draft: {...draft, id, isDraft: true}};
+      await api.saveEntry(entry);
+      setEditing(entry);
+      await refresh();
+    }
+    // A published event's token comes from its live doc; a draft encodes straight from the fields.
+    const token = !entry.draft.isDraft
+      ? api.token(coordFor(entry)) ?? api.tokenForDraft({...draft, id: entry.id})
+      : api.tokenForDraft({...draft, id: entry.id});
+    if (!token) return;
+    await saveEventEmbed(
+      {coordinate: coordFor(entry), token, title: draft.title},
+      Math.floor(Date.now() / 1000),
+    ).catch(() => {});
   };
 
   const exportCsv = async (): Promise<boolean> => {
@@ -250,9 +260,11 @@ export function EventsOrganizerHost({
               channels={api.channelsIRun()}
               hostName={api.viewerIdentity().name}
               hostGrad={api.viewerIdentity().grad}
+              pictureRules={pictureRules}
+              picturesSpentBytes={picturesSpentBytes}
               onPublish={draft => void publish(draft)}
               onSaveDraft={draft => void saveDraft(draft)}
-              onCopyCard={copyCard}
+              onAddToEmbeds={draft => void addToEmbeds(draft)}
               onBack={() => setScreen(managing && editorMode === 'edit' ? 'manage' : 'list')}
             />
           )}

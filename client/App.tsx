@@ -3292,6 +3292,7 @@ function App(): React.JSX.Element {
     messageAll: (c, message) => runtimeRef.current?.messageEventGuests(c, message) ?? Promise.resolve(0),
     cancel: c => runtimeRef.current?.cancelEvent(c) ?? Promise.resolve(),
     publish: (draft, opts) => runtimeRef.current?.publishEvent(draft, opts) ?? Promise.resolve(null),
+    tokenForDraft: draft => runtimeRef.current?.eventEmbedTokenForDraft(draft) ?? null,
     listEntries: () => runtimeRef.current?.eventDrafts.list() ?? Promise.resolve([]),
     getEntry: id => runtimeRef.current?.eventDrafts.get(id) ?? Promise.resolve(null),
     saveEntry: entry => runtimeRef.current?.eventDrafts.save(entry) ?? Promise.resolve(),

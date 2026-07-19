@@ -41,8 +41,10 @@ export interface EventsApi {
   live(coordinate: string): EventCardLive | null;
   doc(coordinate: string): EventDocView | null;
   myRsvp(coordinate: string): MyRsvpView | null;
-  /** Self-contained stiq:event: token for a known event (Copy card / Forward). */
+  /** Self-contained stiq:event: token for a known event (Add to embeds / Forward). */
   token(coordinate: string): string | null;
+  /** Same token encoded straight from a (possibly unpublished) draft — the editor's Add to embeds. */
+  tokenForDraft(draft: EventDraft): string | null;
   myPubkey(): string | null;
   viewerIdentity(): {name: string; npub: string; grad: GradientSpec | string};
   /** Channels the viewer runs (editor: ama "hosted in" + auto-add channel select). */

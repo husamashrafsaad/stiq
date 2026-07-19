@@ -2,14 +2,17 @@
  * EventEditorScreen — the organizer's Create/Edit event builder (EventsOrganizer.dc.html create/edit
  * screen). A pure VM + callbacks component: it owns the DC's entire field state machine internally,
  * derives the live EventCard preview exactly per the DC's renderVals mapping (lines 714-742), and
- * hands the assembled {@link EventDraft} up on Publish / Save as draft / Copy card.
+ * hands the assembled {@link EventDraft} up on Publish / Save as draft / Add to embeds.
  *
- * Full-screen content only — the HOST wraps this in a Modal (do NOT Modal-wrap the screen). The two
- * overlays it opens (CoverColorsSheet, DescriptionEditorOverlay) are always-mounted Modals per the
- * Android RN 0.76 Modal law.
+ * Full-screen content only — the HOST wraps this in a Modal (do NOT Modal-wrap the screen). The
+ * overlays it opens (CoverColorsSheet, FullMessageEditor for the description, the date/time/tz
+ * picker sheets, PictureComposer for the cover image) are always-mounted Modals per the Android
+ * RN 0.76 Modal law.
  *
  * No runtime/store/nostr/navigation imports: tokens from ui/theme, gradient helpers from media/
- * gradient, when-derivation from events/format, the live card from ./EventCard.
+ * gradient, when-derivation from events/format, the live card from ./EventCard. The description
+ * editor is THE app's main text editor (feed/FullMessageEditor → RichEditor) and the cover image
+ * flow is THE app's pixel-picture studio (feed/PictureComposer) — both pure components.
  */
 import React, {useEffect, useRef, useState} from 'react';
 import {Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
@@ -28,7 +31,9 @@ import type {
 } from '../types';
 import {EventCard} from './EventCard';
 import {CoverColorsSheet, DEFAULT_COVER_GRADIENT, GradientRect, toGradientSpec} from './CoverColorsSheet';
-import {DescriptionEditorOverlay} from './DescriptionEditorOverlay';
+import {DatePickerSheet, TimePickerSheet, OptionSheet} from './PickerSheets';
+import {FullMessageEditor} from '../../feed/components/FullMessageEditor';
+import {PictureComposer} from '../../feed/components/PictureComposer';
 
 type Recurrence = 'none' | 'weekly' | 'monthly';
 type HideState = 'shown' | 'hidden' | 'auto';
@@ -41,7 +46,32 @@ const TYPE_OPTIONS: Array<{value: EventType; glyph: string; title: string; sub: 
   {value: 'hybrid', glyph: '🔀', title: 'Hybrid', sub: 'In person and streamed'},
   {value: 'ama', glyph: '💬', title: 'Channel AMA / Q&A', sub: 'Scheduled inside one of your channels'},
 ];
-const TZ_OPTIONS = ['CET (UTC+1)', 'UTC', 'EST (UTC−5)', 'PST (UTC−8)'];
+/** Timezone dropdown options (label strings only — the app does no offset math), west → east. */
+const TZ_OPTIONS = [
+  'HST (UTC−10)',
+  'AKST (UTC−9)',
+  'PST (UTC−8)',
+  'MST (UTC−7)',
+  'CST (UTC−6)',
+  'EST (UTC−5)',
+  'VET (UTC−4)',
+  'ART (UTC−3)',
+  'UTC',
+  'CET (UTC+1)',
+  'EET (UTC+2)',
+  'AST (UTC+3)',
+  'MSK (UTC+3)',
+  'IRST (UTC+3:30)',
+  'GST (UTC+4)',
+  'PKT (UTC+5)',
+  'IST (UTC+5:30)',
+  'BST (UTC+6)',
+  'ICT (UTC+7)',
+  'HKT (UTC+8)',
+  'JST (UTC+9)',
+  'AEST (UTC+10)',
+  'NZST (UTC+12)',
+];
 const RECUR_OPTIONS: Array<{value: Recurrence; label: string}> = [
   {value: 'none', label: 'Doesn’t repeat'},
   {value: 'weekly', label: 'Repeats weekly'},
@@ -187,7 +217,19 @@ function TypeRow({
 
 // ── The editor ──────────────────────────────────────────────────────────────────────────────────
 export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
-  const {mode, initial, channels, hostName, hostGrad, onPublish, onSaveDraft, onCopyCard, onBack} = props;
+  const {
+    mode,
+    initial,
+    channels,
+    hostName,
+    hostGrad,
+    pictureRules,
+    picturesSpentBytes,
+    onPublish,
+    onSaveDraft,
+    onAddToEmbeds,
+    onBack,
+  } = props;
 
   const channelOptions = channels.map(c => ({value: c.label, label: c.label}));
   const firstChannel = channels[0]?.label ?? '';
@@ -201,9 +243,9 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
   const [coverGradient, setCoverGradient] = useState<GradientSpec>(
     toGradientSpec(initial.cover?.gradient, DEFAULT_COVER_GRADIENT),
   );
-  // Cover image is carried through unchanged: this pure-VM editor wires no image picker (the DC's
-  // "Choose an image" is a no-op and the contract exposes no image-select callback).
-  const coverImage = initial.cover?.image ?? '';
+  // Cover image = an inline pixel-picture token from the app's PictureComposer studio (publish
+  // rewrites it to a compact blob ref). Hidden-until-tapped on every rendered card.
+  const [coverImage, setCoverImage] = useState(initial.cover?.image ?? '');
 
   const [cType, setCType] = useState<EventType>(initial.type ?? 'inperson');
   const [cTitle, setCTitle] = useState(initial.title ?? '');
@@ -237,6 +279,10 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
 
   const [gradOpen, setGradOpen] = useState(false);
   const [descOpen, setDescOpen] = useState(false);
+  const [picOpen, setPicOpen] = useState(false);
+  const [dateOpen, setDateOpen] = useState(false);
+  const [timeOpen, setTimeOpen] = useState(false);
+  const [tzOpen, setTzOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => {
@@ -357,8 +403,8 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
     };
   };
 
-  const onCopy = (): void => {
-    onCopyCard(assembleDraft(false));
+  const onEmbed = (): void => {
+    onAddToEmbeds(assembleDraft(false));
     setCopied(true);
     if (copyTimer.current) {clearTimeout(copyTimer.current);}
     copyTimer.current = setTimeout(() => setCopied(false), 2400);
@@ -459,16 +505,17 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         <EventCard {...cardProps} />
         {copied ? (
           <View style={s.copiedRow}>
-            <Text style={s.copiedText}>✓ Copied — paste into any chat or channel</Text>
+            <Text style={s.copiedText}>✓ Added — insert it from any composer’s 🔖 Embed picker</Text>
           </View>
         ) : (
-          <Pressable onPress={onCopy} style={s.copyBtn} accessibilityRole="button" accessibilityLabel="Copy event card to clipboard">
-            <Text style={s.copyText}>⧉ Copy event card</Text>
+          <Pressable onPress={onEmbed} style={s.copyBtn} accessibilityRole="button" accessibilityLabel="Add this event card to your embeds">
+            <Text style={s.copyGlyph}>🔖</Text>
+            <Text style={s.copyText}>Add to my embeds</Text>
           </Pressable>
         )}
         <Text style={[s.helpNote, s.mt9]}>
-          There’s no feed to announce to — this card is yours to paste anywhere. Dropped into a channel or DM it stays a
-          live, tappable event.
+          There’s no feed to announce to — add the card to your embeds, then drop it into any post, channel, group or
+          DM from the composer’s 🔖 Embed button. It stays a live, tappable event wherever it lands.
         </Text>
 
         <View style={s.divider} />
@@ -491,11 +538,27 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         )}
         {coverMode === 'image' && (
           <>
-            <Pressable onPress={() => {}} style={s.imageDrop} accessibilityRole="button" accessibilityLabel="Choose an image">
+            <Pressable
+              onPress={() => setPicOpen(true)}
+              style={s.imageDrop}
+              accessibilityRole="button"
+              accessibilityLabel={coverImage ? 'Replace the cover image' : 'Choose an image'}>
               <Text style={s.imageDropGlyph}>🖼️</Text>
-              <Text style={s.imageDropTitle}>Choose an image</Text>
-              <Text style={s.imageDropSub}>Opens your pics — pixelated preview until tapped</Text>
+              <Text style={s.imageDropTitle}>{coverImage ? 'Image attached' : 'Choose an image'}</Text>
+              <Text style={s.imageDropSub}>
+                {coverImage ? 'Tap to replace — opens the pixel studio' : 'Opens the pixel studio — same as pictures in a post'}
+              </Text>
             </Pressable>
+            {coverImage ? (
+              <Pressable
+                onPress={() => setCoverImage('')}
+                style={s.removeImageBtn}
+                hitSlop={8}
+                accessibilityRole="button"
+                accessibilityLabel="Remove the cover image">
+                <Text style={s.removeImageText}>✕ Remove image</Text>
+              </Pressable>
+            ) : null}
             <View style={s.noteCard}>
               <Text style={s.noteGlyphLg}>🔒</Text>
               <Text style={s.noteText}>
@@ -549,32 +612,37 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         {/* date / time / tz / recurrence */}
         <Eyebrow style={s.mb8}>Date &amp; time</Eyebrow>
         <View style={s.dateRow}>
-          <TextInput
-            value={rawDate}
-            onChangeText={setRawDate}
-            placeholder="YYYY-MM-DD"
-            placeholderTextColor={colors.textMuted}
-            style={s.dateInput}
-            keyboardType="numbers-and-punctuation"
-            autoCapitalize="none"
-            autoCorrect={false}
-            accessibilityLabel="Event date"
-          />
-          <TextInput
-            value={rawTime}
-            onChangeText={setRawTime}
-            placeholder="HH:MM"
-            placeholderTextColor={colors.textMuted}
-            style={s.timeInput}
-            keyboardType="numbers-and-punctuation"
-            autoCapitalize="none"
-            autoCorrect={false}
-            accessibilityLabel="Event time"
-          />
+          <Pressable
+            onPress={() => setDateOpen(true)}
+            style={[s.dateInput, s.pickField]}
+            accessibilityRole="button"
+            accessibilityLabel="Pick the event date">
+            <Text style={rawDate ? s.pickText : s.pickPlaceholder} numberOfLines={1}>
+              {rawDate ? when.dateLabel : 'Pick a date'}
+            </Text>
+            <Text style={s.pickChevron}>▾</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => setTimeOpen(true)}
+            style={[s.timeInput, s.pickField]}
+            accessibilityRole="button"
+            accessibilityLabel="Pick the event time">
+            <Text style={rawTime ? s.pickText : s.pickPlaceholder} numberOfLines={1}>
+              {rawTime || 'Time'}
+            </Text>
+            <Text style={s.pickChevron}>▾</Text>
+          </Pressable>
         </View>
-        <View style={s.mb10}>
-          <ChipSelect options={TZ_OPTIONS.map(t => ({value: t, label: t}))} value={cTz} onChange={setCTz} />
-        </View>
+        <Pressable
+          onPress={() => setTzOpen(true)}
+          style={[s.tzField, s.pickField, s.mb10]}
+          accessibilityRole="button"
+          accessibilityLabel="Pick the time zone">
+          <Text style={s.pickText} numberOfLines={1}>
+            {cTz}
+          </Text>
+          <Text style={s.pickChevron}>▾</Text>
+        </Pressable>
         <View style={s.mb16}>
           <ChipSelect options={RECUR_OPTIONS} value={cRecur} onChange={v => setCRecur(v as Recurrence)} />
         </View>
@@ -791,14 +859,68 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         onDone={() => setGradOpen(false)}
         onClose={() => setGradOpen(false)}
       />
-      <DescriptionEditorOverlay
+      {/* Description — THE app's main text editor (RichEditor surface), identical to messages. */}
+      <FullMessageEditor
         visible={descOpen}
-        initial={cDesc}
-        onDone={text => {
-          setCDesc(text);
-          setDescOpen(false);
+        onClose={() => setDescOpen(false)}
+        title="Description"
+        value={cDesc}
+        editing
+        onChangeDraft={setCDesc}
+        onSubmit={text => setCDesc(text)}
+      />
+
+      {/* Cover image — THE app's pixel-picture studio, same flow as pictures in a post. */}
+      {pictureRules?.allow && (
+        <PictureComposer
+          visible={picOpen}
+          onClose={() => setPicOpen(false)}
+          rules={pictureRules}
+          spentBytes={picturesSpentBytes ?? 0}
+          onAdd={token => {
+            setCoverImage(token);
+            setCoverMode('image');
+            setPicOpen(false);
+          }}
+        />
+      )}
+
+      <DatePickerSheet
+        visible={dateOpen}
+        value={rawDate}
+        onSelect={d => {
+          setRawDate(d);
+          setDateOpen(false);
         }}
-        onCancel={() => setDescOpen(false)}
+        onClear={() => {
+          setRawDate('');
+          setDateOpen(false);
+        }}
+        onClose={() => setDateOpen(false)}
+      />
+      <TimePickerSheet
+        visible={timeOpen}
+        value={rawTime}
+        onSelect={t => {
+          setRawTime(t);
+          setTimeOpen(false);
+        }}
+        onClear={() => {
+          setRawTime('');
+          setTimeOpen(false);
+        }}
+        onClose={() => setTimeOpen(false)}
+      />
+      <OptionSheet
+        visible={tzOpen}
+        title="Time zone"
+        options={TZ_OPTIONS.map(t => ({value: t, label: t}))}
+        value={cTz}
+        onSelect={v => {
+          setCTz(v);
+          setTzOpen(false);
+        }}
+        onClose={() => setTzOpen(false)}
       />
     </View>
   );
@@ -921,6 +1043,7 @@ const s = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.borderLight,
@@ -928,7 +1051,10 @@ const s = StyleSheet.create({
     paddingVertical: 12,
     marginTop: 11,
   },
-  copyText: {fontSize: 14, fontWeight: '600', color: colors.textPrimary},
+  // Glyph in its own Text with a pinned lineHeight — mixed-font glyphs otherwise inflate the
+  // line box and shove the latin label off the button's visual centre (PostCard vglyph idiom).
+  copyGlyph: {fontSize: 14, lineHeight: 18, fontWeight: '600', color: colors.textPrimary},
+  copyText: {fontSize: 14, lineHeight: 18, fontWeight: '600', color: colors.textPrimary},
   copiedRow: {alignItems: 'center', justifyContent: 'center', backgroundColor: colors.successBg, borderRadius: 999, paddingVertical: 12, marginTop: 11},
   copiedText: {fontSize: 14, fontWeight: '600', color: colors.success},
   helpNote: {fontSize: 12, color: colors.textMuted, lineHeight: 18},
@@ -978,6 +1104,8 @@ const s = StyleSheet.create({
   imageDropGlyph: {fontSize: 24},
   imageDropTitle: {fontSize: 14, fontWeight: '600', color: colors.textPrimary},
   imageDropSub: {fontSize: 12, color: colors.textMuted},
+  removeImageBtn: {alignSelf: 'center', paddingVertical: 7, paddingHorizontal: 12, marginBottom: 4},
+  removeImageText: {fontSize: 12.5, fontWeight: '600', color: colors.danger},
 
   // type
   typeList: {gap: 8, marginBottom: 20},
@@ -1015,7 +1143,7 @@ const s = StyleSheet.create({
   descText: {fontSize: 17, lineHeight: 27, color: colors.textPrimary},
   descPlaceholder: {fontSize: 17, lineHeight: 27, color: colors.textMuted},
 
-  // date / time
+  // date / time / tz — picker FIELDS (Pressables opening the PickerSheets), not text inputs.
   dateRow: {flexDirection: 'row', gap: 8, marginBottom: 10},
   dateInput: {
     flex: 1,
@@ -1025,8 +1153,6 @@ const s = StyleSheet.create({
     borderRadius: 10,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    color: colors.textPrimary,
-    fontSize: 14,
   },
   timeInput: {
     width: 110,
@@ -1036,9 +1162,19 @@ const s = StyleSheet.create({
     borderRadius: 10,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    color: colors.textPrimary,
-    fontSize: 14,
   },
+  tzField: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  pickField: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8},
+  pickText: {flexShrink: 1, fontSize: 14, lineHeight: 18, color: colors.textPrimary},
+  pickPlaceholder: {flexShrink: 1, fontSize: 14, lineHeight: 18, color: colors.textMuted},
+  pickChevron: {fontSize: 12, lineHeight: 16, color: colors.textMuted},
 
   // chip pseudo-select
   chipRow: {flexDirection: 'row', flexWrap: 'wrap', gap: 8},

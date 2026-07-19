@@ -252,7 +252,8 @@ export interface EventDetailCallbacks {
   onSetReminder: (n: number, unit: ReminderUnit) => void;
   /** Build + save the .ics; resolve true on success (flips calAdded upstream). */
   onAddToCalendar: () => Promise<boolean> | boolean;
-  onCopyCard: () => void;
+  /** Bookmark this card into the saved-embeds list (insertable from every composer's 🔖 picker). */
+  onAddToEmbeds: () => void;
   onForward: () => void; // host opens the forward picker
   onOpenSource?: () => void; // external events
   onOpenMap?: () => void; // approved, physical
@@ -272,11 +273,12 @@ export interface ApplySheetProps {
   autoAddLabel?: string;
 }
 
-/** Share bottom sheet (A4) — any viewer (README #3). Copied-state is internal (inline ✓). */
+/** Share bottom sheet (A4) — any viewer (README #3). Added-state is internal (inline ✓). */
 export interface ShareSheetProps {
   visible: boolean;
   onClose: () => void;
-  onCopyCard: () => void;
+  /** Bookmark the card into the saved-embeds list (insertable from every composer's 🔖 picker). */
+  onAddToEmbeds: () => void;
   onForward: () => void;
 }
 
@@ -289,9 +291,14 @@ export interface EventEditorProps {
   channels: Array<{id: string; label: string}>;
   hostName: string;
   hostGrad: GradientSpec | string;
+  /** Organizer picture limits — gates the cover-image "Choose an image" flow (PictureComposer). */
+  pictureRules?: import('../feed/pictureRules').PictureRules;
+  /** Picture bytes already spent this period (PictureComposer's allowance gate). */
+  picturesSpentBytes?: number;
   onPublish: (draft: EventDraft) => void;
   onSaveDraft: (draft: EventDraft) => void;
-  onCopyCard: (draft: EventDraft) => void;
+  /** Bookmark the assembled card into the saved-embeds list (every composer's 🔖 picker). */
+  onAddToEmbeds: (draft: EventDraft) => void;
   onBack: () => void;
 }
 

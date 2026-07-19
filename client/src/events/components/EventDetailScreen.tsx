@@ -34,6 +34,7 @@ import {GradientDot} from '../../ui/GradientDot';
 import {decodeGradient, normalizeHex, radialFocus, type GradientSpec} from '../../media/gradient';
 import {shortenNpub} from '../../util/npub';
 import {recurLabel, reminderLabel} from '../format';
+import {RichText} from '../../feed/components/RichText';
 import type {EventDetailCallbacks, EventDetailVM, EventType, ReminderUnit} from '../types';
 
 // ── constants ──────────────────────────────────────────────────────────────────
@@ -241,7 +242,8 @@ export function EventDetailScreen({vm, cb}: {vm: EventDetailVM; cb: EventDetailC
                 style={[s.calBtn, icsPending && s.dim]}
                 accessibilityRole="button"
                 accessibilityLabel="Add to calendar (downloads an .ics file)">
-                <Text style={s.calBtnText}>⤓ Add to calendar (.ics)</Text>
+                <Text style={s.calBtnGlyph}>⤓</Text>
+                <Text style={s.calBtnText}>Add to calendar (.ics)</Text>
               </Pressable>
             )}
           </View>
@@ -534,11 +536,9 @@ export function EventDetailScreen({vm, cb}: {vm: EventDetailVM; cb: EventDetailC
         {paragraphs.length > 0 && (
           <View style={s.aboutWrap}>
             <Text style={s.aboutEyebrow}>ABOUT THIS EVENT</Text>
-            {paragraphs.map((p, i) => (
-              <Text key={i} style={[s.aboutBody, i > 0 && s.aboutBodyGap]}>
-                {p}
-              </Text>
-            ))}
+            {/* The description is authored in the app's main editor (RichEditor markdown) — render
+                it through the same RichText pipeline messages use so styling survives. */}
+            <RichText content={descTrim} style={s.aboutBody} paragraphSpacing={12} />
             {!!tagText && (
               <View style={s.tagRow}>
                 <View style={s.tagChip}>
@@ -839,6 +839,10 @@ const s = StyleSheet.create({
 
   calRow: {marginTop: 11, flexDirection: 'row'},
   calBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
@@ -846,7 +850,10 @@ const s = StyleSheet.create({
     paddingVertical: 7,
     paddingHorizontal: 13,
   },
-  calBtnText: {fontSize: 12.5, fontWeight: '600', color: colors.accent},
+  // Glyph in its own Text with a pinned lineHeight — mixed-font glyphs otherwise inflate the
+  // line box and shove the latin label off the button's visual centre (PostCard vglyph idiom).
+  calBtnGlyph: {fontSize: 12.5, lineHeight: 16, fontWeight: '600', color: colors.accent},
+  calBtnText: {fontSize: 12.5, lineHeight: 16, fontWeight: '600', color: colors.accent},
   calAdded: {fontSize: 12.5, fontWeight: '600', color: colors.success},
 
   // where — locked

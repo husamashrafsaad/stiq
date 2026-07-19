@@ -75,7 +75,14 @@ import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {CreateChannel} from '../../channels/components/CreateChannel';
 import {GroupView} from '../../channels/components/GroupView';
 import {parseSpaceEmbed, encodeSpaceEmbed} from '../../channels/spaceEmbed';
-import {saveChannelEmbed, saveSpaceEmbed} from '../../channels/savedEmbeds';
+import {
+  ensureSavedEmbedsLoaded,
+  listSavedEmbeds,
+  removeEmbed,
+  saveChannelEmbed,
+  savedEmbedUri,
+  saveSpaceEmbed,
+} from '../../channels/savedEmbeds';
 import {parseEventEmbed} from '../../events/eventEmbed';
 import {EventDetailHost} from '../../events/components/EventDetailHost';
 import {EventsOrganizerHost} from '../../events/components/EventsOrganizerHost';
@@ -1764,6 +1771,26 @@ export function MainScreen({
             })),
     [composerOpen, feed, bookmarkedPostIds],
   );
+  // Saved event-card tokens ("Add to my embeds") for the composer's 🔖 picker. The saved-embeds
+  // store loads async once; the version bump re-reads the sync module cache after it lands and
+  // after every composer open (an event may have been bookmarked since the last one).
+  const [savedEmbedsVersion, setSavedEmbedsVersion] = useState(0);
+  useEffect(() => {
+    if (composerOpen) void ensureSavedEmbedsLoaded().then(() => setSavedEmbedsVersion(v => v + 1));
+  }, [composerOpen]);
+  const savedEmbedTokens = useMemo(
+    () =>
+      !composerOpen
+        ? []
+        : listSavedEmbeds()
+            .filter(it => it.kind === 31923 && !!it.eventToken)
+            .map(it => ({id: it.id, label: 'EVENT', title: it.name?.trim() || 'Saved event', uri: savedEmbedUri(it)})),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [composerOpen, savedEmbedsVersion],
+  );
+  const removeSavedEmbedToken = useCallback((id: string): void => {
+    void removeEmbed(id).then(() => setSavedEmbedsVersion(v => v + 1)).catch(() => {});
+  }, []);
   // Phone book = everyone you can recognise: people you DM, channel owners, and group members —
   // deduped by pubkey, you excluded (bech32 encode + profile store scan per contact + a group-member
   // store scan per group). Extracted so it feeds BOTH the NewMessageScreen memo (below) and the
@@ -2511,6 +2538,8 @@ export function MainScreen({
         <EventsOrganizerHost
           api={events}
           visible={eventsOrgOpen}
+          pictureRules={pictureRules}
+          picturesSpentBytes={picturesSpentBytes}
           onClose={() => setEventsOrgOpen(false)}
           onPreview={coordinate => setOpenEventCoord(coordinate)}
         />
@@ -2541,6 +2570,8 @@ export function MainScreen({
         myGradient={myGradient}
         savedPosts={savedPosts}
         onRemoveSaved={onToggleBookmark}
+        savedEmbedTokens={savedEmbedTokens}
+        onRemoveSavedToken={removeSavedEmbedToken}
       />}
 
       {/* ── Feed tab ── */}

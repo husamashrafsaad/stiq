@@ -165,7 +165,9 @@ export function buildEventDocContent(input: PublicEventInput): string {
   else if (input.cover.mode === 'none') w.cm = 'n';
   const cg = encodeGradient(input.cover.gradient);
   if (cg) w.cg = cg;
-  if (input.cover.image) w.ci = input.cover.image.slice(0, 500);
+  // Cover images travel only as COMPACT blob-backed pic refs (`[[pic:…;STIQBLOB<id>]]`, minted by
+  // publishEvent). Slicing an inline-base64 token would publish un-decodable garbage — drop instead.
+  if (input.cover.image && input.cover.image.length <= 500) w.ci = input.cover.image;
   if (input.external) {
     w.x = 1;
     if (input.externalSource) w.xs = input.externalSource.slice(0, MAX_SOURCE);
@@ -232,7 +234,7 @@ export function parseEventDoc(ev: Event): EventDocView | null {
     }
   }
   if (typeof w.cg === 'string' && w.cg) pub.cover.gradient = decodeGradient(w.cg);
-  if (typeof w.ci === 'string' && w.ci) pub.cover.image = w.ci.slice(0, 500);
+  if (typeof w.ci === 'string' && w.ci && w.ci.length <= 500) pub.cover.image = w.ci;
   if (pub.external) {
     pub.externalSource = clampLine(w.xs, MAX_SOURCE);
     pub.externalLink = clampLine(w.xl, MAX_LINK);

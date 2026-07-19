@@ -87,17 +87,17 @@ export function ApplySheet({visible, onClose, onSend, hostName, autoAddLabel}: A
   );
 }
 
-export function ShareSheet({visible, onClose, onCopyCard, onForward}: ShareSheetProps): React.JSX.Element {
-  const [copied, setCopied] = useState(false);
+export function ShareSheet({visible, onClose, onAddToEmbeds, onForward}: ShareSheetProps): React.JSX.Element {
+  const [added, setAdded] = useState(false);
 
-  // Mirrors the DC: the copied confirmation doesn't persist across a close/reopen.
+  // Mirrors the DC: the added confirmation doesn't persist across a close/reopen.
   useEffect(() => {
-    if (!visible) setCopied(false);
+    if (!visible) setAdded(false);
   }, [visible]);
 
-  const copy = (): void => {
-    onCopyCard();
-    setCopied(true);
+  const addEmbed = (): void => {
+    onAddToEmbeds();
+    setAdded(true);
   };
 
   return (
@@ -109,7 +109,8 @@ export function ShareSheet({visible, onClose, onCopyCard, onForward}: ShareSheet
             Share this event
           </Text>
           <Text style={s.subcopy}>
-            Anyone can share this — you don’t have to be the host. The card travels as a live, tappable event.
+            Anyone can share this — you don’t have to be the host. Add it to your embeds and drop it into any post,
+            channel or DM from the composer’s 🔖 Embed button; it travels as a live, tappable event.
           </Text>
 
           <View style={[s.hintBox, s.hintBoxShare]}>
@@ -120,18 +121,20 @@ export function ShareSheet({visible, onClose, onCopyCard, onForward}: ShareSheet
             </Text>
           </View>
 
-          {copied ? (
+          {added ? (
             <View style={[s.primaryBtn, s.copiedBtn]} accessibilityRole="text">
-              <Text style={s.copiedText}>✓ Copied — paste into any chat or channel</Text>
+              <Text style={s.copiedText}>✓ Added — insert it from any composer’s 🔖</Text>
             </View>
           ) : (
-            <Pressable style={s.primaryBtn} onPress={copy} accessibilityRole="button" accessibilityLabel="Copy event card to clipboard">
-              <Text style={s.primaryBtnText}>⧉ Copy event card</Text>
+            <Pressable style={s.primaryBtn} onPress={addEmbed} accessibilityRole="button" accessibilityLabel="Add this event card to your embeds">
+              <Text style={s.primaryGlyph}>🔖</Text>
+              <Text style={s.primaryBtnText}>Add to my embeds</Text>
             </Pressable>
           )}
 
           <Pressable style={s.forwardBtn} onPress={onForward} accessibilityRole="button" accessibilityLabel="Forward to a channel or DM">
-            <Text style={s.forwardText}>➦ Forward to a channel or DM</Text>
+            <Text style={s.forwardGlyph}>➦</Text>
+            <Text style={s.forwardText}>Forward to a channel or DM</Text>
           </Pressable>
 
           <Pressable style={s.cancelBtn} onPress={onClose} hitSlop={8} accessibilityRole="button" accessibilityLabel="Cancel">
@@ -198,22 +201,29 @@ const s = StyleSheet.create({
 
   primaryBtn: {
     width: '100%',
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
     backgroundColor: colors.accent,
     borderRadius: radius.pill,
     paddingVertical: 13,
     marginTop: 14,
   },
-  primaryBtnText: {fontSize: typeScale.label, fontWeight: weight.semibold, color: colors.onAccent},
+  // Glyphs live in their own Text with a pinned lineHeight — mixed-font glyphs otherwise inflate
+  // the line box and shove the latin label off the button's visual centre (PostCard vglyph idiom).
+  primaryGlyph: {fontSize: typeScale.label, lineHeight: 18, fontWeight: weight.semibold, color: colors.onAccent},
+  primaryBtnText: {fontSize: typeScale.label, lineHeight: 18, fontWeight: weight.semibold, color: colors.onAccent},
 
   copiedBtn: {backgroundColor: colors.successBg},
-  copiedText: {fontSize: typeScale.label, fontWeight: weight.semibold, color: colors.success},
+  copiedText: {fontSize: typeScale.label, lineHeight: 18, fontWeight: weight.semibold, color: colors.success},
 
   forwardBtn: {
     width: '100%',
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 6,
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
@@ -221,7 +231,8 @@ const s = StyleSheet.create({
     paddingVertical: 12,
     marginTop: space.sm,
   },
-  forwardText: {fontSize: 14, fontWeight: weight.semibold, color: colors.textPrimary},
+  forwardGlyph: {fontSize: 14, lineHeight: 18, fontWeight: weight.semibold, color: colors.textPrimary},
+  forwardText: {fontSize: 14, lineHeight: 18, fontWeight: weight.semibold, color: colors.textPrimary},
 
   cancelBtn: {width: '100%', alignItems: 'center', paddingVertical: 8, marginTop: 6},
   cancelText: {fontSize: 14, fontWeight: weight.semibold, color: colors.textSecondary},

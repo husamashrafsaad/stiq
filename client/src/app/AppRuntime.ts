@@ -10258,6 +10258,38 @@ export class AppRuntime {
     });
   }
 
+  /**
+   * Self-contained embed token for an event that may not be PUBLISHED yet — encoded straight from
+   * the draft (public view: hide flags applied by publicInputFromDraft). The address uses the
+   * draft's id, which publishEvent keeps, so a card saved to the embeds list before publishing
+   * upgrades live the moment the doc lands. Null when the draft has no id yet or no identity.
+   */
+  eventEmbedTokenForDraft(draft: EventDraft): string | null {
+    if (!this.myPubkey || !draft.id) return null;
+    const p = this.publicInputFromDraft(draft);
+    return encodeEventEmbed({
+      addr: {pubkey: this.myPubkey, d: draft.id},
+      title: p.title || undefined,
+      type: p.type,
+      startsAt: p.startsAt,
+      endsAt: p.endsAt,
+      tz: p.tz,
+      recurrence: p.recurrence,
+      area: p.area,
+      hostName: p.hostName,
+      hostGrad: p.hostGrad,
+      cover: p.cover,
+      capacityMode: p.capacityMode,
+      capacity: p.capacity,
+      waitlistEnabled: p.waitlistEnabled,
+      tag: p.tag,
+      external: p.external,
+      externalSource: p.externalSource,
+      externalLink: p.externalLink,
+      autoAddLabel: p.autoAdd?.label,
+    });
+  }
+
   private eventIdentityFor(pk: string): {name: string; npub: string; grad: GradientSpec | string} {
     let npub = pk;
     try {
@@ -10589,10 +10621,35 @@ export class AppRuntime {
    * group on first publish, saves the LIVE record (the host-local source of truth that keeps the
    * private exact-location fields — those never enter the doc), and returns the coordinate.
    */
+  /**
+   * A cover image arrives from the editor as a full inline pic token (multi-KB base64) — but the
+   * doc wire and the embed both cap `ci` at 500 chars, sized for a COMPACT blob-backed ref
+   * (`[[pic:…;w=…;STIQBLOB<id>]]`). Mint the cover its own kind-30351 blob through the same
+   * machinery post bodies use (one throwaway key per blob — see mintMediaBlobs' doc for why), and
+   * return the cover rewritten to reference it. Falls back to the original cover (image simply
+   * dropped from the published doc by the wire cap) when the community can't mint blobs.
+   */
+  private async mintEventCoverBlob(cover: NonNullable<EventDraft['cover']>): Promise<NonNullable<EventDraft['cover']>> {
+    const img = cover.image;
+    if (cover.mode !== 'image' || !img || img.length <= 500) return cover;
+    const payloads = this.blobPayloadsFor(img);
+    if (payloads.length !== 1 || !this.canMintMediaBlobs) {
+      if (payloads.length > 0) log.warn('events', 'cover image cannot mint a blob — publishing without it');
+      return cover;
+    }
+    const blob = await this.feedSigner.sign(buildMediaBlobEvent(payloads[0]!));
+    this.deps.store.save(blob);
+    const {blobs, body} = splitMediaBlobsIfEnabled(img, () => blob);
+    if (blobs.length !== 1 || body.length > 500) return cover;
+    await this.publishOptimistic(blob);
+    return {...cover, image: body};
+  }
+
   async publishEvent(draft: EventDraft, opts?: {notifyGoing?: boolean}): Promise<string | null> {
     if (!this.identity || !this.myPubkey) return null;
     const d = draft.id || newEventDraftId();
     let working: EventDraft = {...draft, id: d, isDraft: false};
+    if (working.cover) working = {...working, cover: await this.mintEventCoverBlob(working.cover)};
     if (!working.external && working.autoAdd?.target === 'group' && !working.autoAdd.groupId) {
       const gname = working.autoAdd.groupName?.trim() || working.autoAdd.label.replace(/^#/, '') || 'Event guests';
       const gid = await this.createGroup({name: gname, private: true, closed: true});

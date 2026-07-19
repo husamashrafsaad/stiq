@@ -53,8 +53,11 @@ export function YourEventsScreen(props: YourEventsProps): React.JSX.Element {
           accessibilityLabel="New event"
           onPress={onNew}
           style={({pressed}) => [s.newBtn, pressed && s.pressed]}>
+          <Text style={s.newBtnGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+            ＋
+          </Text>
           <Text style={s.newBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-            ＋ New event
+            New event
           </Text>
         </Pressable>
 
@@ -255,14 +258,20 @@ const s = StyleSheet.create({
   // "＋ New event" CTA.
   newBtn: {
     width: '100%',
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 2,
     backgroundColor: colors.accent,
     borderRadius: radius.pill,
     paddingVertical: 13,
     marginBottom: 18,
   },
-  newBtnText: {fontSize: 15, fontWeight: weight.semibold, color: colors.onAccent},
+  // Fullwidth ＋ in its own Text with a pinned lineHeight — its taller CJK-font line box otherwise
+  // pushes the latin label off the button's visual centre (PostCard vglyph idiom). gap stays 2:
+  // the fullwidth glyph carries its own side bearings.
+  newBtnGlyph: {fontSize: 15, lineHeight: 19, fontWeight: weight.semibold, color: colors.onAccent},
+  newBtnText: {fontSize: 15, lineHeight: 19, fontWeight: weight.semibold, color: colors.onAccent},
 
   // Section eyebrow.
   section: {marginBottom: 18},
