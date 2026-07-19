@@ -612,7 +612,7 @@ say "Staging the organizer dashboard into ${ORG_DIR}..."
 # Copy the dashboard source/UI/config (never overwrite live keys or state on re-run).
 for f in organizer-server.mjs organizer-nostr.mjs organizer-ui.js organizer.html \
          mailbox.mjs invite-issuance.mjs contentEpochKeys.mjs organizer-cli.mjs \
-         issuer.js publish-config.mjs verify_enroll.mjs package.json; do
+         issuer.js publish-config.mjs verify_enroll.mjs log-offer.mjs package.json; do
   install -m 0644 "${REPO}/issuer/${f}" "${ORG_DIR}/${f}"
 done
 # The terminal client shim (chmod +x so `./stiq-org …` runs the CLI without `node`).
