@@ -140,6 +140,9 @@ describe('group state parsing', () => {
     ]);
     const meta = parseGroupMetadata(e);
     expect(meta).toMatchObject({id: 'g1', name: 'Test', about: 'desc', picture: undefined, closed: true, private: true});
+    // metaAt = the 39000's created_at — the channels list's recency fallback for spaces with no
+    // readable messages (a fresh empty space must not bury at lastAt 0).
+    expect(meta!.metaAt).toBe(e.created_at);
   });
 
   it('parses member/admin p tags', () => {

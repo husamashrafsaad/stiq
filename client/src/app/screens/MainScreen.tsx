@@ -3815,7 +3815,11 @@ const ChannelList = React.memo(function ChannelList({
       shape: isBroadcast && isPrivate ? 'diamond' : isBroadcast ? 'octagon' : 'hexagon',
       name: g.name,
       preview: text || `${g.memberCount} member${g.memberCount === 1 ? '' : 's'}`,
-      lastAt: at,
+      // No readable messages (fresh space, or sealed history the key hasn't unlocked yet) → sort by
+      // the 39000's created_at so the space surfaces near its creation/edit recency instead of
+      // burying at lastAt 0 below every old row (on-device: an admin's new private channels were
+      // invisible in All without deep scrolling).
+      lastAt: at || (state?.metaAt ?? 0),
       unread: unreadCount(grpSeenId(g.id), msgs, me),
       badge: section === 'run' ? 'ADMIN' : undefined,
       gradient: state?.gradient ?? null,

@@ -96,6 +96,12 @@ export interface GroupState extends Required<Pick<GroupMeta, 'closed' | 'private
   broadcast?: boolean;
   /** Admin-configured reaction emojis shown on every post (kind-7 tallies). */
   reactions?: string[];
+  /**
+   * created_at of the 39000 this state was parsed from — when the space appeared (or was last
+   * edited). The channels list uses it as the recency fallback for spaces with no readable messages,
+   * so a fresh empty private space sorts near the top instead of burying below week-old rows.
+   */
+  metaAt?: number;
 }
 
 export interface GroupSummary {
@@ -358,6 +364,7 @@ export function parseGroupMetadata(event: Event): GroupState | null {
     gradient: decodeGradient(tagValue(event, 'gradient') ?? ''),
     broadcast: hasFlag(event, 'broadcast'),
     reactions: reactions && reactions.length > 0 ? reactions : undefined,
+    metaAt: event.created_at,
   };
 }
 
