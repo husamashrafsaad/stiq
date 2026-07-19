@@ -2019,3 +2019,66 @@ describe('RelayClient NIP-77 instrumentation (T10-S3 onReconciled + buckets)', (
     expect(synced).toBe(true);
   });
 });
+
+describe('RelayClient scoped subs across (re)connect (onSubscribed)', () => {
+  // The accepted-join-request bug: resubscribeGroups() used to run from onRelayConnected — called at
+  // relay CONSTRUCTION, before the Tor socket opened — so sendSubscribe()'s knownSubIds reset wiped
+  // every scoped group sub the moment the socket did open, and the requester's fresh 39002 had no
+  // surviving subscription to arrive on. These pin both halves: the wipe, and the onSubscribed cure.
+
+  it('a scoped sub opened BEFORE the socket opens is wiped by the plan send (the disease)', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {kinds: [1]});
+    client.subscribeScoped('group:g1', [{kinds: [39002], '#d': ['g1']}]);
+
+    socket.simulateOpen(); // sendSubscribe resets the sub registry to the plan's subs
+    const post = makePost('member list', 1000);
+    socket.emitEvent('group:g1', post);
+
+    expect(store.size()).toBe(0); // EVENT for the wiped subId is discarded
+  });
+
+  it('onSubscribed fires on every plan send, and a scoped sub opened from it sticks', () => {
+    const socket = new FakeRelaySocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {kinds: [1]});
+    let fired = 0;
+    client.onSubscribed(() => {
+      fired++;
+      client.subscribeScoped('group:g1', [{kinds: [39002], '#d': ['g1']}]);
+    });
+
+    socket.simulateOpen();
+    expect(fired).toBe(1);
+    // The scoped REQ went out AFTER the plan's, on the open socket.
+    const reqs = socket.sent.map(x => JSON.parse(x)).filter(f => f[0] === 'REQ');
+    expect(reqs.map(f => f[1])).toEqual(['feed', 'group:g1']);
+
+    const post = makePost('member list', 1000);
+    socket.emitEvent('group:g1', post);
+    expect(store.size()).toBe(1); // the sub survived — its events ingest
+
+    // Reconnect: the plan send wipes scoped subs again, and onSubscribed re-opens them again.
+    socket.simulateOpen();
+    expect(fired).toBe(2);
+    const post2 = makePost('fresher member list', 2000);
+    socket.emitEvent('group:g1', post2);
+    expect(store.size()).toBe(2);
+  });
+
+  it('a throwing onSubscribed listener does not stop the others', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+    let reached = false;
+    client.onSubscribed(() => {
+      throw new Error('boom');
+    });
+    client.onSubscribed(() => (reached = true));
+
+    socket.simulateOpen();
+
+    expect(reached).toBe(true);
+    expect(client.isSynced()).toBe(false); // connection unharmed, still awaiting EOSE
+  });
+});

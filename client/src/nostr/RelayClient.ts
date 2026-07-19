@@ -377,6 +377,9 @@ export class RelayClient {
   private readonly eventListeners = new Set<(event: Event) => void>();
   private readonly seenListeners = new Set<(event: Event) => void>();
   private readonly syncListeners = new Set<() => void>();
+  /** Fires after every (re)connect's sendSubscribe() — the ONLY moment a scoped sub can be
+   *  (re)opened and survive, since sendSubscribe resets knownSubIds to the plan's subs. */
+  private readonly subscribedListeners = new Set<() => void>();
   /** Fires when the relay CLOSEs a subscription (e.g. `auth-required:`/`restricted:`). */
   private readonly subErrorListeners = new Set<(err: {subId: string; message: string}) => void>();
   /** Fires for every relay NOTICE frame (NIP-01) — never silently dropped. */
@@ -812,6 +815,7 @@ export class RelayClient {
     this.pendingSubs = new Set(all);
     if (this.pendingSubs.size === 0) {
       this.markSynced();
+      this.notifySubscribed();
       return;
     }
     for (const {subId, filter, pagination} of subs) {
@@ -836,6 +840,19 @@ export class RelayClient {
     }
     if (useNeg) {
       this.startNegentropy();
+    }
+    this.notifySubscribed();
+  }
+
+  /** The plan's REQs just went out on an OPEN socket and knownSubIds was reset — tell listeners so
+   *  they can re-open their scoped subs (subscribeScoped) and have them actually stick. */
+  private notifySubscribed(): void {
+    for (const listener of this.subscribedListeners) {
+      try {
+        listener();
+      } catch {
+        // A throwing listener must not kill the others or the connection.
+      }
     }
   }
 
@@ -1515,6 +1532,17 @@ export class RelayClient {
   onSynced(cb: () => void): () => void {
     this.syncListeners.add(cb);
     return () => this.syncListeners.delete(cb);
+  }
+
+  /**
+   * Fires after every (re)connect has actually sent the subscription plan — i.e. the socket is OPEN
+   * and knownSubIds was just reset to the plan's subs. This is the correct (and only) moment to
+   * (re)open scoped subscriptions: a subscribeScoped() made before the socket opened is wiped by
+   * that reset, so callers who subscribe at construction time silently lose their subs.
+   */
+  onSubscribed(cb: () => void): () => void {
+    this.subscribedListeners.add(cb);
+    return () => this.subscribedListeners.delete(cb);
   }
 
   /**

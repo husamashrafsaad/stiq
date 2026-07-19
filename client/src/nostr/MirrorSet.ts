@@ -269,6 +269,8 @@ export class MirrorSet {
   private readonly syncListeners = new Set<() => void>();
   private readonly subErrorListeners = new Set<(err: {subId: string; message: string}) => void>();
   private readonly noticeListeners = new Set<(message: string) => void>();
+  /** Forwarded from the PRIMARY child only — scoped subs live on the primary (subscribeScoped). */
+  private readonly subscribedListeners = new Set<() => void>();
 
   constructor(primarySocket: RelaySocket, store: EventStore, opts: MirrorSetOptions) {
     this.store = store;
@@ -446,6 +448,13 @@ export class MirrorSet {
     return () => this.noticeListeners.delete(cb);
   }
 
+  /** Fires after the primary (or a promoted replacement) sends its subscription plan on an OPEN
+   *  socket — the moment scoped subs must be (re)opened to stick (see RelayClient.onSubscribed). */
+  onSubscribed(cb: () => void): () => void {
+    this.subscribedListeners.add(cb);
+    return () => this.subscribedListeners.delete(cb);
+  }
+
   isSynced(): boolean {
     return this.primary.client.isSynced() || this.secondaries.some(s => s.client.isSynced());
   }
@@ -490,6 +499,15 @@ export class MirrorSet {
       }),
     );
     entry.unsubs.push(entry.client.onSynced(() => this.handleChildSynced(entry)));
+    entry.unsubs.push(
+      // Guarded at FIRE time (not wiring time) so a secondary that gets promoted mid-session starts
+      // forwarding, while a reconcile-only secondary's plan send never triggers a scoped resubscribe
+      // (those REQs would land on the primary and just churn duplicate frames over Tor).
+      entry.client.onSubscribed(() => {
+        if (!entry.isPrimary && !entry.isPromoted) return;
+        for (const cb of this.subscribedListeners) cb();
+      }),
+    );
   }
 
   /** Forward every child's newly-stored event once (store.has dedup already guarantees "once per id"

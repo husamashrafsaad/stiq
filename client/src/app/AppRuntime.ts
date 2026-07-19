@@ -3263,15 +3263,12 @@ export class AppRuntime {
       void this.deliver(event);
     }
 
-    // 3. Re-open scoped subscriptions for every group we belong to. Group state is off-firehose,
-    //    so without this the relay never re-streams our groups' 39002 member lists and they
-    //    vanish from the UI after a reconnect/restart.
-    this.resubscribeGroups();
-    // 3b. Re-open the scoped subscription for any channel view currently on screen. The plan's
-    //     standing `channels` sub already covers channels we're IN, but sendSubscribe() drops every
-    //     scoped sub on reconnect — so an open UNJOINED channel (opened from a profile / embed /
-    //     deep link) would go silent mid-read without this. No-op with SCOPED_CHANNEL_SYNC off.
-    this.resubscribeChannels();
+    // 3. Scoped subscriptions (groups + open channels) are re-opened from onRelaySubscribed(), NOT
+    //    here: this method runs at relay CONSTRUCTION time, before the Tor socket has opened, and
+    //    RelayClient.sendSubscribe() resets knownSubIds to the plan's subs the moment it does open —
+    //    wiping any scoped sub registered from here. That silent wipe is exactly why an accepted
+    //    join request never resolved on the requester's device: the fresh 39002 had no surviving
+    //    subscription to arrive on until the user happened to open a group view.
 
     // 4. Negotiate the relay's advertised capabilities (NIP-11 + stiq-capabilities) ONCE per
     //    connect, so cross-process invariants (today the NIP-29 gate; later PoW/domain-sep/kinds)
@@ -3291,6 +3288,22 @@ export class AppRuntime {
         log.warn('caps', 'relay capability fetch failed; keeping fallback', err);
       }
     }
+  }
+
+  /**
+   * Call when the relay has actually SENT its subscription plan on an open socket (the host wires
+   * this to MirrorSet.onSubscribed). This is the only moment a scoped sub can be (re)opened and
+   * survive — sendSubscribe() just reset the client's sub registry to the plan's subs, dropping
+   * every scoped sub from any earlier connection (or from a too-early onRelayConnected()).
+   *
+   * Re-opens the scoped subscription for every joined/requested group (their 39000-39004 state,
+   * chat, and raw 9021s are all off-firehose — without this a fresh connect never streams them, so
+   * an approval granted while this device was away would leave the requester stuck "pending"
+   * forever) and for any channel view currently on screen (see resubscribeChannels).
+   */
+  onRelaySubscribed(): void {
+    this.resubscribeGroups();
+    this.resubscribeChannels();
   }
 
   /**

@@ -87,13 +87,14 @@ describe('AppRuntime — channel-scoped subscription plumbing (bug 8)', () => {
     // RelayClient.sendSubscribe() resets knownSubIds to the plan's subs on every (re)connect, so a
     // scoped sub does not survive it. A JOINED channel recovers automatically (the plan re-emits the
     // standing `channels` sub), but an open UNJOINED channel is carried by nothing else — without
-    // resubscribeChannels its view would stop updating mid-read and never recover.
+    // resubscribeChannels its view would stop updating mid-read and never recover. The trigger is
+    // onRelaySubscribed (fired AFTER sendSubscribe's reset), never onRelayConnected (pre-open).
     const {runtime, chatSubs} = await enrolledRuntime();
     runtime.openChannel('30311:owner:c1');
     runtime.openChannel('30311:owner:c2');
     chatSubs.length = 0;
 
-    await runtime.onRelayConnected();
+    runtime.onRelaySubscribed();
 
     expect(chatSubs.sort()).toEqual(['30311:owner:c1', '30311:owner:c2']);
   });
@@ -104,7 +105,7 @@ describe('AppRuntime — channel-scoped subscription plumbing (bug 8)', () => {
     runtime.closeChannel('30311:owner:c1');
     chatSubs.length = 0;
 
-    await runtime.onRelayConnected();
+    runtime.onRelaySubscribed();
 
     expect(chatSubs).toEqual([]);
   });

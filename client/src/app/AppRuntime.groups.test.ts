@@ -134,11 +134,13 @@ describe('AppRuntime NIP-29 group actions', () => {
     expect(subscribed).toContain(groupId);
   });
 
-  it('joined groups are re-subscribed on every relay (re)connect', async () => {
+  it('joined groups are re-subscribed when each (re)connect sends its plan (onRelaySubscribed)', async () => {
+    // onRelaySubscribed — NOT onRelayConnected — is the resubscribe moment: onRelayConnected runs at
+    // relay construction, pre-open, and sendSubscribe()'s registry reset would wipe subs made there.
     const {runtime, subscribed} = await enrolledRuntime();
     const groupId = await runtime.createGroup({name: 'Persisted'});
     subscribed.length = 0; // clear the create-time subscribe
-    await runtime.onRelayConnected();
+    runtime.onRelaySubscribed();
     expect(subscribed).toContain(groupId);
   });
 
@@ -148,7 +150,7 @@ describe('AppRuntime NIP-29 group actions', () => {
     await runtime.leaveGroup(groupId);
     expect(unsubscribed).toContain(groupId);
     subscribed.length = 0;
-    await runtime.onRelayConnected();
+    runtime.onRelaySubscribed();
     expect(subscribed).not.toContain(groupId);
   });
 

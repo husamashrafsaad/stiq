@@ -2671,6 +2671,10 @@ function App(): React.JSX.Element {
           // disconnected handler and the effect cleanup), exactly like onSynced/onSeen/onEvent.
           relay.onSubError(err => runtime.handleSubError(err));
           relay.onNotice(msg => runtime.handleNotice(msg));
+          // Scoped group/channel subs must be (re)opened AFTER the socket opens and the plan's
+          // sendSubscribe() has reset the sub registry — never from onRelayConnected below, which
+          // runs right now, pre-open, and whose scoped subs the reset would silently wipe.
+          relay.onSubscribed(() => runtime.onRelaySubscribed());
           // Retry the enrollment bind AND any posts that failed to send while offline, so a
           // post made before the relay was up still gets published once it connects.
           void runtime.onRelayConnected();
