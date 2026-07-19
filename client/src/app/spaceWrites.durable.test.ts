@@ -25,8 +25,9 @@ import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
-import {SpaceWallet} from '../blind/spaceWallet';
+import {makePoolWallet} from '../blind/tokenPool';
 import {newTokenKeypair} from '../blind/holderProof';
+import {Purpose} from '../contracts';
 import {Kind} from '../nostr/events';
 import {GroupKind} from '../channels/groups';
 import {decodeNameHeader} from '../profile/displayName';
@@ -84,7 +85,7 @@ async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
 /** Seed the active community's SPACE-WRITE wallet (a pool distinct from posting/read/media) so a
  *  channel/group write's own bound-npub signature can spend a space-write token. */
 async function seedSpaceWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
-  const wallet = new SpaceWallet(secure, await slotIdFor(secure), ISSUER_FP);
+  const wallet = makePoolWallet(Purpose.SpaceWrite, secure, await slotIdFor(secure), ISSUER_FP);
   await wallet.add(
     0,
     Array.from({length: n}, () => {

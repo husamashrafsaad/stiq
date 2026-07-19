@@ -26,9 +26,10 @@ import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr
 import {Enrollment, type Session} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
-import {SpaceWallet} from '../blind/spaceWallet';
+import {makePoolWallet} from '../blind/tokenPool';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
 import {newTokenKeypair} from '../blind/holderProof';
+import {Purpose} from '../contracts';
 import {Kind} from '../nostr/events';
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import type {Community} from '../onboarding/community';
@@ -98,7 +99,7 @@ async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
 /** Seed the active community's SPACE-WRITE wallet so a group reaction's bearer/pre-sign spend or a
  *  DM reaction's token attach can spend a space-write token. */
 async function seedSpaceWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
-  const wallet = new SpaceWallet(secure, await slotIdFor(secure), ISSUER_FP);
+  const wallet = makePoolWallet(Purpose.SpaceWrite, secure, await slotIdFor(secure), ISSUER_FP);
   await wallet.add(
     0,
     Array.from({length: n}, () => {

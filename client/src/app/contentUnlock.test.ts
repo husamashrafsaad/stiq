@@ -26,7 +26,8 @@ import {MockBlindRsa} from '../onboarding/blindrsa';
 import {communityId} from '../communities/communityStore';
 import {EpochWallet, walletKeyFingerprint} from '../blind/wallet';
 import {newTokenKeypair} from '../blind/holderProof';
-import {ReadWallet} from '../blind/readWallet';
+import {makePoolWallet} from '../blind/tokenPool';
+import {Purpose} from '../contracts';
 import {isSealedContent} from '../blind/blindPost';
 import {
   mintContentKey,
@@ -106,7 +107,7 @@ async function seedPostWallet(secure: InMemorySecureStorage, n = 5): Promise<voi
 
 /** Seed the active account's READ wallet (unbound, matching the runtime's rk-less read wallet). */
 async function seedReadWallet(secure: InMemorySecureStorage, n = 3): Promise<void> {
-  const wallet = new ReadWallet(secure, await slotIdFor(secure));
+  const wallet = makePoolWallet(Purpose.Read, secure, await slotIdFor(secure));
   // Read tokens are opaque bearer proofs (never sign anything), so the secret is a filler of matching width.
   await wallet.add(
     0,

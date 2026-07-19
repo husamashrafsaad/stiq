@@ -17,14 +17,13 @@ import {LockController, type UnlockOutcome} from '../lock/controller';
 import {performDuressWipe, type DuressTargets} from '../lock/duress';
 import {Identity} from '../keys/identity';
 import {EpochWallet, walletKeyFingerprint, walletStorageKeys} from '../blind/wallet';
-import {ReadWallet, readWalletStorageKeys} from '../blind/readWallet';
 import {
-  makeMediaWallets,
-  mediaWalletStorageKeys,
+  TokenPool,
+  tokenPoolStorageKeys,
   MEDIA_PURPOSES,
   type MediaPurpose,
-} from '../blind/mediaWallets';
-import {SpaceWallet, spaceWalletStorageKeys} from '../blind/spaceWallet';
+  type PoolPurpose,
+} from '../blind/tokenPool';
 import {buildSpaceTokenTags} from '../blind/spaceProofs';
 import type {Token} from '../blind/wallet';
 import {BlindSigner, BlindTokensExhausted, type MediaTokenRouter} from '../blind/blindSigner';
@@ -1048,20 +1047,19 @@ export class AppRuntime {
   private readonly outbox: Outbox;
   /** Blind-token wallet (per-post anti-spam tokens); null on builds without secure storage. */
   private wallet: EpochWallet | null = null;
-  /** Blind READ-token wallet (content-encryption meter, C7 — SHIPS DARK). A separate metered budget
-   *  from the posting wallet; only drawn/spent by unlockContentEpoch once the caps flag is on. Null
-   *  on builds without secure storage. */
-  private readWallet: ReadWallet | null = null;
-  /** The FOUR per-media blind-token budgets (asks #3/#4 — SHIP DARK), keyed by {@link MediaPurpose}:
-   *  picture/audio × write/read. Each is a separate metered pool (see ../blind/mediaWallets), rebound
-   *  to the active slot in lock-step with the posting/read wallets and only drawn/spent once token
-   *  domain separation + content sealing are on. Null on builds without secure storage. */
-  private mediaWallets: Map<MediaPurpose, EpochWallet> | null = null;
-  /** Blind SPACE-WRITE-token wallet (tokens-everywhere — SHIPS DARK). Meters bound-npub space content
-   *  (channels/groups/DMs); a separate metered pool from posting/read/media, rebound to the active
-   *  slot in lock-step and only drawn/spent once the relay advertises `space_tokens_required`. Null on
-   *  builds without secure storage. */
-  private spaceWallet: SpaceWallet | null = null;
+  /**
+   * The SIX auxiliary blind-token budgets — read (content-encryption meter, C7), the four media
+   * write/read domains (asks #3/#4), and space-write (tokens-everywhere) — pooled behind ONE
+   * purpose-indexed {@link TokenPool} (T4.2 unification of the former `ReadWallet`/`makeMediaWallets`/
+   * `SpaceWallet` shims). Each purpose stays its own fully independent metered pool under its own
+   * storage base and issuer-key fingerprint, only drawn/spent once its own gate opens
+   * (content_encryption / media_write_domains / space_tokens_required) — ships dark exactly like
+   * before. Rebound to the active slot in lock-step with the posting wallet (rebuildIdentity). The
+   * posting wallet above stays OUTSIDE the pool: it alone carries the proactive low-water top-up +
+   * on-demand draw-and-retry machinery (feedSigner/maybeRefillWallet/drawTokens), which is genuinely
+   * unique rather than a divergent copy. Null on builds without secure storage.
+   */
+  private tokenPool: TokenPool | null = null;
   /** The organizer's announced CURRENT content epoch (kind-30078 stiq:content-epoch) — the window new
    *  posts seal under (censorable reads, #4). Null until the organizer runs content sealing. Read by
    *  {@link ensureWriteEpoch} to provision the write key so seal-on-write works. */
@@ -1789,16 +1787,10 @@ export class AppRuntime {
       // Blind-posting wallet + signer. contentSigner falls back to plain npub signing until a
       // community key is loaded, so this changes nothing until a community opts into blind posting.
       this.wallet = new EpochWallet(deps.secureStorage);
-      // Read-token wallet for the C7 content-encryption meter (ships dark). Rebound per-slot in
-      // rebuildIdentity in lock-step with the posting wallet; only ever drawn/spent by
-      // unlockContentEpoch, which is gated on the caps content-encryption flag.
-      this.readWallet = new ReadWallet(deps.secureStorage);
-      // Four per-media budgets (asks #3/#4, ship dark) — rebound per-slot in rebuildIdentity in
-      // lock-step with the posting/read wallets; only drawn/spent once domain separation + sealing on.
-      this.mediaWallets = makeMediaWallets(deps.secureStorage);
-      // Space-write wallet (tokens-everywhere, dark) — rebound per-slot in rebuildIdentity in
-      // lock-step with the other wallets; only drawn/spent once the relay requires space tokens.
-      this.spaceWallet = new SpaceWallet(deps.secureStorage);
+      // The six auxiliary budgets (read / four media / space-write, T4.2 TokenPool — all ship dark).
+      // Rebound per-slot in rebuildIdentity in lock-step with the posting wallet; each purpose only
+      // ever drawn/spent once its own gate opens (content_encryption / media domain / space tokens).
+      this.tokenPool = new TokenPool(deps.secureStorage);
       this.identity.setPreSignHook(unsigned => this.spaceTokenTagsFor(unsigned));
       this.contentSigner = new BlindSigner(this.identity, this.wallet, u => this.routeMediaToken(u));
       this.pins = new PinVault(deps.secureStorage, deps.hash);
@@ -2061,22 +2053,11 @@ export class AppRuntime {
     this.wallet = this.deps.secureStorage
       ? new EpochWallet(this.deps.secureStorage, this.activeSlotId ?? '')
       : null;
-    // The C7 read-token wallet is per-account for the same reasons (each account holds its own metered
-    // read budget; two accounts in one community must not share it). Rebind it to the active slot in
-    // lock-step with the posting wallet; its K_read fingerprint is bound later in
-    // loadActiveCommunityPolicy (the single point where the active community's read key is resolved).
-    this.readWallet = this.deps.secureStorage
-      ? new ReadWallet(this.deps.secureStorage, this.activeSlotId ?? '')
-      : null;
-    // The four per-media budgets are per-account for the same reasons; rebind them to the active slot
-    // in lock-step. Their per-media issuer-key fingerprints are bound later in loadActiveCommunityPolicy.
-    this.mediaWallets = this.deps.secureStorage
-      ? makeMediaWallets(this.deps.secureStorage, this.activeSlotId ?? '')
-      : null;
-    // The space-write wallet is per-account for the same reasons; rebind it to the active slot in
-    // lock-step. Its K_spacewrite fingerprint is bound later in loadActiveCommunityPolicy.
-    this.spaceWallet = this.deps.secureStorage
-      ? new SpaceWallet(this.deps.secureStorage, this.activeSlotId ?? '')
+    // The six auxiliary budgets (read / four media / space-write) are per-account for the same
+    // reasons; rebind the whole pool to the active slot in lock-step. Their per-purpose issuer-key
+    // fingerprints are bound later in loadActiveCommunityPolicy.
+    this.tokenPool = this.deps.secureStorage
+      ? new TokenPool(this.deps.secureStorage, this.activeSlotId ?? '')
       : null;
     // Bind the private-space E2E key store to the active ACCOUNT too, so store/load/hydrate of space
     // keys read the current slot's namespace — an account never decrypts a private space that a sibling
@@ -2589,6 +2570,35 @@ export class AppRuntime {
   /** Below this many tokens an auxiliary wallet is topped up on the next sweep. */
   private static readonly AUX_LOW_WATER = 10;
 
+  /**
+   * The auxiliary sweep's worklist (T4.2 — replaces a hand-unrolled `if` per domain with a config
+   * table): one row per proactively-stocked purpose, naming its batch size and the relay-capability
+   * predicate that gates it. Enabling a new proactively-stocked purpose is adding one row here, not a
+   * new branch in {@link stockAuxiliaryWallets}. Order matches the pre-T4.2 sweep (space, then
+   * picture, then audio) so behavior/log order is unchanged.
+   */
+  private static readonly AUX_DRAW_JOBS: ReadonlyArray<{
+    purpose: PoolPurpose;
+    batch: number;
+    active: (caps: RelayCapabilities) => boolean;
+  }> = [
+    {
+      purpose: Purpose.SpaceWrite,
+      batch: AppRuntime.SPACE_DRAW_BATCH,
+      active: caps => caps.enforcedFlags.spaceTokensRequired,
+    },
+    {
+      purpose: Purpose.PictureWrite,
+      batch: AppRuntime.MEDIA_DRAW_BATCH,
+      active: caps => caps.mediaWriteDomains.picture,
+    },
+    {
+      purpose: Purpose.AudioWrite,
+      batch: AppRuntime.MEDIA_DRAW_BATCH,
+      active: caps => caps.mediaWriteDomains.audio,
+    },
+  ];
+
   /** Guards the auxiliary sweep so overlapping relay syncs / foregrounds don't stack draws. */
   private _auxStockInFlight = false;
 
@@ -2603,27 +2613,16 @@ export class AppRuntime {
     if (this._auxStockInFlight) return;
     this._auxStockInFlight = true;
     try {
-      const caps = this._relayCaps.enforcedFlags;
-      // Build the active-domain worklist. Each entry names its wallet, purpose, and batch size.
-      const jobs: {wallet: EpochWallet | null; purpose: DrawPurpose; batch: number}[] = [];
-      if (caps.spaceTokensRequired) {
-        jobs.push({wallet: this.spaceWallet, purpose: Purpose.SpaceWrite, batch: AppRuntime.SPACE_DRAW_BATCH});
-      }
-      const media = this._relayCaps.mediaWriteDomains;
-      if (media.picture) {
-        jobs.push({wallet: this.mediaWallets?.get(Purpose.PictureWrite) ?? null, purpose: Purpose.PictureWrite, batch: AppRuntime.MEDIA_DRAW_BATCH});
-      }
-      if (media.audio) {
-        jobs.push({wallet: this.mediaWallets?.get(Purpose.AudioWrite) ?? null, purpose: Purpose.AudioWrite, batch: AppRuntime.MEDIA_DRAW_BATCH});
-      }
       // Sequential (not parallel): one Tor round-trip at a time is gentler on the device and the
       // circuit, and these are background top-ups with no user waiting. Each is independently
       // low-water-gated so a well-stocked domain is skipped for free.
-      for (const job of jobs) {
-        if (!job.wallet) continue;
+      for (const job of AppRuntime.AUX_DRAW_JOBS) {
+        if (!job.active(this._relayCaps)) continue;
+        const wallet = this.tokenPool?.get(job.purpose);
+        if (!wallet) continue;
         try {
-          if ((await job.wallet.count()) >= AppRuntime.AUX_LOW_WATER) continue;
-          await this.drawForWallet(connect, job.wallet, job.purpose, job.batch);
+          if ((await wallet.count()) >= AppRuntime.AUX_LOW_WATER) continue;
+          await this.drawForWallet(connect, wallet, job.purpose, job.batch);
         } catch {
           // best-effort per domain — a later sweep retries
         }
@@ -2704,7 +2703,7 @@ export class AppRuntime {
   private async spaceTokenTagsFor(unsigned: {kind: number; content?: string; tags?: string[][]}): Promise<string[][] | null> {
     if (!this._relayCaps.enforcedFlags.spaceTokensRequired) return null;
     if (!isSpaceContentKind(unsigned)) return null;
-    if (!this.spaceWallet || !this.identity) return null;
+    if (!this.tokenPool || !this.identity) return null;
     const need = tokenCost(unsigned.content ?? '', unsigned.tags ?? [], this._relayCaps.enforcedFlags.bytesPerToken);
     const tokens = await this.spendSpaceTokens(need);
     const {pubkey} = await this.identity.info();
@@ -2721,8 +2720,8 @@ export class AppRuntime {
    * Shared by the space content pre-sign hook and the DM-wrap token attach.
    */
   private async spendSpaceTokens(need: number): Promise<Token[]> {
-    if (!this.spaceWallet) throw new Error('space wallet unavailable');
-    let tokens = await this.spaceWallet.spendMany(need);
+    if (!this.tokenPool) throw new Error('space wallet unavailable');
+    let tokens = await this.tokenPool.get(Purpose.SpaceWrite).spendMany(need);
     if (!tokens) {
       // Wallet short: draw a fresh batch over a dedicated Tor socket, then retry the spend once. The
       // connect factory throws when the relay isn't up yet — treat that as "couldn't draw" (the
@@ -2730,8 +2729,8 @@ export class AppRuntime {
       try {
         const connect = this.deps.connectForDraw;
         if (connect) {
-          await this.drawForWallet(connect, this.spaceWallet, Purpose.SpaceWrite, AppRuntime.SPACE_DRAW_BATCH);
-          tokens = await this.spaceWallet.spendMany(need);
+          await this.drawForWallet(connect, this.tokenPool.get(Purpose.SpaceWrite), Purpose.SpaceWrite, AppRuntime.SPACE_DRAW_BATCH);
+          tokens = await this.tokenPool.get(Purpose.SpaceWrite).spendMany(need);
         }
       } catch {
         // no draw socket available — fall through to the exhaustion error
@@ -2791,7 +2790,7 @@ export class AppRuntime {
     wrapPubkeyHex: string,
     weighable: {content: string; tags: string[][]},
   ): Promise<string[][]> => {
-    if (!this._relayCaps.enforcedFlags.spaceTokensRequired || !this.spaceWallet) return [];
+    if (!this._relayCaps.enforcedFlags.spaceTokensRequired || !this.tokenPool) return [];
     const need = tokenCost(weighable.content, weighable.tags, this._relayCaps.enforcedFlags.bytesPerToken);
     const tokens = await this.spendSpaceTokens(need);
     return buildSpaceTokenTags(tokens, wrapPubkeyHex);
@@ -2808,19 +2807,17 @@ export class AppRuntime {
    * media draught never blocks posting.
    */
   private routeMediaToken(unsigned: {kind: number; content?: string}): ReturnType<MediaTokenRouter> {
-    if (unsigned.kind !== KIND_MEDIA_BLOB || !this.mediaWallets) return null;
+    if (unsigned.kind !== KIND_MEDIA_BLOB || !this.tokenPool) return null;
     const domains = this._relayCaps.mediaWriteDomains;
     // Sniff the payload: a media blob's content is the base64 media buffer. Image magic ⇒ picture,
     // anything else ⇒ audio (the only two media modalities the composer produces).
     const isPicture = payloadLooksLikeImage(unsigned.content ?? '');
     if (isPicture) {
       if (!domains.picture) return null;
-      const wallet = this.mediaWallets.get(Purpose.PictureWrite);
-      return wallet ? {wallet, domain: StiqDom.Picture} : null;
+      return {wallet: this.tokenPool.get(Purpose.PictureWrite), domain: StiqDom.Picture};
     }
     if (!domains.audio) return null;
-    const wallet = this.mediaWallets.get(Purpose.AudioWrite);
-    return wallet ? {wallet, domain: StiqDom.Audio} : null;
+    return {wallet: this.tokenPool.get(Purpose.AudioWrite), domain: StiqDom.Audio};
   }
 
   /**
@@ -2862,7 +2859,7 @@ export class AppRuntime {
     if (!Number.isInteger(epoch) || epoch < 0) return {ok: false, error: 'invalid content epoch'};
     // Already unlocked (or unlocked by a concurrent tap) — idempotent success, no token burned.
     if (hasContentEpochKey(epoch)) return {ok: true};
-    if (!this.identity || !this.readWallet || !this.communities) {
+    if (!this.identity || !this.tokenPool || !this.communities) {
       return {ok: false, error: 'not enrolled'};
     }
     // Capture the paying account BEFORE the long Tor round-trips below, so an account switch mid-unlock
@@ -2875,12 +2872,12 @@ export class AppRuntime {
 
     // One read token: spend from the wallet, drawing a fresh batch over Tor when it is empty (the
     // read wallet is stocked lazily on first unlock, unlike the posting wallet's proactive top-up).
-    let token = await this.readWallet.spend();
+    let token = await this.tokenPool.get(Purpose.Read).spend();
     if (!token) {
       const credential = await this.identity.credential();
       if (!credential) return {ok: false, error: 'no membership credential'};
       // F10: resume any batch a prior kill left staged before drawing a fresh read batch.
-      await this.resumeStagedDraw(Purpose.Read, this.readWallet, connect);
+      await this.resumeStagedDraw(Purpose.Read, this.tokenPool.get(Purpose.Read), connect);
       const drawEpoch = currentEpoch();
       // Censorable reads (#4): under read-auth enforcement, prove our npub on the read draw so the
       // organizer can refuse a read-REVOKED member. A member-signed reader-auth (kind KIND_READ_AUTH)
@@ -2927,9 +2924,9 @@ export class AppRuntime {
         if (!drawn.timedOut) await this.clearStagedDraw(Purpose.Read);
         return {ok: false, error: drawn.error};
       }
-      await this.readWallet.add(drawEpoch, drawn.tokens);
+      await this.tokenPool.get(Purpose.Read).add(drawEpoch, drawn.tokens);
       await this.clearStagedDraw(Purpose.Read);
-      token = await this.readWallet.spend();
+      token = await this.tokenPool.get(Purpose.Read).spend();
       if (!token) return {ok: false, error: 'no read tokens available (organizer allowance spent)'};
     }
 
@@ -3348,7 +3345,7 @@ export class AppRuntime {
     // Bind the read wallet to the active community's K_read fingerprint so a K_read rotation /
     // domain-sep cutover self-heals the same way the posting wallet does (discard the stale batch,
     // redraw on the next unlock). Absent read key ⇒ undefined ⇒ reconciliation disabled. (Dark today.)
-    this.readWallet?.setKeyFingerprint(this.activeReadKeyFp);
+    this.tokenPool?.setKeyFingerprint(Purpose.Read, this.activeReadKeyFp);
     // T1.4/F6: track the two media WRITE-issuer fingerprints the relay actually verifies (matching
     // mediaWriteDomains / the `stiq_dom` picture|audio vocabulary) so C5 can catch a stale key on
     // these domains too. Media-READ has no consumption path anywhere (F12) and stays out of scope.
@@ -3361,7 +3358,7 @@ export class AppRuntime {
     // use). Each falls back to the enrollment key when the community carries no key for that media
     // domain (single-key deployment), matching how the draw blinds. Absent ⇒ undefined ⇒ reconciliation
     // off. Dark today (nothing draws/spends these until sealing is on).
-    if (this.mediaWallets) {
+    if (this.tokenPool) {
       const mediaKeyByPurpose: Record<MediaPurpose, string | undefined> = {
         [Purpose.PictureWrite]: pictureKey,
         [Purpose.PictureRead]: active?.picReadIssuerPublicKey ?? active?.issuerPublicKey,
@@ -3370,14 +3367,14 @@ export class AppRuntime {
       };
       for (const purpose of MEDIA_PURPOSES) {
         const key = mediaKeyByPurpose[purpose];
-        this.mediaWallets.get(purpose)?.setKeyFingerprint(key ? walletKeyFingerprint(key) : undefined);
+        this.tokenPool.setKeyFingerprint(purpose, key ? walletKeyFingerprint(key) : undefined);
       }
     }
     // Bind the space-write wallet to K_spacewrite the same way (fall back to the enrollment key for a
     // single-key deployment). Dark today (nothing draws/spends it until the relay requires space tokens).
     const spaceKey = active?.spaceWriteIssuerPublicKey ?? active?.issuerPublicKey;
     this.activeSpaceWriteKeyFp = spaceKey ? walletKeyFingerprint(spaceKey) : undefined;
-    this.spaceWallet?.setKeyFingerprint(this.activeSpaceWriteKeyFp);
+    this.tokenPool?.setKeyFingerprint(Purpose.SpaceWrite, this.activeSpaceWriteKeyFp);
     this.verifyCommunityProvisioning();
   }
 
@@ -8367,22 +8364,13 @@ export class AppRuntime {
     await rm(w.tokens);
     await rm(w.epoch);
     await rm(w.keyfp);
-    // Blind READ-token wallet (C7 content-encryption meter, ships dark — usually empty).
-    const rw = readWalletStorageKeys(slotId);
-    await rm(rw.tokens);
-    await rm(rw.epoch);
-    await rm(rw.keyfp);
-    // The four per-media budgets (asks #3/#4, ship dark — usually empty). Same three keys each.
-    for (const mw of mediaWalletStorageKeys(slotId)) {
-      await rm(mw.tokens);
-      await rm(mw.epoch);
-      await rm(mw.keyfp);
+    // The six auxiliary budgets (read / four media / space-write — T4.2 TokenPool, ship dark, usually
+    // empty). Same three keys (tokens/epoch/keyfp) each; one loop over every pooled purpose.
+    for (const keys of tokenPoolStorageKeys(slotId)) {
+      await rm(keys.tokens);
+      await rm(keys.epoch);
+      await rm(keys.keyfp);
     }
-    // Space-write wallet (tokens-everywhere, ships dark — usually empty). Same three keys.
-    const sw = spaceWalletStorageKeys(slotId);
-    await rm(sw.tokens);
-    await rm(sw.epoch);
-    await rm(sw.keyfp);
     await rm(outboxKey(slotId)); // pending optimistic sends
     await rm(pendingComposeKey(slotId)); // durable recovery queue of token-exhausted compose intents
     await rm(pictureSpendKey(slotId)); // picture-allowance spend
@@ -8458,11 +8446,7 @@ export class AppRuntime {
     // community. Clear defensively so any stray state under this slot id is gone before the
     // post-enrollment top-up draws a fresh batch under the new credential.
     await this.wallet?.clear();
-    await this.readWallet?.clear(); // read-token budget (C7, dark) — never inherit a sibling's stash
-    if (this.mediaWallets) {
-      for (const w of this.mediaWallets.values()) await w.clear(); // media budgets (dark), same rule
-    }
-    await this.spaceWallet?.clear(); // space-write budget (dark) — never inherit a sibling's stash
+    await this.tokenPool?.clearAll(); // the six auxiliary budgets (dark) — never inherit a sibling's stash
     // Enroll writes the secret key + credential + relay under the slot's namespace.
     await this.identity!.enroll(session.secretKey, session.relayUrl, session.credential);
     await this.keyRing?.addSlot(slot); // registers the slot AND marks it active

@@ -54,7 +54,7 @@ import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS, Purpose} fro
 import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import {newTokenKeypair} from './holderProof';
 import type {Token} from './wallet';
-import type {MediaPurpose} from './mediaWallets';
+import type {MediaPurpose} from './tokenPool';
 
 // Draw request/response kinds are owned by the contract module; re-exported for existing importers.
 export {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE};
