@@ -539,14 +539,20 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         {coverMode === 'image' && (
           <>
             <Pressable
-              onPress={() => setPicOpen(true)}
+              onPress={() => {
+                if (pictureRules?.allow) setPicOpen(true);
+              }}
               style={s.imageDrop}
               accessibilityRole="button"
               accessibilityLabel={coverImage ? 'Replace the cover image' : 'Choose an image'}>
               <Text style={s.imageDropGlyph}>🖼️</Text>
               <Text style={s.imageDropTitle}>{coverImage ? 'Image attached' : 'Choose an image'}</Text>
               <Text style={s.imageDropSub}>
-                {coverImage ? 'Tap to replace — opens the pixel studio' : 'Opens the pixel studio — same as pictures in a post'}
+                {!pictureRules?.allow
+                  ? 'Pictures are switched off in this community'
+                  : coverImage
+                  ? 'Tap to replace — opens the pixel studio'
+                  : 'Opens the pixel studio — same as pictures in a post'}
               </Text>
             </Pressable>
             {coverImage ? (
