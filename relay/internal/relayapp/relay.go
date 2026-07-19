@@ -69,6 +69,21 @@ func (r *Reloader) Apply(cfg config.Config) {
 	// space_tokens_required (tokens-everywhere) is likewise a static config.json flag, reloadable so
 	// the operator can flip space-token enforcement on via SIGHUP once the fleet updates. Dark (false).
 	r.m.UpdateSpaceTokensRequired(cfg.SpaceTokensRequired)
+	// space_write_issuer_public_keys is static too, but the VERIFYING key set was historically loaded
+	// only at construction — so a SIGHUP that flipped space_tokens_required ON left the relay
+	// ADVERTISING the requirement (capabilities read the fresh config below) while its ENFORCEMENT had
+	// zero issuer keys in memory: the advertise-vs-enforce divergence. Re-parse + reload the keys here
+	// so the two can never disagree across a SIGHUP-only activation. A parse failure keeps the
+	// previously-loaded keys (log + skip) rather than dropping them — a bad reload must not brick
+	// verification — and an empty list is left to a full restart, mirroring New() (which only sets when
+	// non-empty; the dark default is nil).
+	if len(cfg.SpaceWriteIssuerPublicKeys) > 0 {
+		if issuers, err := config.ParseIssuerKeys(cfg.SpaceWriteIssuerPublicKeys); err != nil {
+			log.Printf("relay: SIGHUP reload of space_write_issuer_public_keys failed, keeping previous keys: %v", err)
+		} else {
+			r.m.UpdateSpaceWriteIssuers(issuers)
+		}
+	}
 	// Retain the freshly-loaded config so the NIP-11 capabilities builder reflects this reload
 	// (blind_required / bytes_per_token / organizer_pubkeys / issuer keys). Store a copy so a later
 	// caller mutation can't race concurrent Config() readers.

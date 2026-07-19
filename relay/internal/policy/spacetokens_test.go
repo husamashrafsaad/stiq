@@ -236,6 +236,26 @@ func TestSpaceTokensFlagWithoutKeysDoesNotEnforce(t *testing.T) {
 	}
 }
 
+// SIGHUP hot-reload of the space-write issuer keys (Reloader.Apply → UpdateSpaceWriteIssuers) must
+// bring enforcement live WITHOUT a full restart, so the enforced gate can never lag the advertised
+// space_tokens_required capability (read from the fresh config). Before the reload the flag is on but
+// no keys are in memory, so a tokenless space write stays dark (admitted — the flag-without-keys
+// case above); after the reload it is rejected exactly as a fully-provisioned relay would.
+func TestSpaceWriteIssuersHotReloadEnablesEnforcement(t *testing.T) {
+	pk := memberPubkey(t)
+	m, _ := spaceGateMembership(t, pk)
+	m.SetSpaceTokensRequired(true) // flag flipped via SIGHUP; keys not yet loaded into the process
+	if reject, msg := m.RejectEvent(context.Background(), tokenless(9, pk)); reject {
+		t.Fatalf("flag without keys must stay dark before the hot-reload: %s", msg)
+	}
+	// The SIGHUP now (re)loads the space-write issuer keys into the running process.
+	spaceSk := testIssuer(t)
+	m.UpdateSpaceWriteIssuers([]*rsa.PublicKey{&spaceSk.PublicKey})
+	if reject, _ := m.RejectEvent(context.Background(), tokenless(9, pk)); !reject {
+		t.Fatal("a tokenless space write must be rejected once the issuer keys are hot-reloaded")
+	}
+}
+
 // Token-tagged space kinds with NO space keys configured stay rejected (as the blind-path kind
 // gate rejected them before this feature) — junk tokens can never ride along for the rate-limiter
 // exemption.

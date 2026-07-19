@@ -224,6 +224,8 @@ export interface MainScreenProps {
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
   /** React to a DM message (by its shared rumor id) with an emoji. */
   onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
+  /** Retry a failed ('✕') DM by its echo id. */
+  onRetryDm?: (peer: string, echoId: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   /** Create a channel; returns its coordinate so the create flow can navigate straight into it. */
   onCreateChannel: (meta: ChannelMetadata) => Promise<string | null> | void;
@@ -570,6 +572,7 @@ export function MainScreen({
   onPromoteChannelPost,
   onSendDm,
   onReactDm,
+  onRetryDm,
   onVote,
   onCreateChannel,
   onPostToChannel,
@@ -1783,6 +1786,7 @@ export function MainScreen({
         peerNpub={openConversation.peerNpub}
         onSend={(text, replyTo) => onSendDm(openConversation.peer, text, replyTo)}
         onReact={onReactDm ? (rid, emoji) => onReactDm(openConversation.peer, rid, emoji) : undefined}
+        onRetry={onRetryDm ? echoId => onRetryDm(openConversation.peer, echoId) : undefined}
         onBack={closeOpenPeerView}
         onOpenProfile={onGetProfile ? () => setOpenProfile(onGetProfile(openConversation.peer)) : undefined}
         onLookupEvent={onGetEvent}

@@ -35,6 +35,7 @@ import {extractInlinePictures} from '../../feed/picture';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
+import {calmRejection} from '../../feed/rejectionMessages';
 import type {GradientSpec} from '../../media/gradient';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 
@@ -55,6 +56,8 @@ export interface ConversationViewProps {
   onSend: (text: string, replyTo?: string) => void;
   /** React to a message by its shared rumor id with an emoji (⋯ → any emoji). */
   onReact?: (targetRumorId: string, emoji: string) => void;
+  /** Retry a failed ('✕') outgoing message by its echo id (peer already bound; see AppRuntime.retryDm). */
+  onRetry?: (echoId: string) => void;
   onBack?: () => void;
   /** Open the peer's profile — shown as a "View profile" row in the DM detail sheet. Omit to hide it. */
   onOpenProfile?: () => void;
@@ -106,6 +109,7 @@ export function ConversationView({
   getPeerGradient,
   onSend,
   onReact,
+  onRetry,
   onBack,
   onOpenProfile,
   onLookupEvent,
@@ -361,6 +365,7 @@ export function ConversationView({
               onBeginReply={blocked ? undefined : beginReply}
               onOpenMenu={onReact && !blocked ? openReactMenu : undefined}
               onReactTo={onReact && !blocked ? onReact : undefined}
+              onRetry={onRetry && !blocked ? onRetry : undefined}
               onShowReactors={showReactors}
               onLookupEvent={lookupEvent}
               onOpenNostrPost={onOpenNostrPost}
@@ -554,6 +559,7 @@ const DmRow = React.memo(function DmRow({
   onBeginReply,
   onOpenMenu,
   onReactTo,
+  onRetry,
   onShowReactors,
   onLookupEvent,
   onOpenNostrPost,
@@ -569,6 +575,7 @@ const DmRow = React.memo(function DmRow({
   onBeginReply?: (msg: DirectMessage) => void;
   onOpenMenu?: (msg: DirectMessage) => void;
   onReactTo?: (targetRumorId: string, emoji: string) => void;
+  onRetry?: (echoId: string) => void;
   onShowReactors?: (msg: DirectMessage) => void;
   /** #12 — resolve/open a nostr: embed referenced inline in the message body. Same names as RichText. */
   onLookupEvent?: (id: string) => NostrEventSummary | null;
@@ -594,6 +601,7 @@ const DmRow = React.memo(function DmRow({
       onReply={onBeginReply ? () => onBeginReply(item) : undefined}
       onMenu={onOpenMenu ? () => onOpenMenu(item) : undefined}
       onReact={onReactTo ? emoji => onReactTo(item.rumorId, emoji) : undefined}
+      onRetry={onRetry ? () => onRetry(item.id) : undefined}
       onShowReactors={onShowReactors && item.reactions?.length ? () => onShowReactors(item) : undefined}
       onLookupEvent={onLookupEvent}
       onOpenNostrPost={onOpenNostrPost}
@@ -621,6 +629,7 @@ const DmBubble = React.memo(function DmBubble({
   onReply,
   onMenu,
   onReact,
+  onRetry,
   onShowReactors,
   onLookupEvent,
   onOpenNostrPost,
@@ -634,6 +643,7 @@ const DmBubble = React.memo(function DmBubble({
   onReply?: () => void;
   onMenu?: () => void;
   onReact?: (emoji: string) => void;
+  onRetry?: () => void;
   onShowReactors?: () => void;
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   onOpenNostrPost?: (id: string) => void;
@@ -645,6 +655,13 @@ const DmBubble = React.memo(function DmBubble({
     item.status === 'sending' ? '·' :
     item.status === 'failed' ? '✕' :
     item.status === 'sent' ? '✓' : '';
+  // A failed send now shows WHY + a Retry (the thread had no retry before). The raw seal/relay reason
+  // is mapped to calm copy here at render (calmRejection), matching how posts surface Outbox.reasons().
+  const failReason = (() => {
+    if (item.status !== 'failed' || !item.failureReason) return '';
+    const calm = calmRejection(item.failureReason);
+    return [calm.text, calm.nextStep].filter(Boolean).join(' ');
+  })();
   return (
     <SwipeToReply onReply={onReply ?? (() => {})} enabled={!!onReply}>
       <View>
@@ -662,8 +679,22 @@ const DmBubble = React.memo(function DmBubble({
           senderGradient={mine ? undefined : peerGradient}
           senderSeed={mine ? undefined : peerSeed}
         />
-        {mine && statusIcon ? (
-          <Text style={[s.status, item.status === 'failed' && s.statusFailed]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{statusIcon}</Text>
+        {mine && item.status === 'failed' ? (
+          <View style={s.failedBlock}>
+            <View style={s.failedRow}>
+              <Text style={s.statusFailed} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕ failed</Text>
+              {onRetry ? (
+                <Pressable onPress={onRetry} hitSlop={8} accessibilityRole="button">
+                  <Text style={s.retryLink} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Retry</Text>
+                </Pressable>
+              ) : null}
+            </View>
+            {failReason ? (
+              <Text style={s.failReason} numberOfLines={2} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{failReason}</Text>
+            ) : null}
+          </View>
+        ) : mine && statusIcon ? (
+          <Text style={s.status} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{statusIcon}</Text>
         ) : null}
       </View>
     </SwipeToReply>
@@ -849,7 +880,11 @@ const s = StyleSheet.create({
     paddingHorizontal: space.lg,
   },
   status: {alignSelf: 'flex-end', fontSize: 10, color: colors.textMuted, marginTop: 1, marginRight: 2},
-  statusFailed: {color: colors.danger},
+  statusFailed: {color: colors.danger, fontSize: 11, fontWeight: weight.bold},
+  failedBlock: {alignSelf: 'flex-end', alignItems: 'flex-end', maxWidth: '82%', marginTop: 1, marginRight: 2},
+  failedRow: {flexDirection: 'row', alignItems: 'center'},
+  retryLink: {color: colors.accent, fontSize: 11, fontWeight: weight.bold, marginLeft: 10},
+  failReason: {color: colors.textMuted, fontSize: 10, textAlign: 'right', marginTop: 1},
 
   // Composer
   replyBar: {paddingHorizontal: 12, paddingTop: 8, borderTopWidth: 1, borderTopColor: colors.border},

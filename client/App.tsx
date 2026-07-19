@@ -3344,6 +3344,11 @@ function App(): React.JSX.Element {
       onReactDm={(peer, targetRumorId, emoji) => {
         runWrite(runtimeRef.current?.reactToDM(peer, targetRumorId, emoji));
       }}
+      onRetryDm={(peer, echoId) => {
+        // Fire-and-forget like onCancelSend: retryDm never rejects (sendDM's contract), so there is
+        // nothing for runWrite to surface — the DmBubble already shows the ✕/reason/Retry inline.
+        void runtimeRef.current?.retryDm(peer, echoId);
+      }}
       onVote={(postId, authorPubkey, direction) => {
         // Blind writes refill tokens transparently; if a ✦ tap still fails (offline / mint down),
         // runWrite surfaces the neutral connectivity message so it is never a silent no-op.

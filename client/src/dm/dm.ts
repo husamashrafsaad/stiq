@@ -43,6 +43,18 @@ export interface DirectMessage {
   createdAt: number;
   /** Delivery status slot — populated by the DM backend when available. */
   status?: 'sending' | 'sent' | 'failed';
+  /**
+   * Human-facing reason a failed ('✕') send did not go through — the RAW seal/relay message, mapped
+   * to calm copy at render via calmRejection (like Outbox.reasons() for posts). Set on a pre-relay
+   * seal/token/PoW failure (sendDM) or a relay rejection (deliver→syncDmEcho); cleared when the send
+   * later reaches 'sent'. Absent ⇒ no failure detail to show.
+   */
+  failureReason?: string;
+  /**
+   * The space-invite wire payload this echo carried, if any (see inviteToSpace). Retained so a Retry
+   * re-sends a faithful invite (grant + card), not a bare text message. Absent for a plain DM.
+   */
+  inviteWire?: string;
   /** Rumor id of the message this one replies to (from the inner rumor's `e` tag), if any. */
   replyTo?: string;
   /**

@@ -2560,6 +2560,11 @@ const server = createServer(async (req, res) => {
         }
         writeRelayConfig(cfg);
         const reloaded = await reloadRelay();
+        // Re-broadcast the issuer keys the moment enforcement changes so every already-enrolled member
+        // holds the space-write / media key the newly-enabled gate now demands — existing members never
+        // got it in their join code, and without it every gated write would fail. Best-effort; the flip
+        // itself already succeeded.
+        publishTokenKeys().catch(e => console.error('[organizer] token-keys publish failed:', e?.message || e));
         return json(res, {ok: true, reloaded, state: buildActivationState()});
       } catch (e) {
         return fail(res, e, e && e.code === 'EACCES' ? 500 : 400);
@@ -2988,6 +2993,35 @@ async function publishContentEpoch() {
   }));
   const result = await publish(event, RELAY_WS);
   if (!result.ok) console.error('[organizer] content-epoch publish failed:', result.message);
+}
+
+// Publish the community's issuer PUBLIC keys on boot so ALREADY-ENROLLED members converge to any
+// purpose key added after they enrolled — notably swk/space-write. Fire-and-forget; never blocks
+// startup.
+publishTokenKeys().catch(e => console.error('[organizer] token-keys publish failed:', e?.message || e));
+// Broadcast every purpose-specific issuer PUBLIC key as a kind-30078 config doc (d=stiq:token-keys),
+// applied by the client like any other org-config d-tag. WHY: an issuer key used to reach a member
+// ONLY inside their join code, parsed once at enrollment. When a new purpose key is added later
+// (swk shipped after most members enrolled), every existing member has that field undefined, so their
+// space-write draw silently mis-blinds under the enrollment key and every channel/group/DM write is
+// rejected once space_tokens_required is on. This lets the fleet converge WITHOUT re-enrolling. The
+// keys are PUBLIC (already shipped in join codes) — safe to publish. Only meaningful under domain
+// separation; with it off every purpose key equals the enrollment key and members already fall back
+// to it correctly, so there is nothing to distribute.
+async function publishTokenKeys() {
+  if (!TOKEN_DOMAIN_SEP) return;
+  const event = signConfig('stiq:token-keys', [], JSON.stringify({
+    v: 1,
+    pk: postKey.pubB64,
+    rk: readKey.pubB64,
+    pwk: picWriteKey.pubB64,
+    prk: picReadKey.pubB64,
+    awk: audWriteKey.pubB64,
+    ark: audReadKey.pubB64,
+    swk: spaceWriteKey.pubB64,
+  }));
+  const result = await publish(event, RELAY_WS);
+  if (!result.ok) console.error('[organizer] token-keys publish failed:', result.message);
 }
 
 // Drive epoch rotation from the relay firehose: count sealed posts and roll K_E every

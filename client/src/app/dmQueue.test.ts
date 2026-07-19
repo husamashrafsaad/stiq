@@ -20,6 +20,7 @@ import type {AppRuntimeDeps} from './AppRuntime';
 import type {Session} from '../onboarding/enrollment';
 import type {SecureStorage} from '../keys/keystore';
 import type {EventStore} from '../nostr/store';
+import type {DirectMessage} from '../dm/dm';
 
 const identityHash = async (d: Uint8Array) => d;
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
@@ -59,6 +60,20 @@ function sentStatus(runtime: AppRuntime, text: string): string | undefined {
     if (m) return m.status;
   }
   return undefined;
+}
+
+/** The whole sent-DM echo with the given text (for its id / failureReason), as the UI would read it. */
+function sentMsg(runtime: AppRuntime, text: string): DirectMessage | undefined {
+  for (const c of runtime.getSnapshot().inbox) {
+    const m = c.messages.find(msg => msg.text === text);
+    if (m) return m;
+  }
+  return undefined;
+}
+
+/** Count our own echoes with the given text — asserts a retry didn't leave a duplicate behind. */
+function sentCount(runtime: AppRuntime, text: string): number {
+  return runtime.getSnapshot().inbox.flatMap(c => c.messages).filter(m => m.text === text).length;
 }
 
 function makeRuntime(
@@ -150,5 +165,94 @@ describe('DM send path (offline queue + retry)', () => {
     await flush();
     expect(sentStatus(rt2, 'queued across restart')).toBe('sent');
     rt2.dispose();
+  });
+
+  it('records a human-facing failureReason on a relay rejection (so the ✕ can explain itself)', async () => {
+    const runtime = makeRuntime(new InMemorySecureStorage(), new InMemoryEventStore(), async () => ({
+      accepted: false,
+      message: 'blocked: this community requires a space token for this content',
+    }));
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    stubSeal(runtime);
+    const peerPk = getPublicKey(generateSecretKey());
+
+    await runtime.sendDM(peerPk, 'why did it fail');
+    await flush();
+    const msg = sentMsg(runtime, 'why did it fail');
+    expect(msg?.status).toBe('failed');
+    // The RAW relay message is stored on the echo; the bubble maps it to calm copy at render.
+    expect(msg?.failureReason).toBe('blocked: this community requires a space token for this content');
+    runtime.dispose();
+  });
+
+  it('retryDm re-delivers a relay-rejected DM via the outbox (wrap exists) → sent', async () => {
+    let reject = true;
+    const runtime = makeRuntime(new InMemorySecureStorage(), new InMemoryEventStore(), async () =>
+      reject ? {accepted: false, message: 'blocked: rejected'} : {accepted: true, message: 'ok'},
+    );
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    stubSeal(runtime);
+    const peerPk = getPublicKey(generateSecretKey());
+
+    await runtime.sendDM(peerPk, 'retry me');
+    await flush();
+    const failed = sentMsg(runtime, 'retry me');
+    expect(failed?.status).toBe('failed');
+
+    // The relay recovers; a Retry tap re-delivers the SAME queued wrap (id === the outbox key).
+    reject = false;
+    await runtime.retryDm(peerPk, failed!.id);
+    await flush();
+    expect(sentStatus(runtime, 'retry me')).toBe('sent');
+    expect(sentMsg(runtime, 'retry me')?.failureReason).toBeUndefined(); // cleared on success
+    expect(sentCount(runtime, 'retry me')).toBe(1);
+    runtime.dispose();
+  });
+
+  it('retryDm re-sends a DM whose seal failed BEFORE the relay (nothing queued) → sent, no duplicate', async () => {
+    const runtime = makeRuntime(new InMemorySecureStorage(), new InMemoryEventStore(), async () => ({
+      accepted: true,
+      message: 'ok',
+    }));
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    const peerPk = getPublicKey(generateSecretKey());
+
+    // First seal throws (e.g. space-token exhaustion) → failed ✕ with a reason, nothing queued.
+    let sealCalls = 0;
+    const rt = runtime as unknown as {
+      identity: {sealDM: (pk: string, text: string) => Promise<{wrap: Event; rumorId: string}>};
+    };
+    rt.identity.sealDM = async (peerPk2: string, text: string) => {
+      sealCalls++;
+      if (sealCalls === 1) {
+        throw new Error('out of space tokens (organizer allowance spent) — message not sent');
+      }
+      return {
+        wrap: finalizeEvent(
+          {kind: Kind.GiftWrap, created_at: Math.floor(Date.now() / 1000), tags: [['p', peerPk2]], content: text},
+          generateSecretKey(),
+        ),
+        rumorId: 'r'.repeat(64),
+      };
+    };
+
+    await runtime.sendDM(peerPk, 'seal failed once');
+    await flush();
+    const failed = sentMsg(runtime, 'seal failed once');
+    expect(failed?.status).toBe('failed');
+    expect(failed?.failureReason).toContain('out of space tokens');
+
+    // Retry re-runs the full seal+send; the stale echo is replaced by a fresh sent one (no duplicate).
+    await runtime.retryDm(peerPk, failed!.id);
+    await flush();
+    expect(sentStatus(runtime, 'seal failed once')).toBe('sent');
+    expect(sentCount(runtime, 'seal failed once')).toBe(1);
+    runtime.dispose();
   });
 });

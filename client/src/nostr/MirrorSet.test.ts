@@ -188,6 +188,59 @@ describe('MirrorSet', () => {
     }
   });
 
+  it('routes scoped (re)subscriptions to the PROMOTED secondary, not the withholding primary', () => {
+    jest.useFakeTimers();
+    try {
+      const primarySocket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const {createSocket, socketsFor} = trackedCreateSocket();
+      const secondarySpec: MirrorSpec = {url: 'wss://mirror1.onion'};
+      const mirrors = new MirrorSet(primarySocket, store, {
+        primaryOptions: {kinds: [1]},
+        createSocket,
+        secondaryMirrors: [secondarySpec],
+        primaryUrl: 'wss://primary.onion',
+        secondaryConnectDelayMs: 10,
+      });
+
+      primarySocket.simulateOpen();
+      primarySocket.emitEose('feed'); // primary synced -> eligible for the withholding gate
+
+      // Baseline: before any promotion a scoped group sub goes to the primary.
+      mirrors.subscribeScoped('grp:before', [{kinds: [39000]}]);
+      const beforeFrame = primarySocket.sent.map(s => JSON.parse(s)).find(f => f[1] === 'grp:before');
+      expect(beforeFrame?.[0]).toBe('REQ');
+
+      // Drive the same withholding -> promotion path as the test above.
+      jest.advanceTimersByTime(10);
+      const firstSecondarySocket = socketsFor(secondarySpec.url)[0]!;
+      firstSecondarySocket.simulateOpen();
+      const resyncSubId = (JSON.parse(firstSecondarySocket.sent[0]!) as [string, string])[1];
+      firstSecondarySocket.emitEvent(resyncSubId, makePost('withheld by primary', 900));
+
+      const promotedSocket = socketsFor(secondarySpec.url)[1]!;
+      promotedSocket.simulateOpen();
+      const primarySentBefore = primarySocket.sent.length;
+
+      // A scoped (re)subscription now MUST land on the promoted mirror — the withholding primary is
+      // exactly the socket AppRuntime.onRelaySubscribed must stop re-opening scoped group subs on.
+      mirrors.subscribeScoped('grp:after', [{kinds: [39002]}]);
+      const onPromoted = promotedSocket.sent.map(s => JSON.parse(s)).find(f => f[1] === 'grp:after');
+      expect(onPromoted?.[0]).toBe('REQ');
+      // ...and NOT on the withholding primary.
+      expect(primarySocket.sent.length).toBe(primarySentBefore);
+
+      // closeSub likewise targets the promoted mirror.
+      mirrors.closeSub('grp:after');
+      const closed = promotedSocket.sent.map(s => JSON.parse(s)).find(f => f[0] === 'CLOSE' && f[1] === 'grp:after');
+      expect(closed).toBeTruthy();
+
+      mirrors.close();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('never demotes a pinned primary even when a secondary reports a withheld feed event', () => {
     jest.useFakeTimers();
     try {

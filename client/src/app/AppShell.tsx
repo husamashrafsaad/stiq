@@ -119,6 +119,7 @@ export interface AppShellProps {
   onPromoteChannelPost?: (message: import('nostr-tools/pure').Event, content: string, tags: string[], title?: string, label?: import('../feed/labels').PostLabel, contentWarning?: string) => void;
   onSendDm: (peer: string, text: string, replyTo?: string) => void;
   onReactDm?: (peer: string, targetRumorId: string, emoji: string) => void;
+  onRetryDm?: (peer: string, echoId: string) => void;
   onVote: (postId: string, authorPubkey: string, direction: VoteDirection) => void;
   onCreateChannel: (meta: ChannelMetadata) => Promise<string | null> | void;
   /** Resolves false (never rejects) on a failed send — the composer awaits it to restore a failed draft. */
@@ -432,6 +433,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onPromoteChannelPost={props.onPromoteChannelPost}
           onSendDm={props.onSendDm}
           onReactDm={props.onReactDm}
+          onRetryDm={props.onRetryDm}
           onVote={props.onVote}
           onCreateChannel={props.onCreateChannel}
           subscribedChannelIds={props.subscribedChannelIds}

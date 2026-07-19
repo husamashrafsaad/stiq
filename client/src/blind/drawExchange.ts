@@ -96,6 +96,25 @@ function issuerKeyForPurpose(community: Community, purpose: DrawPurpose): string
   return purposeIssuerKey(community, purpose) ?? community.issuerPublicKey;
 }
 
+/**
+ * True when the community is provisioned for token DOMAIN SEPARATION — it carries at least one
+ * purpose-specific issuer key. Those keys are only ever populated under domain sep (via the join code
+ * or the live stiq:token-keys org-config doc), so their presence means a MISSING purpose key is a
+ * mis-provision, NOT a single-issuer-key community where the enrollment-key fallback in
+ * issuerKeyForPurpose is the correct, intended behavior.
+ */
+function hasDomainSepKeys(community: Community): boolean {
+  return !!(
+    community.postIssuerPublicKey ||
+    community.readIssuerPublicKey ||
+    community.picWriteIssuerPublicKey ||
+    community.picReadIssuerPublicKey ||
+    community.audWriteIssuerPublicKey ||
+    community.audReadIssuerPublicKey ||
+    community.spaceWriteIssuerPublicKey
+  );
+}
+
 /** Per-attempt wait for the organizer's response before we open a fresh socket and try again. */
 const DEFAULT_ATTEMPT_TIMEOUT_MS = 45_000;
 /** How many socket attempts before giving up. Each reuses the SAME signed request + reply key. */
@@ -435,6 +454,23 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   if (
     isReadPurpose(drawPurpose) &&
     opts.readFingerprint &&
+    !purposeIssuerKey(opts.community, drawPurpose)
+  ) {
+    return {ok: false, error: 'community mis-provisioned — update your invite'};
+  }
+  // C5 write-gate (token draw pipeline): a WRITE-family domain-sep purpose — space-write or
+  // media-write — whose dedicated issuer key is missing while the community clearly runs domain
+  // separation (it carries at least one other purpose key). Under domain sep the enrollment-key
+  // fallback in issuerKeyForPurpose would blind under the WRONG key, so the organizer's unblinded
+  // signature fails RFC-9474 verification in finalize() with an opaque "invalid signature" and the
+  // wallet silently never fills — the exact failure that broke every space-write once
+  // space_tokens_required went on. Fail cleanly and diagnosably instead; the member refreshes the key
+  // live from the stiq:token-keys org-config doc. `post` keeps the legacy single-key fallback, and a
+  // single-issuer-key community carries no purpose keys so this never fires there.
+  if (
+    drawPurpose !== 'post' &&
+    !isReadPurpose(drawPurpose) &&
+    hasDomainSepKeys(opts.community) &&
     !purposeIssuerKey(opts.community, drawPurpose)
   ) {
     return {ok: false, error: 'community mis-provisioned — update your invite'};

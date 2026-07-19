@@ -401,12 +401,24 @@ export class MirrorSet {
     this.primary.client.fetchByFilter(filters);
   }
 
+  /** The child that actually carries the live subscription plan right now: the promoted secondary
+   *  once a withholding primary has been routed around (while it stays connected), else the original
+   *  primary. subscribeScoped/closeSub MUST target this — onSubscribed already fires from
+   *  primary-OR-promoted (wireChildListeners), so a caller re-opening a scoped sub in reaction to it
+   *  (AppRuntime.onRelaySubscribed → resubscribeGroups/Channels) has to land on whichever child just
+   *  fired, not the primary a promotion has already shown unreliable. Derived live (not cached) so it
+   *  always prefers the promoted mirror while one is active; the `?.connected` guard mirrors
+   *  resyncFeed's style for the narrow window before the promoted socket opens. */
+  private activeChild(): ChildEntry {
+    return this.promotedEntry?.connected ? this.promotedEntry : this.primary;
+  }
+
   subscribeScoped(subId: string, filters: ReqFilter[]): void {
-    this.primary.client.subscribeScoped(subId, filters);
+    this.activeChild().client.subscribeScoped(subId, filters);
   }
 
   closeSub(subId: string): void {
-    this.primary.client.closeSub(subId);
+    this.activeChild().client.closeSub(subId);
   }
 
   /** Scroll-back pagination (bug #3) is a PRIMARY-only concern — secondaries are reconcile-only and

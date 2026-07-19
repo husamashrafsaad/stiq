@@ -255,7 +255,8 @@ type Membership struct {
 	// blind tokens attached to bound-npub space content (see spaceContentKinds) and DM gift wraps.
 	// Deliberately NO fallback to postingIssuers/issuers: a space token is a distinct domain, and a
 	// token-tagged space event with this unset is rejected exactly as today (the client never
-	// attaches without the advertised capability). Set once at construction; never mutated.
+	// attaches without the advertised capability). Mutex-guarded (m.mu): hot-reloadable on SIGHUP via
+	// UpdateSpaceWriteIssuers so the enforced key set tracks the reloadable space_tokens_required flag.
 	spaceWriteIssuers []*rsa.PublicKey
 	store             membership.Store
 	kinds          map[int]struct{}
@@ -343,8 +344,19 @@ func (m *Membership) SetAudioWriteIssuers(issuers []*rsa.PublicKey)   { m.audioW
 
 // SetSpaceWriteIssuers supplies the SPACE-WRITE token key set (tokens-everywhere): the domain that
 // meters bound-npub space content + DM wraps. An empty/nil set keeps token-tagged space events
-// rejected (no fallback — see the field doc). Call once at construction.
-func (m *Membership) SetSpaceWriteIssuers(issuers []*rsa.PublicKey) { m.spaceWriteIssuers = issuers }
+// rejected (no fallback — see the field doc). Safe at construction and on hot-reload (mutex-guarded,
+// mirroring SetSpaceTokensRequired) so the enforced key set can track the SIGHUP-reloadable flag.
+func (m *Membership) SetSpaceWriteIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
+	m.spaceWriteIssuers = issuers
+	m.mu.Unlock()
+}
+
+// UpdateSpaceWriteIssuers re-supplies the space-write key set on SIGHUP hot-reload, so the ENFORCED
+// verification key never diverges from the ADVERTISED space_tokens_required capability (which reads
+// the fresh config). Without this, a SIGHUP-only activation left enforcement with zero keys in memory
+// while the NIP-11 doc claimed space tokens were required.
+func (m *Membership) UpdateSpaceWriteIssuers(issuers []*rsa.PublicKey) { m.SetSpaceWriteIssuers(issuers) }
 
 // SetSpaceTokensRequired toggles the space-write token requirement (tokens-everywhere): when true,
 // member space content must pay space-write tokens. false (the default) ships dark — tokenless
@@ -834,8 +846,9 @@ func hasToken(event *nostr.Event) bool {
 func (m *Membership) spaceTokensEnforced() bool {
 	m.mu.RLock()
 	required := m.spaceTokensRequired
+	haveKeys := len(m.spaceWriteIssuers) > 0
 	m.mu.RUnlock()
-	return required && len(m.spaceWriteIssuers) > 0
+	return required && haveKeys
 }
 
 // gateSpaceTokens is the tokens-everywhere admission gate for member space content (channel/group
@@ -866,12 +879,16 @@ func (m *Membership) gateSpaceTokens(event *nostr.Event) (reject bool, msg strin
 		}
 		return false, ""
 	}
-	if len(m.spaceWriteIssuers) == 0 {
-		return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d does not accept tokens here", event.Kind))
-	}
+	// Snapshot the hot-reloadable space-write key set + weight price together under one RLock. The
+	// slice header is copied, so a concurrent SIGHUP reload (UpdateSpaceWriteIssuers swaps the whole
+	// slice, never mutates in place) can't race this verification.
 	m.mu.RLock()
+	issuers := m.spaceWriteIssuers
 	bytesPerToken := m.bytesPerToken
 	m.mu.RUnlock()
+	if len(issuers) == 0 {
+		return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d does not accept tokens here", event.Kind))
+	}
 	need := TokenCost(event, bytesPerToken)
 
 	creds := extractCredentials(event)
@@ -895,7 +912,7 @@ func (m *Membership) gateSpaceTokens(event *nostr.Event) (reject bool, msg strin
 	}
 	ids := make([]string, 0, len(distinct))
 	for _, cred := range distinct {
-		if !membership.VerifyAny(m.spaceWriteIssuers, cred) {
+		if !membership.VerifyAny(issuers, cred) {
 			return true, reason(codeTokenInvalid, "blocked: invalid space token")
 		}
 		ids = append(ids, membership.TokenID(cred.Token))

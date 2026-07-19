@@ -337,6 +337,7 @@ import {
 } from '../communities/communityStore';
 import type {RelayEntry} from '../onboarding/community';
 import {MAX_MIRRORS} from '../onboarding/join';
+import {TOKEN_KEYS_D_TAG, parseTokenKeysEvent} from '../onboarding/tokenKeys';
 // MirrorSpec is structurally identical to RelayEntry (both {url, onionAuthKey?}) — imported from
 // MirrorSet.ts (not re-declared here) so activeSecondaryMirrors' return type is the exact shape
 // MirrorSet's constructor (P2 synthesis §1) consumes, with zero duplication risk if it ever drifts.
@@ -3587,7 +3588,7 @@ export class AppRuntime {
         } else {
           await this.outbox.markRejected(event.id, result.message);
         }
-        await this.syncDmEcho(event, 'failed');
+        await this.syncDmEcho(event, 'failed', result.message);
       } else {
         // Ambiguous: the publish timed out with no OK frame (we don't know if the relay got it). Keep
         // it retryable ("failed / Retry / Cancel") and let a reconnect auto-resend, since a fresh
@@ -7497,6 +7498,7 @@ export class AppRuntime {
       createdAt: Math.floor(Date.now() / 1000),
       status: 'sending',
       ...(replyTo ? {replyTo} : {}),
+      ...(inviteWire ? {inviteWire} : {}), // kept so a Retry re-sends the invite grant, not bare text
     };
     const bucket = this.sentByPeer.get(peerPubkey);
     if (bucket) bucket.push(echo);
@@ -7519,10 +7521,13 @@ export class AppRuntime {
       const sealed = await this.identity.sealDM(peerPubkey, body, replyTo, this._relayCaps.dmPow, this.dmTokenAttach); // mines PoW (can take a while)
       wrap = sealed.wrap;
       echo.rumorId = sealed.rumorId;
-    } catch {
-      // Sealing / PoW mining failed before the message ever reached the relay — a genuine failure
-      // (there is no wrap to queue), surfaced as ✕. NOT the offline-relay case handled below.
+    } catch (err) {
+      // Sealing / PoW mining / token draw failed before the message ever reached the relay — a
+      // genuine failure (there is no wrap to queue), surfaced as ✕ WITH a reason and a Retry (the
+      // thread's DmBubble reads failureReason). NOT the offline-relay case handled below. The common
+      // trigger is space-token exhaustion once space_tokens_required is on (spendSpaceTokens throws).
       echo.status = 'failed';
+      echo.failureReason = err instanceof Error ? err.message : 'Something went wrong — please try again.';
       this.saveSentMessages();
       await this.refreshInbox(true);
       return;
@@ -7574,11 +7579,12 @@ export class AppRuntime {
    * the separate `sentByPeer` echo, so deliver() calls this to keep the two in lock-step. No-op for
    * non-DM events — posts/votes/comments render straight from the outbox `sendStatus` map.
    */
-  private async syncDmEcho(event: Event, status: DirectMessage['status']): Promise<void> {
+  private async syncDmEcho(event: Event, status: DirectMessage['status'], reason?: string): Promise<void> {
     if (event.kind !== Kind.GiftWrap) return;
     const echo = this.findSentEcho(event.id);
-    if (!echo || echo.status === status) return;
+    if (!echo || (echo.status === status && echo.failureReason === reason)) return;
     echo.status = status;
+    echo.failureReason = reason; // carries a relay reject reason; clears (undefined) once 'sent'
     this.saveSentMessages();
     await this.refreshInbox(true);
   }
@@ -7590,6 +7596,40 @@ export class AppRuntime {
       if (echo) return echo;
     }
     return undefined;
+  }
+
+  /**
+   * Retry a failed ('✕') DM from the thread's Retry affordance. Two cases, mirroring how sendDM
+   * failed: if the wrap made it into the outbox (seal succeeded, the relay rejected or the publish
+   * timed out), re-deliver it through the SAME generic path posts use ({@link retry} → outbox
+   * eventFor → deliver), which drives the echo status via syncDmEcho. If nothing was queued (a
+   * PRE-relay seal/PoW/token failure — the common space-token-exhaustion case), drop the stale
+   * placeholder and re-run the full seal+send with the original payload, including any space-invite
+   * wire so the retried invite still carries its grant. `peer` is required because an outgoing echo's
+   * `sender` is MY pubkey, not the recipient — the peer isn't recoverable from the echo alone.
+   */
+  async retryDm(peer: string, echoId: string): Promise<void> {
+    const echo = this.findSentEcho(echoId);
+    if (!echo || echo.status !== 'failed') return;
+    if (this.outbox.eventFor(echoId)) {
+      await this.retry(echoId);
+      return;
+    }
+    const {text, replyTo, inviteWire} = echo;
+    this.removeSentEcho(echoId);
+    await this.sendDM(peer, text, replyTo, inviteWire);
+  }
+
+  /** Drop a sent-DM echo (by id) from whichever peer bucket holds it — used by retryDm before a
+   *  pre-relay re-send so the thread doesn't show a duplicate. Mirrors findSentEcho's cross-bucket scan. */
+  private removeSentEcho(echoId: string): void {
+    for (const msgs of this.sentByPeer.values()) {
+      const i = msgs.findIndex(m => m.id === echoId);
+      if (i >= 0) {
+        msgs.splice(i, 1);
+        return;
+      }
+    }
   }
 
   subscribe(listener: (snapshot: AppSnapshot, urgent: boolean) => void): () => void {
@@ -8640,6 +8680,17 @@ export class AppRuntime {
         if (!COMMUNITY_SEEDED_BRIDGES) return null;
         const seeded = currentSeededBridges(this.deps.store, this.organizerNpub());
         return seeded ? {seededBridges: seeded} : null;
+      }
+      case TOKEN_KEYS_D_TAG: {
+        // Live issuer-key distribution (token draw pipeline). An already-enrolled member never
+        // received the newer purpose keys — notably `swk` (space-write) — in their join code, so
+        // without this their space-write token draw mis-blinds under the enrollment key and every
+        // DM / channel / group write fails once space_tokens_required is enforced. Adopt whatever
+        // keys the organizer advertises (each validated in parseTokenKeysEvent); the caller persists
+        // the patch via communities.upsert, and drawForWallet reads the fresh record from
+        // communities.active() on its next draw — so the member's wallet fills on the next send with
+        // no re-enrollment.
+        return parseTokenKeysEvent(content);
       }
       default:
         return null;
