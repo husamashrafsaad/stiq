@@ -1,0 +1,38 @@
+# Token pathway — execution status
+
+Branch `worktree-token-pathway-analysis` (off master @fdff7ec). All work committed to the branch, **nothing pushed/merged, no prod deploys, no flag flips** (all user-gated). Two rounds of adversarial Fable review preceded execution; every phase self-verified + independently re-verified green.
+
+## DONE + verified + committed
+| Commit | What | Findings | Verify |
+|---|---|---|---|
+| d85f19b | 8-lens analysis + surgical plan (2 Fable rounds) | — | — |
+| 71b695a | **Phase 0** — stop prod-live token loss + silent drops | F1,F2,F3,F4 | client tsc0/jest; relay go test |
+| f275c91 | **Phase 1** — generalize swk hardening across all domains | F5,F6,F7,F8 | 3 trees green; regression test proven to bite |
+| fdd0118 | **Phase 2 + 3.1** — per-purpose draw budget + durable draw staging | F9,F10 | client 108 token tests; issuer 27/27 |
+| 27fb07e | **T4.1** — centralize token wire constants | F13 | tsc0; 112 token tests |
+
+**10 of 18 findings resolved** — every HIGH prod-live (F1–F4) and HIGH structural (F5,F6,F9,F10) one.
+
+Key correctness guarantees added: relay commits a token to the spent-set only after ALL reject hooks pass (F1, verified against khatru v0.19.1); channel/group/DM exhaustion keeps a visible retryable placeholder instead of vanishing (F2/F3); every issuer key set hot-reloads + client drift-detect is rotation-safe over fingerprint SETS so no domain can repeat swk on a flag flip (F5/F6); per-purpose draw buckets keyed by resolved signing-key fingerprint close the domain-sep-off 7× hole (F9); a kill mid-draw no longer loses a paid batch (F10).
+
+## STAGED (specified, not built) — recommended next tranche
+| Task | Finding | Why deferred | Where |
+|---|---|---|---|
+| **T3.2** expiry / per-epoch signing keys → bounded spent-set | F11 | Pruning is only safe *with* expiry (else replay hole); needs coordinated rotation deploy | design in `T3.2_EXPIRY_EPOCH_DESIGN.md` |
+| **T4.2** canonical purpose+epoch-indexed `TokenPool` | — | Large refactor; plan says migrate one domain at a time with review | plan T4.2 |
+| **T4.3** unify all sends onto DM-grade failure/retry (+ `promoteChannelPost`) | F1/F2/F3 tail | Large; force-landing a send-stack rewrite unattended risks the just-stabilized prod paths | plan T4.3 |
+| **T5.1** wallet/economy status surface (`__DEV__` first) | F18 | Additive feature; benefits from your UI steer | plan T5.1 |
+| **T5.2** non-feed decrypt paths | F14 | Prereq for the content_encryption flip (which is OFF) | plan T5.2 |
+| **T5.3** media dead-path cleanup (decide-first) | F12 | Needs a product decision (never-block-posting vs per-domain pricing) | plan T5.3 |
+| **T5.4** fingerprint-pin live token-keys | F16 | Small; touches the key-adoption path just changed — do with care | plan T5.4 |
+| **T5.5** holder-proof / linkability notes | F15,F17 | Dark-gated / accepted-by-design | plan T5.5 |
+
+## USER-GATED (never done autonomously)
+1. **Prod redeploy** relay + organizer (root@43.98.175.213) — needed for Phase 0/1/2 relay+issuer changes to take effect. `go version -m` identical-deps discipline; restart stiq-organizer after relay swap.
+2. **Per-purpose quota numbers** (T2.1) — today a no-op; if `TOKEN_DOMAIN_SEP` is later flipped on without overrides the ceiling rises 1000→7000 tokens/epoch — your economy decision.
+3. **Dark-flag flips** — media_tokens_enabled, content_encryption (needs T5.2 first), read_auth_required, holder_proof_required (F15), private_group_read_auth.
+4. **APK build + install** (client/CLAUDE.md: verify-deps → assembleDebug → arm64 split).
+5. **Merge/push** branch → origin/master.
+
+## ⚠️ Environment
+**C: drive is ~99–100% full (hit 0 bytes free mid-run).** It causes flaky 5000ms test timeouts (unrelated to code) and briefly broke npm/tool-capture. Workaround used everywhere: `export TMP=/d/tmp/gotest TEMP=/d/tmp/gotest GOTMPDIR=/d/tmp/gotest` (Go) and TMP→D: for jest. Not cleaned autonomously (risky). **Recommend freeing C: before the APK build** (needs many GB). Go toolchain: `D:/tools/go/bin` (not on PATH).
