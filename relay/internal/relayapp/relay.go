@@ -370,17 +370,18 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 
 	// Order matters: verify the signature first (so a binding event's npub is authentic), then
 	// the weight gate (cheap, body-only), then enforce membership (bound npub OR a valid per-post
-	// blind token + kind allow-list), then the organizer-config gate, then per-user rate limits,
-	// then NIP-29 group role/membership rules.
+	// blind token + kind allow-list) — VERIFY ONLY, no token spend — then the organizer-config gate,
+	// then per-user rate limits, then NIP-29 group role/membership rules, and finally the token
+	// COMMIT (see the F1 note on the commit hook below).
 	//
 	// PINNED INVARIANT (P3 crypto red-team mustFix #3, see policy.TestHolderProofHookOrderInvariant
 	// and TestHolderProofHookOrderRegression): signature MUST stay ordered before membership.
 	// policy.Membership.checkHolderProof's "token 0 == event.pubkey needs no proof" shortcut is
 	// sound ONLY because an event with a forged/invalid signature is already rejected by
-	// RequireValidSignature before m.RejectEvent ever runs. (On this khatru-driven WebSocket path
+	// RequireValidSignature before m.VerifyEvent ever runs. (On this khatru-driven WebSocket path
 	// event.ID/signature are ALSO checked upstream, before any RejectEvent hook — see
 	// khatru/handlers.go — so this ordering is currently belt-and-suspenders for that specific path;
-	// it remains the load-bearing guarantee for any other caller of Membership.RejectEvent, so do
+	// it remains the load-bearing guarantee for any other caller of Membership.VerifyEvent, so do
 	// not reorder these two hooks.)
 	//
 	// The rate limiter runs BEFORE the group guard (finding #40): GroupGuard.Apply rewrites the whole
@@ -390,14 +391,24 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// tradeoff is that a management event which passes the cap but then fails group validation still
 	// consumes quota; that is acceptable (it deters failed-management spam) since group-chat kinds
 	// aren't rate-limited (categorize → catNone) and content kinds are unaffected by the group guard.
+	//
+	// F1 (token committed before later rejects): the membership hook is now m.VerifyEvent (verify the
+	// blind/space token chain, no spend) and the token is committed only in m.CommitSpend, appended as
+	// the LAST reject hook. khatru runs the reject chain sequentially with a first-reject short-circuit
+	// and stores only after the WHOLE chain passes (adding.go/ephemeral.go), so a token can no longer
+	// be burned for an event that organizer/ratelimit/group/admitAttributed then rejects. Double-spend
+	// authority is preserved: two concurrent same-token distinct events both pass verify, then serialize
+	// at the commit — the loser gets ErrTokenSpent and is rejected pre-store; the same event retried
+	// re-commits idempotently by event ID. INVARIANT: a token is committed only after all reject hooks pass.
 	eventDiagnostics := os.Getenv("STIQ_RELAY_EVENT_DIAGNOSTICS") == "1"
 	relay.RejectEvent = append(relay.RejectEvent,
 		diagnosticRejectHook(eventDiagnostics, "signature", policy.RequireValidSignature),
 		diagnosticRejectHook(eventDiagnostics, "weight", weight.RejectEvent),
-		diagnosticRejectHook(eventDiagnostics, "membership", m.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "membership", m.VerifyEvent),
 		diagnosticRejectHook(eventDiagnostics, "organizer", holder.RejectEvent),
 		diagnosticRejectHook(eventDiagnostics, "ratelimit", limiter.RejectEvent),
 		diagnosticRejectHook(eventDiagnostics, "group", groupGuard.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "commit", m.CommitSpend),
 	)
 	enableEventDiagnostics(relay)
 	// Anti-enumeration: discovery (profile/channel) and group queries must be scoped (§3.8).

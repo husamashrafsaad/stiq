@@ -1,0 +1,337 @@
+/**
+ * Durable optimistic-write + failed/Retry treatment for bound-npub SPACE content once the relay
+ * requires space-write tokens (T0.2/T0.3, tokens-everywhere).
+ *
+ * Channel broadcasts+edits (T0.2) and group posts/edits/replies (T0.3) are signed by the bound npub,
+ * not blind — but once `space_tokens_required` is on, their OWN signature spends a space-write token
+ * via the `identity` pre-sign hook (spaceTokenTagsFor), and that spend is a Tor-bound draw that can
+ * throw BlindTokensExhausted exactly like a feed post's blind signature can. Before this fix these
+ * writes had NO optimistic placeholder and NO durable catch (F2/F3): a drought threw uncaught with
+ * nothing on screen during the draw and no failure state after — a TEXT-ONLY broadcast in particular
+ * took a separate instant-publish fast path with nothing to catch a bare-signature exhaustion at all.
+ *
+ * This suite pins the fix across all five new PendingWrite variants: an in-flight placeholder, a
+ * 'failed'+Retry+CALM-reason on exhaustion with the content preserved, and a successful drain once
+ * tokens arrive — for a text-only channel broadcast, a channel edit, a group post, a group edit, and a
+ * group reply.
+ */
+jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
+
+import {AppRuntime} from './AppRuntime';
+import {InMemorySecureStorage} from '../keys/keystore';
+import {KeyRing} from '../keys/keyRing';
+import {InMemoryEventStore, SwappableEventStore} from '../nostr/store';
+import {Enrollment, type Session} from '../onboarding/enrollment';
+import {MockBlindRsa} from '../onboarding/blindrsa';
+import {communityId} from '../communities/communityStore';
+import {walletKeyFingerprint} from '../blind/wallet';
+import {SpaceWallet} from '../blind/spaceWallet';
+import {newTokenKeypair} from '../blind/holderProof';
+import {Kind} from '../nostr/events';
+import {GroupKind} from '../channels/groups';
+import {decodeNameHeader} from '../profile/displayName';
+import type {Community} from '../onboarding/community';
+import type {Event} from 'nostr-tools/pure';
+
+const identityHash = async (d: Uint8Array) => d;
+const RELAY = `ws://${'a'.repeat(56)}.onion`;
+const CK = Buffer.from(new Uint8Array(32).fill(3)).toString('base64');
+const ISSUER = 'aXNz';
+// No `spaceWriteIssuerPublicKey` in this community ⇒ AppRuntime falls back to the single issuer key
+// for the space wallet's fingerprint too (loadActiveCommunityPolicy: `active?.spaceWriteIssuerPublicKey
+// ?? active?.issuerPublicKey`) — so the space wallet self-heals to the SAME fingerprint as the post
+// wallet in this single-key deployment, and seeding under it is exactly what a live community would do.
+const ISSUER_FP = walletKeyFingerprint(ISSUER);
+const CHANNEL_ID = `30311:${'a'.repeat(64)}:mychan`;
+const GROUP_ID = 'g1';
+
+const v3 = (): Community => ({
+  relayUrl: RELAY,
+  issuerPublicKey: ISSUER,
+  organizerPubkey: 'b'.repeat(64),
+  communityKey: CK,
+});
+
+async function makeSession(): Promise<Session> {
+  const {enrollment} = await Enrollment.begin(v3(), new MockBlindRsa(), 'STIQ-TEST-SPACEWRITES');
+  const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+  if (!result.ok) throw new Error('enrollment failed in setup');
+  return result.session;
+}
+
+function newRuntime(relayInfo: () => unknown) {
+  const secure = new InMemorySecureStorage();
+  const published: Event[] = [];
+  const runtime = new AppRuntime({
+    secureStorage: secure,
+    store: new SwappableEventStore(new InMemoryEventStore()),
+    hash: identityHash,
+    autoLockMs: 60_000,
+    publish: async (e: Event) => {
+      published.push(e);
+      return {accepted: true, message: 'ok'};
+    },
+    fetchRelayInfo: async () => relayInfo(),
+  });
+  return {runtime, secure, published};
+}
+
+async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
+  const ring = new KeyRing(secure);
+  return (await ring.getActiveSlotId()) ?? communityId(RELAY);
+}
+
+/** Seed the active community's SPACE-WRITE wallet (a pool distinct from posting/read/media) so a
+ *  channel/group write's own bound-npub signature can spend a space-write token. */
+async function seedSpaceWallet(secure: InMemorySecureStorage, n = 5): Promise<void> {
+  const wallet = new SpaceWallet(secure, await slotIdFor(secure), ISSUER_FP);
+  await wallet.add(
+    0,
+    Array.from({length: n}, () => {
+      const {q, Q} = newTokenKeypair();
+      return {token: Q, sig: new Uint8Array(32), secret: q};
+    }),
+  );
+}
+
+async function enrolled(relayInfo: () => unknown) {
+  const h = newRuntime(relayInfo);
+  await h.runtime.init();
+  await h.runtime.completeEnrollment(await makeSession(), '1234', '9999');
+  expect(await h.runtime.submitPin('1234')).toBe('unlocked');
+  await h.runtime.onRelayConnected(); // fetches + applies the mocked relay caps
+  await flush();
+  // Drop the pending kind-9011 binding event onRelayConnected fires on first connect (onboarding) —
+  // every assertion below is about the write under test, not the enrollment handshake.
+  h.published.length = 0;
+  return h;
+}
+
+/** Drain the fire-and-forget promise chains the publish/draw path fans out into. */
+async function flush(): Promise<void> {
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+}
+
+const capsDoc = (stiq: Record<string, unknown>) => ({'stiq-capabilities': stiq});
+const SPACE_TOKENS_ON = (): unknown => capsDoc({enforced: {space_tokens_required: true}});
+
+/** The one still-'local-…'-keyed placeholder in the snapshot, or undefined if none. */
+function placeholderId(snap: ReturnType<AppRuntime['getSnapshot']>): string | undefined {
+  return [...snap.sendStatus.keys()].find(id => id.startsWith('local-'));
+}
+
+describe('channel broadcast — durable placeholder + failed/Retry under space_tokens_required (T0.2)', () => {
+  it('a TEXT-ONLY broadcast renders an instant placeholder and stays queued (not silently lost) on exhaustion', async () => {
+    const {runtime, published} = await enrolled(SPACE_TOKENS_ON);
+    // No space wallet seeded — the pre-sign hook's spend throws BlindTokensExhausted.
+
+    await expect(runtime.postToChannel(CHANNEL_ID, 'hello channel')).rejects.toThrow();
+    await flush();
+
+    expect(published).toHaveLength(0); // nothing half-published to the relay
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+    // Calm reason (T0.3's awaitingSign reason slot), never raw token/draw/allowance jargon (F4).
+    const reason = snap.sendReasons.get(id!);
+    expect(reason).toBeTruthy();
+    expect(reason!.toLowerCase()).not.toMatch(/token|allowance|draw/);
+    // Content preserved — still visible in its channel, folded/rendered from the placeholder, so the
+    // Retry affordance has something to hang off.
+    const msgs = runtime.getChannelMessages(CHANNEL_ID);
+    expect(msgs).toHaveLength(1);
+    expect(decodeNameHeader(msgs[0]!.content).text).toBe('hello channel');
+    runtime.dispose();
+  });
+
+  it('drains once space tokens arrive — exactly one broadcast published, not a duplicate', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+
+    await expect(runtime.postToChannel(CHANNEL_ID, 'soon')).rejects.toThrow();
+    await flush();
+    expect(published).toHaveLength(0);
+
+    await seedSpaceWallet(secure);
+    await runtime.refreshFeed(); // drainPendingPosts runs from here
+    await flush();
+
+    const casts = published.filter(e => e.kind === Kind.LiveChat);
+    expect(casts).toHaveLength(1);
+    expect(decodeNameHeader(casts[0]!.content).text).toBe('soon');
+    const snap = runtime.getSnapshot();
+    expect(placeholderId(snap)).toBeUndefined(); // placeholder swapped for the real event
+    runtime.dispose();
+  });
+
+  it('a successful broadcast (tokens already available) publishes immediately with no placeholder left behind', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    await seedSpaceWallet(secure);
+
+    await runtime.postToChannel(CHANNEL_ID, 'goes right through');
+    await flush();
+
+    const casts = published.filter(e => e.kind === Kind.LiveChat);
+    expect(casts).toHaveLength(1);
+    // The 'local-…' placeholder is gone (swapped for the real event); nothing is stuck 'failed'.
+    const snap = runtime.getSnapshot();
+    expect(placeholderId(snap)).toBeUndefined();
+    expect([...snap.sendStatus.values()]).not.toContain('failed');
+    runtime.dispose();
+  });
+
+  it('a channel EDIT (new channelEdit PendingWrite variant) is durable on exhaustion, content preserved', async () => {
+    const {runtime, published} = await enrolled(SPACE_TOKENS_ON);
+    const originalId = 'orig' + '0'.repeat(60);
+
+    await expect(runtime.editChannelMessage(CHANNEL_ID, originalId, 'fixed text')).rejects.toThrow();
+    await flush();
+
+    expect(published).toHaveLength(0);
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+    expect(snap.sendReasons.get(id!)?.toLowerCase()).not.toMatch(/token|allowance|draw/);
+    runtime.dispose();
+  });
+
+  it('a channel EDIT drains once space tokens arrive, carrying the edit marker', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    const originalId = 'orig' + '0'.repeat(60);
+
+    await expect(runtime.editChannelMessage(CHANNEL_ID, originalId, 'fixed text')).rejects.toThrow();
+    await flush();
+
+    await seedSpaceWallet(secure);
+    await runtime.refreshFeed();
+    await flush();
+
+    const edits = published.filter(e => e.kind === Kind.LiveChat);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.tags).toContainEqual(['e', originalId, '', 'edit']);
+    runtime.dispose();
+  });
+});
+
+describe('group writes — durable placeholder + failed/Retry under space_tokens_required (T0.3)', () => {
+  it('postToGroup renders an instant placeholder and stays queued (not silently lost) on exhaustion', async () => {
+    const {runtime, published} = await enrolled(SPACE_TOKENS_ON);
+
+    await expect(runtime.postToGroup(GROUP_ID, 'hello group')).rejects.toThrow();
+    await flush();
+
+    expect(published).toHaveLength(0);
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+    const reason = snap.sendReasons.get(id!);
+    expect(reason).toBeTruthy();
+    expect(reason!.toLowerCase()).not.toMatch(/token|allowance|draw/);
+    const msgs = runtime.getGroupMessages(GROUP_ID);
+    expect(msgs).toHaveLength(1);
+    expect(decodeNameHeader(msgs[0]!.content).text).toBe('hello group');
+    runtime.dispose();
+  });
+
+  it('postToGroup drains once space tokens arrive — exactly one message published', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+
+    await expect(runtime.postToGroup(GROUP_ID, 'soon group')).rejects.toThrow();
+    await flush();
+    expect(published).toHaveLength(0);
+
+    await seedSpaceWallet(secure);
+    await runtime.refreshFeed();
+    await flush();
+
+    const chats = published.filter(e => e.kind === GroupKind.Chat);
+    expect(chats).toHaveLength(1);
+    expect(decodeNameHeader(chats[0]!.content).text).toBe('soon group');
+    const snap = runtime.getSnapshot();
+    expect(placeholderId(snap)).toBeUndefined();
+    expect([...snap.sendStatus.values()]).not.toContain('failed');
+    runtime.dispose();
+  });
+
+  it('a successful group post (tokens already available) resolves and publishes with no error', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    await seedSpaceWallet(secure);
+
+    await runtime.postToGroup(GROUP_ID, 'goes right through');
+    await flush();
+
+    expect(published.filter(e => e.kind === GroupKind.Chat)).toHaveLength(1);
+    const snap = runtime.getSnapshot();
+    expect(placeholderId(snap)).toBeUndefined();
+    expect([...snap.sendStatus.values()]).not.toContain('failed');
+    runtime.dispose();
+  });
+
+  it('editGroupMessage (new groupEdit PendingWrite variant) is durable on exhaustion, content preserved', async () => {
+    const {runtime, published} = await enrolled(SPACE_TOKENS_ON);
+    const originalId = 'orig' + '0'.repeat(60);
+
+    await expect(runtime.editGroupMessage(GROUP_ID, originalId, 'fixed group text')).rejects.toThrow();
+    await flush();
+
+    expect(published).toHaveLength(0);
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+    runtime.dispose();
+  });
+
+  it('replyToGroupMessage (new groupReply PendingWrite variant) is durable on exhaustion, content preserved', async () => {
+    const {runtime, published} = await enrolled(SPACE_TOKENS_ON);
+    const parentId = 'parent' + '0'.repeat(58);
+
+    await expect(runtime.replyToGroupMessage(GROUP_ID, parentId, 'a reply')).rejects.toThrow();
+    await flush();
+
+    expect(published).toHaveLength(0);
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+    runtime.dispose();
+  });
+
+  it('replyToGroupMessage drains once space tokens arrive, carrying the reply marker', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    const parentId = 'parent' + '0'.repeat(58);
+
+    await expect(runtime.replyToGroupMessage(GROUP_ID, parentId, 'a reply')).rejects.toThrow();
+    await flush();
+
+    await seedSpaceWallet(secure);
+    await runtime.refreshFeed();
+    await flush();
+
+    const replies = published.filter(e => e.kind === GroupKind.Reply);
+    expect(replies).toHaveLength(1);
+    expect(replies[0]!.tags).toContainEqual(['e', parentId, '', 'reply']);
+    runtime.dispose();
+  });
+
+  it('a manual Retry (AppRuntime.retry) re-signs a failed group post the same way drainPendingPosts does', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+
+    await expect(runtime.postToGroup(GROUP_ID, 'retry me')).rejects.toThrow();
+    await flush();
+    const id = placeholderId(runtime.getSnapshot());
+    expect(id).toBeDefined();
+
+    await seedSpaceWallet(secure);
+    await runtime.retry(id!);
+    await flush();
+
+    expect(published.filter(e => e.kind === GroupKind.Chat)).toHaveLength(1);
+    const snap = runtime.getSnapshot();
+    expect(snap.sendStatus.has(id!)).toBe(false); // the retried placeholder id is gone, swapped for real
+    expect([...snap.sendStatus.values()]).not.toContain('failed');
+    runtime.dispose();
+  });
+});

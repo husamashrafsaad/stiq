@@ -27,6 +27,15 @@ describe('parseRejection — bracket code is authoritative', () => {
     const p = parseRejection('[token_spent]');
     expect(p).toEqual({code: 'token_spent', prose: '', params: {}});
   });
+
+  // T0.5: the relay's actual wire shape for the tokens-everywhere space-write gate
+  // (membership.go gateSpaceTokens) — pins that the generic bracket parse needs no code-specific
+  // change to recognize it, matching how every other code here is handled.
+  it('parses space_token_required (tokens-everywhere space-write gate)', () => {
+    const p = parseRejection('[space_token_required] blocked: this community requires a space token for this content');
+    expect(p.code).toBe('space_token_required');
+    expect(p.prose).toBe('blocked: this community requires a space token for this content');
+  });
 });
 
 describe('parseRejection — legacy bare "code:" prose fallback (no bracket)', () => {
@@ -167,6 +176,17 @@ describe('isRetryable — trusted code-table path', () => {
     ).toBe(false);
   });
 
+  // T0.5 (tokens-everywhere, RejectCodesVersion 4): space_token_required is the space-write sibling of
+  // token_required — same terminal shape (a same-event retry without a token just repeats the reject).
+  it('treats space_token_required as terminal under trust (T0.5)', () => {
+    expect(
+      isRetryable(
+        parse('[space_token_required] blocked: this community requires a space token for this content'),
+        {trustCodes: true},
+      ),
+    ).toBe(false);
+  });
+
   it('with trustCodes but an EMPTY code, falls back to the legacy heuristic', () => {
     // No bracket, no bare prefix → code '' → cannot trust the table, use legacy prose.
     expect(isRetryable(parse('please try again later'), {trustCodes: true})).toBe(true);
@@ -195,6 +215,18 @@ describe('isRetryable — untrusted (legacy) path preserves today behaviour', ()
   it('permanent prefixes stay terminal under the untrusted path', () => {
     expect(isRetryable(parse('blocked: banned'), {trustCodes: false})).toBe(false);
     expect(isRetryable(parse('invalid: bad sig'), {trustCodes: false})).toBe(false);
+  });
+
+  // T0.5: pins that BOTH the trusted code-table path and the untrusted legacy prose heuristic agree
+  // space_token_required is terminal — the relay's own wire prose ("blocked: …") is what the legacy
+  // path keys on, so this holds even before a relay advertises reject_codes_version >= 4.
+  it('space_token_required is NOT retryable via the legacy heuristic either (T0.5)', () => {
+    expect(
+      isRetryable(
+        parse('[space_token_required] blocked: this community requires a space token for this content'),
+        {trustCodes: false},
+      ),
+    ).toBe(false);
   });
 });
 

@@ -120,9 +120,13 @@ function extractParams(prose: string): RejectParams {
  *     reopens shortly (the reason carries a `retry_after`).
  *   • `record_token_error` / `record_membership_error` — a transient relay-side storage hiccup writing
  *     the blind-token / membership row.
- * EVERYTHING ELSE is terminal for the same event: token codes, length/media caps, tag scopes,
- * permission denials, pow codes, per-author `rate_limited` (daily/weekly/monthly), not_a_member,
- * kind_not_permitted, group codes — the same signed bytes just earn the same "no".
+ * EVERYTHING ELSE is terminal for the same event: token codes (`token_required`/`token_invalid`/…),
+ * length/media caps, tag scopes, permission denials, pow codes, per-author `rate_limited`
+ * (daily/weekly/monthly), not_a_member, kind_not_permitted, group codes — the same signed bytes just
+ * earn the same "no". `space_token_required` (T0.5, RejectCodesVersion 4 — tokens-everywhere) belongs
+ * in this terminal bucket too, deliberately NOT listed below: the client always attaches a space-write
+ * token proof when the relay requires one (spendSpaceTokens's caller, AppRuntime), so a same-event
+ * retry without one would just repeat the rejection — same as its posting-token siblings.
  */
 export const RETRYABLE_CODES: ReadonlySet<string> = new Set([
   'rate_limited_dm',

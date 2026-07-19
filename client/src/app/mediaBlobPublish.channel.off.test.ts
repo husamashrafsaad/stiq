@@ -4,12 +4,17 @@
  * BOTH its gates; the relay was redeployed and verified on 2026-07-15 and the flag flipped ON, so
  * this file now mocks the value it used to inherit. The ON side is mediaBlobPublish.channel.test.ts.
  *
- * postToChannel grew a second path for broadcasts whose media gets split out. The contract for the
- * flag-off build is not "mostly the same": a broadcast must take the ORIGINAL path, byte for byte —
- * sign locally with the bound npub, publish, meter its pictures. Specifically it must NOT acquire a
- * placeholder, because a placeholder it doesn't need would swap a `local-…` message for a real one in
- * every channel on every send, remounting the row for no reason. The flag-off send is instant and has
- * nothing to wait for; that is exactly why it keeps the path that assumes so.
+ * postToChannel's "second path" (for broadcasts whose media gets split out) is gone (T0.2, 2026-07-19):
+ * EVERY broadcast — text-only, flag on or off — now goes through ONE durable pipeline (placeholder →
+ * mint (no-op here) → sign → publish), because a bound-npub broadcast can ALSO spend a space-write
+ * token once the relay requires one (F2 — a text-only broadcast used to have no placeholder to catch
+ * that). So this file's contract is narrower than it used to be: with the flag off, `mintMediaBlobs`
+ * is a no-op (nothing to split — LAZY_MEDIA_BLOBS gates the regex itself) and there is no
+ * space_tokens_required enforcement configured in this harness, so the send still resolves on its
+ * first attempt with no durable exhaustion detour — a placeholder renders and is swapped for the real
+ * event in the SAME synchronous-to-first-await tick a broadcast always used to take, just via the
+ * shared pipeline now rather than a bespoke fast path. What's still pinned here: no blob event, ever;
+ * the body's base64 rides inline verbatim; no token is spent; nothing lingers in pendingPosts.
  *
  * Split into its own file rather than toggled inside one: `jest.mock('../config')` is module-level,
  * and resetModules + dynamic require desyncs module instances (see BUGROUND_STATE, Slot E).
@@ -153,25 +158,26 @@ describe('LAZY_MEDIA_BLOBS off — postToChannel is byte-identical to before the
     ctx.runtime.dispose();
   });
 
-  it('renders NO placeholder — the broadcast is signed and published directly', async () => {
-    // The flag-off send is a local schnorr sign with nothing to wait for. A placeholder here would
-    // swap a `local-…` message for a real one on every send in every channel, remounting the row for
-    // no reason at all. This is the assertion that pins the durable detour as strictly opt-in.
-    //
-    // ASSERTED BEFORE THE AWAIT, and that is the whole test. A placeholder is TRANSIENT — rendered
-    // synchronously, then discarded the instant the real event signs — so by the time the send has
-    // settled there is nothing left to find, and a post-hoc assertion passes just as happily when a
-    // placeholder WAS rendered. (It did: this test was written that way first, and a mutant that
-    // forced every broadcast down the durable path sailed straight through it.)
+  it('a placeholder renders transiently (T0.2, uniform pipeline) then swaps for the real event — no lingering local-… id', async () => {
+    // T0.2: postToChannel routes EVERY broadcast through the shared durable pipeline now, so a
+    // placeholder renders synchronously (before the first await) exactly like a feed post's does —
+    // this is no longer "strictly opt-in" to minting media (see the file header). What's still pinned:
+    // the placeholder is TRANSIENT. With nothing to mint and no space-token enforcement configured
+    // here, the sign settles on the very first attempt, so by the time the send resolves the
+    // placeholder is gone — swapped for the real, non-`local-…` event — never left rendered or queued.
     const ctx = await enrolledWithChannel(newRuntime());
     const pending = ctx.runtime.postToChannel(ctx.channelId, `hi ${picToken()}`);
 
-    expect([...ctx.runtime.getSnapshot().sendStatus.keys()].some(id => id.startsWith('local-'))).toBe(false);
-    expect(ctx.store.query({kinds: [Kind.LiveChat]}).filter(e => e.sig === '')).toHaveLength(0);
-    expect(ctx.runtime.getChannelMessages(ctx.channelId).some(m => m.id.startsWith('local-'))).toBe(false);
+    // Rendered synchronously, before signPendingWrite's first await — same instant as a feed post's.
+    expect([...ctx.runtime.getSnapshot().sendStatus.keys()].some(id => id.startsWith('local-'))).toBe(true);
+    expect(ctx.runtime.getChannelMessages(ctx.channelId).some(m => m.id.startsWith('local-'))).toBe(true);
 
     await pending;
     await flush();
+    // Swapped for the real event — nothing lingers 'sending'/'failed', and the shown message carries
+    // its real (non-placeholder) id.
+    expect([...ctx.runtime.getSnapshot().sendStatus.keys()].some(id => id.startsWith('local-'))).toBe(false);
+    expect(ctx.store.query({kinds: [Kind.LiveChat]}).filter(e => e.sig === '')).toHaveLength(0);
     const shown = ctx.runtime.getChannelMessages(ctx.channelId);
     expect(shown).toHaveLength(1);
     expect(shown[0]!.id.startsWith('local-')).toBe(false);
@@ -236,7 +242,11 @@ describe('LAZY_MEDIA_BLOBS off — postToChannel is byte-identical to before the
     ctx.runtime.dispose();
   });
 
-  it('the recovery queue stays empty — a broadcast never queues on the pending-write path', async () => {
+  it('the recovery queue stays empty — a broadcast that never exhausts is never durably queued', async () => {
+    // T0.2: the broadcast DOES run through the shared pending-write pipeline now (see the file
+    // header) — but `pendingPosts` (the durable RECOVERY queue) only ever gains an entry on a
+    // BlindTokensExhausted catch, and nothing here throws (no media to mint, no space-token
+    // enforcement configured), so it stays empty exactly as before this pipeline was shared.
     const ctx = await enrolledWithChannel(newRuntime());
     await ctx.runtime.postToChannel(ctx.channelId, `queued ${picToken()}`);
     await flush();

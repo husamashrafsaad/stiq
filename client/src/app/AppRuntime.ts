@@ -178,7 +178,6 @@ import {buildEmojiReaction} from '../channels/reactions';
 import {type EventRef} from '../feed/comments';
 import {
   createChannel as signChannelCreate,
-  broadcastToChannel as signChannelMessage,
   buildChannelMessage,
   buildChannelMessageEdit,
   buildChannelEdit,
@@ -864,17 +863,26 @@ interface PendingPinnedWrite extends PendingWriteBase {
 /**
  * A durably-recoverable CHANNEL broadcast (NIP-53 kind-1311 into `channelId`).
  *
- * The odd one out, deliberately: every other member of this union is BLIND-signed, while a broadcast
- * is signed by the BOUND NPUB (see postToChannel) — the relay's GroupGuard gates 1311 on the author's
- * role, so `blindContentKinds` excludes it on purpose. It queues here anyway because of its MEDIA:
- * a broadcast's pictures/voice are minted into blind blob events (mintMediaBlobs), and that mint can
- * draw tokens over Tor and exhaust the wallet even though the broadcast's own signature never can.
- * So a broadcast needs exactly what a post needs — an instant placeholder in front of the draw, a
- * 'failed' + Retry on a drought, and re-signing by drainPendingPosts — and gets it from the same
- * pipeline rather than a second copy of it.
+ * Signed by the BOUND NPUB (see postToChannel), not blind: the relay's GroupGuard gates 1311 on the
+ * author's role, and `blindContentKinds` excludes it on purpose — signing it blind would make every
+ * broadcast unpublishable. It queues on this durable pipeline for TWO independent reasons, either of
+ * which can throw {@link BlindTokensExhausted}:
+ *  1. The broadcast's OWN signature spends a space-write token once the relay requires one
+ *     (`space_tokens_required` — the `identity` pre-sign hook, spaceTokenTagsFor). "A bound-npub
+ *     signature can't spend a token" used to be assumed true here, and the assumption was F2: a
+ *     text-only broadcast took a separate instant-publish path with no placeholder to catch this.
+ *  2. Its pictures/voice mint into blind blob events (mintMediaBlobs) off the POST wallet — a second,
+ *     independent draw that can exhaust on its own.
+ * From here down neither reason is special-cased: a broadcast gets exactly what a post needs (instant
+ * placeholder ahead of the draw, 'failed'+Retry on a drought, re-signing by drainPendingPosts) from the
+ * SAME pipeline rather than a second copy of it.
  *
- * Only reachable with LAZY_MEDIA_BLOBS on AND media in the body AND a blind community; a broadcast
- * that mints nothing never queues here and takes postToChannel's original instant local sign+publish.
+ * EVERY channel broadcast queues here now (T0.2), including a plain-text one on a relay that doesn't
+ * enforce space tokens — the mechanical no-op case: mintMediaBlobs no-ops without media,
+ * spaceTokenTagsFor no-ops whenever space_tokens_required is off, and publishOptimistic(event, []) is
+ * byte-identical to the old direct sign+publish. What's gone is the SEPARATE fast path a mint-nothing
+ * broadcast used to take — it had no placeholder, so a bare-signature space-token exhaustion on it had
+ * nothing to catch it (F2).
  */
 interface PendingChannelWrite extends PendingWriteBase {
   type: 'channel';
@@ -882,19 +890,72 @@ interface PendingChannelWrite extends PendingWriteBase {
   channelId: string;
 }
 
+/** A durably-recoverable CHANNEL broadcast EDIT — the author's own position-preserving re-publish of
+ *  `originalId` (see editChannelMessage / buildChannelMessageEdit). Queues here for the same reason
+ *  {@link PendingChannelWrite} does: its own bound-npub signature can spend a space-write token once
+ *  the relay requires one (T0.2 — previously editChannelMessage had no placeholder/catch at all). */
+interface PendingChannelEditWrite extends PendingWriteBase {
+  type: 'channelEdit';
+  channelId: string;
+  originalId: string;
+}
+
+/** A durably-recoverable GROUP chat message (NIP-29 kind-9 into `groupId`, see postToGroup).
+ *  `replyTo` optionally quotes a parent message in-timeline (Telegram-style) — distinct from the
+ *  kind-12 THREADED reply below. Queues here because its bound-npub signature can spend a space-write
+ *  token once the relay requires one (T0.3 — mirrors PendingChannelWrite's reason #1; a group write
+ *  mints no media blobs, so it has no reason #2). */
+interface PendingGroupWrite extends PendingWriteBase {
+  type: 'group';
+  groupId: string;
+  replyTo?: string;
+}
+
+/** A durably-recoverable GROUP chat EDIT — position-preserving re-publish of `originalId` (see
+ *  editGroupMessage). Queues here for the same reason {@link PendingGroupWrite} does (T0.3). */
+interface PendingGroupEditWrite extends PendingWriteBase {
+  type: 'groupEdit';
+  groupId: string;
+  originalId: string;
+}
+
+/** A durably-recoverable GROUP threaded reply (kind-12) to `parentId` (see replyToGroupMessage).
+ *  Queues here for the same reason {@link PendingGroupWrite} does (T0.3). */
+interface PendingGroupReplyWrite extends PendingWriteBase {
+  type: 'groupReply';
+  groupId: string;
+  parentId: string;
+}
+
 /**
  * A write held for durable recovery: rendered as an optimistic placeholder, then signed; on a token
  * drought it stays 'failed' (Retry) + persisted per-account and is re-signed by drainPendingPosts on
  * reconnect / draw / pull-refresh — so it survives an app restart and is never lost.
  *
- * The BLIND writes (post / comment / pinned) queue here because their own signature spends a token.
- * A CHANNEL broadcast queues here too, despite being bound-npub signed and therefore unable to
- * exhaust tokens by itself: once LAZY_MEDIA_BLOBS is on its media rides blind blobs, so its MEDIA can
- * (see PendingChannelWrite). Group writes and DMs still can't — neither mints blobs (see
- * postToChannel's comment for why not) — so their durability remains the outbox (persist +
- * auto-retry), exactly as before.
+ * The BLIND writes (post / comment / pinned) queue here because their own signature spends a POST
+ * token. The bound-npub SPACE writes — channel broadcast/edit, group post/edit/reply (T0.2/T0.3) —
+ * queue here too, for reasons that look different per write but land on the same pipeline: once the
+ * relay requires space-write tokens, EVERY one of these writes' own bound-npub signature spends one via
+ * the `identity` pre-sign hook (spaceTokenTagsFor); a channel broadcast's MEDIA additionally mints
+ * blind blobs off the post wallet, independent of its own signature. So "bound-npub, therefore can't
+ * exhaust tokens" is not a valid inference for any write in this union (see PendingChannelWrite's doc —
+ * assuming it was is exactly what F2 got wrong).
+ *
+ * DMs are the one write-shape that stays OFF this queue, by design rather than by omission: a DM has no
+ * feed placeholder to hold — the thread's own optimistic echo (sentByPeer) already plays that role —
+ * and its retry story is already durable end to end via sendDM's catch-all + retryDm (same-event outbox
+ * retry for a relay reject, full re-seal for a pre-relay/exhaustion failure). Folding it into this queue
+ * would duplicate that, not improve it.
  */
-type PendingWrite = PendingPostWrite | PendingCommentWrite | PendingPinnedWrite | PendingChannelWrite;
+type PendingWrite =
+  | PendingPostWrite
+  | PendingCommentWrite
+  | PendingPinnedWrite
+  | PendingChannelWrite
+  | PendingChannelEditWrite
+  | PendingGroupWrite
+  | PendingGroupEditWrite
+  | PendingGroupReplyWrite;
 
 /** Back-compat alias — existing references read `PendingCompose`; the type is now the PendingWrite union. */
 type PendingCompose = PendingWrite;
@@ -1034,8 +1095,15 @@ export class AppRuntime {
    * swapped for the real signed event (which then rides the outbox + deliver); on a final draw/sign
    * exhaustion a POST placeholder stays 'failed' (Retry) while its intent is queued in
    * `pendingPosts` for auto-recovery. In-memory only: rebuilt from `pendingPosts` on cold load /
-   * switch-back; cleared on a workspace switch (clearSwitchCaches) + dispose. */
-  private readonly awaitingSign = new Map<string, 'sending' | 'failed'>();
+   * switch-back; cleared on a workspace switch (clearSwitchCaches) + dispose.
+   *
+   * Each entry also carries an optional `reason` (T0.3), set only alongside 'failed' — the SAME calm,
+   * non-jargon message {@link BlindTokensExhausted} carries (never raw token/draw/allowance prose, F4).
+   * Merged into the snapshot's `sendReasons` (see sendReasonsSnapshot) alongside Outbox.reason, so a
+   * feed post / comment / channel / group write that fails at SIGN time — before it ever reaches the
+   * outbox — shows the same "failed + reason + Retry" shape a relay-rejected write gets, instead of a
+   * bare, unexplained ✕. */
+  private readonly awaitingSign = new Map<string, {status: 'sending' | 'failed'; reason?: string}>();
   /** Monotonic counter bumped on every `awaitingSign` mutation (set/delete/clear) — lets
    *  sendStatusSnapshot() cache its merged Map alongside outbox.version() and skip a rebuild when
    *  neither has changed (P2-2 / C2: restores React.memo on feed cells by keeping the snapshot's
@@ -2534,9 +2602,12 @@ export class AppRuntime {
 
   /**
    * Spend `need` space-write tokens, drawing a fresh batch over Tor and retrying once when the wallet
-   * is short (the invisible safety net feedSigner uses). Throws on genuine exhaustion (organizer
-   * allowance spent) so the write surfaces as failed rather than going out tokenless. Shared by the
-   * space content pre-sign hook and the DM-wrap token attach.
+   * is short (the invisible safety net feedSigner uses). Throws {@link BlindTokensExhausted} on genuine
+   * exhaustion (organizer allowance spent) — T0.1: a calm, typed throw (not a plain Error) — so every
+   * caller's durable catch (signPendingWrite's `e instanceof BlindTokensExhausted` branch, T0.2/T0.3)
+   * and sendDM's catch-all (which pipes `err.message` straight into the DM's failureReason) both surface
+   * a reasoned, non-jargon failure instead of losing the write silently (F2) or leaking raw prose (B6).
+   * Shared by the space content pre-sign hook and the DM-wrap token attach.
    */
   private async spendSpaceTokens(need: number): Promise<Token[]> {
     if (!this.spaceWallet) throw new Error('space wallet unavailable');
@@ -2555,7 +2626,7 @@ export class AppRuntime {
         // no draw socket available — fall through to the exhaustion error
       }
     }
-    if (!tokens) throw new Error('out of space tokens (organizer allowance spent) — message not sent');
+    if (!tokens) throw new BlindTokensExhausted('space-write');
     return tokens;
   }
 
@@ -3707,7 +3778,7 @@ export class AppRuntime {
       // burning two tokens from one Retry tap. signPendingWrite's catch re-queues the intent on a
       // fresh exhaustion, so removing-first stays durable-on-failure. (hardening: retry double-post)
       this.removeRecoveryIntent(eventId);
-      this.awaitingSign.set(eventId, 'sending');
+      this.awaitingSign.set(eventId, {status: 'sending'}); // clear any prior failure reason
       this._awaitingSignVersion++;
       this.emit();
       try {
@@ -4043,7 +4114,7 @@ export class AppRuntime {
           ? scopesFor(this.myPubkey, this.cachedPermissions())
           : [],
       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
-      sendReasons: this.outbox.reasons(),
+      sendReasons: this.sendReasonsSnapshot(),
       sendQueuedOffline: this.outbox.queuedOfflineIds(),
       postsDelivered: this._postsDelivered,
       tagPolicy: this.tagPolicy,
@@ -4098,7 +4169,7 @@ export class AppRuntime {
       isModerator: false,
       modScopes: EMPTY_SCOPES,
       sendStatus: this.sendStatusSnapshot(), // outbox + optimistic compose placeholders
-      sendReasons: this.outbox.reasons(),
+      sendReasons: this.sendReasonsSnapshot(),
       sendQueuedOffline: this.outbox.queuedOfflineIds(),
       postsDelivered: this._postsDelivered,
       tagPolicy: this.tagPolicy,
@@ -5859,50 +5930,25 @@ export class AppRuntime {
   }
 
   /**
-   * Broadcast a message into a channel you own.
+   * Broadcast a message into a channel you own. ALWAYS durable (T0.2): rendered as an optimistic
+   * placeholder BEFORE the sign, then queued on the shared 'channel' PendingWrite pipeline — see
+   * {@link PendingChannelWrite}'s doc for why a bound-npub broadcast still needs this (its own
+   * signature can spend a space-write token once the relay requires one, and its media independently
+   * mints blind blobs off the post wallet). Both are draws that can take seconds over Tor and can
+   * throw BlindTokensExhausted, so the placeholder is what keeps the message from simply being absent
+   * from the channel for that whole window — the draft is already cleared by then (ChannelView.sendText
+   * clears it synchronously, without awaiting this promise).
    *
-   * ## Why this has two paths (LAZY_MEDIA_BLOBS)
-   *
-   * A broadcast is signed by the BOUND NPUB — locally, in microseconds, no network — so it has always
-   * been able to sign-then-publish inline and appear instantly. That is the path below, and it is
-   * still the path for every broadcast that carries no media to split (which, with the flag off, is
-   * every broadcast that has ever existed): byte-identical, not a wrapper around something new.
-   *
-   * A broadcast whose media WILL be blobbed is a different animal. Minting draws blind tokens over
-   * Tor, which takes seconds, so signing first would leave the channel visibly empty after the send —
-   * the draft is already cleared (ChannelView.sendText clears it synchronously, without awaiting this
-   * promise), so the message would look lost rather than slow. That case therefore routes through the
-   * shared durable pipeline — placeholder first, then mint + sign + publish-with-dependsOn — which is
-   * the same code the feed post path runs, not a copy of it.
-   *
-   * The split itself is decided in ONE place (mintMediaBlobs); `mintsMediaBlobs` only asks it, up
-   * front, which of these two shapes this send has.
+   * A plain broadcast on a relay that enforces nothing and mints no media is the mechanical no-op case
+   * (mintMediaBlobs / spaceTokenTagsFor both no-op, publishOptimistic(event, []) unchanged) — so this
+   * costs nothing beyond one macrotask on today's default (space_tokens off) posture. What this
+   * replaces is a SEPARATE fast path a mint-nothing broadcast used to take with no placeholder at all —
+   * which had nothing to catch a bare-signature space-token exhaustion (F2).
    */
   async postToChannel(channelId: string, content: string): Promise<void> {
     if (!this.identity) {
       return;
     }
-    if (this.mintsMediaBlobs(content)) {
-      return this.postToChannelWithBlobs(channelId, content);
-    }
-    // Carry the broadcaster's relay-blind identity (name + gradient) inside the message, like posts.
-    const event = await signChannelMessage(this.identity, channelId, this.withMyName(content));
-    await this.publishOptimistic(event);
-    this.accountPictures(content);
-  }
-
-  /**
-   * postToChannel's durable path, for a broadcast whose media is being split out into blob events.
-   *
-   * Everything here is deliberately delegation: the placeholder makes the broadcast appear instantly
-   * (the send tap returns at the first await inside signPendingWrite), and signPendingWrite then does
-   * the whole job — mint the blobs off the foreground, silo-guard the (community, account) across the
-   * draw, sign the 1311 with the bound npub, queue the blobs BEFORE the broadcast and gate the
-   * broadcast's delivery on theirs, meter the picture allowance off the rewritten body, and keep the
-   * write durable + retryable if the wallet is dry. A broadcast gets each of those for the same reason
-   * a post does, which is precisely why it should not have its own version of any of them.
-   */
-  private async postToChannelWithBlobs(channelId: string, content: string): Promise<void> {
     const intent: PendingChannelWrite = {
       type: 'channel',
       id: this.localComposeId(),
@@ -5918,12 +5964,27 @@ export class AppRuntime {
     await this.signPendingWrite(intent);
   }
 
-  /** Author edit of one of your broadcasts — position-preserving (folds over the original). */
+  /**
+   * Author edit of one of your broadcasts — position-preserving (folds over the original at read time,
+   * see channels.ts channelMessages). ALWAYS durable (T0.2), via the 'channelEdit' PendingWrite variant
+   * — same placeholder + failed/Retry + drainPendingPosts treatment as a fresh broadcast, and for the
+   * same reason: this edit's own bound-npub signature can spend a space-write token once the relay
+   * requires one (PendingChannelEditWrite's doc). Previously this had no placeholder/catch at all, so a
+   * drought here threw uncaught with the edited text lost.
+   */
   async editChannelMessage(channelId: string, originalId: string, content: string): Promise<void> {
     if (!this.identity) return;
-    const unsigned = buildChannelMessageEdit(channelId, originalId, this.withMyName(content));
-    const event = await this.identity.sign(unsigned);
-    await this.publishOptimistic(event);
+    const intent: PendingChannelEditWrite = {
+      type: 'channelEdit',
+      id: this.localComposeId(),
+      channelId,
+      originalId,
+      content,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+    };
+    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
+    await this.signPendingWrite(intent);
   }
 
   /** Owner: edit a channel's metadata/gradient by re-publishing the same `d` (latest-wins). */
@@ -7013,47 +7074,75 @@ export class AppRuntime {
     return this.outgoingSeal(groupId).blocked === true;
   }
 
-  /** Send a chat message into a group (relay accepts it only from members). `replyTo` quotes a parent. */
+  /**
+   * Send a chat message into a group (relay accepts it only from members). `replyTo` quotes a parent.
+   *
+   * Durable (T0.3): rendered as an optimistic placeholder BEFORE the sign, then queued on the shared
+   * 'group' PendingWrite pipeline — mirrors postToChannel/PendingChannelWrite's doc: this write's own
+   * bound-npub signature can spend a space-write token via the `identity` pre-sign hook once the relay
+   * requires one, and that spend is a Tor-bound draw that can throw BlindTokensExhausted. Previously
+   * this had NO placeholder and NO try/catch, so a drought threw uncaught with nothing on screen while
+   * the draw ran and no failure state after (F3).
+   *
+   * The SPACE-KEY fail-closed check stays a synchronous PRE-check, unchanged: a locked private space
+   * refuses before anything renders, exactly as before. That is a DIFFERENT failure (no key at all)
+   * from a token drought, and intentionally is not durably retried here — the composer's existing
+   * draft-restore already covers it (see GroupView/isSpaceKeyMissing).
+   */
   async postToGroup(groupId: string, content: string, replyTo?: string): Promise<void> {
     if (!this.identity) return;
     // FAIL-CLOSED: a private space with no key blocks the send rather than leaking plaintext. Throws
     // (rather than a silent no-op) so the composer can show a visible failure AND restore the draft
-    // instead of the message vanishing with zero feedback.
-    const {enc, blocked} = this.outgoingSeal(groupId);
-    if (blocked) throw new Error('SPACE_KEY_UNAVAILABLE');
-    // Carry the sender's relay-blind identity (name + gradient) INSIDE the body — so for a private
-    // group the display name is encrypted too (the relay can't read who said what). For a private
-    // space the whole body is then NIP-44-sealed under the current epoch key; public/broadcast stay
-    // plaintext (enc undefined → byte-identical to before).
-    const event = await this.identity.sign(
-      buildGroupChat(groupId, this.withMyName(content), replyTo, enc),
-    );
-    await this.publishOptimistic(event);
-    this.accountPictures(content);
+    // instead of the message vanishing with zero feedback. Checked BEFORE the intent exists — see
+    // this method's doc for why this stays a pre-check rather than joining the durable catch below.
+    if (this.outgoingSeal(groupId).blocked) throw new Error('SPACE_KEY_UNAVAILABLE');
+    const intent: PendingGroupWrite = {
+      type: 'group',
+      id: this.localComposeId(),
+      groupId,
+      replyTo,
+      content,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+    };
+    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
+    await this.signPendingWrite(intent);
   }
 
-  /** Author edit of one of your group messages — position-preserving (folds over the original). */
+  /** Author edit of one of your group messages — position-preserving (folds over the original at read
+   *  time). Durable (T0.3) via the 'groupEdit' PendingWrite variant — see postToGroup's doc. */
   async editGroupMessage(groupId: string, originalId: string, content: string): Promise<void> {
     if (!this.identity) return;
-    const {enc, blocked} = this.outgoingSeal(groupId);
-    if (blocked) throw new Error('SPACE_KEY_UNAVAILABLE'); // fail-closed
-    const event = await this.identity.sign(
-      buildGroupChatEdit(groupId, originalId, this.withMyName(content), enc),
-    );
-    await this.publishOptimistic(event);
+    if (this.outgoingSeal(groupId).blocked) throw new Error('SPACE_KEY_UNAVAILABLE'); // fail-closed
+    const intent: PendingGroupEditWrite = {
+      type: 'groupEdit',
+      id: this.localComposeId(),
+      groupId,
+      originalId,
+      content,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+    };
+    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
+    await this.signPendingWrite(intent);
   }
 
-  /** Send a threaded reply (kind 12) to a parent message in a group. */
+  /** Send a threaded reply (kind 12) to a parent message in a group. Durable (T0.3) via the
+   *  'groupReply' PendingWrite variant — see postToGroup's doc. */
   async replyToGroupMessage(groupId: string, parentId: string, content: string): Promise<void> {
     if (!this.identity) return;
-    const {enc, blocked} = this.outgoingSeal(groupId);
-    if (blocked) throw new Error('SPACE_KEY_UNAVAILABLE'); // fail-closed
-    // For a PRIVATE space, carry the sender's identity header inside the (encrypted) body so the
-    // author name is hidden from the relay too. Public groups keep their exact prior behaviour
-    // (bare content, no name header) to stay byte-identical.
-    const body = enc ? this.withMyName(content) : content;
-    const event = await this.identity.sign(buildGroupReply(groupId, parentId, body, enc));
-    await this.publishOptimistic(event);
+    if (this.outgoingSeal(groupId).blocked) throw new Error('SPACE_KEY_UNAVAILABLE'); // fail-closed
+    const intent: PendingGroupReplyWrite = {
+      type: 'groupReply',
+      id: this.localComposeId(),
+      groupId,
+      parentId,
+      content,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+    };
+    this.renderPlaceholder(intent.id, this.unsignedForPending(intent));
+    await this.signPendingWrite(intent);
   }
 
   /** Pending join requests for a group (admins act on these). */
@@ -9089,12 +9178,13 @@ export class AppRuntime {
    * INSTANTLY — before the (possibly seconds-long, Tor-bound) blind draw+sign. Authored by my pubkey
    * with a PLACEHOLDER signature: store.save renders it and `awaitingSign` drives its send ring, but
    * it is NEVER routed through the outbox / deliver() (its signature is invalid), exactly as sendDM
-   * shows its echo without publishing an unsigned event.
+   * shows its echo without publishing an unsigned event. `reason` (T0.3) is calm copy shown next to a
+   * 'failed' status — omitted for the default 'sending' render.
    */
-  private renderPlaceholder(id: string, unsigned: UnsignedEvent, status: 'sending' | 'failed' = 'sending'): void {
+  private renderPlaceholder(id: string, unsigned: UnsignedEvent, status: 'sending' | 'failed' = 'sending', reason?: string): void {
     const placeholder: Event = {...unsigned, id, pubkey: this.myPubkey ?? '', sig: ''};
     this.deps.store.save(placeholder);
-    this.awaitingSign.set(id, status);
+    this.awaitingSign.set(id, {status, reason});
     this._awaitingSignVersion++;
     // Save + awaitingSign ran synchronously, so getSnapshot() ALREADY reflects the write — but the
     // getSnapshot→buildFeed rebuild that an emit triggers is heavy (full reaction/post/comment scan +
@@ -9173,9 +9263,34 @@ export class AppRuntime {
       return cached.value;
     }
     const statuses = new Map(this.outbox.statuses());
-    for (const [id, st] of this.awaitingSign) statuses.set(id, st);
+    for (const [id, entry] of this.awaitingSign) statuses.set(id, entry.status);
     this._sendStatusCache = {outboxVersion, awaitingSignVersion: this._awaitingSignVersion, value: statuses};
     return statuses;
+  }
+
+  /** Cached merge of the last sendReasonsSnapshot() build — same (outbox, awaitingSign) version pair as
+   *  sendStatusSnapshot's cache (see it for why this is cached at all). */
+  private _sendReasonsCache: {outboxVersion: number; awaitingSignVersion: number; value: Map<string, string>} | undefined;
+
+  /**
+   * Outbox rejection reasons (Outbox.reason) merged with the optimistic compose placeholders' calm
+   * exhaustion reason (awaitingSign, T0.3), for the snapshot's `sendReasons` — mirrors
+   * sendStatusSnapshot's merge + cache shape exactly, so a feed/comment/channel/group write that fails
+   * at SIGN time (before it ever reaches the outbox) shows a reason next to its "failed" ring instead
+   * of a bare, unexplained ✕ (F3/F4).
+   */
+  private sendReasonsSnapshot(): Map<string, string> {
+    const outboxVersion = this.outbox.version();
+    const cached = this._sendReasonsCache;
+    if (cached && cached.outboxVersion === outboxVersion && cached.awaitingSignVersion === this._awaitingSignVersion) {
+      return cached.value;
+    }
+    const reasons = new Map(this.outbox.reasons());
+    for (const [id, entry] of this.awaitingSign) {
+      if (entry.reason !== undefined) reasons.set(id, entry.reason);
+    }
+    this._sendReasonsCache = {outboxVersion, awaitingSignVersion: this._awaitingSignVersion, value: reasons};
+    return reasons;
   }
 
   /** Persist the ACTIVE account's post recovery queue under its slot-scoped ENCRYPTED key (the body
@@ -9215,7 +9330,10 @@ export class AppRuntime {
         try {
           // Re-render the failed placeholder from the SAME per-type builder the live path uses
           // (unsignedForPending) so a recovered comment/pinned rehydrates as itself, not as a post.
-          this.renderPlaceholder(it.id, this.unsignedForPending(it), 'failed'); // store.save dedupes if already cached
+          // Every persisted entry got here via signPendingWrite's BlindTokensExhausted catch, so the
+          // SAME calm reason applies (T0.3) — reused via a throwaway instance rather than a duplicated
+          // literal, so the two stay byte-identical if the message ever changes.
+          this.renderPlaceholder(it.id, this.unsignedForPending(it), 'failed', new BlindTokensExhausted().message); // store.save dedupes if already cached
         } catch {
           // an unbuildable (e.g. empty / malformed) intent just isn't re-rendered — harmless
         }
@@ -9228,13 +9346,16 @@ export class AppRuntime {
   /**
    * Validate + normalize one persisted recovery-queue entry into a typed PendingWrite, or null if it's
    * malformed. Defends the drain/rehydrate path against a corrupt blob: a `comment` intent must carry
-   * valid root + parent refs, a `pinned` intent a valid postRef, a `channel` intent a channelId;
-   * anything else (including a legacy entry with no `type`) is treated as a post. Never throws.
+   * valid root + parent refs, a `pinned` intent a valid postRef, a `channel`/`channelEdit` intent a
+   * channelId (+ originalId for the edit), a `group`/`groupEdit`/`groupReply` intent a groupId (+
+   * originalId / parentId for the edit / reply); anything else (including a legacy entry with no
+   * `type`) is treated as a post. Never throws.
    *
    * The post FALLTHROUGH is why every type needs its own branch here, and why a missing one would be
    * worse than a crash: an unrecognised `type` is not rejected, it is silently rebuilt as a kind-1
-   * note. A `channel` intent with no branch would therefore recover from a restart by publishing the
-   * broadcast into the PUBLIC FEED — right body, right author, wrong surface, no error anywhere.
+   * note. A `channel`/`group` intent with no branch would therefore recover from a restart by
+   * publishing the broadcast/message into the PUBLIC FEED — right body, right author, wrong surface, no
+   * error anywhere.
    */
   private coercePendingWrite(raw: unknown): PendingWrite | null {
     if (!raw || typeof raw !== 'object') return null;
@@ -9275,6 +9396,28 @@ export class AppRuntime {
       // which would republish a broadcast as a feed post (see this method's doc).
       return typeof it.channelId === 'string' && it.channelId
         ? {...base, type: 'channel', channelId: it.channelId}
+        : null;
+    }
+    if (it.type === 'channelEdit') {
+      return typeof it.channelId === 'string' && it.channelId && typeof it.originalId === 'string' && it.originalId
+        ? {...base, type: 'channelEdit', channelId: it.channelId, originalId: it.originalId}
+        : null;
+    }
+    if (it.type === 'group') {
+      // No groupId ⇒ unaddressable: reject rather than fall through to the post branch below, which
+      // would publish a private/group message straight into the PUBLIC FEED (see this method's doc).
+      return typeof it.groupId === 'string' && it.groupId
+        ? {...base, type: 'group', groupId: it.groupId, replyTo: typeof it.replyTo === 'string' ? it.replyTo : undefined}
+        : null;
+    }
+    if (it.type === 'groupEdit') {
+      return typeof it.groupId === 'string' && it.groupId && typeof it.originalId === 'string' && it.originalId
+        ? {...base, type: 'groupEdit', groupId: it.groupId, originalId: it.originalId}
+        : null;
+    }
+    if (it.type === 'groupReply') {
+      return typeof it.groupId === 'string' && it.groupId && typeof it.parentId === 'string' && it.parentId
+        ? {...base, type: 'groupReply', groupId: it.groupId, parentId: it.parentId}
         : null;
     }
     return {
@@ -9347,12 +9490,14 @@ export class AppRuntime {
   /**
    * Draw+sign a queued write's placeholder `intent.id` (the Tor-bound draw happens HERE, after the
    * optimistic render), then SWAP it for the real signed event — or, on a final token exhaustion,
-   * leave it 'failed' (Retry) and keep its intent queued for auto-recovery. Handles all four write
-   * types (post / comment / pinned / channel broadcast); ONLY the sign step differs per type (see
-   * signPendingEvent), everything else — silo guard, swap, publish, durable-on-failure — is shared.
-   * For a CHANNEL broadcast the draw is its media blobs' rather than its own (its 1311 is signed
-   * locally by the bound npub), so it reaches token exhaustion only through mintMediaBlobs — but from
-   * here on down that difference doesn't matter, which is the point of it queueing here.
+   * leave it 'failed' (Retry) and keep its intent queued for auto-recovery. Handles every write type in
+   * the union (post / comment / pinned / channel broadcast+edit / group post+edit+reply); ONLY the sign
+   * step differs per type (see signPendingEvent), everything else — silo guard, swap, publish,
+   * durable-on-failure — is shared. A BLIND write's draw is its own signature's; a bound-npub SPACE
+   * write (channel/group) can reach exhaustion TWO ways — its own signature's space-write spend
+   * (spaceTokenTagsFor, once space_tokens_required is on) and, for a channel broadcast, its media's
+   * separate post-wallet draw (mintMediaBlobs) — but from here on down neither distinction matters,
+   * which is the point of them all queueing here (T0.2/T0.3).
    * feedSigner (its getter) already draws-and-retries once internally; a BlindTokensExhausted here
    * means that draw failed too (offline / per-epoch cap hit). RE-THROWS on final exhaustion — the
    * blindSilo.regression.test.ts contract depends on the caller (post/comment/setPinnedComment)
@@ -9458,7 +9603,9 @@ export class AppRuntime {
         // Durable: keep the placeholder rendered as 'failed' (Retry) and queue the intent for auto-
         // recovery (drainPendingPosts, called on reconnect / drawTokens / pull-to-refresh). The write
         // is NEVER lost — it's rendered, has a Retry, and its raw params are persisted per-account.
-        this.awaitingSign.set(intent.id, 'failed');
+        // The calm reason (T0.3) rides along so feed/comment/channel/group exhaustion shows WHY, not
+        // a bare "failed" — see sendReasonsSnapshot.
+        this.awaitingSign.set(intent.id, {status: 'failed', reason: e.message});
         this._awaitingSignVersion++;
         if (!this.pendingPosts.some(p => p.id === intent.id)) this.pendingPosts.push(intent);
         this.emit();
@@ -9483,12 +9630,15 @@ export class AppRuntime {
    * signed via feedSigner over the same unsigned template the placeholder was built from (see
    * unsignedForPending). This is the ONLY per-type branch in the pending-write pipeline.
    *
-   * A CHANNEL broadcast is the one member signed by the BOUND NPUB rather than feedSigner, and that is
-   * not an oversight to tidy up later: the relay's GroupGuard authorises a 1311 by its author's role in
-   * the channel, and handleBlindPost REJECTS a token-bearing 1311 outright ("not permitted on the
-   * blind-post token path") precisely so nobody can launder a broadcast past those role checks behind a
-   * throwaway key. Signing it blind would make every broadcast unpublishable. Its MEDIA still splits
-   * into blind blobs — those are kind-30351 events with their own signer, decided in mintMediaBlobs and
+   * CHANNEL (broadcast/edit) and GROUP (post/edit/reply) writes are signed by the BOUND NPUB rather
+   * than feedSigner, and that is not an oversight to tidy up later: the relay's GroupGuard authorises
+   * these kinds by the author's role/membership, and handleBlindPost REJECTS a token-bearing one
+   * outright (e.g. "not permitted on the blind-post token path" for 1311) precisely so nobody can
+   * launder one past those role checks behind a throwaway key. Signing them blind would make every one
+   * of them unpublishable. A bound-npub signature is not tokenless, though (T0.2/T0.3): the `identity`
+   * pre-sign hook (spaceTokenTagsFor) still attaches a space-write token proof to it once the relay
+   * requires one — see PendingChannelWrite's doc. A channel broadcast's MEDIA additionally splits into
+   * blind blobs — those are kind-30351 events with their own signer, decided in mintMediaBlobs and
    * wholly independent of what signs the body that references them.
    */
   private signPendingEvent(intent: PendingWrite): Promise<Event> {
@@ -9498,7 +9648,13 @@ export class AppRuntime {
     if (intent.type === 'pinned') {
       return this.feedSigner.sign(buildPinnedComment(intent.content, intent.postRef));
     }
-    if (intent.type === 'channel') {
+    if (
+      intent.type === 'channel' ||
+      intent.type === 'channelEdit' ||
+      intent.type === 'group' ||
+      intent.type === 'groupEdit' ||
+      intent.type === 'groupReply'
+    ) {
       return this.identity!.sign(this.unsignedForPending(intent));
     }
     const body = this.withMyName(intent.content);
@@ -9539,22 +9695,6 @@ export class AppRuntime {
    */
   private get canMintMediaBlobs(): boolean {
     return !!this.contentSigner && !!getActiveCommunityKey();
-  }
-
-  /**
-   * Whether {@link mintMediaBlobs} would ACTUALLY mint blobs for `content` — the same two conditions
-   * the mint itself checks, in the same order, read from the same helpers.
-   *
-   * This exists so a caller can know, BEFORE it commits to a code path, whether this write is about to
-   * go to Tor. postToChannel is the one caller: a broadcast that mints nothing is signed locally in
-   * microseconds and needs no placeholder, while one that mints must render a placeholder first or the
-   * message would simply be absent from the channel for the length of a token draw. Sharing the
-   * predicate (rather than re-testing "does the body look like it has a picture?") is what keeps that
-   * decision from ever disagreeing with what the mint then does — a disagreement would strand a
-   * broadcast behind a placeholder that never resolves, or stall the send tap with no placeholder.
-   */
-  private mintsMediaBlobs(content: string): boolean {
-    return this.blobPayloadsFor(content).length > 0 && this.canMintMediaBlobs;
   }
 
   /**
@@ -9701,10 +9841,16 @@ export class AppRuntime {
   /**
    * Build the UNSIGNED template used for a pending write's optimistic placeholder AND its restart
    * rehydration (loadPendingCompose). For a POST this is the plain note/article shape (the real event
-   * is blind-assembled at sign time in signPendingEvent); for a COMMENT / PINNED / CHANNEL it is the
-   * exact unsigned that will be signed. Single source of truth so the placeholder always matches its
-   * type — a channel placeholder carries the same `a` root tag as the real broadcast, which is what
-   * makes it show up in its own channel (channelMessages filters on that tag) and nowhere else.
+   * is blind-assembled at sign time in signPendingEvent); for every other type it is the EXACT unsigned
+   * that will be signed. Single source of truth so the placeholder always matches its type — e.g. a
+   * channel placeholder carries the same `a` root tag as the real broadcast (channelMessages filters on
+   * it) and a group placeholder the same `h` tag, so each shows up in its own space and nowhere else.
+   *
+   * GROUP variants re-derive `enc` from {@link outgoingSeal} FRESH on every call, rather than
+   * persisting the key on the intent — recovery (drainPendingPosts) can run well after compose, once a
+   * space key that wasn't available yet has arrived, and `SpaceKey` isn't JSON-safe to persist anyway.
+   * Mirrors how a channel/group placeholder always re-runs `withMyName` fresh instead of freezing the
+   * display name at compose time.
    */
   private unsignedForPending(intent: PendingWrite): UnsignedEvent {
     if (intent.type === 'comment') {
@@ -9715,6 +9861,25 @@ export class AppRuntime {
     }
     if (intent.type === 'channel') {
       return buildChannelMessage(intent.channelId, this.withMyName(intent.content));
+    }
+    if (intent.type === 'channelEdit') {
+      return buildChannelMessageEdit(intent.channelId, intent.originalId, this.withMyName(intent.content));
+    }
+    if (intent.type === 'group') {
+      const {enc} = this.outgoingSeal(intent.groupId);
+      return buildGroupChat(intent.groupId, this.withMyName(intent.content), intent.replyTo, enc);
+    }
+    if (intent.type === 'groupEdit') {
+      const {enc} = this.outgoingSeal(intent.groupId);
+      return buildGroupChatEdit(intent.groupId, intent.originalId, this.withMyName(intent.content), enc);
+    }
+    if (intent.type === 'groupReply') {
+      const {enc} = this.outgoingSeal(intent.groupId);
+      // Public groups keep bare content (no name header) — byte-identical to before this write had a
+      // durable pipeline; only a PRIVATE space's reply carries the identity header, mirroring
+      // replyToGroupMessage's original conditional.
+      const body = enc ? this.withMyName(intent.content) : intent.content;
+      return buildGroupReply(intent.groupId, intent.parentId, body, enc);
     }
     return intent.title
       ? buildArticle(intent.title, this.withMyName(intent.content), intent.tags ?? [], undefined, intent.label)
@@ -9747,7 +9912,7 @@ export class AppRuntime {
         this.emit();
         continue;
       }
-      this.awaitingSign.set(intent.id, 'sending'); // flip the failed placeholder back to 'sending'
+      this.awaitingSign.set(intent.id, {status: 'sending'}); // flip the failed placeholder back to 'sending'
       this._awaitingSignVersion++;
       this.emit();
       try {

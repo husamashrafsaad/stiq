@@ -18,6 +18,7 @@
 jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
 
 import {AppRuntime} from './AppRuntime';
+import {BlindTokensExhausted} from '../blind/blindSigner';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {KeyRing} from '../keys/keyRing';
 import {InMemoryEventStore, SwappableEventStore, type EventStore} from '../nostr/store';
@@ -195,9 +196,10 @@ describe('group reactions carry a bearer posting token under blind_required', ()
 
     // The pre-sign hook owns the h-tagged kind-7 now; with an empty SPACE wallet and no draw
     // socket it fails loudly — proving the bearer attach did not fire (it would have succeeded
-    // silently from the seeded POSTING wallet) and no mixed-chain event ever went out.
+    // silently from the seeded POSTING wallet) and no mixed-chain event ever went out. T0.1: the
+    // exhaustion throw is a typed, calm BlindTokensExhausted now, not a raw "out of space tokens" Error.
     await expect(runtime.reactToGroupMessage(GID, MSG_ID, MSG_PK, '+')).rejects.toThrow(
-      /out of space tokens/,
+      BlindTokensExhausted,
     );
     runtime.dispose();
   });

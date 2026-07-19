@@ -542,6 +542,80 @@ describe('send-status pill parity (B6)', () => {
   });
 });
 
+// T0.4: the PLAIN (non-broadcast) group-chat bubble now renders the same ✕/reason/Retry/Cancel shape
+// as the broadcast card above (copies DmBubble's pattern) instead of a bare, unexplained "✕" glyph
+// with no tap target at all — previously a rejected/token-exhausted group message here had a fully-
+// capable backend retry (AppRuntime.retry) sitting completely unreachable (F3 part 2).
+describe('group-chat bubble failed/Retry (T0.4)', () => {
+  function chatProps(extra: Partial<GroupViewProps> = {}) {
+    return {
+      ...base(),
+      broadcast: false, // channelFeed=broadcast, so this keeps the PLAIN bubble path (not BroadcastCard)
+      messages: [
+        {id: 'm1', pubkey: ME, created_at: 1, kind: 9, tags: [['h', 'g1']], content: 'hello', sig: 's'},
+      ] as Event[],
+      ...extra,
+    };
+  }
+  // Pressable forwards accessibilityLabel down through its internal View wrapper(s), so a bare label
+  // match returns several nodes for the SAME logical control — narrow to the one that is ALSO directly
+  // pressable (has a function `onPress`), mirroring the file's other accessibilityLabel lookups.
+  const findByLabel = (tree: renderer.ReactTestRenderer, label: string) =>
+    tree.root.findAll(n => n.props.accessibilityLabel === label && typeof n.props.onPress === 'function');
+
+  it('renders the failed row + calm reason on a rejected/exhausted OWN group message', () => {
+    const tree = render(chatProps({
+      sendStatus: new Map([['m1', 'failed']]),
+      sendReasons: new Map([['m1', "You're out of tokens to send here."]]),
+    }));
+    const text = allText(tree);
+    expect(text).toContain('failed');
+    expect(text).toContain('tokens to send here');
+  });
+
+  it('a pressable Retry invokes onRetry with the message id — the actual T0.4 fix', () => {
+    const onRetry = jest.fn();
+    const onCancel = jest.fn();
+    const tree = render(chatProps({sendStatus: new Map([['m1', 'failed']]), onRetry, onCancel}));
+    // Pressable forwards accessibilityLabel/onPress through an internal wrapper layer, so more than
+    // one fiber can match the same logical control (react-test-renderer implementation detail) —
+    // assert PRESENCE, not an exact count, and press via the first match (matches this file's other
+    // accessibilityLabel-based lookups, e.g. `findAll(...)[0]!.props.onPress()` above).
+    expect(findByLabel(tree, 'retry-message').length).toBeGreaterThan(0);
+    expect(findByLabel(tree, 'cancel-message').length).toBeGreaterThan(0);
+    act(() => { findByLabel(tree, 'retry-message')[0]!.props.onPress(); });
+    expect(onRetry).toHaveBeenCalledWith('m1');
+    expect(onCancel).not.toHaveBeenCalled();
+    act(() => { findByLabel(tree, 'cancel-message')[0]!.props.onPress(); });
+    expect(onCancel).toHaveBeenCalledWith('m1');
+  });
+
+  it('a REJECTED (not failed) message offers Cancel but no Retry — same terminal-state rule as SendProgress', () => {
+    const onRetry = jest.fn();
+    const onCancel = jest.fn();
+    const tree = render(chatProps({sendStatus: new Map([['m1', 'rejected']]), onRetry, onCancel}));
+    expect(findByLabel(tree, 'retry-message')).toHaveLength(0); // re-sending the same event is futile
+    expect(findByLabel(tree, 'cancel-message').length).toBeGreaterThan(0);
+  });
+
+  it('renders no Retry/Cancel Pressable when GroupView is given no onRetry/onCancel handlers', () => {
+    const tree = render(chatProps({sendStatus: new Map([['m1', 'failed']])}));
+    // Still shows the failed row itself (the ✕ + whatever reason), just nothing pressable.
+    expect(allText(tree)).toContain('failed');
+    expect(findByLabel(tree, 'retry-message')).toHaveLength(0);
+    expect(findByLabel(tree, 'cancel-message')).toHaveLength(0);
+  });
+
+  it('falls back to the bare glyph (unchanged) for sending/confirmed — only failed/rejected get the row', () => {
+    const sending = render(chatProps({sendStatus: new Map([['m1', 'sending']])}));
+    expect(findByLabel(sending, 'retry-message')).toHaveLength(0);
+    expect(findByLabel(sending, 'cancel-message')).toHaveLength(0);
+    const confirmed = render(chatProps({sendStatus: new Map([['m1', 'confirmed']])}));
+    expect(findByLabel(confirmed, 'retry-message')).toHaveLength(0);
+    expect(allText(confirmed)).not.toContain('failed');
+  });
+});
+
 // Root-cause regression test: a fresh space with no configured reaction set must render NO reaction
 // chips (the old code fell back to a hardcoded 7-emoji default palette, showing 7 zero-count chips
 // on every message). A space that DOES configure reactions still renders exactly that set.

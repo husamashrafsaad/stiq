@@ -16,6 +16,7 @@ import {InMemoryEventStore} from '../nostr/store';
 import {Enrollment} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {Kind} from '../nostr/events';
+import {BlindTokensExhausted} from '../blind/blindSigner';
 import type {AppRuntimeDeps} from './AppRuntime';
 import type {Session} from '../onboarding/enrollment';
 import type {SecureStorage} from '../keys/keystore';
@@ -223,7 +224,8 @@ describe('DM send path (offline queue + retry)', () => {
     await runtime.submitPin('1234');
     const peerPk = getPublicKey(generateSecretKey());
 
-    // First seal throws (e.g. space-token exhaustion) → failed ✕ with a reason, nothing queued.
+    // First seal throws (space-token exhaustion — T0.1: BlindTokensExhausted, calm message, not a raw
+    // "out of tokens" Error) → failed ✕ with a reason, nothing queued.
     let sealCalls = 0;
     const rt = runtime as unknown as {
       identity: {sealDM: (pk: string, text: string) => Promise<{wrap: Event; rumorId: string}>};
@@ -231,7 +233,7 @@ describe('DM send path (offline queue + retry)', () => {
     rt.identity.sealDM = async (peerPk2: string, text: string) => {
       sealCalls++;
       if (sealCalls === 1) {
-        throw new Error('out of space tokens (organizer allowance spent) — message not sent');
+        throw new BlindTokensExhausted('space-write');
       }
       return {
         wrap: finalizeEvent(
@@ -246,7 +248,10 @@ describe('DM send path (offline queue + retry)', () => {
     await flush();
     const failed = sentMsg(runtime, 'seal failed once');
     expect(failed?.status).toBe('failed');
-    expect(failed?.failureReason).toContain('out of space tokens');
+    // T0.1/B6: the DM's failureReason is BlindTokensExhausted's message verbatim (sendDM's catch-all
+    // pipes err.message straight through) — must be the calm copy, never raw token/draw/allowance jargon.
+    expect(failed?.failureReason).toBe(new BlindTokensExhausted().message);
+    expect(failed?.failureReason?.toLowerCase()).not.toMatch(/token|allowance|draw/);
 
     // Retry re-runs the full seal+send; the stale echo is replaced by a fresh sent one (no duplicate).
     await runtime.retryDm(peerPk, failed!.id);
