@@ -624,6 +624,7 @@ export function EventDetailScreen({vm, cb}: {vm: EventDetailVM; cb: EventDetailC
                       key={u}
                       onPress={() => setRemUnit(u)}
                       style={[s.unitChip, remUnit === u && s.unitChipActive]}
+                      hitSlop={{top: 8, bottom: 8, left: 3, right: 3}}
                       accessibilityRole="button"
                       accessibilityState={{selected: remUnit === u}}
                       accessibilityLabel={`Remind me, unit: ${u}`}>
@@ -635,6 +636,7 @@ export function EventDetailScreen({vm, cb}: {vm: EventDetailVM; cb: EventDetailC
                 <Pressable
                   onPress={handleSetReminder}
                   style={s.setBtn}
+                  hitSlop={8}
                   accessibilityRole="button"
                   accessibilityLabel="Set reminder">
                   <Text style={s.setBtnText}>Set</Text>
@@ -725,6 +727,7 @@ const s = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 6,
     paddingTop: 6,
     paddingBottom: 10,
     paddingHorizontal: 8,
@@ -779,7 +782,7 @@ const s = StyleSheet.create({
     paddingVertical: 12,
     paddingHorizontal: 13,
   },
-  bannerGlyphExt: {fontSize: 15, color: colors.accent},
+  bannerGlyphExt: {fontSize: 15, color: colors.textPrimary},
   bannerTextExt: {flex: 1, fontSize: 12.5, color: colors.textPrimary, lineHeight: 19},
   bannerCancelled: {
     flexDirection: 'row',

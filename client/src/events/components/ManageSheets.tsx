@@ -130,7 +130,7 @@ const s = StyleSheet.create({
     borderColor: colors.borderLight,
     paddingHorizontal: 18,
     paddingTop: 9,
-    paddingBottom: 24,
+    paddingBottom: 20,
   },
   grab: {width: 38, height: 5, borderRadius: 3, backgroundColor: colors.borderLight, alignSelf: 'center', marginBottom: 6},
   title: {fontSize: 18, fontWeight: '700', color: colors.textPrimary, marginTop: 8},

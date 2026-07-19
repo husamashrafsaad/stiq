@@ -111,7 +111,7 @@ const s = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: colors.border,
   },
-  cancel: {color: colors.textSecondary, fontSize: typeScale.label, fontWeight: weight.semibold, paddingHorizontal: 8, paddingVertical: 4},
+  cancel: {color: colors.textSecondary, fontSize: 14, fontWeight: weight.semibold, paddingHorizontal: 8, paddingVertical: 4},
   title: {fontSize: typeScale.label, fontWeight: weight.bold, color: colors.textPrimary},
   doneBtn: {backgroundColor: colors.accent, borderRadius: rad.pill, paddingHorizontal: 16, paddingVertical: 8},
   doneText: {color: colors.onAccent, fontSize: 13.5, fontWeight: weight.semibold},

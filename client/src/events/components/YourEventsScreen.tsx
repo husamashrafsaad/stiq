@@ -109,7 +109,7 @@ function RowDateTile({month, day, past}: {month?: string; day?: string; past?: b
   const hasDate = !!month && !!day && month !== '—' && day !== '·';
   if (!hasDate) {
     return (
-      <View style={s.dateTile}>
+      <View style={[s.dateTile, s.dateTileEmpty]}>
         <Text style={past ? s.dateTileGlyphPast : s.dateTileGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           🗓️
         </Text>
@@ -285,24 +285,43 @@ const s = StyleSheet.create({
   rowCancelledNote: {fontSize: 12, color: colors.danger, fontWeight: weight.semibold, marginTop: 5},
   chevron: {fontSize: 18, lineHeight: 20, color: colors.textMuted},
 
-  // Date tile (Upcoming + Past) — w46, radius10; glyph stands in for the missing month/day data.
+  // Date tile (Upcoming + Past) — w46, radius10, two-tone: month band over day number (the same
+  // chip EventCard/ManageScreen draw); glyph stands in for the missing month/day data.
   dateTile: {
     width: 46,
     borderRadius: radius.md,
     backgroundColor: colors.surfaceAlt,
     borderWidth: 1,
     borderColor: colors.border,
+    overflow: 'hidden',
     alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 13,
   },
+  dateTileEmpty: {justifyContent: 'center', paddingVertical: 13},
   dateTileGlyph: {fontSize: 20, color: colors.accent},
   dateTileGlyphPast: {fontSize: 20, color: colors.textMuted},
-  dateTileMonth: {fontSize: 10, fontWeight: weight.bold, letterSpacing: 0.6, color: colors.accent},
-  dateTileDay: {fontSize: 17, fontWeight: weight.bold, color: colors.textPrimary, marginTop: 1},
-  dateTileMonthPast: {fontSize: 10, fontWeight: weight.bold, letterSpacing: 0.6, color: colors.textMuted},
-  dateTileDayPast: {fontSize: 17, fontWeight: weight.bold, color: colors.textSecondary, marginTop: 1},
-  rowStats: {fontSize: 12, color: colors.textMuted, marginTop: 3},
+  dateTileMonth: {
+    width: '100%',
+    textAlign: 'center',
+    fontSize: 10,
+    fontWeight: weight.bold,
+    letterSpacing: 0.6,
+    color: colors.accent,
+    backgroundColor: colors.accentSoft,
+    paddingVertical: 3,
+  },
+  dateTileDay: {fontSize: 19, fontWeight: weight.bold, lineHeight: 20, color: colors.textPrimary, paddingTop: 6, paddingBottom: 7},
+  dateTileMonthPast: {
+    width: '100%',
+    textAlign: 'center',
+    fontSize: 10,
+    fontWeight: weight.bold,
+    letterSpacing: 0.6,
+    color: colors.textMuted,
+    backgroundColor: colors.surface,
+    paddingVertical: 3,
+  },
+  dateTileDayPast: {fontSize: 19, fontWeight: weight.bold, lineHeight: 20, color: colors.textSecondary, paddingTop: 6, paddingBottom: 7},
+  rowStats: {fontSize: 12, color: colors.textMuted, marginTop: 5},
 
   // Upcoming row.
   upcomingRow: {

@@ -37,7 +37,7 @@ export function ApplySheet({visible, onClose, onSend, hostName, autoAddLabel}: A
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close">
         <Pressable style={s.card} onPress={() => {}}>
           <Grabber />
@@ -63,7 +63,15 @@ export function ApplySheet({visible, onClose, onSend, hostName, autoAddLabel}: A
           <View style={[s.hintBox, s.hintBoxApply]}>
             <Text style={s.hintGlyph}>🔐</Text>
             <Text style={s.hintText}>
-              {`If approved, you'll get the exact address and join the ${autoAddLabel ? `${autoAddLabel} group chat` : 'private group chat'}.`}
+              {autoAddLabel ? (
+                <>
+                  {'If approved, you’ll get the exact address and join the '}
+                  <Text style={s.hintStrong}>{autoAddLabel}</Text>
+                  {' group chat.'}
+                </>
+              ) : (
+                'If approved, you’ll get the exact address and join the private group chat.'
+              )}
             </Text>
           </View>
 
@@ -93,7 +101,7 @@ export function ShareSheet({visible, onClose, onCopyCard, onForward}: ShareSheet
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close">
         <Pressable style={s.card} onPress={() => {}}>
           <Grabber />
@@ -101,7 +109,7 @@ export function ShareSheet({visible, onClose, onCopyCard, onForward}: ShareSheet
             Share this event
           </Text>
           <Text style={s.subcopy}>
-            Anyone can share this — you don't have to be the host. The card travels as a live, tappable event.
+            Anyone can share this — you don’t have to be the host. The card travels as a live, tappable event.
           </Text>
 
           <View style={[s.hintBox, s.hintBoxShare]}>
@@ -139,7 +147,7 @@ const s = StyleSheet.create({
   scrim: {flex: 1, backgroundColor: 'rgba(0,0,0,0.6)', justifyContent: 'flex-end'},
   card: {
     backgroundColor: colors.surface,
-    borderWidth: 1,
+    borderTopWidth: 1,
     borderColor: colors.borderLight,
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
@@ -147,7 +155,7 @@ const s = StyleSheet.create({
     paddingHorizontal: 18,
     paddingBottom: 20,
   },
-  grab: {width: 38, height: 4, borderRadius: 2, backgroundColor: colors.borderLight, alignSelf: 'center', marginBottom: 6},
+  grab: {width: 38, height: 5, borderRadius: 3, backgroundColor: colors.borderLight, alignSelf: 'center', marginBottom: 6},
 
   title: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary, marginTop: 8},
   subcopy: {fontSize: typeScale.caption, fontWeight: weight.regular, color: colors.textSecondary, lineHeight: 19.5, marginTop: 6},
@@ -186,6 +194,7 @@ const s = StyleSheet.create({
   hintBoxShare: {marginTop: 14},
   hintGlyph: {fontSize: 14},
   hintText: {flex: 1, fontSize: 12.5, color: colors.textSecondary, lineHeight: 18.75},
+  hintStrong: {color: colors.textPrimary, fontWeight: weight.bold},
 
   primaryBtn: {
     width: '100%',
