@@ -33,7 +33,10 @@ export interface EventTemplate {
 }
 
 const MAX_TITLE = 120;
-const MAX_DESC = 4000;
+// Sized for a description written in the full post editor: the article word ceiling (2000 words
+// default) in prose plus compact blob refs — inline media never lands here (publishEvent blob-splits
+// or drops it), so this clamp is a backstop against pathological input, not a working bound.
+const MAX_DESC = 24000;
 const MAX_TAG = 40;
 const MAX_AREA = 120;
 const MAX_LABEL = 60;

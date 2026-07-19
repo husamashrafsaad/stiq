@@ -5,13 +5,13 @@
  * hands the assembled {@link EventDraft} up on Publish / Save as draft / Add to embeds.
  *
  * Full-screen content only — the HOST wraps this in a Modal (do NOT Modal-wrap the screen). The
- * overlays it opens (CoverColorsSheet, FullMessageEditor for the description, the date/time/tz
- * picker sheets, PictureComposer for the cover image) are always-mounted Modals per the Android
- * RN 0.76 Modal law.
+ * overlays it opens (CoverColorsSheet, the body-only ComposerScreen for the description, the
+ * date/time/tz picker sheets, PictureComposer for the cover image) are always-mounted Modals per
+ * the Android RN 0.76 Modal law.
  *
  * No runtime/store/nostr/navigation imports: tokens from ui/theme, gradient helpers from media/
  * gradient, when-derivation from events/format, the live card from ./EventCard. The description
- * editor is THE app's main text editor (feed/FullMessageEditor → RichEditor) and the cover image
+ * editor is THE app's full post editor (feed/ComposerScreen in bodyOnly mode) and the cover image
  * flow is THE app's pixel-picture studio (feed/PictureComposer) — both pure components.
  */
 import React, {useEffect, useRef, useState} from 'react';
@@ -32,7 +32,8 @@ import type {
 import {EventCard} from './EventCard';
 import {CoverColorsSheet, DEFAULT_COVER_GRADIENT, GradientRect, toGradientSpec} from './CoverColorsSheet';
 import {DatePickerSheet, TimePickerSheet, OptionSheet} from './PickerSheets';
-import {FullMessageEditor} from '../../feed/components/FullMessageEditor';
+import {ComposerScreen} from '../../feed/components/ComposerScreen';
+import {labelInlineMedia} from '../../feed/inlineMedia';
 import {PictureComposer} from '../../feed/components/PictureComposer';
 
 type Recurrence = 'none' | 'weekly' | 'monthly';
@@ -225,6 +226,10 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
     hostGrad,
     pictureRules,
     picturesSpentBytes,
+    allowVoice,
+    postRules,
+    savedPosts,
+    savedEmbedTokens,
     onPublish,
     onSaveDraft,
     onAddToEmbeds,
@@ -611,7 +616,7 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         </View>
         <Pressable onPress={() => setDescOpen(true)} style={s.descPreview} accessibilityRole="button" accessibilityLabel="Edit description">
           <Text style={cDesc.trim() ? s.descText : s.descPlaceholder} numberOfLines={8}>
-            {cDesc.trim() ? cDesc : 'What happens, who it’s for, what to bring…'}
+            {cDesc.trim() ? labelInlineMedia(cDesc) : 'What happens, who it’s for, what to bring…'}
           </Text>
         </Pressable>
 
@@ -865,15 +870,23 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         onDone={() => setGradOpen(false)}
         onClose={() => setGradOpen(false)}
       />
-      {/* Description — THE app's main text editor (RichEditor surface), identical to messages. */}
-      <FullMessageEditor
+      {/* Description — THE app's full post editor (rich blocks, Aa sheet, links, embeds, media),
+          body-only: no title row, no Details step, article ceiling only. Done applies; publish
+          blob-splits any inline media out of the doc (AppRuntime.mintEventDescriptionBlobs). */}
+      <ComposerScreen
         visible={descOpen}
         onClose={() => setDescOpen(false)}
-        title="Description"
-        value={cDesc}
-        editing
-        onChangeDraft={setCDesc}
+        bodyOnly
+        headerTitle="Description"
+        bodyPlaceholder="What happens, who it’s for, what to bring…"
+        initialBody={cDesc}
         onSubmit={text => setCDesc(text)}
+        allowVoice={allowVoice}
+        postRules={postRules}
+        pictureRules={pictureRules}
+        pictureSpentBytes={picturesSpentBytes ?? 0}
+        savedPosts={savedPosts}
+        savedEmbedTokens={savedEmbedTokens}
       />
 
       {/* Cover image — THE app's pixel-picture studio, same flow as pictures in a post. */}

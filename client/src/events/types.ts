@@ -295,6 +295,14 @@ export interface EventEditorProps {
   pictureRules?: import('../feed/pictureRules').PictureRules;
   /** Picture bytes already spent this period (PictureComposer's allowance gate). */
   picturesSpentBytes?: number;
+  /** Community voice toggle — gates the 🎙️ insert in the description editor. */
+  allowVoice?: boolean;
+  /** Organizer per-post-type size rules — the description meter reads the article ceiling. */
+  postRules?: import('../feed/postRules').PostRules;
+  /** Bookmarked posts offered by the description editor's 🔖 Embed picker. */
+  savedPosts?: {id: string; title: string; snippet: string; name?: string; gradient?: GradientSpec | null}[];
+  /** Saved self-contained embed tokens (event cards) offered by the same picker. */
+  savedEmbedTokens?: {id: string; label: string; title: string; uri: string}[];
   onPublish: (draft: EventDraft) => void;
   onSaveDraft: (draft: EventDraft) => void;
   /** Bookmark the assembled card into the saved-embeds list (every composer's 🔖 picker). */

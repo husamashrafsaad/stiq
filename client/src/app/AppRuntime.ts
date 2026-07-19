@@ -478,7 +478,7 @@ import {
   type PostType,
 } from '../notifications/prefs';
 import {isNotifRead, markNotifRead, markAllNotifsRead} from '../notifications/readState';
-import {inlineMediaSummary} from '../feed/inlineMedia';
+import {bodyForMeasure, inlineMediaSummary} from '../feed/inlineMedia';
 import {resolveContent} from '../blind/blindPost';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
@@ -10364,9 +10364,13 @@ export class AppRuntime {
               reveal: f.reveal,
               autoAddLabel: f.autoAddLabel,
               groupId: f.groupId,
+              channelId: f.channelId,
               at,
             });
             if (f.groupId) void this.adoptEventGroup(f.groupId);
+            // A channel auto-add is guest-side by construction (channels are open-subscribe):
+            // the host's frame names the channel, and joining = adding it to my NIP-51 list.
+            if (f.channelId) void this.subscribeChannel(f.channelId).catch(() => {});
             void this.saveEventState();
           }
           break;
@@ -10645,11 +10649,51 @@ export class AppRuntime {
     return {...cover, image: body};
   }
 
+  /**
+   * Blob-split the description's inline media (pictures/voice) exactly as a post body would be —
+   * mintMediaBlobs' machinery: one throwaway key per blob, blind signer only, re-entry no-op on a
+   * republish (already-split refs mint nothing). The doc wire clamps `de` hard, so media that
+   * cannot mint (community not blind / signer fault) is DROPPED from the published description
+   * (bodyForMeasure strips the tokens, prose kept) — never sliced into an undecodable token.
+   */
+  private async mintEventDescriptionBlobs(desc: string): Promise<string> {
+    const payloads = this.blobPayloadsFor(desc);
+    if (payloads.length === 0) return desc;
+    if (!this.canMintMediaBlobs) {
+      log.warn('events', 'description media cannot mint blobs — publishing prose only');
+      return bodyForMeasure(desc).trim();
+    }
+    const signed: Event[] = [];
+    const keys = new Set<string>();
+    for (const payload of payloads) {
+      const blob = await this.feedSigner.sign(buildMediaBlobEvent(payload));
+      if (keys.has(blob.pubkey)) {
+        log.warn('events', 'description blob signer reused a key — publishing prose only');
+        for (const s of signed) this.deps.store.remove?.(s.id);
+        return bodyForMeasure(desc).trim();
+      }
+      keys.add(blob.pubkey);
+      signed.push(blob);
+      this.deps.store.save(blob);
+    }
+    let next = 0;
+    const {blobs, body} = splitMediaBlobsIfEnabled(desc, () => signed[next++]!);
+    if (blobs.length !== signed.length) {
+      for (const s of signed) this.deps.store.remove?.(s.id);
+      return bodyForMeasure(desc).trim();
+    }
+    for (const b of signed) await this.publishOptimistic(b);
+    return body;
+  }
+
   async publishEvent(draft: EventDraft, opts?: {notifyGoing?: boolean}): Promise<string | null> {
     if (!this.identity || !this.myPubkey) return null;
     const d = draft.id || newEventDraftId();
     let working: EventDraft = {...draft, id: d, isDraft: false};
     if (working.cover) working = {...working, cover: await this.mintEventCoverBlob(working.cover)};
+    if (working.description?.trim()) {
+      working = {...working, description: await this.mintEventDescriptionBlobs(working.description)};
+    }
     if (!working.external && working.autoAdd?.target === 'group' && !working.autoAdd.groupId) {
       const gname = working.autoAdd.groupName?.trim() || working.autoAdd.label.replace(/^#/, '') || 'Event guests';
       const gid = await this.createGroup({name: gname, private: true, closed: true});
@@ -10940,6 +10984,7 @@ interface MyEventRsvp {
   reveal?: EventReveal;
   autoAddLabel?: string;
   groupId?: string;
+  channelId?: string;
   at: number;
 }
 

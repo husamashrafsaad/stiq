@@ -2540,6 +2540,10 @@ export function MainScreen({
           visible={eventsOrgOpen}
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
+          allowVoice={allowVoice}
+          postRules={postRules}
+          savedPosts={savedPosts}
+          savedEmbedTokens={savedEmbedTokens}
           onClose={() => setEventsOrgOpen(false)}
           onPreview={coordinate => setOpenEventCoord(coordinate)}
         />

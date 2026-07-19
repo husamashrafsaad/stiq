@@ -38,6 +38,10 @@ export function EventsOrganizerHost({
   onPreview,
   pictureRules,
   picturesSpentBytes,
+  allowVoice,
+  postRules,
+  savedPosts,
+  savedEmbedTokens,
 }: {
   api: EventsApi;
   visible: boolean;
@@ -47,6 +51,11 @@ export function EventsOrganizerHost({
   /** Organizer picture limits — the editor's cover-image PictureComposer gate. */
   pictureRules?: PictureRules;
   picturesSpentBytes?: number;
+  /** Threaded to the description editor (the body-only post composer). */
+  allowVoice?: boolean;
+  postRules?: import('../../feed/postRules').PostRules;
+  savedPosts?: {id: string; title: string; snippet: string; name?: string; gradient?: import('../../media/gradient').GradientSpec | null}[];
+  savedEmbedTokens?: {id: string; label: string; title: string; uri: string}[];
 }): React.JSX.Element {
   const [screen, setScreen] = useState<OrgScreen>('list');
   const [entries, setEntries] = useState<EventDraftEntry[]>([]);
@@ -262,6 +271,10 @@ export function EventsOrganizerHost({
               hostGrad={api.viewerIdentity().grad}
               pictureRules={pictureRules}
               picturesSpentBytes={picturesSpentBytes}
+              allowVoice={allowVoice}
+              postRules={postRules}
+              savedPosts={savedPosts}
+              savedEmbedTokens={savedEmbedTokens}
               onPublish={draft => void publish(draft)}
               onSaveDraft={draft => void saveDraft(draft)}
               onAddToEmbeds={draft => void addToEmbeds(draft)}
