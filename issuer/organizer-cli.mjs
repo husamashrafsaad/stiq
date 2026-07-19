@@ -29,8 +29,8 @@
  *
  * Commands:
  *   status                 Health + key facts (community code, relay onion, organizer npub, token policy)
- *   invites                List every invite (code · state · created · expires)
- *   invite [--link]        Mint a new join code; prints the copy/paste code (--link adds the stiq:// link)
+ *   invites                List every invite (code · status · uses · created · expires)
+ *   invite [--link] [--uses N | --unlimited]   Mint a new join code (default single-use; --link adds the stiq:// link)
  *   invite-revoke <code>   Delete an invite
  *   mods                   List moderators
  *   mod-add <npub>         Add a moderator to the roster
@@ -73,6 +73,14 @@ function takeFlag(name) {
   if (i === -1) return false;
   rest.splice(i, 1);
   return true;
+}
+// Like takeFlag but consumes the following token as the option's value (e.g. `--uses 5`).
+function takeOption(name) {
+  const i = rest.indexOf(name);
+  if (i === -1) return undefined;
+  const v = rest[i + 1];
+  rest.splice(i, 2);
+  return v;
 }
 
 // ── low-level HTTP (built-in modules — full header access incl. set-cookie) ──────
@@ -228,9 +236,10 @@ async function cmdInvites() {
   const entries = Object.entries(invites || {});
   if (opts.json) return pretty(invites || {});
   if (!entries.length) return out('No invites yet. Mint one with:  stiq-org invite');
-  out('CODE'.padEnd(21) + 'STATE'.padEnd(8) + 'CREATED'.padEnd(22) + 'EXPIRES');
+  out('CODE'.padEnd(21) + 'STATUS'.padEnd(11) + 'USES'.padEnd(10) + 'CREATED'.padEnd(22) + 'EXPIRES');
   for (const [code, info] of entries) {
-    out(code.padEnd(21) + (info.used ? 'used' : 'unused').padEnd(8) + fmtTs(info.createdAt).padEnd(22) + (info.expiresAt ? fmtTs(info.expiresAt) : 'never'));
+    const uses = (info.usesCount ?? 0) + '/' + (info.maxUses == null ? 'inf' : info.maxUses);
+    out(code.padEnd(21) + String(info.status || '').padEnd(11) + uses.padEnd(10) + fmtTs(info.createdAt).padEnd(22) + (info.expiresAt ? fmtTs(info.expiresAt) : 'never'));
   }
   out(`\n${entries.length} invite(s). Full join codes:  stiq-org invites --json`);
 }
@@ -238,7 +247,18 @@ async function cmdInvites() {
 async function cmdInvite() {
   // `--link` (not `--url`, which is the global base-URL option) also prints the stiq:// deep link.
   const withLink = takeFlag('--link');
-  const r = parse(await api('POST', '/api/join', {}), 'invite');
+  // `--uses N` sets a finite use cap; `--unlimited` makes the link work until expiry/revoke. Default 1.
+  const unlimited = takeFlag('--unlimited');
+  const usesRaw = takeOption('--uses');
+  const body = {};
+  if (unlimited) {
+    body.maxUses = null;
+  } else if (usesRaw !== undefined) {
+    const n = Number(usesRaw);
+    if (!Number.isFinite(n) || Math.floor(n) < 1) die('--uses must be a positive integer (or use --unlimited)');
+    body.maxUses = Math.floor(n);
+  }
+  const r = parse(await api('POST', '/api/join', body), 'invite');
   if (opts.json) return pretty(r);
   out('New invite minted.');
   out('  code:     ' + r.code);

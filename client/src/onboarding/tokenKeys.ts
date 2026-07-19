@@ -13,6 +13,10 @@
  * `space_tokens_required` is enforced. This doc lets the organizer broadcast the keys to the whole
  * fleet so existing members converge WITHOUT re-enrolling. The keys are PUBLIC (blind-RSA issuer
  * public keys, already shipped in join codes) — safe to publish on the relay.
+ *
+ * It ALSO lets a SHORT join code omit the seven ~392-char issuer keys entirely: a member who enrolls
+ * from a key-less code has these fields `undefined` and converges from this doc on connect, exactly
+ * like an older member picking up a newly-added key.
  */
 import type {EnrolledCommunity} from '../communities/communityStore';
 import {isPlausibleIssuerKey} from './join';

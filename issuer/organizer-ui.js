@@ -41,33 +41,70 @@ function qrUrl(data) {
   return '/api/qr?data=' + encodeURIComponent(data);
 }
 
-// ── Expiry (feature 4) ────────────────────────────────────────────────────────
-// Advisory-only client-side helper: computes the ISO `expiresAt` sent to the organizer, which is
-// the SOLE authoritative enforcement point (invite-issuance.mjs). The join code's optional `x`
-// field is a UX hint for the app, never itself enforced.
+// ── Expiry + uses (feature 4 / multi-use) ─────────────────────────────────────
+// Advisory-only client-side helpers: they compute the `expiresAt`/`maxUses` sent to the organizer,
+// which is the SOLE authoritative enforcement point (invite-issuance.mjs). The join code's optional
+// `x` field is a UX hint for the app, never itself enforced.
 
-/** Show/hide the paired custom-date input when "Custom date…" is selected. */
-function toggleExpCustom(selectId, customId) {
-  var show = document.getElementById(selectId).value === 'custom';
-  document.getElementById(customId).style.display = show ? 'inline-block' : 'none';
+/** Hide the number input while the expiry unit is "Never" (the number is meaningless then). */
+function onExpUnit(nId, unitId) {
+  var never = !document.getElementById(unitId).value;
+  document.getElementById(nId).style.display = never ? 'none' : 'inline-block';
 }
 
-/** Duration <select> (+ optional custom <input type=date>) -> ISO string, or null for Never. */
-function computeExpiresAt(selectId, customId) {
-  var v = document.getElementById(selectId).value;
-  if (!v) return null;
-  if (v === 'custom') {
-    var d = document.getElementById(customId).value;
-    if (!d) return null;
-    var dt = new Date(d + 'T23:59:59'); // end of the chosen local day
-    return isNaN(dt.getTime()) ? null : dt.toISOString();
-  }
-  var ms = {'24h': 24 * 3600e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3}[v];
-  return ms ? new Date(Date.now() + ms).toISOString() : null;
+/** Disable the uses number while "unlimited" is checked. */
+function onUsesUnl(nId, unlId) {
+  document.getElementById(nId).disabled = document.getElementById(unlId).checked;
+}
+
+/** Number input + unit <select> (Never/min/hour/day) -> ISO string, or null for Never. Default Never. */
+function computeExpiresAt(nId, unitId) {
+  var unit = document.getElementById(unitId).value;
+  if (!unit) return null; // Never
+  var n = parseFloat(document.getElementById(nId).value);
+  if (!isFinite(n) || n <= 0) return null;
+  var ms = {min: 60e3, hour: 3600e3, day: 86400e3}[unit];
+  return ms ? new Date(Date.now() + n * ms).toISOString() : null;
+}
+
+/** Uses number input + "unlimited" checkbox -> positive integer, or null for unlimited. Default 1. */
+function computeMaxUses(nId, unlId) {
+  if (document.getElementById(unlId).checked) return null; // unlimited
+  var n = parseInt(document.getElementById(nId).value, 10);
+  return isFinite(n) && n >= 1 ? n : 1;
 }
 
 function fmtExpiry(expiresAt) {
   return expiresAt ? new Date(expiresAt).toLocaleString() : 'Never';
+}
+
+// Compact relative countdown for the invites table (absolute timestamp goes in the cell's title).
+function fmtCountdown(expiresAt) {
+  if (!expiresAt) return 'Never';
+  var ms = Date.parse(expiresAt) - Date.now();
+  if (!isFinite(ms)) return 'Never';
+  if (ms <= 0) return 'expired';
+  var mins = Math.round(ms / 60000);
+  if (mins < 60) return 'in ' + mins + 'm';
+  var hrs = Math.round(mins / 60);
+  if (hrs < 48) return 'in ' + hrs + 'h';
+  return 'in ' + Math.round(hrs / 24) + 'd';
+}
+
+// One "what did I just mint" note, with a loud amber warning for the one open-ended combination
+// (unlimited uses AND never expires) — the organizer's only auto-close is then Revoke.
+function setMintNote(elId, maxUses, expiresAt) {
+  var el = document.getElementById(elId);
+  if (!el) return;
+  if (maxUses == null && !expiresAt) {
+    el.textContent = '⚠ Unlimited uses and never expires — this link stays open until you revoke it.';
+    el.style.color = '#e0a83a';
+  } else {
+    el.textContent = maxUses == null ? 'Unlimited uses until revoked.'
+      : maxUses === 1 ? 'Single use — send to one person only.'
+      : 'Works up to ' + maxUses + ' times.';
+    el.style.color = '';
+  }
 }
 
 // ── Join codes ──────────────────────────────────────────────────────────────────
@@ -76,7 +113,8 @@ async function genJoin() {
   var errEl = document.getElementById('join-err');
   errEl.style.display = 'none';
   try {
-    var expiresAt = computeExpiresAt('join-exp', 'join-exp-custom');
+    var expiresAt = computeExpiresAt('join-exp-n', 'join-exp-unit');
+    var maxUses = computeMaxUses('join-uses', 'join-uses-unl');
     // Unique per-click URL so NO cache (browser, proxy, onion front) can ever replay a prior mint —
     // a cache cannot serve a URL it has never seen. This is the guarantee; cache:'no-store' + the
     // server's Cache-Control:no-store are belt-and-suspenders. Without it, an unchanged expiry (same
@@ -86,13 +124,14 @@ async function genJoin() {
       method: 'POST',
       cache: 'no-store',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({expiresAt: expiresAt}),
+      body: JSON.stringify({expiresAt: expiresAt, maxUses: maxUses}),
     });
     var d = await r.json();
     if (d.error) throw new Error(d.error);
     document.getElementById('new-join-text').textContent = d.joinCode;
     // Encode the deep-link form in the QR so scanning it opens the app directly.
     document.getElementById('new-join-qr').src = qrUrl(d.joinUrl);
+    setMintNote('new-join-note', maxUses, expiresAt);
     document.getElementById('new-join-exp').textContent = 'Expires: ' + fmtExpiry(expiresAt);
     document.getElementById('new-join').style.display = 'block';
     loadInvites();
@@ -108,18 +147,20 @@ async function genInvite() {
   var errEl = document.getElementById('inv-err');
   errEl.style.display = 'none';
   try {
-    var expiresAt = computeExpiresAt('inv-exp', 'inv-exp-custom');
+    var expiresAt = computeExpiresAt('inv-exp-n', 'inv-exp-unit');
+    var maxUses = computeMaxUses('inv-uses', 'inv-uses-unl');
     // Unique per-click URL so no cache can ever replay a prior mint (see genJoin). Server ignores _.
     var r = await fetch('/api/invite?_=' + Date.now() + '_' + Math.random().toString(36).slice(2), {
       method: 'POST',
       cache: 'no-store',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({expiresAt: expiresAt}),
+      body: JSON.stringify({expiresAt: expiresAt, maxUses: maxUses}),
     });
     var d = await r.json();
     if (d.error) throw new Error(d.error);
     document.getElementById('new-inv-text').textContent = d.code;
     document.getElementById('new-inv-qr').src = qrUrl(d.code);
+    setMintNote('new-inv-note', maxUses, expiresAt);
     document.getElementById('new-inv-exp').textContent = 'Expires: ' + fmtExpiry(expiresAt);
     document.getElementById('new-inv').style.display = 'block';
     loadInvites();
@@ -142,28 +183,30 @@ async function loadInvites() {
   inviteJoinCodes = {};
   var rows = '';
   if (entries.length === 0) {
-    rows = '<tr><td colspan="5" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr>';
+    rows = '<tr><td colspan="6" style="color:var(--mu);padding:16px 8px">No invites yet.</td></tr>';
   } else {
-    var now = Date.now();
     for (var i = 0; i < entries.length; i++) {
       var code = entries[i][0], info = entries[i][1];
       if (info.joinCode) inviteJoinCodes[code] = info.joinCode;
-      var expired = !info.used && info.expiresAt && now > Date.parse(info.expiresAt);
-      var cls  = info.used ? 'used' : (expired ? 'expired' : 'live');
-      var stat = info.used ? 'Used' : (expired ? 'Expired' : 'Active');
+      // Status/uses are computed authoritatively by the server (invite-issuance.summarizeInvite).
+      var status = info.status || 'active';
+      var cls  = status === 'expired' ? 'expired' : status === 'exhausted' ? 'exhausted' : 'live';
+      var stat = status.charAt(0).toUpperCase() + status.slice(1);
+      var uses = (info.usesCount || 0) + ' / ' + (info.maxUses == null ? '∞' : info.maxUses);
       var date = new Date(info.createdAt).toLocaleDateString();
-      var expCell = info.expiresAt ? new Date(info.expiresAt).toLocaleDateString() : 'Never';
-      var expCtl = info.used ? '' :
-        '<button class="btn ghost sm" onclick="promptInviteExpiry(\'' + esc(code) + '\')">Set…</button>' +
-        (info.expiresAt ? ' <button class="btn ghost sm" onclick="clearInviteExpiry(\'' + esc(code) + '\')">Clear</button>' : '');
+      var expCell = fmtCountdown(info.expiresAt);
+      var expTitle = info.expiresAt ? new Date(info.expiresAt).toLocaleString() : 'Never';
       rows += '<tr>'
         + '<td class="' + cls + '">' + esc(code) + '</td>'
         + '<td class="' + cls + '">' + stat + '</td>'
+        + '<td style="color:var(--mu);white-space:nowrap">' + uses + '</td>'
         + '<td style="color:var(--mu)">' + date + '</td>'
-        + '<td style="color:var(--mu)">' + expCell + '</td>'
+        + '<td style="color:var(--mu)" title="' + esc(expTitle) + '">' + expCell + '</td>'
         + '<td style="white-space:nowrap">'
-        +   '<button class="btn ghost sm" onclick="copyJoin(\'' + esc(code) + '\', this)">Copy full code</button> '
-        +   expCtl + ' '
+        +   '<button class="btn ghost sm" onclick="copyJoin(\'' + esc(code) + '\', this)">Copy</button> '
+        +   '<button class="btn ghost sm" onclick="promptInviteUses(\'' + esc(code) + '\')">Uses…</button> '
+        +   '<button class="btn ghost sm" onclick="promptInviteExpiry(\'' + esc(code) + '\')">Expiry…</button> '
+        +   (info.expiresAt ? '<button class="btn ghost sm" onclick="clearInviteExpiry(\'' + esc(code) + '\')">Clear</button> ' : '')
         +   '<button class="btn danger sm" onclick="revokeInvite(\'' + esc(code) + '\')">Revoke</button>'
         + '</td>'
         + '</tr>';
@@ -172,37 +215,63 @@ async function loadInvites() {
   document.getElementById('inv-body').innerHTML = rows;
 }
 
-/** Prompt for a new expiry (days from now, blank = never) and PATCH it. */
+// Parse a short duration ("30m", "6h", "7d", or a bare number = days) into an ISO string; blank -> null.
+function parseDurationToIso(v) {
+  v = (v || '').trim().toLowerCase();
+  if (!v) return null;
+  var m = v.match(/^(\d+(?:\.\d+)?)\s*(m|min|h|hr|hour|d|day)?s?$/);
+  if (!m) return null;
+  var n = parseFloat(m[1]);
+  if (!isFinite(n) || n <= 0) return null;
+  var u = m[2] || 'd';
+  var ms = u[0] === 'm' ? 60e3 : u[0] === 'h' ? 3600e3 : 86400e3;
+  return new Date(Date.now() + n * ms).toISOString();
+}
+
+/** Prompt for a new expiry (30m / 6h / 7d, blank = never) and PATCH it. */
 async function promptInviteExpiry(code) {
-  var days = window.prompt('Expire this invite in how many days from now? (blank = never)', '7');
-  if (days === null) return;
-  var expiresAt = null;
-  var n = parseFloat(days);
-  if (days.trim() !== '' && isFinite(n) && n > 0) {
-    expiresAt = new Date(Date.now() + n * 86400e3).toISOString();
-  }
-  await patchInviteExpiry(code, expiresAt);
+  var v = window.prompt('Expire this invite in… (e.g. 30m, 6h, 7d — blank = never)', '7d');
+  if (v === null) return;
+  await patchInvite(code, {expiresAt: parseDurationToIso(v)});
 }
 
 async function clearInviteExpiry(code) {
-  await patchInviteExpiry(code, null);
+  await patchInvite(code, {expiresAt: null});
 }
 
-async function patchInviteExpiry(code, expiresAt) {
+/** Prompt for a new total use count (a number, or "unlimited") and PATCH it. */
+async function promptInviteUses(code) {
+  var v = window.prompt('Total uses for this invite (a number, or "unlimited"):', '');
+  if (v === null) return;
+  v = v.trim().toLowerCase();
+  var maxUses;
+  if (v === 'unlimited' || v === 'inf' || v === '∞') {
+    maxUses = null;
+  } else {
+    var n = parseInt(v, 10);
+    if (!isFinite(n) || n < 1) return;
+    maxUses = n;
+  }
+  await patchInvite(code, {maxUses: maxUses});
+}
+
+// Generic PATCH /api/invite/:code — sends only the fields present in `body` (the server changes only
+// those), then refreshes the list. Used for both expiry and use-count adjustments.
+async function patchInvite(code, body) {
   var errEl = document.getElementById('inv-err');
   if (errEl) errEl.style.display = 'none';
   try {
     var r = await fetch('/api/invite/' + encodeURIComponent(code), {
       method: 'PATCH',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({expiresAt: expiresAt}),
+      body: JSON.stringify(body),
     });
     if (!r.ok) {
       var d = await r.json().catch(function () { return {}; });
-      if (errEl) { errEl.textContent = 'Could not update expiry: ' + (d.error || r.status); errEl.style.display = 'block'; }
+      if (errEl) { errEl.textContent = 'Could not update invite: ' + (d.error || r.status); errEl.style.display = 'block'; }
     }
   } catch (e) {
-    if (errEl) { errEl.textContent = 'Could not update expiry: ' + e.message; errEl.style.display = 'block'; }
+    if (errEl) { errEl.textContent = 'Could not update invite: ' + e.message; errEl.style.display = 'block'; }
   }
   loadInvites();
 }

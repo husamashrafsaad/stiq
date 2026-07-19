@@ -20,7 +20,7 @@ import {timingSafeEqual, randomBytes, createHash} from 'crypto';
 import {execFile} from 'child_process';
 import QRCode from 'qrcode';
 import {startMailbox, isOnionRelayUrl} from './mailbox.mjs';
-import {issueInviteCredential} from './invite-issuance.mjs';
+import {issueInviteCredential, normalizeEntry, summarizeInvite} from './invite-issuance.mjs';
 import {createContentKeyCustody} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, fetchEvents, encodeNpub, decodeNpub, verifyReaderAuth} from './organizer-nostr.mjs';
@@ -408,8 +408,10 @@ function buildJoinCode(inviteCode, expiresAt) {
     ck: communityKeyB64, // shared community key — lets the member attribute blind posts
   };
   // Purpose-specific issuer keys (token domain separation, #3/#4/#29): posting tokens blind against
-  // pk, read tokens against rk. Present only when enabled; older clients ignore unknown fields.
-  if (TOKEN_DOMAIN_SEP) {
+  // pk, read tokens against rk. Present only when enabled; older clients ignore unknown fields. When
+  // SHORT_LINKS is on they are OMITTED (they are ~86% of the payload) and the member converges to them
+  // live from the kind-30078 stiq:token-keys doc (publishTokenKeys) on connect — see SHORT_LINKS.
+  if (TOKEN_DOMAIN_SEP && !SHORT_LINKS) {
     json.pk = postKey.pubB64; json.rk = readKey.pubB64;
     json.pwk = picWriteKey.pubB64; json.prk = picReadKey.pubB64;
     json.awk = audWriteKey.pubB64; json.ark = audReadKey.pubB64;
@@ -1369,6 +1371,14 @@ async function verifyCredential(tokenBuf, sigBuf) {
 // single issuer key exactly as before, so the current single-key deployment is unaffected.
 const TOKEN_DOMAIN_SEP = process.env.STIQ_TOKEN_DOMAIN_SEP === '1' || process.env.STIQ_TOKEN_DOMAIN_SEP === 'true';
 
+// (short links, dark by default) When on, the join code OMITS the seven ~392-char purpose issuer keys
+// (pk/rk/pwk/prk/awk/ark/swk) — ~86% of the payload. A member instead converges to them live from the
+// kind-30078 stiq:token-keys doc (publishTokenKeys → client applyOrgConfig), verified as organizer-
+// authored, exactly like an existing member picking up a newly-added key. REQUIRES a fleet already
+// running the stiq:token-keys adoption before flipping, so leave OFF until the client is deployed;
+// older links keep their embedded keys and never break.
+const SHORT_LINKS = process.env.STIQ_SHORT_LINKS === '1' || process.env.STIQ_SHORT_LINKS === 'true';
+
 // (T14-S5, optional/dark) Also deliver the seeded bridge lines over the EXISTING kind-30078
 // community-config rail (d=stiq:bridges) when the organizer opts in. This publishes the PRIVATE
 // webtunnel/obfs4 lines inside a relay-stored event — acceptable (rides existing config rails, no new
@@ -1658,26 +1668,41 @@ function readBody(req, limit = DEFAULT_MAX_BODY) {
   });
 }
 
-// Optional {expiresAt: ISO|null} body, feature 4. A minted single-use code with no expiry is a
-// standing bearer capability that never lapses, so when the caller OMITS expiresAt (empty/absent/
-// malformed body, or a missing/garbage field) we default to a bounded 7-day window rather than
-// "never". An explicit `null` (the dashboard's "Never" option) is a deliberate opt-out and is
-// honored as-is; a caller-supplied valid ISO string is honored unchanged. Expiry is then enforced
-// fail-closed at the issuance funnel (invite-issuance.mjs).
-async function readExpiresAt(req) {
-  const DEFAULT_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-  const bounded = () => new Date(Date.now() + DEFAULT_EXPIRY_MS).toISOString();
+// Upper bound on a finite use count — beyond this, an organizer wants the explicit "unlimited" option,
+// not a giant number. A finite maxUses is floored to a positive integer and clamped here.
+const MAX_FINITE_USES = 10000;
+
+// Pure parse of an expiry value → ISO string or null (Never). Default (omitted/garbage) is Never per
+// the organizer's chosen default: a single-use link dies on its one use regardless, and the dashboard
+// warns on the one genuinely open-ended combination (unlimited uses + never expires). Only a value that
+// actually parses as a date is honored; anything else collapses to Never. Enforcement is fail-closed at
+// the issuance funnel (invite-issuance.mjs), which treats a persisted-but-unparseable expiresAt as
+// expired — so a corrupted record never means "live forever".
+function parseExpiresAt(v) {
+  if (typeof v === 'string' && Number.isFinite(Date.parse(v))) return v;
+  return null;
+}
+
+// Pure parse of a uses value → positive integer (clamped) or null (unlimited). Default (omitted/garbage)
+// is 1 — single-use, the unchanged legacy behavior. Explicit null = unlimited until expiry/revoke.
+function parseMaxUses(v) {
+  if (v === null) return null; // explicit unlimited
+  if (typeof v === 'number' && Number.isFinite(v)) {
+    const n = Math.floor(v);
+    if (n >= 1) return Math.min(n, MAX_FINITE_USES);
+  }
+  return 1; // omitted / garbage → single-use
+}
+
+// Read an invite-mint body {expiresAt?: ISO|null, maxUses?: number|null} ONCE (a request stream can't be
+// read twice) and default each field independently. Used by both /api/invite and /api/join.
+async function readInviteMintOptions(req) {
+  let body = {};
   try {
     const raw = await readBody(req);
-    if (!raw) return bounded();
-    const body = JSON.parse(raw);
-    const v = body?.expiresAt;
-    if (v === null) return null;                                            // explicit opt-out → Never
-    // Only accept a string that actually parses as a date; garbage (or a missing field) falls back to
-    // the bounded default rather than persisting and, via Date.parse(NaN), silently meaning "never".
-    if (typeof v === 'string' && Number.isFinite(Date.parse(v))) return v;  // caller-supplied → honored
-    return bounded();                                                       // omitted / garbage → default
-  } catch { return bounded(); }
+    if (raw) body = JSON.parse(raw);
+  } catch { body = {}; }
+  return {expiresAt: parseExpiresAt(body?.expiresAt), maxUses: parseMaxUses(body?.maxUses)};
 }
 
 function serveFile(res, filePath, contentType) {
@@ -2007,12 +2032,13 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && url.pathname === '/api/invite') {
-    const expiresAt = await readExpiresAt(req);
+    const {expiresAt, maxUses} = await readInviteMintOptions(req);
     const code = makeCode();
     const inv  = loadInvites();
     // Store the entire join code (the full "key"), not just the 12-char invite code, so the
     // invites list can re-surface it later. It also captures the config in force at mint time.
-    inv[code]  = {used: false, createdAt: new Date().toISOString(), joinCode: buildJoinCode(code, expiresAt), expiresAt};
+    // maxUses:1 = single-use (default); null = unlimited. usesCount/uses accrue per redemption.
+    inv[code]  = {createdAt: new Date().toISOString(), expiresAt, maxUses, usesCount: 0, uses: {}, joinCode: buildJoinCode(code, expiresAt)};
     saveInvites(inv);
     return json(res, {code, joinCode: inv[code].joinCode});
   }
@@ -2020,12 +2046,12 @@ const server = createServer(async (req, res) => {
   // Mint an invite AND the single join code that bundles relay + issuer key + organizer
   // pubkey + invite — the one code a member copies/pastes or scans.
   if (req.method === 'POST' && url.pathname === '/api/join') {
-    const expiresAt = await readExpiresAt(req);
+    const {expiresAt, maxUses} = await readInviteMintOptions(req);
     const code     = makeCode();
     const joinCode = buildJoinCode(code, expiresAt);
     const inv      = loadInvites();
     // Persist the full join code alongside the invite so it survives in the invites list.
-    inv[code]      = {used: false, createdAt: new Date().toISOString(), joinCode, expiresAt};
+    inv[code]      = {createdAt: new Date().toISOString(), expiresAt, maxUses, usesCount: 0, uses: {}, joinCode};
     saveInvites(inv);
     return json(res, {code, joinCode, joinUrl: 'stiq://join?c=' + encodeURIComponent(joinCode)});
   }
@@ -2035,17 +2061,24 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/invites') {
-    // Always rebuild UNUSED invite join codes from the live bootstrap config. The invite token is
-    // stable, but relay onion/auth, issuer, organizer, community key, or tag policy may have changed
-    // since it was minted. Returning the persisted stale code can make a valid unused invite
-    // permanently unable to reach the auth-gated relay after a deployment or key rotation.
-    // Used entries retain their historical code for the organizer's audit view.
+    // Rebuild the join code for any invite that can still admit a member (relay onion/auth, issuer,
+    // organizer, community key, or tag policy may have changed since mint — a stale code could be
+    // unable to reach the auth-gated relay). A fully-exhausted invite keeps its frozen historical code
+    // for the organizer's audit view. Each row is annotated with a read-only usage summary and a
+    // curated projection (the per-redemption `uses` map with its blind signatures is never exposed).
     const inv = loadInvites();
     const out = {};
+    const nowMs = Date.now();
     for (const [code, info] of Object.entries(inv)) {
+      const s = summarizeInvite(info, nowMs);
       out[code] = {
-        ...info,
-        joinCode: info.used && info.joinCode ? info.joinCode : buildJoinCode(code, info.expiresAt),
+        createdAt: info.createdAt || null,
+        expiresAt: info.expiresAt ?? null,
+        maxUses: s.maxUses,
+        usesCount: s.usesCount,
+        remaining: s.remaining,
+        status: s.status,
+        joinCode: s.exhausted && info.joinCode ? info.joinCode : buildJoinCode(code, info.expiresAt),
       };
     }
     return json(res, {invites: out});
@@ -2059,36 +2092,45 @@ const server = createServer(async (req, res) => {
     return json(res, {ok: true});
   }
 
-  // Set/clear an unused invite's expiry (feature 4). {expiresAt: ISO} sets it; {expiresAt: null} (or
-  // omitted) clears it back to Never. No-op on an already-used invite — its historical join code is
-  // frozen and expiry no longer means anything once redeemed.
+  // Adjust an invite's expiry and/or use cap. Fields are INDEPENDENT: only a field present in the body
+  // is changed, so adjusting uses never wipes expiry and vice-versa. {expiresAt: null} clears to Never;
+  // {maxUses: null} makes it unlimited. A present-but-unparseable value → 400 (for these controls,
+  // silently "live forever" / "unlimited" is the dangerous fail direction). Works on a partially-used
+  // invite; raising maxUses can even revive an exhausted one.
   if (req.method === 'PATCH' && url.pathname.startsWith('/api/invite/')) {
     const code = decodeURIComponent(url.pathname.slice('/api/invite/'.length));
-    // Read + validate the body FIRST (the only async step). No await may straddle the
-    // load-modify-save of invites.json: the single-threaded mailbox redemption path also does
-    // load→mutate→save, so a redemption committing inside a body-read window would be clobbered
-    // back to unused here (double-mint). Distinguish an absent/null field (clear to Never) from a
-    // present-but-unparseable one (400) — for an expiry control, silently "live forever" is the
-    // dangerous fail direction.
+    // Read + validate the body FIRST (the only async step). No await may straddle the load-modify-save
+    // of invites.json: the single-threaded mailbox redemption path also does load→mutate→save, so a
+    // redemption committing inside a body-read window would be clobbered here.
     let body;
     try {
       const raw = await readBody(req);
       body = raw ? JSON.parse(raw) : {};
     } catch { return json(res, {error: 'malformed body'}, 400); }
-    let next = null;
-    if (body && body.expiresAt !== undefined && body.expiresAt !== null) {
+    const setExpiry = body && Object.prototype.hasOwnProperty.call(body, 'expiresAt');
+    const setUses   = body && Object.prototype.hasOwnProperty.call(body, 'maxUses');
+    let nextExpiry = null;
+    if (setExpiry && body.expiresAt !== null) {
       if (typeof body.expiresAt !== 'string' || !Number.isFinite(Date.parse(body.expiresAt))) {
         return json(res, {error: 'invalid expiresAt'}, 400);
       }
-      next = body.expiresAt;
+      nextExpiry = body.expiresAt;
+    }
+    let nextUses = null;
+    if (setUses && body.maxUses !== null) {
+      if (typeof body.maxUses !== 'number' || !Number.isFinite(body.maxUses) || Math.floor(body.maxUses) < 1) {
+        return json(res, {error: 'invalid maxUses'}, 400);
+      }
+      nextUses = Math.min(Math.floor(body.maxUses), MAX_FINITE_USES);
     }
     const inv   = loadInvites();
     const entry = inv[code];
     if (!entry) return json(res, {error: 'invite not found'}, 404);
-    if (entry.used) return json(res, {ok: true, noop: true});
-    entry.expiresAt = next;
+    normalizeEntry(entry); // upgrade any legacy record in place so the write converges to one shape
+    if (setExpiry) entry.expiresAt = nextExpiry;
+    if (setUses)   entry.maxUses   = nextUses; // null = unlimited
     saveInvites(inv);
-    return json(res, {ok: true});
+    return json(res, {ok: true, ...summarizeInvite(entry)});
   }
 
   if (req.method === 'POST' && url.pathname === '/api/sign') {
@@ -2996,18 +3038,19 @@ async function publishContentEpoch() {
 }
 
 // Publish the community's issuer PUBLIC keys on boot so ALREADY-ENROLLED members converge to any
-// purpose key added after they enrolled — notably swk/space-write. Fire-and-forget; never blocks
-// startup.
+// purpose key added after they enrolled — notably swk/space-write — AND so a member who enrolled from
+// a SHORT (key-less) join code picks up all seven live. Fire-and-forget; never blocks startup.
 publishTokenKeys().catch(e => console.error('[organizer] token-keys publish failed:', e?.message || e));
 // Broadcast every purpose-specific issuer PUBLIC key as a kind-30078 config doc (d=stiq:token-keys),
 // applied by the client like any other org-config d-tag. WHY: an issuer key used to reach a member
 // ONLY inside their join code, parsed once at enrollment. When a new purpose key is added later
-// (swk shipped after most members enrolled), every existing member has that field undefined, so their
-// space-write draw silently mis-blinds under the enrollment key and every channel/group/DM write is
-// rejected once space_tokens_required is on. This lets the fleet converge WITHOUT re-enrolling. The
-// keys are PUBLIC (already shipped in join codes) — safe to publish. Only meaningful under domain
-// separation; with it off every purpose key equals the enrollment key and members already fall back
-// to it correctly, so there is nothing to distribute.
+// (swk shipped after most members enrolled), or a member enrolls from a SHORT code that carries no
+// keys at all, that member has the field undefined, so their space-write draw silently mis-blinds
+// under the enrollment key and every channel/group/DM write is rejected once space_tokens_required is
+// on. This lets the fleet converge WITHOUT re-enrolling. The keys are PUBLIC (already shipped in join
+// codes) — safe to publish. Only meaningful under domain separation; with it off every purpose key
+// equals the enrollment key and members already fall back to it correctly, so there is nothing to
+// distribute.
 async function publishTokenKeys() {
   if (!TOKEN_DOMAIN_SEP) return;
   const event = signConfig('stiq:token-keys', [], JSON.stringify({
