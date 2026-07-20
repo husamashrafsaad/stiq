@@ -62,6 +62,15 @@ async function makeSession(): Promise<Session> {
 
 function newRuntime(relayInfo: () => unknown) {
   const secure = new InMemorySecureStorage();
+  const {runtime, published} = newRuntimeOn(secure, relayInfo);
+  return {runtime, secure, published};
+}
+
+/** Same construction as {@link newRuntime}, but over a CALLER-SUPPLIED SecureStorage — the piece
+ *  needed to model an app restart: a fresh AppRuntime (fresh in-memory event store, empty
+ *  pendingPosts, empty everything-in-JS-heap) that shares only what actually survives a process
+ *  kill on a real device — the persisted SecureStorage. */
+function newRuntimeOn(secure: InMemorySecureStorage, relayInfo: () => unknown) {
   const published: Event[] = [];
   const runtime = new AppRuntime({
     secureStorage: secure,
@@ -74,7 +83,7 @@ function newRuntime(relayInfo: () => unknown) {
     },
     fetchRelayInfo: async () => relayInfo(),
   });
-  return {runtime, secure, published};
+  return {runtime, published};
 }
 
 async function slotIdFor(secure: InMemorySecureStorage): Promise<string> {
@@ -445,5 +454,50 @@ describe("promoteChannelPost's in-place edit — durable on space-token exhausti
     expect(edits).toHaveLength(1);
     expect(edits[0]!.tags).toContainEqual(['promoted', feedPost!.id]);
     runtime.dispose();
+  });
+
+  // F-B regression: every test above drains the queued promote-edit off the SAME live AppRuntime
+  // instance that queued it — its in-memory `pendingPosts` entry (built directly by
+  // promoteChannelPost, `promotedFeedId` intact) never has to survive a round trip through
+  // persistPendingCompose/loadPendingCompose. That misses a real bug: coercePendingWrite (the
+  // rehydration path loadPendingCompose uses to rebuild each persisted intent on the NEXT app
+  // launch) rebuilt a 'channelEdit'/'groupEdit' from only `{channelId/groupId, originalId}` and
+  // silently dropped `promotedFeedId` — so a promoted edit queued during a space-token drought that
+  // outlives the app process would come back after restart as a PLAIN edit, permanently missing its
+  // `['promoted', feedId]` tag, with no error anywhere. This test forces the write through the
+  // ACTUAL persist→reload path: dispose the runtime that queued the edit (its JS heap, including
+  // pendingPosts, is gone — modeling a killed process) and drain it from a SECOND AppRuntime that
+  // shares only the persisted SecureStorage.
+  it('a promoted edit queued during a drought survives an app restart WITH its promoted tag intact (not just a live-queue drain)', async () => {
+    const h = await enrolled(SPACE_TOKENS_ON);
+    await seedWallet(h.secure); // step 1 (the feed post) succeeds; the space-write wallet stays empty
+    const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
+
+    await expect(h.runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    await flush();
+    const feedPost = h.published.find(e => e.kind === Kind.Post);
+    expect(feedPost).toBeDefined();
+    expect(h.published.some(e => e.kind === Kind.LiveChat)).toBe(false); // edit still queued, not sent
+
+    // "Restart": the instance that queued the edit is gone — nothing in its JS heap (including
+    // pendingPosts) survives. Only what it persisted to SecureStorage does.
+    h.runtime.dispose();
+    const {runtime: rt2, published: published2} = newRuntimeOn(h.secure, SPACE_TOKENS_ON);
+    await rt2.init(); // loadWorkspaceState → loadPendingCompose → coercePendingWrite rehydrates the queue
+    expect(await rt2.submitPin('1234')).toBe('unlocked');
+    await rt2.onRelayConnected();
+    await flush();
+
+    // Now supply the space-write tokens the drought was missing and drain the REHYDRATED queue.
+    await seedSpaceWallet(h.secure);
+    await rt2.refreshFeed();
+    await flush();
+
+    const edits = published2.filter(e => e.kind === Kind.LiveChat);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.tags).toContainEqual(['e', source.id, '', 'edit']);
+    // The regression this test pins: the promoted tag must still be there after a real restart.
+    expect(edits[0]!.tags).toContainEqual(['promoted', feedPost!.id]);
+    rt2.dispose();
   });
 });

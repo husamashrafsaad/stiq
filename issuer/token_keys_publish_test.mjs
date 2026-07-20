@@ -12,8 +12,29 @@
 // mailbox_publish_test.mjs / contentEpochWatcher_test.mjs style) so the whole suite runs in-memory with
 // no real socket and no real wall-clock delay.
 //
+// Sections 8-9 (fault F-E) additionally pin a real per-attempt connect TIMEOUT: before the fix,
+// publish() called nostr-tools' STATIC `Relay.connect(relayWs)` with no opts, and — verified against
+// the installed nostr-tools 2.23 — even passing `{timeout}` to that static helper is silently dropped
+// before it reaches the instance's connect() (`static async connect(url,opts){ const relay = new
+// Relay(url,opts); await relay.connect(); }` — opts never forwarded to the inner call). So a hung
+// Tor/socket connect blocked an attempt forever, pinning publishWithRetry on attempt 1 and leaving the
+// dashboard's tokenKeysPublish status `attempted:false` forever. The fix constructs the Relay directly
+// and calls its instance `connect({timeout})`, which nostr-tools DOES honor. These two sections use a
+// real (non-mocked) TCP listener that accepts the connection but never completes the WS handshake —
+// the actual hang shape — to prove the real `publish()`/`publishWithRetry()` are now bounded.
+//
 // Run: node token_keys_publish_test.mjs  (also auto-discovered by `node --test`)
+import {createServer} from 'net';
 import {publish, publishWithRetry} from './organizer-nostr.mjs';
+
+/** A TCP listener that accepts every connection and then never responds — simulates a hung
+ * Tor/socket connect (the WS handshake never completes, so nostr-tools' onopen/onerror never fire). */
+async function hungRelayServer() {
+  const server = createServer(() => { /* accept, then silence */ });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const {port} = server.address();
+  return {url: `ws://127.0.0.1:${port}`, close: () => server.close()};
+}
 
 let failures = 0;
 function check(label, condition) {
@@ -133,6 +154,43 @@ function recordingSleep() {
 {
   const result = await publish({id: 'evt7'}, null);
   check('publish() resolves (never throws) when no relay URL is configured', result.ok === false && /no relay/.test(result.message));
+}
+
+// ── 8. (F-E) a REAL publish() attempt against a genuinely hung relay connect is BOUNDED, not stuck
+// forever — this is the exact failure mode: a hung Tor/socket connect must not block indefinitely ──
+{
+  const relay = await hungRelayServer();
+  const start = Date.now();
+  const result = await publish({id: 'evt8'}, relay.url, {connectTimeoutMs: 250});
+  const elapsed = Date.now() - start;
+  relay.close();
+  check('a hung relay connect resolves ok:false rather than hanging forever', result.ok === false);
+  check('the hang is bounded near connectTimeoutMs (250ms), not indefinite — elapsed=' + elapsed + 'ms',
+    elapsed < 3000);
+  check('the terminal message names the timeout, for the operator + server log', /timed out/i.test(result.message));
+  console.log('ok — real publish() bounds a hung relay connect (elapsed=' + elapsed + 'ms, message="' + result.message + '")');
+}
+
+// ── 9. (F-E) publishWithRetry() using the REAL default publishFn against a hung relay: the retry
+// loop must actually ADVANCE across attempts — not stall on attempt 1 forever — and still terminate
+// with a bounded ok:false, exactly like tokenKeysPublish's real call shape ─────────────────────────
+{
+  const relay = await hungRelayServer();
+  const start = Date.now();
+  const result = await publishWithRetry({id: 'evt9'}, relay.url, {
+    maxAttempts: 3,
+    connectTimeoutMs: 150, // forwarded through to the real `publish` on every attempt
+    sleep: async () => {}, // skip real backoff wall-clock delay; only the connect bound is under test
+  });
+  const elapsed = Date.now() - start;
+  relay.close();
+  check('publishWithRetry over a REAL hung relay still terminates ok:false (never hangs on attempt 1 forever)',
+    result.ok === false);
+  check('all 3 attempts actually ran — the loop advances past each hung attempt instead of stalling',
+    result.attempts === 3);
+  check('total wall time stays bounded (~3×150ms connects), not tens of seconds or forever — elapsed=' + elapsed + 'ms',
+    elapsed < 3000);
+  console.log('ok — publishWithRetry advances past a real hung relay across all attempts (elapsed=' + elapsed + 'ms, attempts=' + result.attempts + ')');
 }
 
 console.log(failures === 0 ? '\nall token-keys publish-retry tests passed' : `\n${failures} token-keys publish-retry test(s) FAILED`);

@@ -2373,6 +2373,15 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/mailbox-policy') {
     try {
       const body = JSON.parse(await readBody(req));
+      // Preserve any existing perPurposeMaxDraws override when the caller doesn't send one — mirrors
+      // /api/token-policy's TOKENS_PER_EPOCH_OVERRIDES preserve pattern above. The dashboard's Draw
+      // Protection panel only ever POSTs {maxDrawsPerEpoch, maxConcurrent, dropInvalid}; without this,
+      // every save from that panel would silently reset any perPurposeMaxDraws override (set via a
+      // direct API call or the config file) back to {}. Pass perPurposeMaxDraws: {} explicitly to
+      // clear it — that still works, since only `undefined` triggers the preserve.
+      if (body.perPurposeMaxDraws === undefined) {
+        body.perPurposeMaxDraws = mailboxPolicy.perPurposeMaxDraws;
+      }
       mailboxPolicy = sanitizeMailboxPolicy(body);
       saveMailboxPolicy(mailboxPolicy);
       return json(res, {ok: true, ...mailboxPolicy});

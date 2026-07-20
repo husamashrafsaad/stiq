@@ -2443,6 +2443,12 @@ export class AppRuntime {
     if (!this.identity || !this.wallet || !this.communities) {
       return {ok: false, drawn: 0, error: 'not enrolled'};
     }
+    // F-D: capture the TARGET wallet into a local now, before the multi-minute Tor draw below — the
+    // mutable `this.wallet` field gets reassigned by rebuildIdentity on an identity/community switch,
+    // so re-reading `this.wallet` after the await (as this code used to at the deposit below) would
+    // credit tokens minted under THIS account's issuer key into whatever account is active when the
+    // draw finally resolves. Mirrors drawForWallet's own stable `wallet` parameter.
+    const wallet = this.wallet;
     const active = await this.communities.active();
     if (!active?.organizerPubkey) {
       return {ok: false, drawn: 0, error: 'this community has no organizer mailbox'};
@@ -2453,7 +2459,7 @@ export class AppRuntime {
     }
     // F10: resume any batch a prior kill left signed-but-unstaged BEFORE starting a fresh draw — a
     // fresh draw's own marker would otherwise silently overwrite (and strand) the old one.
-    await this.resumeStagedDraw(Purpose.Post, this.wallet, connect);
+    await this.resumeStagedDraw(Purpose.Post, wallet, connect);
     const epoch = currentEpoch();
     const res = await runTokenDraw({
       connect,
@@ -2493,7 +2499,7 @@ export class AppRuntime {
       if (!res.timedOut) await this.clearStagedDraw(Purpose.Post);
       return {ok: false, drawn: 0, error: res.error};
     }
-    await this.wallet.add(epoch, res.tokens);
+    await wallet.add(epoch, res.tokens);
     // Reconciled into the wallet — safe to drop the marker now (F10 step 3: persist-then-clear).
     await this.clearStagedDraw(Purpose.Post);
     // Publish-durability FIX — a fresh batch just landed: retry anything queued by post()'s catch
@@ -2947,7 +2953,13 @@ export class AppRuntime {
     }
     // Capture the paying account BEFORE the long Tor round-trips below, so an account switch mid-unlock
     // can't file this slot's purchased content-epoch key under a sibling slot (per-account siloing).
+    // F-D: the read WALLET itself must be captured the same way — `this.tokenPool` is reassigned by
+    // rebuildIdentity on a slot/community switch, so `this.tokenPool.get(Purpose.Read)` re-evaluated
+    // after the draw's Tor round-trip (below) could return a DIFFERENT account's wallet than the one
+    // that started the draw, depositing tokens minted under this account's issuer key into a sibling
+    // account. Capture it once, up front, and use only the local from here down (mirrors `slot`).
     const slot = this.activeSlotId;
+    const readWallet = this.tokenPool.get(Purpose.Read);
     const active = await this.communities.active();
     if (!active?.organizerPubkey) {
       return {ok: false, error: 'this community has no organizer mailbox'};
@@ -2955,12 +2967,12 @@ export class AppRuntime {
 
     // One read token: spend from the wallet, drawing a fresh batch over Tor when it is empty (the
     // read wallet is stocked lazily on first unlock, unlike the posting wallet's proactive top-up).
-    let token = await this.tokenPool.get(Purpose.Read).spend();
+    let token = await readWallet.spend();
     if (!token) {
       const credential = await this.identity.credential();
       if (!credential) return {ok: false, error: 'no membership credential'};
       // F10: resume any batch a prior kill left staged before drawing a fresh read batch.
-      await this.resumeStagedDraw(Purpose.Read, this.tokenPool.get(Purpose.Read), connect);
+      await this.resumeStagedDraw(Purpose.Read, readWallet, connect);
       const drawEpoch = currentEpoch();
       // Censorable reads (#4): under read-auth enforcement, prove our npub on the read draw so the
       // organizer can refuse a read-REVOKED member. A member-signed reader-auth (kind KIND_READ_AUTH)
@@ -3007,9 +3019,9 @@ export class AppRuntime {
         if (!drawn.timedOut) await this.clearStagedDraw(Purpose.Read);
         return {ok: false, error: drawn.error};
       }
-      await this.tokenPool.get(Purpose.Read).add(drawEpoch, drawn.tokens);
+      await readWallet.add(drawEpoch, drawn.tokens);
       await this.clearStagedDraw(Purpose.Read);
-      token = await this.tokenPool.get(Purpose.Read).spend();
+      token = await readWallet.spend();
       if (!token) return {ok: false, error: 'no read tokens available (organizer allowance spent)'};
     }
 
@@ -9678,8 +9690,18 @@ export class AppRuntime {
         : null;
     }
     if (it.type === 'channelEdit') {
+      // promotedFeedId must survive rehydration too — it's what unsignedForPending uses to re-append
+      // the ['promoted', feedId] tag (withPromotedTag) on the REAL signed edit, not just the
+      // placeholder. Dropping it here would silently strip the tag from a promote-edit that survives
+      // a restart (see promoteChannelPost / PendingChannelEditWrite.promotedFeedId).
       return typeof it.channelId === 'string' && it.channelId && typeof it.originalId === 'string' && it.originalId
-        ? {...base, type: 'channelEdit', channelId: it.channelId, originalId: it.originalId}
+        ? {
+            ...base,
+            type: 'channelEdit',
+            channelId: it.channelId,
+            originalId: it.originalId,
+            promotedFeedId: typeof it.promotedFeedId === 'string' ? it.promotedFeedId : undefined,
+          }
         : null;
     }
     if (it.type === 'group') {
@@ -9690,8 +9712,15 @@ export class AppRuntime {
         : null;
     }
     if (it.type === 'groupEdit') {
+      // Same reasoning as the channelEdit branch above — promotedFeedId must survive rehydration.
       return typeof it.groupId === 'string' && it.groupId && typeof it.originalId === 'string' && it.originalId
-        ? {...base, type: 'groupEdit', groupId: it.groupId, originalId: it.originalId}
+        ? {
+            ...base,
+            type: 'groupEdit',
+            groupId: it.groupId,
+            originalId: it.originalId,
+            promotedFeedId: typeof it.promotedFeedId === 'string' ? it.promotedFeedId : undefined,
+          }
         : null;
     }
     if (it.type === 'groupReply') {

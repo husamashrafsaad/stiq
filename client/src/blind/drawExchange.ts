@@ -324,7 +324,9 @@ export interface DrawMarker {
    *  the secret key back, so the marker carries no more capability than the live session already had. */
   respConvKey: string;
   items: DrawMarkerItem[];
-  /** ms since epoch, diagnostic only (not enforced as a staleness cutoff). */
+  /** ms since epoch — read back by drawStaging.loadDrawMarker to purge (rather than resume) a marker
+   *  older than its staleness cutoff (F-F: a permanently-stuck marker must not keep its secrets on
+   *  disk forever with no TTL). */
   savedAt: number;
 }
 

@@ -158,11 +158,16 @@ func StiqCapabilities(cfg *config.Config) map[string]any {
 	return m
 }
 
-// keyFingerprints returns a "sha256:<hex>" fingerprint per PEM-encoded issuer key. The hash is over
-// the DECODED DER (SPKI) bytes, NOT the PEM text — PEM whitespace/line-wrapping varies between
-// exports of the same key, so hashing the text would produce unstable fingerprints. Any key that
-// fails to PEM-decode is skipped (never panics); a nil/empty input yields an empty, non-nil slice
-// so it marshals to [] rather than null. Reuses the same pem.Decode approach as
+// keyFingerprints returns a "sha256:<hex>" fingerprint per PEM-encoded issuer key. Per the wire
+// contract pinned in CLIENT_C5_FINGERPRINT_CONTRACT.md (and implemented client-side by
+// walletKeyFingerprint in client/src/blind/wallet.ts), the hash is over the STANDARD-BASE64
+// ENCODING of the decoded DER (SPKI) bytes — i.e. sha256(utf8(base64.StdEncoding(der))) — NOT the
+// raw DER bytes directly, and NOT the PEM text. That base64 string is the exact value the
+// join/community code carries in its `pk`/`rk` fields (and what firstKeyB64 below already
+// produces), so hashing it here is what lets the client's drift-detector compare like for like;
+// the organizer computes the identical hash over its `pubB64` (issuer/organizer-server.mjs). Any
+// key that fails to PEM-decode is skipped (never panics); a nil/empty input yields an empty,
+// non-nil slice so it marshals to [] rather than null. Reuses the same pem.Decode approach as
 // config.ParseIssuerKeys.
 func keyFingerprints(pems []string) []string {
 	out := make([]string, 0, len(pems))
@@ -171,7 +176,8 @@ func keyFingerprints(pems []string) []string {
 		if block == nil {
 			continue // skip un-decodable keys rather than panicking
 		}
-		sum := sha256.Sum256(block.Bytes)
+		b64 := base64.StdEncoding.EncodeToString(block.Bytes)
+		sum := sha256.Sum256([]byte(b64))
 		out = append(out, "sha256:"+hex.EncodeToString(sum[:]))
 	}
 	return out

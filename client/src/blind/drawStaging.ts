@@ -23,6 +23,21 @@ import type {DrawMarker, DrawPurpose} from './drawExchange';
 
 const DRAW_MARKER_ITEM = 'stiq.wallet.drawMarker';
 
+/**
+ * F-F: a marker older than this is treated as ABANDONED rather than resumable, and purged (its
+ * blinding/token secrets cleared from SecureStorage) the next time it's loaded, instead of being
+ * handed back for a resume attempt. The normal resume path is short-lived — a marker is reconciled
+ * into its wallet (or definitively given up on) the very next time its owning purpose draws, which
+ * happens on every relay (re)connect / proactive top-up / on-demand draw, i.e. within seconds to
+ * minutes of the process that staged it dying. A marker still sitting here days later has no
+ * realistic path left to ever finalize (its owning process is long gone and nothing keeps retrying
+ * it on its own), so leaving it forever would just keep paid-for bearer-token secrets on disk with
+ * no TTL. A few days is deliberately generous — well past any plausible "phone was off all
+ * weekend" gap — so it never cuts off a real short-lived resume. Exported so tests can assert
+ * against the exact cutoff rather than a duplicated magic number.
+ */
+export const STALE_DRAW_MARKER_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
+
 /** The SecureStorage key one purpose's marker lives under, in `namespace` — mirrors
  *  {@link import('./wallet').walletStorageKeys}'s `base + '.' + namespace` shape. */
 function markerKey(namespace: string, purpose: DrawPurpose): string {
@@ -62,7 +77,9 @@ export async function saveDrawMarker(
   await storage.setItem(markerKey(namespace, purpose), JSON.stringify(marker));
 }
 
-/** Load a purpose's outstanding marker, or null if none exists / the record is corrupt. */
+/** Load a purpose's outstanding marker, or null if none exists / the record is corrupt / it's stale
+ *  enough to be considered abandoned (see {@link STALE_DRAW_MARKER_MS} — a stale-but-well-formed
+ *  marker is purged here, right before returning null, rather than left to be resumed). */
 export async function loadDrawMarker(
   storage: SecureStorage,
   namespace: string,
@@ -72,7 +89,15 @@ export async function loadDrawMarker(
     const raw = await storage.getItem(markerKey(namespace, purpose));
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    return isDrawMarker(parsed) ? parsed : null;
+    if (!isDrawMarker(parsed)) return null;
+    if (Date.now() - parsed.savedAt > STALE_DRAW_MARKER_MS) {
+      // Abandoned — clear its secrets rather than handing it back for a resume attempt (F-F). The
+      // caller then sees exactly what it would for "no marker ever staged" and proceeds straight to
+      // a fresh draw.
+      await clearDrawMarker(storage, namespace, purpose);
+      return null;
+    }
+    return parsed;
   } catch {
     return null;
   }

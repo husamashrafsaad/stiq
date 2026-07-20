@@ -1,5 +1,5 @@
 import {InMemorySecureStorage} from '../keys/keystore';
-import {saveDrawMarker, loadDrawMarker, clearDrawMarker} from './drawStaging';
+import {saveDrawMarker, loadDrawMarker, clearDrawMarker, STALE_DRAW_MARKER_MS} from './drawStaging';
 import type {DrawMarker} from './drawExchange';
 import type {Event} from 'nostr-tools/pure';
 
@@ -28,7 +28,10 @@ function marker(overrides: Partial<DrawMarker> = {}): DrawMarker {
     replyPubkey: 'd'.repeat(64),
     respConvKey: 'Y29udmtleQ==',
     items: [{prepared: 'cA==', blinded: 'Yg==', blindingSecret: 'aQ==', secret: 'cQ=='}],
-    savedAt: 1000,
+    // A fresh marker by default — every existing test in this file is exercising storage plumbing
+    // (round-trip / clear / namespace / purpose isolation), not staleness, so it must not be treated
+    // as abandoned. The staleness cutoff itself gets its own describe block below.
+    savedAt: Date.now(),
     ...overrides,
   };
 }
@@ -94,5 +97,56 @@ describe('drawStaging', () => {
     await saveDrawMarker(storage, '', 'post', marker({credId: 'UNNAMESPACED'}));
     expect(await loadDrawMarker(storage, 'slot-1', 'post')).toBeNull();
     expect((await loadDrawMarker(storage, '', 'post'))?.credId).toBe('UNNAMESPACED');
+  });
+
+  // F-F: a permanently-stuck marker (never resumed) must not keep its blinding/token secrets in
+  // SecureStorage forever with no TTL. Covers both sides of the cutoff — a genuinely-abandoned
+  // marker is purged rather than resumed, and the normal short-lived resume path (a marker that's
+  // merely old enough to have outlived one timeout, not days old) is untouched.
+  describe('stale marker cutoff (F-F)', () => {
+    it('purges a marker older than the cutoff and loads it as null', async () => {
+      const storage = new InMemorySecureStorage();
+      const stale = Date.now() - (STALE_DRAW_MARKER_MS + 60_000); // just past the cutoff
+      await saveDrawMarker(storage, 'slot-1', 'post', marker({credId: 'STALE', savedAt: stale}));
+
+      expect(await loadDrawMarker(storage, 'slot-1', 'post')).toBeNull();
+
+      // Purged, not merely hidden — a raw re-read of the underlying storage key must come back empty
+      // too, proving the secrets themselves were cleared rather than just filtered on read.
+      expect(await storage.getItem('stiq.wallet.drawMarker.post.slot-1')).toBeNull();
+    });
+
+    it('does not disturb a sibling purpose/namespace when purging a stale marker', async () => {
+      const storage = new InMemorySecureStorage();
+      const stale = Date.now() - (STALE_DRAW_MARKER_MS + 60_000);
+      await saveDrawMarker(storage, 'slot-1', 'post', marker({credId: 'STALE', savedAt: stale}));
+      await saveDrawMarker(storage, 'slot-1', 'space-write', marker({credId: 'FRESH-SIBLING'}));
+
+      expect(await loadDrawMarker(storage, 'slot-1', 'post')).toBeNull();
+      expect((await loadDrawMarker(storage, 'slot-1', 'space-write'))?.credId).toBe('FRESH-SIBLING');
+    });
+
+    it('still resumes a marker within the cutoff — the normal short-lived timeout-resume path is unaffected', async () => {
+      const storage = new InMemorySecureStorage();
+      // A marker that has merely outlived one relay-reconnect timeout (minutes old), nowhere near the
+      // multi-day abandonment cutoff — this is the routine "process was killed a moment ago" case
+      // resumeStagedDraw exists for, and must keep working exactly as before.
+      const recent = Date.now() - 5 * 60_000; // 5 minutes old
+      await saveDrawMarker(storage, 'slot-1', 'post', marker({credId: 'RESUMABLE', savedAt: recent}));
+
+      const loaded = await loadDrawMarker(storage, 'slot-1', 'post');
+      expect(loaded?.credId).toBe('RESUMABLE');
+    });
+
+    it('a marker just inside the cutoff is still resumable (not an off-by-a-hair purge)', async () => {
+      const storage = new InMemorySecureStorage();
+      // A minute short of the cutoff — comfortably inside, but close enough to prove the check isn't
+      // wildly more aggressive than documented. (Testing the EXACT boundary would race real-clock
+      // progression between save and load, so this stays a minute off it rather than flaking.)
+      const justInside = Date.now() - (STALE_DRAW_MARKER_MS - 60_000);
+      await saveDrawMarker(storage, 'slot-1', 'post', marker({credId: 'BOUNDARY', savedAt: justInside}));
+
+      expect((await loadDrawMarker(storage, 'slot-1', 'post'))?.credId).toBe('BOUNDARY');
+    });
   });
 });

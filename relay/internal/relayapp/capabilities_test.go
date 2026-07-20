@@ -380,9 +380,11 @@ func TestMediaFingerprintsUnconditionalUnlikeMediaWriteDomains(t *testing.T) {
 }
 
 // rsaKeyFingerprints computes the "sha256:<hex>" fingerprint of each ENFORCED *rsa.PublicKey the
-// same way capabilities.go's keyFingerprints hashes a PEM-configured key: sha256 over the DER SPKI
-// bytes. x509.MarshalPKIXPublicKey re-derives the identical DER encoding config.ParseIssuerKeys
-// parsed it FROM, so this reproduces keyFingerprints' output byte-for-byte for the same key.
+// same way capabilities.go's keyFingerprints hashes a PEM-configured key: sha256 over the
+// STANDARD-BASE64 ENCODING of the DER SPKI bytes (see CLIENT_C5_FINGERPRINT_CONTRACT.md), not the
+// raw DER bytes. x509.MarshalPKIXPublicKey re-derives the identical DER encoding
+// config.ParseIssuerKeys parsed it FROM, so this reproduces keyFingerprints' output byte-for-byte
+// for the same key.
 func rsaKeyFingerprints(t *testing.T, keys []*rsa.PublicKey) []string {
 	t.Helper()
 	out := make([]string, 0, len(keys))
@@ -391,7 +393,8 @@ func rsaKeyFingerprints(t *testing.T, keys []*rsa.PublicKey) []string {
 		if err != nil {
 			t.Fatalf("marshal enforced key: %v", err)
 		}
-		sum := sha256.Sum256(der)
+		b64 := base64.StdEncoding.EncodeToString(der)
+		sum := sha256.Sum256([]byte(b64))
 		out = append(out, "sha256:"+hex.EncodeToString(sum[:]))
 	}
 	return out
@@ -784,6 +787,100 @@ func TestFirstKeyB64EmptyAndBadPEM(t *testing.T) {
 	}
 	if got := firstKeyB64([]string{"not a pem"}); got != "" {
 		t.Errorf("firstKeyB64 with undecodable PEM = %q, want \"\"", got)
+	}
+}
+
+// TestKeyFingerprintsHashesBase64OfDER (F-A regression) pins the exact preimage keyFingerprints
+// must hash: the STANDARD-BASE64 ENCODING of the decoded DER SPKI bytes, not the raw DER bytes
+// themselves. It builds a PEM from a freshly generated key, computes the fingerprint two ways —
+// via keyFingerprints and via the formula spelled out in CLIENT_C5_FINGERPRINT_CONTRACT.md
+// (sha256(base64.StdEncoding(der))) — and asserts they're byte-identical. A relay that regresses
+// to hashing the raw DER (the pre-fix bug) would fail this test.
+func TestKeyFingerprintsHashesBase64OfDER(t *testing.T) {
+	_, goodPEM := issuerKeyPEM(t)
+	block, _ := pem.Decode([]byte(goodPEM))
+	if block == nil {
+		t.Fatal("test fixture PEM failed to decode")
+	}
+
+	b64 := base64.StdEncoding.EncodeToString(block.Bytes)
+	sum := sha256.Sum256([]byte(b64))
+	want := "sha256:" + hex.EncodeToString(sum[:])
+
+	got := keyFingerprints([]string{goodPEM})
+	if len(got) != 1 {
+		t.Fatalf("keyFingerprints returned %d entries, want 1: %v", len(got), got)
+	}
+	if got[0] != want {
+		t.Errorf("keyFingerprints = %q, want %q (sha256 of the base64-STRING encoding of the DER, not the raw DER bytes)", got[0], want)
+	}
+
+	// The wrong (pre-fix) preimage — sha256 of the raw DER bytes directly — must NOT match, else
+	// this test would pass vacuously for a key whose base64 and DER hashes happen to collide.
+	rawDERSum := sha256.Sum256(block.Bytes)
+	wrongFP := "sha256:" + hex.EncodeToString(rawDERSum[:])
+	if got[0] == wrongFP {
+		t.Fatalf("keyFingerprints matches the OLD raw-DER hash %q — the base64 and DER hashes cannot both be right; the fix did not take effect", wrongFP)
+	}
+}
+
+// TestKeyFingerprintsReproducesClientC5ContractVector (F-A regression) drives the degenerate test
+// vector published in CLIENT_C5_FINGERPRINT_CONTRACT.md ("aXNz", the client unit-test issuer key)
+// — which the client's walletKeyFingerprint (client/src/blind/wallet.ts) and the organizer's
+// pubB64 fingerprint (issuer/organizer-server.mjs) both already satisfy — through keyFingerprints
+// and asserts the relay reproduces the same 16-hex prefix. The vector's INPUT_STRING is
+// standard-base64; it is decoded to raw bytes, wrapped in a PEM block (pem.Decode does not
+// validate ASN.1 structure, so a degenerate non-SPKI byte string round-trips fine), and fed
+// through the real keyFingerprints function exactly as a configured issuer key would be.
+//
+// NOTE: the contract doc's SECOND ("realistic RSA DER-SPKI") test vector is not exercised here —
+// its INPUT_STRING as published (301 chars) is not a valid base64 length (not a multiple of 4;
+// verified independently with `base64 -d`), so it cannot decode at all. That looks like a
+// transcription bug in CLIENT_C5_FINGERPRINT_CONTRACT.md itself (outside relay/**, not touched by
+// this fix) rather than anything about the relay's algorithm — the degenerate vector plus
+// TestKeyFingerprintsHashesBase64OfDER (which pins the formula against a freshly generated real
+// key) already cover the two things that vector would have: a real-shaped key and exact-value
+// pinning.
+func TestKeyFingerprintsReproducesClientC5ContractVector(t *testing.T) {
+	vectors := []struct {
+		name      string
+		inputB64  string
+		want16Hex string
+	}{
+		{
+			name:      "degenerate short vector (client unit-test issuer key)",
+			inputB64:  "aXNz",
+			want16Hex: "7d8bfd74a49541a4",
+		},
+	}
+
+	for _, v := range vectors {
+		t.Run(v.name, func(t *testing.T) {
+			der, err := base64.StdEncoding.DecodeString(v.inputB64)
+			if err != nil {
+				t.Fatalf("test vector INPUT_STRING is not valid base64: %v", err)
+			}
+			pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+			if pemBytes == nil {
+				t.Fatal("pem.EncodeToMemory returned nil")
+			}
+
+			got := keyFingerprints([]string{string(pemBytes)})
+			if len(got) != 1 {
+				t.Fatalf("keyFingerprints returned %d entries, want 1: %v", len(got), got)
+			}
+			fp := strings.TrimPrefix(got[0], "sha256:")
+			if len(fp) < 16 || fp[:16] != v.want16Hex {
+				t.Errorf("keyFingerprints[0] = %q, want 16-hex prefix %q per CLIENT_C5_FINGERPRINT_CONTRACT.md", got[0], v.want16Hex)
+			}
+
+			// Cross-check against the contract's own Go reference formula for the same input.
+			sum := sha256.Sum256([]byte(v.inputB64))
+			refFP := hex.EncodeToString(sum[:])[:16]
+			if refFP != v.want16Hex {
+				t.Fatalf("contract self-check failed: sha256(utf8(%q))[:16] = %q, want %q — the test vector itself is wrong", v.inputB64, refFP, v.want16Hex)
+			}
+		})
 	}
 }
 
