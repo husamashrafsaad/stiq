@@ -34,5 +34,17 @@ Key correctness guarantees added: relay commits a token to the spent-set only af
 4. **APK build + install** (client/CLAUDE.md: verify-deps → assembleDebug → arm64 split).
 5. **Merge/push** branch → origin/master.
 
+## Session 2 — adversarial review + heaviness audit (added on top)
+
+**Cross-party review (goal 1)** — 4 adversarial agents (relay/organizer/client + wire contract). Relay commit-spend split (T0.6) verdict **IRONCLAD** (every ingress path + both storage backends traced). 6 faults found + fixed + re-verified green (`9d124df`):
+- **F-A [HIGH-latent]** relay `keyFingerprints` hashed raw DER while client+organizer hash `sha256(base64(DER))` → the T1.4 drift-detector was decorative (couldn't tell real drift from the constant mismatch) and a schema bump would've bricked the fleet. Relay now hashes the base64 string, reproduces the `CLIENT_C5_FINGERPRINT_CONTRACT.md` vector. ⚠️ enabling drift ENFORCEMENT (relay capability `schema_version`→2) is user-gated, only AFTER this relay deploys.
+- **F-B [MED]** `coercePendingWrite` dropped `promotedFeedId` on restart → promoted-edit lost its tag; preserved. **F-C [MED]** `/api/mailbox-policy` wiped `perPurposeMaxDraws`; preserved. **F-D [MED]** `drawTokens`/`unlockContentEpoch` deposited into the wrong account on a mid-draw switch; capture wallet before the await. **F-E [LOW]** `publishWithRetry` had no real per-attempt timeout + socket leak; bounded. **F-F [LOW]** stuck draw marker kept mint secrets forever; 3-day TTL purge.
+
+**First-launch heaviness audit (goal 2)** — `D:\stiq\FIRST_LAUNCH_HEAVINESS_AUDIT_2026-07-19.md`, `perf(launch):` commits `aae93bb`,`986bebe`:
+- **#1** `finalize()` loop yields every 6 tokens + first top-up deferred behind `InteractionManager` (kills the worst feed-entry jank). **#2** phase-split init — un-enrolled first launch paints after 2 reads, skips SQLCipher open, migration flags → one `multiGet` (⚠️ reworks cold-start path — device smoke-test before shipping). **#4** `startColdCascade` deferred past first paint. **#5** `GUIDED_AUTO_LADDER` flipped ON (user-facing UX; one-line revert). **#3** self-profile 500→50 + dm-style pagination. **#6** organizer-config readers cached + `checkLimit` cache-bypass fixed + 30079 cold REQ bounded.
+- **Deferred (not code / product-level):** #7 `assembleRelease` smoke-test, #8 bundled Tor consensus snapshot + native modexp module, and the note-only #7 items (`pruneSupersededReplaceable` chunking [dead behind `COMPACTION_V2=false`], native-verify CI tripwire, module-scope patterns).
+
+Final state: relay `go test` green; issuer 28/28; client tsc 0 + all suites pass standalone (one load-dependent `RelayClient` timeout flake under 306-suite parallel run, passes 91/91 alone). **17 commits `fdff7ec..HEAD`.**
+
 ## ⚠️ Environment
 **C: drive is ~99–100% full (hit 0 bytes free mid-run).** It causes flaky 5000ms test timeouts (unrelated to code) and briefly broke npm/tool-capture. Workaround used everywhere: `export TMP=/d/tmp/gotest TEMP=/d/tmp/gotest GOTMPDIR=/d/tmp/gotest` (Go) and TMP→D: for jest. Not cleaned autonomously (risky). **Recommend freeing C: before the APK build** (needs many GB). Go toolchain: `D:/tools/go/bin` (not on PATH).
