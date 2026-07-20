@@ -39,6 +39,11 @@ function giftWrap(createdAt: number): Event {
   return finalizeEvent({kind: Kind.GiftWrap, created_at: createdAt, tags: [], content: 'w'}, sk);
 }
 
+/** A private-space E2E key delivery (kind 30079) authored by `sk`. */
+function spaceKeyDelivery(sk: Uint8Array, createdAt: number): Event {
+  return finalizeEvent({kind: Kind.SpaceKeyDelivery, created_at: createdAt, tags: [], content: 'k'}, sk);
+}
+
 /** A self identity-enc profile carrier (kind-30078, d="identity-enc") authored by `sk`. */
 function selfProfile(sk: Uint8Array, createdAt: number): Event {
   return finalizeEvent(
@@ -443,6 +448,34 @@ describe('createFeedAndDmPlan', () => {
     const keys = subs.find(s => s.subId === 'space-keys')!;
     expect(keys.filter['#p']).toBeUndefined(); // unscoped firehose, never `#p:[me]`
     expect(keys.filter.kinds).toEqual([Kind.SpaceKeyDelivery]);
+    // heaviness-audit #6: a true cold cache (no `since`, no cover → no `#p`) used to leave this
+    // filter as bare `{kinds:[30079]}` — the one genuinely unbounded cold REQ in the plan. It now
+    // gets the SAME cold-fallback `limit` as its sibling cold REQs (feed/self-profile default 50).
+    expect(keys.filter.since).toBeUndefined();
+    expect(keys.filter.limit).toBe(50);
+  });
+
+  it('space-keys: a warm cache (prior delivery already held) since-bounds WITHOUT adding a limit, even absent decoy cover', () => {
+    const store = new InMemoryEventStore();
+    const meSk = generateSecretKey();
+    const me = getPublicKey(meSk);
+    store.save(spaceKeyDelivery(meSk, 50_000)); // a previously-received delivery — warm high-water
+    const keys = createFeedAndDmPlan({store, getMyPubkey: () => me, overlapSeconds: 300})()
+      .find(s => s.subId === 'space-keys')!;
+    expect(keys.filter.since).toBe(49_700); // 50_000 - overlap
+    expect(keys.filter.limit).toBeUndefined(); // since-bounded already — the cold-fallback never fires
+    expect(keys.filter['#p']).toBeUndefined(); // still too few members for decoy cover
+  });
+
+  it('space-keys: decoy cover bounds by #p WITHOUT adding a limit, even with no prior delivery cached', () => {
+    const store = new InMemoryEventStore();
+    Array.from({length: 6}, () => generateSecretKey()).forEach((sk, i) => store.save(postBy(sk, i + 1)));
+    const me = getPublicKey(generateSecretKey());
+    const keys = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4})()
+      .find(s => s.subId === 'space-keys')!;
+    expect(keys.filter.since).toBeUndefined(); // no prior delivery cached yet
+    expect(keys.filter['#p']).toBeDefined(); // scoped by the shared decoy cover set instead
+    expect(keys.filter.limit).toBeUndefined(); // #p already bounds it — the cold-fallback never fires
   });
 
   it('DM since reaches back past the NIP-17 timestamp-fuzz window', () => {
@@ -505,6 +538,45 @@ describe('createFeedAndDmPlan', () => {
     expect(sp.filter.authors).toBeUndefined(); // NO author scope at all — leaks nothing about `me`
     expect(sp.filter.limit).toBe(500);
     expect(sp.filter.since).toBeUndefined();
+  });
+
+  // ── heaviness-audit #4: the self-profile cold sub used to firehose up to 500 events (10x the
+  //    feed's own COLD_FEED_LIMIT) as a single unpaced burst. It is now bounded to the feed's own
+  //    cold-sync limit by default AND carries the same `pagination` treatment as the `dm` sub, so
+  //    discovery of our own doc is still exhaustive (paging keeps going until a short page), just
+  //    paced across ticks instead of delivered as one synchronous verify/insert storm. ──────────────
+
+  it('cold (no cover) DEFAULT: page size is lowered to COLD_FEED_LIMIT (50), not the old 500, and the sub is paginated', () => {
+    const store = new InMemoryEventStore();
+    const me = getPublicKey(generateSecretKey());
+    const subs = createFeedAndDmPlan({store, getMyPubkey: () => me})(); // no override — production default
+    const sp = subs.find(s => s.subId === 'self-profile')!;
+    expect(sp.filter.limit).toBe(50); // was 500 — no longer the largest burst in the cold plan
+    expect(sp.pagination).toEqual({pageSize: 50, delayMs: 50});
+  });
+
+  it('warm: self-profile sub ALSO carries the pagination treatment (mirrors the dm sub exactly)', () => {
+    const store = new InMemoryEventStore();
+    Array.from({length: 6}, () => generateSecretKey()).forEach((sk, i) => store.save(postBy(sk, i + 1)));
+    const me = getPublicKey(generateSecretKey());
+    const subs = createFeedAndDmPlan({store, getMyPubkey: () => me, decoyCount: 4})();
+    const sp = subs.find(s => s.subId === 'self-profile')!;
+    expect(sp.pagination).toEqual({pageSize: 50, delayMs: 50});
+    expect(sp.filter.limit).toBeUndefined(); // the warm filter itself still carries no bare `limit`
+  });
+
+  it('selfProfileLimit and selfProfilePageDelayMs override the pagination page size/delay together', () => {
+    const store = new InMemoryEventStore();
+    const me = getPublicKey(generateSecretKey());
+    const subs = createFeedAndDmPlan({
+      store,
+      getMyPubkey: () => me,
+      selfProfileLimit: 10,
+      selfProfilePageDelayMs: 5,
+    })();
+    const sp = subs.find(s => s.subId === 'self-profile')!;
+    expect(sp.filter.limit).toBe(10);
+    expect(sp.pagination).toEqual({pageSize: 10, delayMs: 5});
   });
 
   it('locked (no pubkey): no self-profile sub', () => {

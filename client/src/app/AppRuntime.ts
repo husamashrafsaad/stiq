@@ -338,6 +338,8 @@ import {
   type Governance,
   type Limits,
   type Permissions,
+  type ModActionLimits,
+  type LogPageDoc,
 } from '../moderation/organizerConfig';
 import {resolveLogPage, legacyLogPageDoc, type LogHearthData} from '../channels/logPage';
 import {quotaFor, limitMessage, type LimitCategory} from '../moderation/limits';
@@ -1564,6 +1566,23 @@ export class AppRuntime {
   private _limitsCache: {ver: number; org: string | undefined; limits: Limits | undefined} | undefined;
   /** currentPermissions() — keyed on versionOf([AppData]) + organizer. */
   private _permsCache: {ver: number; org: string | undefined; perms: Permissions | undefined} | undefined;
+  /** currentCommunityConfig() (getCommunityConfig) — keyed on versionOf([AppData]) + organizer
+   *  (heaviness-audit #6: was a full uncached scan on every call). */
+  private _communityConfigCache:
+    | {ver: number; org: string | undefined; config: CommunityConfig | undefined}
+    | undefined;
+  /** getLogPage()'s underlying organizer doc — currentLogPage() ?? legacyLogPageDoc(currentGuide(),
+   *  currentFeaturedSpaces()) — keyed on versionOf([AppData]) + organizer (heaviness-audit #6: 3 full
+   *  scans per call). getLogPage() still resolves this cached doc against live channels/groups/
+   *  identities on every call (resolveLogPage) — those have their own freshness independent of any
+   *  AppData event — so only the raw config-doc scans are collapsed to a hit. */
+  private _logPageDocCache: {ver: number; org: string | undefined; doc: LogPageDoc} | undefined;
+  /** currentGovernance() (getGovernance) — keyed on versionOf([AppData]) + organizer. */
+  private _governanceCache: {ver: number; org: string | undefined; gov: Governance | undefined} | undefined;
+  /** currentModLimits() (checkModLimit) — keyed on versionOf([AppData]) + organizer. */
+  private _modLimitsCache:
+    | {ver: number; org: string | undefined; limits: ModActionLimits | undefined}
+    | undefined;
   /** bookmarkedPostIds() — keyed on versionOf([Bookmarks]) + myPubkey; stable array identity. */
   private _bookmarksCache: {ver: number; myPubkey: string | undefined; ids: string[]} | undefined;
   /** subscribedChannelSet() — keyed on versionOf([ChannelSubscriptions]) + channels version + myPubkey. */
@@ -4327,6 +4346,63 @@ export class AppRuntime {
     return perms;
   }
 
+  /** Version-cached organizer community config (branding, defaults, announcement). Keyed on
+   *  versionOf([AppData]) + organizer — mirrors cachedLimits/cachedPermissions exactly
+   *  (heaviness-audit #6). */
+  private cachedCommunityConfig(): CommunityConfig | undefined {
+    const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._communityConfigCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.config;
+    const config = currentCommunityConfig(this.deps.store, org);
+    if (ver !== undefined) this._communityConfigCache = {ver, org, config};
+    return config;
+  }
+
+  /** Version-cached Log-tab hearth doc: currentLogPage() ?? legacyLogPageDoc(currentGuide(),
+   *  currentFeaturedSpaces()) — 3 full AppData scans collapsed to a hit. Keyed on
+   *  versionOf([AppData]) + organizer, exactly like cachedLimits/cachedPermissions
+   *  (heaviness-audit #6). getLogPage() still resolves the returned doc against live
+   *  channels/groups/identities on every call — those are NOT AppData-keyed, so they are
+   *  intentionally left outside this cache. */
+  private cachedLogPageDoc(): LogPageDoc {
+    const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._logPageDocCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.doc;
+    const doc =
+      currentLogPage(this.deps.store, org) ??
+      legacyLogPageDoc(currentGuide(this.deps.store, org), currentFeaturedSpaces(this.deps.store, org));
+    if (ver !== undefined) this._logPageDocCache = {ver, org, doc};
+    return doc;
+  }
+
+  /** Version-cached governance knobs (newcomer window + channel-create rule). Keyed on
+   *  versionOf([AppData]) + organizer (heaviness-audit #6). */
+  private cachedGovernance(): Governance | undefined {
+    const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._governanceCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.gov;
+    const gov = currentGovernance(this.deps.store, org);
+    if (ver !== undefined) this._governanceCache = {ver, org, gov};
+    return gov;
+  }
+
+  /** Version-cached moderator-action rate-cap doc. Keyed on versionOf([AppData]) + organizer
+   *  (heaviness-audit #6). The per-user daily/weekly report tally in checkModLimit is NOT cached
+   *  here — it depends on `this.myPubkey`'s own kind-1984 reports, which change independently of
+   *  any organizer AppData doc. */
+  private cachedModLimits(): ModActionLimits | undefined {
+    const org = this.organizerNpub();
+    const ver = this.storeVersionOf([Kind.AppData]);
+    const c = this._modLimitsCache;
+    if (ver !== undefined && c && c.ver === ver && c.org === org) return c.limits;
+    const limits = currentModLimits(this.deps.store, org);
+    if (ver !== undefined) this._modLimitsCache = {ver, org, limits};
+    return limits;
+  }
+
   /** Version-cached bookmark ids (kind-10003). Keyed on versionOf([Bookmarks]) + myPubkey; returns
    * the SAME array reference while unchanged so MainScreen's memo deps stop churning. */
   private cachedBookmarkedPostIds(): string[] {
@@ -4358,7 +4434,7 @@ export class AppRuntime {
    */
   checkLimit(category: LimitCategory): string | null {
     if (!this.myPubkey) return null;
-    const limits = currentLimits(this.deps.store, this.organizerNpub());
+    const limits = this.cachedLimits();
     if (!limits) return null;
     if (limits.exemptModerators && isModerator(this.myPubkey, this.moderatorNpubs())) {
       return null;
@@ -4369,7 +4445,7 @@ export class AppRuntime {
 
   /** Organizer community config (branding, defaults, announcement) for the active community. */
   getCommunityConfig(): CommunityConfig | undefined {
-    return currentCommunityConfig(this.deps.store, this.organizerNpub());
+    return this.cachedCommunityConfig();
   }
 
   /**
@@ -4385,12 +4461,7 @@ export class AppRuntime {
    */
   getLogPage(): LogHearthData | null {
     const org = this.organizerNpub();
-    const doc =
-      currentLogPage(this.deps.store, org) ??
-      legacyLogPageDoc(
-        currentGuide(this.deps.store, org),
-        currentFeaturedSpaces(this.deps.store, org),
-      );
+    const doc = this.cachedLogPageDoc();
     const groups = doc.picks
       .filter(p => p.type === 'group')
       .map(p => groupStateOf(this.deps.store, p.ref))
@@ -4417,7 +4488,7 @@ export class AppRuntime {
 
   /** Governance knobs (newcomer window + channel-create rule). */
   getGovernance(): Governance | undefined {
-    return currentGovernance(this.deps.store, this.organizerNpub());
+    return this.cachedGovernance();
   }
 
   /**
@@ -4427,7 +4498,7 @@ export class AppRuntime {
    */
   checkModLimit(action: string): string | null {
     if (!this.myPubkey) return null;
-    const cap = currentModLimits(this.deps.store, this.organizerNpub())?.[action];
+    const cap = this.cachedModLimits()?.[action];
     if (!cap || (!cap.daily && !cap.weekly)) return null;
     if (this.activeOrganizerPubkey && this.myPubkey === this.activeOrganizerPubkey) return null;
     const nowSec = Math.floor(Date.now() / 1000);
@@ -8349,6 +8420,10 @@ export class AppRuntime {
     this._bannedCache = undefined;
     this._limitsCache = undefined;
     this._permsCache = undefined;
+    this._communityConfigCache = undefined;
+    this._logPageDocCache = undefined;
+    this._governanceCache = undefined;
+    this._modLimitsCache = undefined;
     this._bookmarksCache = undefined;
     this._subsCache = undefined;
     this._scoreCache = undefined;

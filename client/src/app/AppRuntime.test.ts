@@ -78,6 +78,13 @@ import {GroupKind} from '../channels/groups';
 import {ITEM_WARM_CHUNK_ROWS} from '../feed/feed';
 import {DEFAULT_PICTURE_RULES} from '../feed/pictureRules';
 import {DEFAULT_AUDIO_RULES} from '../feed/audioRules';
+import {
+  ORGANIZER_D_COMMUNITY,
+  ORGANIZER_D_LOG_PAGE,
+  ORGANIZER_D_GOV,
+  ORGANIZER_D_MOD_LIMITS,
+  type ModActionLimits,
+} from '../moderation/organizerConfig';
 import {encodeGradient} from '../media/gradient';
 import {encodeIdentityHeader, decodeGradientHeader} from '../profile/displayName';
 import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY_PROFILE} from '../profile/identityDoc';
@@ -1081,6 +1088,118 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
     store.save(finalizeEvent({kind: Kind.Comment, created_at: 950, tags: [['E', 'root']], content: 'reply'}, generateSecretKey()));
     const afterComment = runtime.getSnapshot();
     expect(afterComment.storeVersions.thread).not.toBe(afterLike.storeVersions.thread);
+    runtime.dispose();
+  });
+
+  // ── heaviness-audit #6: organizer-config readers extended with the SAME versionOf([AppData])-keyed
+  //    cache pattern as cachedLimits/cachedPermissions above (getCommunityConfig, getLogPage,
+  //    getGovernance, checkModLimit, checkLimit) — behavior-identical, just cached. ──────────────────
+  const communityConfigDoc = (wire: Record<string, unknown>, at: number) =>
+    finalizeEvent(
+      {kind: Kind.AppData, created_at: at, tags: [['d', ORGANIZER_D_COMMUNITY]], content: JSON.stringify(wire)},
+      orgSK,
+    );
+  const logPageWireDoc = (wire: Record<string, unknown>, at: number) =>
+    finalizeEvent(
+      {kind: Kind.AppData, created_at: at, tags: [['d', ORGANIZER_D_LOG_PAGE]], content: JSON.stringify(wire)},
+      orgSK,
+    );
+  const governanceDoc = (wire: Record<string, unknown>, at: number) =>
+    finalizeEvent(
+      {kind: Kind.AppData, created_at: at, tags: [['d', ORGANIZER_D_GOV]], content: JSON.stringify(wire)},
+      orgSK,
+    );
+  const modLimitsWireDoc = (wire: Record<string, unknown>, at: number) =>
+    finalizeEvent(
+      {kind: Kind.AppData, created_at: at, tags: [['d', ORGANIZER_D_MOD_LIMITS]], content: JSON.stringify(wire)},
+      orgSK,
+    );
+
+  /** Count only kind-30078 (AppData) store.query scans — the config-doc reads these caches collapse
+   *  to a hit; unrelated scans (e.g. checkModLimit's own per-user Report tally, or getLogPage's
+   *  live channel/identity resolution) are excluded, mirroring the moderatorHides test's modScans. */
+  const appDataScans = (spy: jest.SpyInstance) =>
+    spy.mock.calls.filter(([q]) => (q as {kinds?: number[]})?.kinds?.includes(Kind.AppData)).length;
+
+  it('getCommunityConfig() is version-cached: a repeat call issues zero AppData scans, a new stiq:community doc invalidates it', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    expect(runtime.getCommunityConfig()?.name).toBeUndefined(); // no doc yet — warms the cache (miss)
+
+    const spy = jest.spyOn(store, 'query');
+    expect(runtime.getCommunityConfig()?.name).toBeUndefined(); // same AppData version → cache hit
+    expect(appDataScans(spy)).toBe(0);
+    spy.mockRestore();
+
+    store.save(communityConfigDoc({nm: 'New Name'}, 1000)); // bumps versionOf([AppData])
+    expect(runtime.getCommunityConfig()?.name).toBe('New Name'); // cache invalidated → recomputed
+    runtime.dispose();
+  });
+
+  it('getGovernance() is version-cached: a repeat call issues zero AppData scans, a new stiq:gov doc invalidates it', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    expect(runtime.getGovernance()).toBeUndefined(); // no doc yet — warms the cache (miss)
+
+    const spy = jest.spyOn(store, 'query');
+    expect(runtime.getGovernance()).toBeUndefined(); // cache hit
+    expect(appDataScans(spy)).toBe(0);
+    spy.mockRestore();
+
+    store.save(governanceDoc({cc: 'mods'}, 1000));
+    expect(runtime.getGovernance()?.channelCreate).toBe('mods'); // cache invalidated → recomputed
+    runtime.dispose();
+  });
+
+  it("getLogPage()'s underlying config doc is version-cached: a repeat call issues zero AppData scans, a new stiq:log-page doc invalidates it", async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    expect(runtime.getLogPage()?.note).toBeUndefined(); // no doc yet — warms the cache (miss)
+
+    const spy = jest.spyOn(store, 'query');
+    runtime.getLogPage();
+    // currentLogPage/currentGuide/currentFeaturedSpaces all served from the cache — zero AppData
+    // scans. getLogPage() still re-resolves live channels/groups/identities every call (unrelated
+    // kinds), which is why this filters to AppData specifically rather than asserting zero calls.
+    expect(appDataScans(spy)).toBe(0);
+    spy.mockRestore();
+
+    store.save(logPageWireDoc({note: {ver: 'v1', b: 'Hello from the organizer'}, picks: [], people: []}, 1000));
+    expect(runtime.getLogPage()?.note?.body).toBe('Hello from the organizer'); // cache invalidated
+    runtime.dispose();
+  });
+
+  it("checkModLimit()'s config lookup (currentModLimits) is version-cached, keyed on versionOf([AppData]) + organizer", async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    // Exercise the private cache accessor directly (mirrors the internals() idiom in
+    // AppRuntime.rosterOverlay.test.ts / AppRuntime.decryptCache.test.ts): checkModLimit()'s
+    // OBSERVABLE return additionally depends on the caller's own report tally, which would need
+    // unrelated setup to move — the cache invalidation itself is precisely what changed here.
+    const internals = runtime as unknown as {cachedModLimits: () => ModActionLimits | undefined};
+    expect(internals.cachedModLimits()).toBeUndefined(); // no doc yet — warms the cache (miss)
+
+    const spy = jest.spyOn(store, 'query');
+    expect(internals.cachedModLimits()).toBeUndefined(); // cache hit
+    expect(appDataScans(spy)).toBe(0);
+    spy.mockRestore();
+
+    store.save(modLimitsWireDoc({ban: {d: 3, w: 10}}, 1000));
+    expect(internals.cachedModLimits()?.ban).toEqual({daily: 3, weekly: 10}); // cache invalidated
+    runtime.dispose();
+  });
+
+  it('checkLimit() now reuses the SAME version-cached limits as getSnapshot().allowVoice — a call right after getSnapshot() issues zero AppData scans', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = await enrolledRuntime(store);
+    runtime.getSnapshot(); // warms cachedLimits() via the allowVoice field
+
+    const spy = jest.spyOn(store, 'query');
+    // Before this fix, checkLimit() called currentLimits() directly, bypassing the cache
+    // getSnapshot() just warmed, and re-scanning the AppData bucket on every call.
+    expect(runtime.checkLimit('posts')).toBeNull(); // no stiq:limits doc published
+    expect(appDataScans(spy)).toBe(0);
+    spy.mockRestore();
     runtime.dispose();
   });
 });
