@@ -1865,7 +1865,10 @@ function serveHtmlShell(res) {
   try {
     if (htmlShell === null || htmlShellVersion !== ASSET_VERSION) {
       const raw = readFileSync(join(__dirname, 'organizer.html'), 'utf8');
-      htmlShell = raw.replace(/__ASSET_V__/g, ASSET_VERSION);
+      // Replace a DISTINCT token, never the bare "__ASSET_V__" — that substring also occurs in the
+      // property name `window.__ASSET_V__`, and a global replace there would corrupt it into
+      // `window.<digits>` (a syntax error that leaves the global unset).
+      htmlShell = raw.replace(/__ASSET_V_TOKEN__/g, ASSET_VERSION);
       htmlShellVersion = ASSET_VERSION;
     }
     res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS});
