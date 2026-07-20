@@ -1,13 +1,12 @@
 /**
- * BottomDock — the fluid-bubble Feed/Channels/Log nav dock (≡ bubble + spring-out pill).
+ * BottomDock — the always-on, centred Feed/Channels/Log nav pill (no toggle, no ≡ bubble).
  *
  * What these pin:
- *  - expanded (the first-run default), it renders the items as pressable text labels with the
- *    ACTIVE item leftmost (tests elsewhere press nav by that text — string children only);
+ *  - it renders the items as pressable text labels with the ACTIVE item leftmost (tests elsewhere
+ *    press nav by that text — string children only);
  *  - exactly the active item reports `accessibilityState.selected` — the single-active invariant;
  *  - tapping an item fires its onPress AND persists it as the user's default tab;
- *  - tapping the bubble collapses the pill (labels unmount after the tuck-away animation) and
- *    persists the collapsed state; tapping again re-expands.
+ *  - the pill is always visible when the dock is mounted (there is nothing to expand/collapse).
  */
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -42,9 +41,6 @@ const textLabels = (tree: renderer.ReactTestRenderer): string[] =>
     .map(n => n.props.children)
     .filter((c): c is string => typeof c === 'string');
 
-const bubbleOf = (tree: renderer.ReactTestRenderer) =>
-  tree.root.findAllByType(Pressable).find(p => p.props.accessibilityLabel === 'Navigation menu')!;
-
 async function flush(): Promise<void> {
   await act(async () => {
     for (let i = 0; i < 10; i++) await Promise.resolve();
@@ -62,7 +58,7 @@ test('renders each item as a text label, ACTIVE leftmost', async () => {
   const tree = render(<BottomDock items={items('feed')} />);
   await flush();
   expect(textLabels(tree)).toEqual(['Feed', 'Channels', 'Log']);
-  // A different active tab moves to the front of the pill (nearest the bubble).
+  // A different active tab moves to the front (leftmost) of the pill.
   const tree2 = render(<BottomDock items={items('log')} />);
   await flush();
   expect(textLabels(tree2)).toEqual(['Log', 'Feed', 'Channels']);
@@ -91,26 +87,16 @@ test('pressing an item fires its onPress and persists it as the default tab', as
   expect(await AsyncStorage.getItem('stiq.dock.defaultTab')).toBe('log');
 });
 
-test('the bubble collapses the pill (persisted) and re-expands it', async () => {
+test('the pill is always visible — there is no collapse toggle or ≡ bubble', async () => {
   const tree = render(<BottomDock items={items('feed')} />);
   await flush();
-  expect(textLabels(tree)).toContain('Feed');
-
-  // Collapse: labels unmount once the tuck-away animation completes.
-  await act(async () => bubbleOf(tree).props.onPress());
-  act(() => {
-    jest.advanceTimersByTime(400);
-  });
-  await flush();
-  expect(textLabels(tree)).toEqual([]);
-  expect(bubbleOf(tree).props.accessibilityState?.expanded).toBe(false);
-  expect(await AsyncStorage.getItem('stiq.dock.open')).toBe('0');
-
-  // Re-expand: labels are back immediately (mount-before-show).
-  await act(async () => bubbleOf(tree).props.onPress());
-  await flush();
+  // All tab labels render immediately and stay put (nothing to expand/collapse)...
   expect(textLabels(tree)).toEqual(['Feed', 'Channels', 'Log']);
-  expect(await AsyncStorage.getItem('stiq.dock.open')).toBe('1');
+  // ...and there is no navigation-menu / toggle bubble to press.
+  const toggle = tree.root
+    .findAllByType(Pressable)
+    .find(p => p.props.accessibilityLabel === 'Navigation menu');
+  expect(toggle).toBeUndefined();
 });
 
 const jumpOf = (tree: renderer.ReactTestRenderer) =>
