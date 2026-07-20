@@ -13,9 +13,13 @@
  *     with) can unlock.
  *
  * Anonymity: token verification is blind (the injected `verifyToken` checks the issuer signature
- * over the opaque token; the organizer never learns which npub is reading). Retry-idempotency is
- * handled UPSTREAM by the mailbox's event-id dedupe + the relay replaying the stored 9027, so the
- * spent-set here only ever blocks a genuinely DISTINCT reuse of the same token.
+ * over the opaque token; the organizer never learns which npub is reading). Retry-idempotency for the
+ * common case (the request itself is a replay) is handled UPSTREAM by the mailbox's event-id dedupe +
+ * the relay replaying the stored 9027 — but a request whose 9027 REPLY never made it back to the
+ * member (mailbox delivery failure) is deliberately made retryable upstream, and would otherwise hit
+ * this module's spent-set as a hard error despite never having received the key. So unlockEpoch below
+ * ALSO remembers each spend's answer (`answered`) and re-delivers it on a matching retry — the
+ * spent-set only ever hard-blocks a genuinely DISTINCT reuse of the same token.
  *
  * Pure-ish + injectable: pass `load`/`save` (defaults: fs JSON sidecar at `statePath`) and
  * `verifyToken` so the rotation + spent-set logic is unit-testable without fs or a real issuer.
@@ -72,6 +76,16 @@ function defaultSave(statePath) {
   };
 }
 
+// Bound on the answered-unlock memory below (2026-07-21 incident: a lost mailbox reply burned the
+// member's read token with no key ever delivered). 1000 is a simple, easy-to-reason-about cap — an
+// entry is one small object, so even 1000 of them is negligible next to the keys/spent state already
+// held; a time-based ("older than 7 days") bound would need a clock at prune time for no real benefit
+// here, since a retry that shows up THAT late is vanishingly rare and the count cap already keeps the
+// file bounded over months of uptime (mirrors the mailbox's own SEEN_WINDOW_SECONDS bound in spirit,
+// just count- instead of age-based). `ts` is still recorded per entry so a future age-based policy
+// could be layered on without a state-shape change.
+export const ANSWERED_UNLOCK_LIMIT = 1000;
+
 /**
  * @param {object} opts
  * @param {number} opts.rotateEvery   posts per epoch before a fresh key is minted (volume rotation)
@@ -93,9 +107,21 @@ export function createContentKeyCustody(opts) {
   if (!state.keys || typeof state.keys !== 'object') state.keys = {};
   if (!state.keys[state.current]) state.keys[state.current] = mintKeyB64();
   const spent = new Set(Array.isArray(state.spent) ? state.spent : []);
+  // Answered-unlock memory (idempotent retries — see unlockEpoch below): spent token id -> the
+  // {key, epoch} we already told them, plus when. Stored as an ORDERED array of [id, entry] pairs
+  // (not a plain object) so insertion order survives a JSON round-trip even in the astronomically
+  // unlikely case a token id happens to look like an integer — object key order reshuffles integer-
+  // like keys first, which would break the "oldest first" assumption the bound below relies on.
+  const answered = new Map(Array.isArray(state.answered) ? state.answered : []);
+  // Enforce the bound on LOAD too (a hand-edited or pre-bound-existing file could be over it), same
+  // oldest-first trim the insert path uses.
+  while (answered.size > ANSWERED_UNLOCK_LIMIT) {
+    answered.delete(answered.keys().next().value);
+  }
 
   function persist() {
     state.spent = [...spent];
+    state.answered = [...answered];
     save(state);
   }
   // Mint the initial epoch key on first run.
@@ -133,6 +159,16 @@ export function createContentKeyCustody(opts) {
    * Redeem one blind read-token for a content epoch key. Verifies the token's issuer signature,
    * enforces one-unlock-per-token via the spent-set, and returns the requested K_E. Shape mirrors
    * o.drawTokens: resolves to `{key, epoch}` on success or `{error}` on refusal (never throws).
+   *
+   * Idempotent on retry (2026-07-21 incident): the mailbox spends the token here BEFORE the reply is
+   * actually delivered to the member (mailbox.mjs's response publisher awaits the relay's OK frame
+   * AFTER this resolves), so a dropped socket / relay hiccup between "we spent it" and "they got it"
+   * previously meant the token was burned with the key never delivered — and the client's retry (the
+   * mailbox intentionally un-dedupes a delivery-failed request so it CAN be retried) landed on
+   * "already spent" forever. `answered` remembers exactly which key/epoch we told each spent token id
+   * so a retry that matches an already-ANSWERED spend re-delivers the SAME result instead of erroring.
+   * A token spent before this fix shipped (no `answered` entry, or one pruned past the bound) still
+   * errors — we genuinely don't know what we told them.
    */
   async function unlockEpoch(payload) {
     // A request that is malformed or carries an invalid/absent token is unauthenticated junk: mark it
@@ -157,11 +193,22 @@ export function createContentKeyCustody(opts) {
     const ok = await verifyToken(tokenBuf, sigBuf);
     if (!ok) return {error: 'invalid read-token', drop};
     // One epoch unlock per token. Keyed on the token bytes so the meter is enforced regardless of
-    // which epoch was requested; genuine retries are deduped upstream (mailbox event-id + relay
-    // replay), so this only blocks a distinct reuse.
+    // which epoch was requested.
     const id = createHash('sha256').update(tokenBuf).digest('hex');
-    if (spent.has(id)) return {error: 'read-token already spent'};
+    if (spent.has(id)) {
+      // Already spent — but if we remember ANSWERING this exact token, re-deliver the same key/epoch
+      // instead of erroring (see the idempotency note above). A genuinely distinct reuse attempt (a
+      // token spent by some other flow, or one that aged out of `answered`) still gets the error.
+      const prior = answered.get(id);
+      if (prior) return {key: prior.key, epoch: prior.epoch};
+      return {error: 'read-token already spent'};
+    }
     spent.add(id);
+    answered.set(id, {key, epoch, ts: Date.now()});
+    // Bound: drop the oldest entry once over the limit (Map preserves insertion order).
+    while (answered.size > ANSWERED_UNLOCK_LIMIT) {
+      answered.delete(answered.keys().next().value);
+    }
     persist();
     return {key, epoch};
   }

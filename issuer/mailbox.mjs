@@ -203,6 +203,7 @@ function leadingZeroBits(idHex) {
  *   excess requests are shed (unanswered) so a burst can't pile up unbounded work on the event loop
  * @param {string} [o.socks]            socks proxy URL (default socks5h://127.0.0.1:9050)
  * @param {(msg:string)=>void} [o.log]
+ * @param {()=>void} [o.onOpen]         called on every successful (re)connect, including the first
  * @returns {Promise<{stop:()=>void}>}
  */
 export async function startMailbox(o) {
@@ -325,10 +326,10 @@ export async function startMailbox(o) {
   // credential + a batch of blinded tokens; o.drawTokens verifies the credential, enforces the
   // per-credential/per-epoch quota, and blind-signs the batch — all without learning the npub.
   async function handleDraw(ws, ev) {
-    let replyPubkey;
+    let replyPubkey, payload;
     try {
       const convKey = ntNip44.utils.getConversationKey(o.organizerSk, ev.pubkey);
-      const payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
+      payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
       replyPubkey = payload.replyPubkey;
       // {sigs?} | {error?, cap?} | {drop?}. `drop` marks an unauthenticated/malformed request the
       // policy says to answer with silence — strip it and send NOTHING, so a credential-less flood
@@ -339,6 +340,11 @@ export async function startMailbox(o) {
       if (body.sigs) log('drew ' + body.sigs.length + ' tokens for epoch ' + payload.epoch);
     } catch (e) {
       if (e?.mailboxDelivery) throw e;
+      // o.drawTokens (organizer-server.mjs's drawTokensForMember) classifies + logs its own [draw-fail]
+      // line with purpose+fingerprint for every rejection it RETURNS. This catch only fires for a
+      // failure that escaped that classification entirely (a thrown exception, not a returned {error}
+      // shape) — still worth a grep-able line, even without a fingerprint at this layer.
+      console.error(`[draw-fail] purpose=${payload?.purpose ?? 'unknown'} fp=n/a err=${e?.message || e}`);
       if (replyPubkey) await sendResponse(ws, replyPubkey, {error: e?.message || 'draw failed'}, KIND_DRAW_RESPONSE);
       log('draw error: ' + (e?.message || e));
     }
@@ -413,6 +419,13 @@ export async function startMailbox(o) {
       const filter = {kinds, '#p': [o.organizerPub]};
       if (highWater > 0) filter.since = Math.max(0, highWater - SINCE_OVERLAP_SECONDS);
       socket.send(JSON.stringify(['REQ', subId, filter]));
+      // Fires on EVERY open, including the first — a caller (organizer-server.mjs) uses this to
+      // re-broadcast its own fleet-sync config docs on reconnect, not just at startup, so a Tor
+      // hiccup can't leave the fleet stuck on stale keys/epoch until the next periodic timer tick.
+      // Guarded: a hook error must never take the mailbox connection down.
+      if (typeof o.onOpen === 'function') {
+        try { o.onOpen(); } catch (e) { log('onOpen hook error: ' + (e?.message || e)); }
+      }
     });
     socket.on('message', data => {
       let msg;

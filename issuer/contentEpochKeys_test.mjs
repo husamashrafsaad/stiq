@@ -7,7 +7,8 @@
  * the injected persistence (a restart keeps keys, counter, and spent-set). Pure — no fs, no relay.
  */
 import assert from 'assert';
-import {createContentKeyCustody} from './contentEpochKeys.mjs';
+import {createHash} from 'crypto';
+import {createContentKeyCustody, ANSWERED_UNLOCK_LIMIT} from './contentEpochKeys.mjs';
 
 // In-memory persistence so the test never touches disk; deep-clone on save to mimic a real reload.
 function memStore() {
@@ -59,7 +60,10 @@ const neverValid = async () => false;
   console.log('ok 2 — unlock verification');
 }
 
-// ── 3. spent-set: one unlock per token ─────────────────────────────────────────────
+// ── 3. spent-set: one SPEND per token (retries idempotently re-deliver, never double-count) ────────
+// Presenting the same token again does NOT mint a second spend (spentCount stays 1) — it idempotently
+// re-delivers the answer already given (test 6 below covers this path in depth; this test pins the
+// underlying accounting invariant the idempotency fix must preserve).
 {
   const store = memStore();
   const c = createContentKeyCustody({rotateEvery: 100, load: store.load, save: store.save, verifyToken: alwaysValid});
@@ -67,9 +71,9 @@ const neverValid = async () => false;
   const first = await c.unlockEpoch({token, sig: 'AA', epoch: 0});
   assert.ok(first.key, 'first redemption succeeds');
   const second = await c.unlockEpoch({token, sig: 'AA', epoch: 0});
-  assert.ok(second.error && /already spent/.test(second.error), 'the same token cannot be redeemed twice');
-  assert.strictEqual(c.spentCount(), 1);
-  console.log('ok 3 — one unlock per token');
+  assert.strictEqual(second.key, first.key, 'redeeming the same token again re-delivers the same key (idempotent), not an error');
+  assert.strictEqual(c.spentCount(), 1, 'the retry does not count as a second spend');
+  console.log('ok 3 — one unlock per token (idempotent retry never double-spends)');
 }
 
 // ── 4. persistence round-trips (restart keeps keys, counter, spent-set) ─────────────
@@ -86,7 +90,8 @@ const neverValid = async () => false;
   const c2 = createContentKeyCustody({rotateEvery: 5, load: store.load, save: store.save, verifyToken: alwaysValid});
   assert.strictEqual(c2.currentKey(), keyBefore, 'the current key survives a restart');
   const replay = await c2.unlockEpoch({token, sig: 'AA', epoch: 0});
-  assert.ok(replay.error && /already spent/.test(replay.error), 'the spent-set survives a restart');
+  assert.ok(!replay.error, 'the spent-set (and its answered-unlock memory) survives a restart, so the retry is not an error');
+  assert.strictEqual(replay.key, keyBefore, 'and re-delivers the same key that was already given out');
   // c1 recorded 2 posts (counter persisted); rotateEvery=5, so posts 3 and 4 don't rotate but the
   // 5th does — proving the counter carried across the restart boundary.
   assert.strictEqual(c2.recordPost().rotated, false, 'post 3 (across restart) does not rotate');
@@ -119,17 +124,78 @@ const neverValid = async () => false;
   const kept = await cKeep.unlockEpoch({token: Buffer.from('x').toString('base64'), sig: 'AA', epoch: 0});
   assert.ok(kept.error && !kept.drop, 'with dropInvalid off, an invalid request still gets an error reply');
 
-  // A valid-but-refused (already-spent) request is authenticated ⇒ never dropped, even with the flag on.
+  // A retry of an already-ANSWERED spend is authenticated ⇒ never dropped, and — per the idempotency
+  // fix (test 6 below) — re-delivers the same key rather than erroring. Still proves "never dropped".
   const cSpent = createContentKeyCustody({
     rotateEvery: 100, load: memStore().load, save: () => {},
     verifyToken: alwaysValid, dropInvalid: () => true,
   });
   const tok = Buffer.from('spent-tok').toString('base64');
-  await cSpent.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
+  const spend = await cSpent.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
   const reuse = await cSpent.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
-  assert.ok(reuse.error && /already spent/.test(reuse.error) && !reuse.drop,
-    'an already-spent (authenticated) token is refused with a reply, never dropped');
+  assert.ok(reuse.key && !reuse.drop && !reuse.error,
+    'a retry of an already-answered (authenticated) spend gets a reply, never dropped');
+  assert.strictEqual(reuse.key, spend.key, 'and it is the SAME key, not an error');
   console.log('ok 5 — drop-on-invalid for junk unlock requests, reply for authenticated refusals');
+}
+
+// ── 6. idempotent unlock retries (2026-07-21 incident) ──────────────────────────────
+// The mailbox spends the token in unlockEpoch BEFORE the 9027 reply is actually confirmed delivered
+// (mailbox.mjs awaits the relay's OK frame afterward) — so a dropped socket / relay hiccup between
+// "we spent it" and "they got it" must not strand the member on "already spent" forever. A retry
+// presenting the SAME token the mailbox already answered re-delivers that SAME {key, epoch}.
+{
+  const store = memStore();
+  const c = createContentKeyCustody({rotateEvery: 100, load: store.load, save: store.save, verifyToken: alwaysValid});
+  const tok = Buffer.from('idempotent-tok').toString('base64');
+  const first = await c.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
+  assert.ok(first.key, 'first spend succeeds');
+
+  // "Reply lost, client retries" == the exact same request landing again on the SAME custody instance
+  // (the mailbox's retry resends byte-identical token/sig/epoch).
+  const retry = await c.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
+  assert.ok(!retry.error, 'the retry is not an error');
+  assert.strictEqual(retry.key, first.key, 'the retry re-delivers the SAME key');
+  assert.strictEqual(retry.epoch, first.epoch);
+
+  // Survives a restart too — the answered-map is persisted in the same sidecar as the spent-set.
+  const c2 = createContentKeyCustody({rotateEvery: 100, load: store.load, save: store.save, verifyToken: alwaysValid});
+  const retryAfterRestart = await c2.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
+  assert.strictEqual(retryAfterRestart.key, first.key, 'the idempotent retry survives an organizer restart');
+
+  // A token spent WITHOUT ever being answered (e.g. `spent` mutated by some other path, or an entry
+  // that predates this fix) has nothing to replay, so it still hard-errors — guessing would be wrong.
+  const unansweredTokenBuf = Buffer.from('spent-but-unanswered', 'utf8');
+  const unansweredId = createHash('sha256').update(unansweredTokenBuf).digest('hex');
+  const preSpentStore = memStore();
+  preSpentStore.save({current: 0, postsInEpoch: 0, keys: {0: 'YQ=='}, spent: [unansweredId], answered: []});
+  const c3 = createContentKeyCustody({rotateEvery: 100, load: preSpentStore.load, save: preSpentStore.save, verifyToken: alwaysValid});
+  const stillErrors = await c3.unlockEpoch({token: unansweredTokenBuf.toString('base64'), sig: 'AA', epoch: 0});
+  assert.ok(stillErrors.error && /already spent/.test(stillErrors.error),
+    'a spent-but-never-answered token still errors — there is no remembered answer to replay');
+  console.log('ok 6 — idempotent unlock retries re-deliver the same key; an unanswered spend still errors');
+}
+
+// ── 7. answered-unlock memory is bounded ─────────────────────────────────────────────
+// Unbounded growth would make content_epochs.json grow forever over months of uptime. The bound keeps
+// only the most-recently-answered ANSWERED_UNLOCK_LIMIT unlocks retryable; older ones fall back to a
+// hard error on retry (spend accounting itself, the `spent` set, is untouched/still bounded elsewhere).
+{
+  const store = memStore();
+  const c = createContentKeyCustody({rotateEvery: 100, load: store.load, save: store.save, verifyToken: alwaysValid});
+  const tokens = [];
+  for (let i = 0; i <= ANSWERED_UNLOCK_LIMIT; i++) {
+    const tok = Buffer.from('bound-tok-' + i).toString('base64');
+    tokens.push(tok);
+    await c.unlockEpoch({token: tok, sig: 'AA', epoch: 0});
+  }
+  // One MORE than the limit was spent, so the very first (oldest) entry was pushed out.
+  const oldestRetry = await c.unlockEpoch({token: tokens[0], sig: 'AA', epoch: 0});
+  assert.ok(oldestRetry.error && /already spent/.test(oldestRetry.error),
+    'the oldest answered-unlock entry is pruned once over the bound, so its retry hard-errors');
+  const newestRetry = await c.unlockEpoch({token: tokens[tokens.length - 1], sig: 'AA', epoch: 0});
+  assert.ok(newestRetry.key, 'the newest entry is still within the bound and idempotently retryable');
+  console.log('ok 7 — answered-unlock memory is bounded to the most recent ' + ANSWERED_UNLOCK_LIMIT + ' entries');
 }
 
 console.log('\nall contentEpochKeys invariants passed');
