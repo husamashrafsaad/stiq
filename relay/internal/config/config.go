@@ -31,9 +31,11 @@ import (
 // kind 1059 (DM gift wrap) goes through the PoW path, not this list. The membership-binding
 // kind is handled separately.
 // DefaultMaxEventBytes and DefaultMaxTagsPerEvent are the content-neutral weight caps applied
-// when the config leaves them unset (0). 64 KiB matches the gorilla/websocket read-frame limit,
-// so an oversized event is bounded before it can strain the parser; 1000 tags is far above any
-// legitimate post while still blocking a tag-flood.
+// when the config leaves them unset (0), bounding an oversized event before it can strain the
+// parser; 1000 tags is far above any legitimate post while still blocking a tag-flood.
+// DefaultMaxEventBytes is also the fallback relayapp.New derives the khatru websocket transport's
+// MaxMessageSize from (+ 64KiB headroom) when max_event_bytes is left unset — the two ceilings must
+// stay in lockstep or frames near the cap get silently dropped by the transport (see relay.go).
 const (
 	DefaultMaxEventBytes   = 64 * 1024
 	DefaultMaxTagsPerEvent = 1000

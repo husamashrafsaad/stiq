@@ -14,11 +14,16 @@ import (
 type fakeSource struct {
 	limits policy.Limits
 	mods   map[string]struct{}
+	orgs   map[string]struct{}
 }
 
 func (f *fakeSource) Limits() policy.Limits { return f.limits }
 func (f *fakeSource) IsModerator(pk string) bool {
 	_, ok := f.mods[pk]
+	return ok
+}
+func (f *fakeSource) IsOrganizer(pk string) bool {
+	_, ok := f.orgs[pk]
 	return ok
 }
 
@@ -69,6 +74,41 @@ func TestMailboxResponseGlobalCap(t *testing.T) {
 	now = now.Add(61 * time.Second)
 	if reject, _ := resp(); reject {
 		t.Fatal("mailbox response should be admitted after the minute window clears")
+	}
+}
+
+// TestMailboxResponseOrganizerExemption (2026-07-21 incident): the organizer's OWN mailbox responses
+// must never be capped by the global MailboxPerMin window — that cap exists to stop an
+// unauthenticated forger from flooding storage, not to throttle the community's single legitimate
+// issuer replying to its members. A non-organizer signer must still hit the cap unchanged.
+func TestMailboxResponseOrganizerExemption(t *testing.T) {
+	now := time.Unix(1000, 0)
+	src := &fakeSource{
+		limits: policy.Limits{MailboxPerMin: 1},
+		orgs:   map[string]struct{}{"organizer-pubkey": {}},
+	}
+	l := New(src)
+	l.now = func() time.Time { return now }
+
+	// A non-organizer response saturates the cap=1 global window immediately.
+	if reject, _ := l.RejectEvent(context.Background(), ev(9025, "not-the-organizer")); reject {
+		t.Fatal("1st non-organizer response should pass")
+	}
+	if reject, _ := l.RejectEvent(context.Background(), ev(9027, "not-the-organizer")); !reject {
+		t.Fatal("2nd non-organizer response should hit the (cap=1) global window")
+	}
+
+	// The organizer's own responses bypass the cap entirely — far beyond the saturated window above,
+	// and without consuming any of it (each call re-checks the same exhausted window).
+	for i := 0; i < 10; i++ {
+		if reject, msg := l.RejectEvent(context.Background(), ev(9023, "organizer-pubkey")); reject {
+			t.Fatalf("organizer response %d should bypass the mailbox-response cap: %s", i, msg)
+		}
+	}
+
+	// The non-organizer window is unaffected by the organizer traffic above: still capped at 1.
+	if reject, _ := l.RejectEvent(context.Background(), ev(9025, "still-not-the-organizer")); !reject {
+		t.Fatal("a non-organizer response must still hit the global cap after organizer traffic")
 	}
 }
 

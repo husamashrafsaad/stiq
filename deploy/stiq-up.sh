@@ -1182,6 +1182,18 @@ say "Writing the relay config (${RELAY_ETC}/config.json)..."
 # of those. Written atomically (temp file + rename) so a crash mid-write can't leave a half-written
 # config on disk.
 CONFIG_PATH="${RELAY_ETC}/config.json"
+
+# secure_relay_config restores stiq:stiq ownership + 600 perms on $CONFIG_PATH. Every rewrite of this
+# file (here and in 9b/9c/9d below) runs as root and writes via temp-file + os.replace — atomic
+# against a crash mid-write, but os.replace mints a NEW inode owned by whoever wrote it (root), which
+# silently REVERTS the stiq:stiq ownership set once below and leaves the organizer dashboard (which
+# runs as user 'stiq') unable to write its own flags to its own config (EACCES) — the exact incident
+# this fixes. Call this immediately after EVERY root-run rewrite of $CONFIG_PATH, not just the first.
+secure_relay_config() {
+  chown stiq:stiq "$CONFIG_PATH"
+  chmod 600 "$CONFIG_PATH"
+}
+
 # Push discovery fields (T1). Non-empty ONLY when PUSH_WATCHER=1 — the watcher is fronted at
 # <relay-onion>:<port>, ntfy at the bare relay onion host (its loopback port is a deploy detail the
 # client never dials directly; it only host-validates the endpoint the ntfy app produced). Both flow
@@ -1556,7 +1568,7 @@ with open(tmp, 'w') as f:
     f.write('\n')
 os.replace(tmp, path)
 PY
-  chmod 600 "$CONFIG_PATH"
+  secure_relay_config
   say "  relay config now pins posting tokens to K_post and bindings to K_enroll — restarting the relay..."
   systemctl restart stiq-relay.service
   sleep 1
@@ -1630,7 +1642,7 @@ with open(tmp, 'w') as f:
     f.write('\n')
 os.replace(tmp, path)
 PY
-  chmod 600 "$CONFIG_PATH"
+  secure_relay_config
   systemctl restart stiq-relay.service
   sleep 1
   [[ "$(systemctl is-active stiq-relay.service || true)" == "active" ]] \
@@ -1663,7 +1675,7 @@ with open(tmp, 'w') as f:
     f.write('\n')
 os.replace(tmp, path)
 PY
-  chmod 600 "$CONFIG_PATH"
+  secure_relay_config
   systemctl restart stiq-relay.service
   sleep 1
   [[ "$(systemctl is-active stiq-relay.service || true)" == "active" ]] \

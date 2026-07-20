@@ -31,6 +31,7 @@ type fixedSource struct{ limits policy.Limits }
 
 func (f fixedSource) Limits() policy.Limits   { return f.limits }
 func (f fixedSource) IsModerator(string) bool { return false }
+func (f fixedSource) IsOrganizer(string) bool { return false }
 
 // spaceChatEvent builds a bound-npub kind-`kind` space message carrying one space-write token with a
 // valid all-proofs stiq_spend chain — the wire shape gateSpaceTokens verifies. It mirrors the policy

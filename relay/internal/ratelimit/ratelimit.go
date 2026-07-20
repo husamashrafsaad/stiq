@@ -31,14 +31,20 @@ const (
 	kindEnrollRequest = 9020
 	kindDrawRequest   = 9024
 	kindUnlockRequest = 9026
-	// mailboxResponseKinds are the organizer's credential-exchange RESPONSE kinds. They are ALSO
-	// ephemeral-signed — by a dedicated mailbox key the relay cannot verify — so the relay cannot tell a
-	// genuine organizer response from a forged one. Leaving them uncapped (they used to fall to catNone)
-	// made them an unauthenticated, 12-bit-PoW-only storage-write path: an attacker could flood 64KiB
-	// blobs to exhaust relay disk and inject forged "organizer responses" into members' mailboxes. They
-	// are now throttled by a GLOBAL-only window (admitMailboxResponse) — a per-connection cap would
-	// throttle the single legitimate organizer connection under enrollment load. (hardening: mailbox-
-	// response DoS)
+	// mailboxResponseKinds are the organizer's credential-exchange RESPONSE kinds. A signer that is NOT
+	// a configured organizer cannot be told apart from a forger by this hook alone, and leaving them
+	// uncapped (they used to fall to catNone) made them an unauthenticated, 12-bit-PoW-only
+	// storage-write path: an attacker could flood 64KiB blobs to exhaust relay disk and inject forged
+	// "organizer responses" into members' mailboxes. They are throttled by a GLOBAL-only window
+	// (admitMailboxResponse) — a per-connection cap would throttle the single legitimate organizer
+	// connection under enrollment load. A response signed by a CONFIGURED organizer pubkey is exempt
+	// from that cap entirely: RequireValidSignature runs before every RejectEvent hook (relay.go), so
+	// by the time this hook sees the event its signature is already verified against event.PubKey —
+	// an attacker cannot forge a response bearing the organizer's pubkey without its secret key, so
+	// the pubkey match is a sound authenticity check. Capping the organizer's own replies was the
+	// 2026-07-21 incident: the community's single issuer got rate-limited by its own relay, burning
+	// members' enroll/draw/unlock requests all night with no response ever landing. (hardening:
+	// mailbox-response DoS)
 	kindEnrollResponse = 9023
 	kindDrawResponse   = 9025
 	kindUnlockResponse = 9027
@@ -88,6 +94,10 @@ func secondsToNextUTCDay(now time.Time) int64 {
 type Source interface {
 	Limits() policy.Limits
 	IsModerator(pubkey string) bool
+	// IsOrganizer reports whether pubkey is a configured, trusted organizer (policy.ConfigHolder's
+	// organizer_pubkeys set). Consulted by admitMailboxResponse to exempt the community's own issuer
+	// from the mailbox-response cap.
+	IsOrganizer(pubkey string) bool
 }
 
 type category int
@@ -237,11 +247,13 @@ func (l *Limiter) RejectEvent(ctx context.Context, event *nostr.Event) (reject b
 		return l.admitMailbox(ctx, now, limits)
 	}
 
-	// Mailbox RESPONSES (organizer enroll/draw/unlock answers) are unverifiable ephemeral-signed events,
-	// so they get a GLOBAL-only cap: enough to stop an unauthenticated flood from storing unbounded
-	// 64KiB blobs, but no per-connection cap that would throttle the single legitimate organizer.
+	// Mailbox RESPONSES (organizer enroll/draw/unlock answers) get a GLOBAL-only cap: enough to stop
+	// an unauthenticated flood from storing unbounded 64KiB blobs, but no per-connection cap that
+	// would throttle the single legitimate organizer. A response whose signer IS the configured
+	// organizer is exempt entirely (see admitMailboxResponse) — it is the community's own issuer
+	// replying to its members, not a flood.
 	if cat == catMailboxResponse {
-		return l.admitMailboxResponse(now, limits)
+		return l.admitMailboxResponse(event.PubKey, now, limits)
 	}
 
 	if cat == catDM {
@@ -382,15 +394,25 @@ func (l *Limiter) admitMailbox(ctx context.Context, now time.Time, limits policy
 	return false, ""
 }
 
-// admitMailboxResponse bounds the organizer's credential-exchange RESPONSE kinds (9023/9025/9027).
-// These are ephemeral-signed by a dedicated mailbox key the relay cannot verify, so it cannot
-// distinguish a genuine organizer response from a forged one. A per-connection cap would throttle the
-// single legitimate organizer connection under enrollment load, so responses get the GLOBAL window
-// ONLY — bounded by the same MailboxPerMin cap as requests but on a SEPARATE sliding window so neither
-// can starve the other. This stops an unauthenticated flood from storing unbounded 64KiB blobs (the
-// disk-exhaustion vector) and from injecting forged organizer responses faster than the cap. A global
-// cap of 0 disables mailbox throttling (mirrors admitMailbox). (hardening: mailbox-response DoS)
-func (l *Limiter) admitMailboxResponse(now time.Time, limits policy.Limits) (bool, string) {
+// admitMailboxResponse bounds the organizer's credential-exchange RESPONSE kinds (9023/9025/9027). A
+// per-connection cap would throttle the single legitimate organizer connection under enrollment
+// load, so a non-organizer response gets the GLOBAL window ONLY — bounded by the same MailboxPerMin
+// cap as requests but on a SEPARATE sliding window so neither can starve the other. This stops an
+// unauthenticated flood from storing unbounded 64KiB blobs (the disk-exhaustion vector) and from
+// injecting forged organizer responses faster than the cap. A global cap of 0 disables mailbox
+// throttling (mirrors admitMailbox). (hardening: mailbox-response DoS)
+//
+// A response signed by a TRUSTED organizer pubkey bypasses this cap entirely and is never counted
+// against the shared window: it is the community's own issuer replying to members, and capping it
+// burns tokens the member already paid for (the 2026-07-21 mailbox-response incident — the organizer's
+// replies got silently rate-limited by its own relay all night). This is safe because
+// RequireValidSignature (relay.go) verifies event.PubKey's signature before ANY RejectEvent hook,
+// including this one, runs — a forger cannot produce a valid signature under the organizer's pubkey
+// without its secret key.
+func (l *Limiter) admitMailboxResponse(pubkey string, now time.Time, limits policy.Limits) (bool, string) {
+	if l.src.IsOrganizer(pubkey) {
+		return false, ""
+	}
 	global := limits.MailboxPerMin
 	if global <= 0 {
 		return false, "" // mailbox throttling disabled

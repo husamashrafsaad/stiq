@@ -37,6 +37,10 @@ const maxNegentropyEvents = 65536
 type Reloader struct {
 	holder *policy.ConfigHolder
 	m      *policy.Membership
+	// gg lets Apply hot-reload private_group_read_auth (see the GroupGuard.SetPrivateGroupReadAuth
+	// call below) — the same hot-reload treatment as organizer_pubkeys/blind_required/etc., closing
+	// the boot-only landmine documented on config.PrivateGroupReadAuth.
+	gg *policy.GroupGuard
 	// cfg holds the most recent full config: the boot config at New(), then whatever every SIGHUP
 	// Apply stores. The NIP-11 capabilities builder (main.go) reads it through Config() so the
 	// advertised stiq-capabilities always reflect hot-reloaded blind_required / bytes_per_token /
@@ -74,10 +78,18 @@ type issuerKeySet struct {
 // kind-30078 events; no extra action is needed here for those. The config.json fields that affect
 // live behaviour and need explicit Apply are the STATIC (not organizer-published) ones:
 // organizer_pubkeys (who may publish kind-30078 at all), blind_required, bytes_per_token,
-// space_tokens_required, and EVERY hot-reloadable issuer key set (see issuerKeySet above).
+// space_tokens_required, private_group_read_auth, and EVERY hot-reloadable issuer key set (see
+// issuerKeySet above).
 func (r *Reloader) Apply(cfg config.Config) {
 	r.holder.UpdateOrganizers(cfg.OrganizerPubkeys)
 	r.m.UpdateOrganizers(r.holder.Organizers())
+	// private_group_read_auth (finding #38 follow-up): a static config.json flag that used to be
+	// wired ONLY at construction (relay.go's old `if cfg.PrivateGroupReadAuth { ... }` at New time),
+	// so an operator could enable it without a restart-free way back off — a landmine, since the
+	// client fleet has zero NIP-42 support and enabling it blanks every private group with no error.
+	// Reload it BOTH directions on every SIGHUP, and warn loudly whenever the reloaded value is on.
+	r.gg.UpdatePrivateGroupReadAuth(cfg.PrivateGroupReadAuth)
+	warnIfPrivateGroupReadAuthEnabled(cfg.PrivateGroupReadAuth)
 	// blind_required is a static config.json flag (not organizer-published), so apply it on reload
 	// too — an operator can flip the bound-npub bypass closed via SIGHUP without a full restart.
 	r.m.UpdateBlindRequired(cfg.BlindRequired)
@@ -148,6 +160,30 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// enumeration) still applies and no allow-list change is needed. Setting this flag also
 	// makes khatru advertise NIP-77 in its NIP-11 document.
 	relay.Negentropy = true
+
+	// Websocket transport frame ceiling (mediasize_probe_test.go). khatru's underlying
+	// fasthttp/websocket connection defaults MaxMessageSize to 512000 bytes, completely independent
+	// of max_event_bytes below. When max_event_bytes is raised above that ceiling (524288 in prod,
+	// pushed 2026-07-05), any frame between the two sizes is dropped by the TRANSPORT before it ever
+	// reaches WeightGate: the connection is closed with code 1009 and NO OK frame is sent, so the
+	// relay logs nothing and the publisher just sees a timeout (this silently ate outsized mailbox
+	// responses and inline-media posts). Derive the transport ceiling from the SAME effective
+	// max_event_bytes the weight gate below enforces (0/unset falls back to
+	// config.DefaultMaxEventBytes, mirroring config.Load's own substitution) plus 64KiB of headroom
+	// for the WS envelope + JSON structure the weight gate doesn't count (event id/pubkey/sig/kind/
+	// created_at fields, tag-array brackets, the ["EVENT", ...] wrapper) — so a frame at exactly
+	// max_event_bytes always reaches the weight gate instead of being clipped below it.
+	//
+	// BOOT-TIME ONLY: khatru reads MaxMessageSize once per NEW connection at handshake
+	// (SetReadLimit in its accept goroutine, not per message), and the field is a plain
+	// unsynchronized int64 on khatru.Relay — not something Reloader.Apply can safely swap under
+	// live connections. max_event_bytes stays restart-only here, exactly like the WeightGate it must
+	// stay in lockstep with (see policy.NewWeightGate below).
+	effectiveMaxEventBytes := cfg.MaxEventBytes
+	if effectiveMaxEventBytes <= 0 {
+		effectiveMaxEventBytes = config.DefaultMaxEventBytes
+	}
+	relay.MaxMessageSize = int64(effectiveMaxEventBytes) + 64*1024
 
 	// Advertise and enforce query limits (NIP-11 Limitation). MaxLimit caps the `limit`
 	// field on incoming REQ filters so one subscription can't replay unbounded history.
@@ -455,10 +491,14 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// Private-group read enforcement (finding #38) ships DARK: it requires clients to speak NIP-42
 	// AUTH, so enable it only once they do (a coordinated flip), otherwise private-group reads break.
 	// When off, the `private` flag remains metadata only and private content relies on client-side
-	// encryption.
-	if cfg.PrivateGroupReadAuth {
-		relay.RejectFilter = append(relay.RejectFilter, groupGuard.RequirePrivateGroupReadAuth)
-	}
+	// encryption. The hook is now ALWAYS registered (hot-reloadable, unlike a boot-only if-branch
+	// here) — RequirePrivateGroupReadAuth itself gates on the live privateGroupReadAuth flag, which
+	// SetPrivateGroupReadAuth/Reloader.Apply can flip on SIGHUP without a restart. This closes the
+	// landmine where an operator who enabled it against a client fleet with zero NIP-42 support (every
+	// private group goes empty for every member) could not undo that short of a full restart.
+	relay.RejectFilter = append(relay.RejectFilter, groupGuard.RequirePrivateGroupReadAuth)
+	groupGuard.SetPrivateGroupReadAuth(cfg.PrivateGroupReadAuth)
+	warnIfPrivateGroupReadAuthEnabled(cfg.PrivateGroupReadAuth)
 	// khatru applies RejectFilter only to REQ; NIP-45 COUNT goes through RejectCountFilter, which was
 	// unset — so an unscoped COUNT bypassed the scoping above, becoming an O(N) full-index scan AND an
 	// exact enumeration oracle (member count, total notes, channel volume). Mirror the REQ scoping
@@ -494,12 +534,29 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	relay.Info.AddSupportedNIP(29)
 	relay.Info.AddSupportedNIP(53)
 
-	reloader := &Reloader{holder: holder, m: m}
+	reloader := &Reloader{holder: holder, m: m, gg: groupGuard}
 	// Retain the boot config so the NIP-11 capabilities builder (main.go) can read it via Config();
 	// every SIGHUP Apply overwrites it. Store a copy so a later caller mutation can't race readers.
 	bootCfg := cfg
 	reloader.cfg.Store(&bootCfg)
 	return relay, closeFn, reloader, nil
+}
+
+// warnIfPrivateGroupReadAuthEnabled logs an impossible-to-miss warning at boot and on every SIGHUP
+// reload whenever private_group_read_auth is on. The flag requires clients to speak NIP-42 AUTH; the
+// current stiq client fleet has ZERO NIP-42 support, so enabling it makes every private group's
+// content kinds (chat/thread/reply/reaction/metadata/roster) look EMPTY to every member, with no
+// error surfaced anywhere in the client — a silent, total private-group outage. This is intentionally
+// always printed (not gated behind STIQ_RELAY_DEBUG_LOG) because it flags an operator misconfiguration
+// that bricks a whole feature, not routine diagnostics.
+func warnIfPrivateGroupReadAuthEnabled(enabled bool) {
+	if !enabled {
+		return
+	}
+	log.Printf("relay: WARNING private_group_read_auth is ENABLED — current stiq clients implement " +
+		"NO NIP-42 AUTH, so every private NIP-29 group will appear EMPTY to ALL members (chat, " +
+		"threads, reactions, roster) until the client fleet ships NIP-42 support. This is a " +
+		"coordinated clients-first flip (finding #38); do not enable it ahead of the clients.")
 }
 
 // loadOrCreateRelayKey returns the relay's NIP-29 signing identity. With a DataDir it persists a

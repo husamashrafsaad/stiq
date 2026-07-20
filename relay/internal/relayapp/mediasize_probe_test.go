@@ -81,8 +81,9 @@ func blindNoteOfSize(t *testing.T, throwawaySK string, cred membership.Credentia
 	return ev
 }
 
-// mediaRelay reproduces the DEPLOYED relay config (max_event_bytes = 524288, pushed 2026-07-05)
-// with khatru's WS MaxMessageSize left at its 512000 default (the STIQ relay never overrides it).
+// mediaRelay reproduces the DEPLOYED relay config (max_event_bytes = 524288, pushed 2026-07-05).
+// relayapp.New derives khatru's WS MaxMessageSize from max_event_bytes (+ 64KiB headroom), so the
+// transport ceiling here is 524288+65536 = 589824, comfortably above the weight gate's own cap.
 func mediaRelay(t *testing.T) (ws string, issuerSK *rsa.PrivateKey) {
 	t.Helper()
 	sk, issuerPEM := issuerKeyPEM(t)
@@ -125,22 +126,36 @@ func TestDeployedRelayAcceptsRealisticMediaNotes(t *testing.T) {
 	}
 }
 
-// TestRelayWSFrameLimitIsFarAboveMedia documents the ONLY size ceiling that actually bites: khatru's
-// WS MaxMessageSize (512000). An event whose on-wire frame exceeds it is dropped with a close 1009 and
-// NO OK frame — the "silent, unlogged" failure the investigation chased. Crucially that wall sits at
-// ~510KB of content, far above any single inline-media note the client can build (picture cap 64KB,
-// voice cap 200KB decoded ≈ 267KB base64) — so it cannot explain the reported failure.
-func TestRelayWSFrameLimitIsFarAboveMedia(t *testing.T) {
+// TestRelayAcceptsFramesUpToMaxEventBytes guards the fix for the WS-transport-ceiling-below-
+// max_event_bytes bug (previously TestRelayWSFrameLimitIsFarAboveMedia documented it as a live
+// silent-drop). khatru's WS MaxMessageSize used to sit at its hardcoded 512000 default regardless of
+// max_event_bytes; relayapp.New now derives it from max_event_bytes (+ 64KiB headroom), so every
+// frame up to the configured max_event_bytes (524288 in prod) must reach the weight gate — never get
+// silently dropped by the transport below it.
+func TestRelayAcceptsFramesUpToMaxEventBytes(t *testing.T) {
 	ws, sk := mediaRelay(t)
 
-	// Content ~500KB → wire frame ~501KB (< 512000): still accepted.
+	// Content ~515KB: BEFORE the fix, this exact size was silently dropped by khatru's hardcoded
+	// 512000-byte transport ceiling (close 1009, no OK frame) even though it is comfortably under
+	// max_event_bytes (524288) and the weight gate would have admitted it. Must now be accepted.
 	tw1, _ := keypair(t)
-	if got := publishOutcome(t, ws, blindNoteOfSize(t, tw1, makeCredential(t, sk), 500000)); got != "ok-true" {
-		t.Fatalf("a ~500KB note is under the WS limit and should be accepted, got %q", got)
+	if got := publishOutcome(t, ws, blindNoteOfSize(t, tw1, makeCredential(t, sk), 515000)); got != "ok-true" {
+		t.Fatalf("a note under max_event_bytes must reach the weight gate and be accepted, not dropped by the transport, got %q", got)
 	}
-	// Content ~515KB → wire frame > 512000: dropped with no OK (close 1009).
+
+	// Content sized to land right up against max_event_bytes (1KiB of slack for the tag/event-
+	// metadata overhead the weight gate counts that raw content size doesn't) — proves frames near
+	// the CONFIGURED CAP itself, not just the old hardcoded 512000 wall, are delivered and accepted.
 	tw2, _ := keypair(t)
-	if got := publishOutcome(t, ws, blindNoteOfSize(t, tw2, makeCredential(t, sk), 515000)); got != "dropped-no-ok" {
-		t.Fatalf("a note whose frame exceeds 512000 must be dropped with no OK, got %q", got)
+	if got := publishOutcome(t, ws, blindNoteOfSize(t, tw2, makeCredential(t, sk), 524288-1024)); got != "ok-true" {
+		t.Fatalf("a note at the max_event_bytes boundary must be accepted, got %q", got)
+	}
+
+	// Content past max_event_bytes but still well under the new (524288+64KiB) transport ceiling: the
+	// raised transport ceiling must not have swallowed the weight gate's own enforcement — this must
+	// be rejected WITH an OK:false frame (a policy decision), never silently dropped by the transport.
+	tw3, _ := keypair(t)
+	if got := publishOutcome(t, ws, blindNoteOfSize(t, tw3, makeCredential(t, sk), 530000)); got != "ok-false" {
+		t.Fatalf("a note over max_event_bytes must be rejected by the weight gate (ok-false), got %q", got)
 	}
 }
