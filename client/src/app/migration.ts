@@ -20,6 +20,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as nip19 from 'nostr-tools/nip19';
 import {KeyStore, type SecureStorage} from '../keys/keystore';
 import {namespacedSkItem} from '../keys/keystore';
+import {multiGet} from '../keys/nativeKeystore';
 import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {CommunityStore, communityId} from '../communities/communityStore';
 import {walletStorageKeys} from '../blind/wallet';
@@ -95,6 +96,20 @@ async function copyAsyncIfAbsent(from: string, to: string): Promise<void> {
 }
 
 /**
+ * Batch the three one-time migration-flag reads (audit finding #2 hygiene) into ONE native
+ * multiGet round-trip instead of three serial `getItem` bridge hops — one inside each of
+ * {@link migrateToSlots}, {@link migrateCidToSlot}, {@link migrateWipeLegacyCidStores}. Every
+ * launch forever after the first hits the "already migrated" fast return in all three, so this
+ * collapses that steady-state cost from 3 native round-trips to 1. Callers thread the result back
+ * into each function so it can skip its own read; omitting it (existing call sites, tests) makes
+ * each function fall back to reading its own flag exactly as before — behavior is identical either
+ * way, only the number of round-trips changes.
+ */
+export async function preflightMigrationFlags(storage: SecureStorage): Promise<Record<string, string | null>> {
+  return multiGet([MIGRATED_FLAG, SLOT_MIGRATED_FLAG, STORE_SLOT_MIGRATED_FLAG], storage);
+}
+
+/**
  * Run the legacy→slot migration once. Safe to call on every launch: it no-ops after the first
  * successful run (flag) and every individual copy is skip-if-present. Never throws — a migration
  * failure must not brick startup, so it swallows errors and leaves the legacy keys intact.
@@ -103,9 +118,13 @@ export async function migrateToSlots(
   storage: SecureStorage,
   keyRing: KeyRing,
   communities: CommunityStore,
+  /** Pre-fetched flag values (see {@link preflightMigrationFlags}) — when supplied, skips this
+   *  function's own MIGRATED_FLAG read. Omit to read it directly (unchanged behavior). */
+  preflightFlags?: Record<string, string | null>,
 ): Promise<void> {
   try {
-    if ((await storage.getItem(MIGRATED_FLAG)) === '1') return;
+    const migrated = preflightFlags ? preflightFlags[MIGRATED_FLAG] : await storage.getItem(MIGRATED_FLAG);
+    if (migrated === '1') return;
 
     const legacySk = await storage.getItem(LEGACY_SK_ITEM);
     if (!legacySk) {
@@ -200,9 +219,13 @@ async function readAsyncSet(key: string): Promise<string[]> {
 export async function migrateCidToSlot(
   storage: SecureStorage,
   keyRing: KeyRing,
+  /** Pre-fetched flag values (see {@link preflightMigrationFlags}) — when supplied, skips this
+   *  function's own SLOT_MIGRATED_FLAG read. Omit to read it directly (unchanged behavior). */
+  preflightFlags?: Record<string, string | null>,
 ): Promise<void> {
   try {
-    if ((await storage.getItem(SLOT_MIGRATED_FLAG)) === '1') return;
+    const migrated = preflightFlags ? preflightFlags[SLOT_MIGRATED_FLAG] : await storage.getItem(SLOT_MIGRATED_FLAG);
+    if (migrated === '1') return;
     const slots = await keyRing.listSlots();
     const activeSlotId = await keyRing.getActiveSlotId();
 
@@ -279,9 +302,13 @@ export async function migrateCidToSlot(
 export async function migrateWipeLegacyCidStores(
   storage: SecureStorage,
   keyRing: KeyRing,
+  /** Pre-fetched flag values (see {@link preflightMigrationFlags}) — when supplied, skips this
+   *  function's own STORE_SLOT_MIGRATED_FLAG read. Omit to read it directly (unchanged behavior). */
+  preflightFlags?: Record<string, string | null>,
 ): Promise<void> {
   try {
-    if ((await storage.getItem(STORE_SLOT_MIGRATED_FLAG)) === '1') return;
+    const migrated = preflightFlags ? preflightFlags[STORE_SLOT_MIGRATED_FLAG] : await storage.getItem(STORE_SLOT_MIGRATED_FLAG);
+    if (migrated === '1') return;
     // Every community the device knows has at least one KeyRing slot; derive the set of community ids
     // from the slots (deduped) and wipe each one's orphaned pre-per-account store — BOTH backends.
     const cids = new Set<string>();

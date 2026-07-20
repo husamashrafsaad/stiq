@@ -141,6 +141,45 @@ describe('EpochWallet', () => {
     expect(await w.count()).toBe(1);
   });
 
+  // F10 (durable draw staging): the marker-recovery path may call add() twice with the identical
+  // finalized batch if a kill lands between a prior add() and its marker being cleared (the resumed
+  // draw re-fetches + re-finalizes the SAME organizer response deterministically). add() must not
+  // double-credit the wallet in that case.
+  it('add() is idempotent: re-adding an already-held batch does not double-credit', async () => {
+    const w = new EpochWallet(new InMemoryStorage());
+    const batch: Token[] = [
+      {token: Uint8Array.of(50), sig: Uint8Array.of(60), secret: Uint8Array.of(70)},
+      {token: Uint8Array.of(51), sig: Uint8Array.of(61), secret: Uint8Array.of(71)},
+    ];
+    await w.add(9, batch);
+    expect(await w.count()).toBe(2);
+
+    // Replay the identical batch (same token bytes) a second time.
+    const total = await w.add(9, batch);
+    expect(total).toBe(2);
+    expect(await w.count()).toBe(2);
+
+    // A genuinely NEW batch (distinct token bytes) still deposits normally alongside the deduped one.
+    const more: Token[] = [{token: Uint8Array.of(52), sig: Uint8Array.of(62), secret: Uint8Array.of(72)}];
+    await w.add(9, more);
+    expect(await w.count()).toBe(3);
+  });
+
+  it('add() dedup is checked against the PERSISTED snapshot too, not just the in-memory batch', async () => {
+    const storage = new InMemoryStorage();
+    const w1 = new EpochWallet(storage);
+    const batch: Token[] = [{token: Uint8Array.of(80), sig: Uint8Array.of(90), secret: Uint8Array.of(100)}];
+    await w1.add(3, batch);
+
+    // A second, independent EpochWallet instance bound to the SAME storage (mirrors how the wallet
+    // is reconstructed on a fresh AppRuntime instance after a restart) must still recognise the token
+    // as already held once it hydrates from the shared storage.
+    const w2 = new EpochWallet(storage);
+    const total = await w2.add(3, batch);
+    expect(total).toBe(1);
+    expect(await w2.count()).toBe(1);
+  });
+
   it('clears on reset', async () => {
     const w = new EpochWallet(new InMemoryStorage());
     await w.draw(1, 3, countingMint());

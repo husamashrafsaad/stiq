@@ -197,8 +197,15 @@ export interface FeedAndDmPlanOptions {
   getKnownChannelIds?: () => readonly string[];
   /** Cold-sync bound applied to the feed when the cache is empty. */
   feedLimit?: number;
-  /** Cold-sync bound applied to the self identity-enc firehose when no decoy cover is available. */
+  /**
+   * Cold-sync bound applied to the self identity-enc firehose when no decoy cover is available —
+   * ALSO the pagination page size for the self-profile sub (see {@link DEFAULT_SELF_PROFILE_LIMIT}):
+   * the sub pages backward through history in chunks of this size rather than one unbounded burst,
+   * so lowering it shrinks the per-tick cost without shrinking what is eventually discoverable.
+   */
   selfProfileLimit?: number;
+  /** Cooperative pause between older self-profile identity-enc pages. */
+  selfProfilePageDelayMs?: number;
   /** Seconds subtracted from the high-water mark to absorb relay lag / clock skew. */
   overlapSeconds?: number;
   /** Target number of decoy recipients mixed into the DM request (cover traffic). */
@@ -251,14 +258,25 @@ const DEFAULT_FEED_LIMIT = COLD_FEED_LIMIT;
 const DEFAULT_DM_PAGE_SIZE = 25;
 const DEFAULT_DM_PAGE_DELAY_MS = 50;
 /**
- * Cold-sync bound for the self identity-enc firehose. On a fresh device (empty cache, no cover yet)
- * the self-profile sub can't be author-scoped without leaking `me`, so it firehoses every member's
- * identity-enc profile bounded by this limit and adopts only the one that decrypts (ours). The bound
- * must be generous enough to include our own profile among the newest-per-author the relay returns —
- * kind-30078 identity-enc is one-per-author (addressable/replaceable), so this covers communities up
- * to ~this many members; once feed authors arrive the reliable author-scoped warm path takes over.
+ * Cold-sync PAGE SIZE for the self identity-enc firehose (audit finding #4/heaviness-audit #4: this
+ * sub, unscoped and uncapped-in-spirit at the old 500, was the single largest event burst in the
+ * whole cold plan — 10x the feed's own COLD_FEED_LIMIT). On a fresh device (empty cache, no cover
+ * yet) the self-profile sub can't be author-scoped without leaking `me`, so it firehoses every
+ * member's identity-enc profile and adopts only the one that decrypts (ours).
+ *
+ * Lowered to match {@link COLD_FEED_LIMIT} — no single page of this sub is any heavier than the
+ * feed's own already-accepted cold burst — and, unlike a bare `limit` (which would silently cap
+ * discovery at whichever N events the relay judges newest and could miss our own doc in a community
+ * with more than N members who've edited their profile more recently than we last did), this sub
+ * carries the SAME pagination treatment as the `dm` sub below (`pagination: {pageSize, delayMs}`):
+ * RelayClient pages backward via `until` until a page comes back short, so the FULL set of published
+ * identity-enc docs is still reachable regardless of community size — only PACED across ticks rather
+ * than delivered as one synchronous verify/insert storm. Identity-doc discovery is therefore strictly
+ * MORE reliable than the old hard cap, not less, while the felt cost per tick drops ~10x.
  */
-const DEFAULT_SELF_PROFILE_LIMIT = 500;
+const DEFAULT_SELF_PROFILE_LIMIT = COLD_FEED_LIMIT;
+/** Cooperative pause between self-profile identity-enc pages — mirrors {@link DEFAULT_DM_PAGE_DELAY_MS}. */
+const DEFAULT_SELF_PROFILE_PAGE_DELAY_MS = DEFAULT_DM_PAGE_DELAY_MS;
 
 /**
  * Newest cached `created_at` for `kinds` minus `overlap`, or undefined for a cold cache.
@@ -634,7 +652,11 @@ export function buildCoverSetFor(
 export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPlan {
   const overlap = opts.overlapSeconds ?? DEFAULT_OVERLAP_SECONDS;
   const feedLimit = opts.feedLimit ?? DEFAULT_FEED_LIMIT;
-  const selfProfileLimit = opts.selfProfileLimit ?? DEFAULT_SELF_PROFILE_LIMIT;
+  const selfProfileLimit = Math.max(1, Math.trunc(opts.selfProfileLimit ?? DEFAULT_SELF_PROFILE_LIMIT));
+  const selfProfilePageDelayMs = Math.max(
+    0,
+    Math.trunc(opts.selfProfilePageDelayMs ?? DEFAULT_SELF_PROFILE_PAGE_DELAY_MS),
+  );
   const decoyCount = opts.decoyCount ?? DEFAULT_DECOY_COUNT;
   const dmPageSize = Math.max(1, Math.trunc(opts.dmPageSize ?? DEFAULT_DM_PAGE_SIZE));
   const dmPageDelayMs = Math.max(0, Math.trunc(opts.dmPageDelayMs ?? DEFAULT_DM_PAGE_DELAY_MS));
@@ -775,7 +797,17 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
         overlap,
         opts.snapshotHighWater,
       );
-      if (keySince !== undefined) keyFilter.since = keySince;
+      if (keySince !== undefined) {
+        keyFilter.since = keySince;
+      } else if (!cover) {
+        // heaviness-audit #4/#6: a TRUE cold cache (no prior delivery cached, so no `since`) with no
+        // decoy cover yet (so no `#p` scope either) left this filter as bare `{kinds:[30079]}` — the
+        // one genuinely unbounded cold REQ in the whole plan. Give it the same cold-fallback `limit`
+        // its sibling cold REQs already carry (feed/self-profile), so a fresh device's key-delivery
+        // sub can never become a fully unscoped, unbounded firehose. Warm paths are untouched: a
+        // `since` above, or a `#p` cover set below, already bounds the request without needing this.
+        keyFilter.limit = feedLimit;
+      }
       if (cover) keyFilter['#p'] = cover;
       subs.push({subId: 'space-keys', filter: keyFilter});
 
@@ -798,6 +830,17 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       //         camouflage): unscoped-by-author firehose bounded by `limit`, leaking NOTHING about `me`
       //         (exactly like the DM cold firehose). It pulls every member's identity-enc; we adopt only
       //         ours (the one that decrypts). NEVER `authors:[me]` alone in either path.
+      //
+      //     PAGED exactly like the `dm` sub above (heaviness-audit #4): this was the single largest
+      //     event burst in the whole cold plan (an unscoped, uncapped-in-spirit firehose). Wrapping it
+      //     in the SAME `pagination` treatment pages the history backward in `selfProfileLimit`-sized
+      //     chunks instead of one synchronous burst — the root sub stays live for future events, and
+      //     older pages are fetched with a cooperative pause between them. This is strictly MORE
+      //     reliable for discovery than a bare `limit` alone (a hard cap can never reach further back
+      //     than its first page; pagination keeps paging until the relay returns a short page), while
+      //     capping the cost any single tick pays. On the warm path this is a no-op in practice (the
+      //     cover set is a handful of authors with at most one addressable doc each, so the first page
+      //     always satisfies it) — it only does real work on the cold, unscoped, first-join path.
       const profileFilter: Subscription['filter'] = {
         kinds: [Kind.AppData],
         '#d': [D_IDENTITY_PROFILE],
@@ -809,7 +852,11 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       } else {
         profileFilter.limit = selfProfileLimit;
       }
-      subs.push({subId: 'self-profile', filter: profileFilter});
+      subs.push({
+        subId: 'self-profile',
+        filter: profileFilter,
+        pagination: {pageSize: selfProfileLimit, delayMs: selfProfilePageDelayMs},
+      });
 
       // 3d. Channel chat (kind 1311), MEMBERSHIP-SCOPED — the standing live tail for the channels
       //     this member is actually in (bug 8; SCOPED_CHANNEL_SYNC). Until now 1311 sat in

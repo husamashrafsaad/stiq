@@ -193,6 +193,7 @@ func isBlindContentKind(kind int) bool {
 //   - 42:   NIP-28 channel message (defensive — this client publishes NIP-53 only)
 //   - 1311: NIP-53 live chat message (+ edits; the client's actual channel-message kind)
 //   - 9/11/12: NIP-29 group chat / thread / reply (11 defensive — no client builder today)
+//
 // Kind 7 (reaction) is dual-natured: an h-tagged kind-7 is a GROUP reaction (bound-npub, handled
 // here via isSpaceContentKind); an untagged kind-7 is a blind feed vote and stays on the blind
 // path. DM gift wraps (1059) are gated separately in RejectEvent (ephemeral-signed, PoW branch).
@@ -238,17 +239,21 @@ type Membership struct {
 	issuers []*rsa.PublicKey
 	// bindingIssuers, when non-empty, is the ONLY key set accepted for a kind-9011 membership
 	// binding, enforcing token domain separation (finding #16). Empty ⇒ handleBinding falls back to
-	// issuers (backward compatible). Set once at construction; never mutated, so it needs no lock.
+	// issuers (backward compatible). Mutex-guarded (m.mu): hot-reloadable on SIGHUP via
+	// UpdateBindingIssuers (T1.1) so the enforced key set can never lag a config-file key rotation —
+	// before T1.1 this was "set once at construction, never mutated" (finding F5), the same
+	// advertise-vs-enforce shape that originally bricked space-write.
 	bindingIssuers []*rsa.PublicKey
 	// postingIssuers, when non-empty, is the ONLY key set accepted for a per-post blind token
 	// (handleBlindPost) — the posting half of token domain separation (finding #16), symmetric to
-	// bindingIssuers. Empty ⇒ handleBlindPost falls back to issuers (backward compatible). Set once at
-	// construction; never mutated, so it needs no lock.
+	// bindingIssuers. Empty ⇒ handleBlindPost falls back to issuers (backward compatible). Mutex-
+	// guarded (m.mu): hot-reloadable on SIGHUP via UpdatePostingIssuers (T1.1) — see bindingIssuers.
 	postingIssuers []*rsa.PublicKey
 	// pictureWriteIssuers / audioWriteIssuers extend posting-token domain separation to media (asks
 	// #3/#4): when non-empty, a blind post whose stiq_dom tag claims that domain must verify against
-	// THIS key set. Empty ⇒ that domain falls back to postingIssuers/issuers. Set once at construction;
-	// never mutated, so they need no lock (mirrors postingIssuers/bindingIssuers).
+	// THIS key set. Empty ⇒ that domain falls back to postingIssuers/issuers. Mutex-guarded (m.mu):
+	// hot-reloadable on SIGHUP via UpdatePictureWriteIssuers/UpdateAudioWriteIssuers (T1.1) — see
+	// bindingIssuers.
 	pictureWriteIssuers []*rsa.PublicKey
 	audioWriteIssuers   []*rsa.PublicKey
 	// spaceWriteIssuers (tokens-everywhere): the ONLY key set accepted for SPACE-WRITE tokens — the
@@ -259,9 +264,9 @@ type Membership struct {
 	// UpdateSpaceWriteIssuers so the enforced key set tracks the reloadable space_tokens_required flag.
 	spaceWriteIssuers []*rsa.PublicKey
 	store             membership.Store
-	kinds          map[int]struct{}
-	minPoW         int // NIP-13 difficulty required on gift wraps; 0 disables DMs
-	enrollPoW      int // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
+	kinds             map[int]struct{}
+	minPoW            int // NIP-13 difficulty required on gift wraps; 0 disables DMs
+	enrollPoW         int // NIP-13 difficulty for enroll-mailbox kinds; 0 falls back to minPoW
 
 	mu         sync.RWMutex
 	organizers map[string]struct{} // privileged keys exempt from the membership gate; guarded by mu
@@ -305,14 +310,40 @@ func NewMembership(issuers []*rsa.PublicKey, store membership.Store, kinds []int
 // SetBindingIssuers restricts kind-9011 membership-binding verification to a DISTINCT key set,
 // separate from the per-post/read/draw token issuers, so a plentiful posting token can no longer be
 // presented as a scarce membership-binding credential (finding #16). An empty/nil set leaves the
-// legacy behaviour (binding verifies against the general issuers). Call once at construction.
+// legacy behaviour (binding verifies against the general issuers). Safe at construction and on
+// hot-reload (mutex-guarded, mirroring SetSpaceWriteIssuers) so the enforced key set can track a
+// SIGHUP config reload (T1.1).
 func (m *Membership) SetBindingIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
 	m.bindingIssuers = issuers
+	m.mu.Unlock()
+}
+
+// UpdateBindingIssuers re-supplies the binding-issuer key set on SIGHUP hot-reload (T1.1, finding
+// F5), so the ENFORCED kind-9011 verification key never diverges from whatever the operator has
+// configured in binding_issuer_public_keys — mirrors UpdateSpaceWriteIssuers. Before this, binding
+// was "construction-only": a SIGHUP that rotated the config-file key left enforcement on the STALE
+// key in memory while any advertised fingerprint (T1.3) reflected the fresh config.
+func (m *Membership) UpdateBindingIssuers(issuers []*rsa.PublicKey) {
+	m.SetBindingIssuers(issuers)
+}
+
+// BindingIssuers returns the currently ENFORCED kind-9011 binding-issuer key set (raw, pre-fallback
+// — empty when no dedicated binding issuer is configured). Exported so the capabilities regression
+// test (T1.2) can assert the advertised NIP-11 `issuer_key_fingerprints.binding` never drifts from
+// what Membership actually enforces, both at construction and after a SIGHUP reload. Safe to call
+// concurrently with UpdateBindingIssuers.
+func (m *Membership) BindingIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.bindingIssuers
 }
 
 // bindingKeys returns the key set to verify a kind-9011 binding against: the dedicated binding
 // issuers when configured, else the general issuers (backward compatible).
 func (m *Membership) bindingKeys() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if len(m.bindingIssuers) > 0 {
 		return m.bindingIssuers
 	}
@@ -322,14 +353,40 @@ func (m *Membership) bindingKeys() []*rsa.PublicKey {
 // SetPostingIssuers restricts per-post blind-token verification (handleBlindPost) to a DISTINCT key
 // set, separate from the membership-binding issuers, so a scarce enrollment credential can no longer
 // be presented as a plentiful posting token and vice-versa (finding #16). An empty/nil set leaves the
-// legacy behaviour (posting verifies against the general issuers). Call once at construction.
+// legacy behaviour (posting verifies against the general issuers). Safe at construction and on
+// hot-reload (mutex-guarded, mirroring SetSpaceWriteIssuers) so the enforced key set can track a
+// SIGHUP config reload (T1.1).
 func (m *Membership) SetPostingIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
 	m.postingIssuers = issuers
+	m.mu.Unlock()
+}
+
+// UpdatePostingIssuers re-supplies the posting-issuer key set on SIGHUP hot-reload (T1.1, finding
+// F5), so the ENFORCED per-post token verification key never diverges from whatever the operator has
+// configured in posting_issuer_public_keys — mirrors UpdateSpaceWriteIssuers. Before this, posting
+// was "construction-only": a SIGHUP that rotated the config-file key left enforcement on the STALE
+// key in memory while any advertised fingerprint (T1.3) reflected the fresh config.
+func (m *Membership) UpdatePostingIssuers(issuers []*rsa.PublicKey) {
+	m.SetPostingIssuers(issuers)
+}
+
+// PostingIssuers returns the currently ENFORCED per-post token issuer key set (raw, pre-fallback —
+// empty when no dedicated posting issuer is configured). Exported so the capabilities regression
+// test (T1.2) can assert the advertised NIP-11 `issuer_key_fingerprints.posting` never drifts from
+// what Membership actually enforces, both at construction and after a SIGHUP reload. Safe to call
+// concurrently with UpdatePostingIssuers.
+func (m *Membership) PostingIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.postingIssuers
 }
 
 // postingKeys returns the key set to verify a per-post blind token against: the dedicated posting
 // issuers when configured, else the general issuers (backward compatible).
 func (m *Membership) postingKeys() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if len(m.postingIssuers) > 0 {
 		return m.postingIssuers
 	}
@@ -338,9 +395,56 @@ func (m *Membership) postingKeys() []*rsa.PublicKey {
 
 // SetPictureWriteIssuers / SetAudioWriteIssuers restrict a blind post that CLAIMS the picture/audio
 // media domain (via its stiq_dom tag) to a DISTINCT posting-token key set (asks #3/#4). An empty/nil
-// set leaves that domain on the general posting keys. Call once at construction.
-func (m *Membership) SetPictureWriteIssuers(issuers []*rsa.PublicKey) { m.pictureWriteIssuers = issuers }
-func (m *Membership) SetAudioWriteIssuers(issuers []*rsa.PublicKey)   { m.audioWriteIssuers = issuers }
+// set leaves that domain on the general posting keys. Safe at construction and on hot-reload
+// (mutex-guarded, mirroring SetSpaceWriteIssuers) so the enforced key set can track a SIGHUP config
+// reload (T1.1).
+func (m *Membership) SetPictureWriteIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
+	m.pictureWriteIssuers = issuers
+	m.mu.Unlock()
+}
+
+// UpdatePictureWriteIssuers re-supplies the picture-write issuer key set on SIGHUP hot-reload (T1.1,
+// finding F5) — mirrors UpdateSpaceWriteIssuers. Before this, the media domains were
+// "construction-only": activating media via a SIGHUP-only config+capability flip left enforcement
+// with zero (or stale) keys in memory while capabilities advertised the domain from live config.
+func (m *Membership) UpdatePictureWriteIssuers(issuers []*rsa.PublicKey) {
+	m.SetPictureWriteIssuers(issuers)
+}
+
+// PictureWriteIssuers returns the currently ENFORCED picture-write issuer key set (raw, pre-fallback
+// — empty when unconfigured). Exported so the capabilities regression test (T1.2) can assert the
+// advertised NIP-11 `issuer_key_fingerprints.picture` never drifts from what Membership actually
+// enforces, both at construction and after a SIGHUP reload. Safe to call concurrently with
+// UpdatePictureWriteIssuers.
+func (m *Membership) PictureWriteIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.pictureWriteIssuers
+}
+
+func (m *Membership) SetAudioWriteIssuers(issuers []*rsa.PublicKey) {
+	m.mu.Lock()
+	m.audioWriteIssuers = issuers
+	m.mu.Unlock()
+}
+
+// UpdateAudioWriteIssuers re-supplies the audio-write issuer key set on SIGHUP hot-reload (T1.1,
+// finding F5) — see UpdatePictureWriteIssuers.
+func (m *Membership) UpdateAudioWriteIssuers(issuers []*rsa.PublicKey) {
+	m.SetAudioWriteIssuers(issuers)
+}
+
+// AudioWriteIssuers returns the currently ENFORCED audio-write issuer key set (raw, pre-fallback —
+// empty when unconfigured). Exported so the capabilities regression test (T1.2) can assert the
+// advertised NIP-11 `issuer_key_fingerprints.audio` never drifts from what Membership actually
+// enforces, both at construction and after a SIGHUP reload. Safe to call concurrently with
+// UpdateAudioWriteIssuers.
+func (m *Membership) AudioWriteIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.audioWriteIssuers
+}
 
 // SetSpaceWriteIssuers supplies the SPACE-WRITE token key set (tokens-everywhere): the domain that
 // meters bound-npub space content + DM wraps. An empty/nil set keeps token-tagged space events
@@ -356,7 +460,28 @@ func (m *Membership) SetSpaceWriteIssuers(issuers []*rsa.PublicKey) {
 // verification key never diverges from the ADVERTISED space_tokens_required capability (which reads
 // the fresh config). Without this, a SIGHUP-only activation left enforcement with zero keys in memory
 // while the NIP-11 doc claimed space tokens were required.
-func (m *Membership) UpdateSpaceWriteIssuers(issuers []*rsa.PublicKey) { m.SetSpaceWriteIssuers(issuers) }
+func (m *Membership) UpdateSpaceWriteIssuers(issuers []*rsa.PublicKey) {
+	m.SetSpaceWriteIssuers(issuers)
+}
+
+// SpaceWriteIssuers returns the currently ENFORCED space-write issuer key set. Exported so the
+// capabilities regression test (T1.2) can assert the advertised NIP-11
+// `issuer_key_fingerprints.space_write` never drifts from what Membership actually enforces, both
+// at construction and after a SIGHUP reload. Safe to call concurrently with UpdateSpaceWriteIssuers.
+func (m *Membership) SpaceWriteIssuers() []*rsa.PublicKey {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.spaceWriteIssuers
+}
+
+// EnrollIssuers returns the general enrollment/draw issuer key set — the fallback key set for
+// posting/binding when their own dedicated lists are empty. It is construction-only: unlike the
+// four domain-separated sets above, general issuer_public_keys are NOT part of T1.1's hot-reload
+// table (see relay.go's Reloader.Apply and main.go's restart-only field list) — this getter exists
+// purely so the T1.2 capabilities regression test can cover the "enroll" domain with the same
+// advertised-equals-enforced comparison as the reloadable domains. Never mutated after
+// NewMembership, so no lock is needed.
+func (m *Membership) EnrollIssuers() []*rsa.PublicKey { return m.issuers }
 
 // SetSpaceTokensRequired toggles the space-write token requirement (tokens-everywhere): when true,
 // member space content must pay space-write tokens. false (the default) ships dark — tokenless
@@ -376,15 +501,23 @@ func (m *Membership) UpdateSpaceTokensRequired(v bool) { m.SetSpaceTokensRequire
 // stiq_dom claim: the per-media write issuers for `picture`/`audio` when configured, else the general
 // posting keys. A post with no domain tag (or a domain whose media issuers aren't configured) verifies
 // exactly as today — so this is byte-identical until an operator supplies the media write keys.
+//
+// Snapshots pictureWriteIssuers/audioWriteIssuers under ONE RLock/RUnlock, then falls through to
+// postingKeys() (which takes its own separate RLock) — never nesting two RLock acquisitions in the
+// same call, which sync.RWMutex does not guarantee is safe against a concurrent writer.
 func (m *Membership) postingKeysForDomain(dom string) []*rsa.PublicKey {
+	m.mu.RLock()
+	pictureWriteIssuers := m.pictureWriteIssuers
+	audioWriteIssuers := m.audioWriteIssuers
+	m.mu.RUnlock()
 	switch dom {
 	case domainPicture:
-		if len(m.pictureWriteIssuers) > 0 {
-			return m.pictureWriteIssuers
+		if len(pictureWriteIssuers) > 0 {
+			return pictureWriteIssuers
 		}
 	case domainAudio:
-		if len(m.audioWriteIssuers) > 0 {
-			return m.audioWriteIssuers
+		if len(audioWriteIssuers) > 0 {
+			return audioWriteIssuers
 		}
 	}
 	return m.postingKeys()
@@ -470,9 +603,20 @@ func (m *Membership) enrollDifficulty() int {
 	return m.minPoW
 }
 
-// RejectEvent admits a one-time binding event carrying a valid credential, and admits
-// normal events only from already-bound npubs.
-func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
+// VerifyEvent is the membership VERIFY hook (wired into the relay's `membership` slot). It admits a
+// one-time binding event carrying a valid credential, admits normal events only from already-bound
+// npubs, and — for token-bearing content — VERIFIES the blind/space token chain (issuer signatures,
+// holder proofs, weight-priced count) WITHOUT committing the spend. The spend is deferred to
+// CommitSpend, the FINAL reject hook, so a later organizer/ratelimit/group/admitAttributed reject can
+// no longer burn a token for an event that is then never stored (finding F1).
+//
+// The one exception is the kind-9011 binding: its credential is spent HERE (handleBinding → store.Bind)
+// because a binding is never rejected by any later hook (organizer/ratelimit/group all pass 9011), so
+// it has no F1 exposure and needs no deferral.
+//
+// For any non-khatru caller that wants the whole gate (verify + spend) in one call, use RejectEvent,
+// which chains VerifyEvent then CommitSpend and preserves the pre-split single-call semantics.
+func (m *Membership) VerifyEvent(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
 	if event.Kind == KindMembershipBinding {
 		return m.handleBinding(event)
 	}
@@ -549,6 +693,88 @@ func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (rejec
 	return m.admitAttributed(event)
 }
 
+// RejectEvent runs the FULL membership gate in one call: the verify phase (VerifyEvent), then — when
+// it passes — the commit phase (CommitSpend). The relay itself does NOT call this: it wires
+// VerifyEvent as the membership hook and CommitSpend as the FINAL reject hook, so a token is
+// committed only after every reject hook has passed (finding F1). This single-call form is retained
+// for tests and any non-khatru caller that wants the whole gate at once; it preserves the pre-split
+// semantics — one call verifies AND spends — including the double-spend and idempotent-retry contract.
+func (m *Membership) RejectEvent(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
+	if reject, msg := m.VerifyEvent(ctx, event); reject {
+		return reject, msg
+	}
+	return m.CommitSpend(ctx, event)
+}
+
+// CommitSpend is the FINAL RejectEvent hook (wired after signature / weight / membership-verify /
+// organizer / ratelimit / group in relay.go). It commits the token spend for a token-bearing event
+// that has passed EVERY prior reject hook. Splitting the commit out of the membership verify hook is
+// the finding-F1 fix: tokens are verified early (in the membership hook, so a bad token still rejects
+// before the costly organizer/group disk writes) but burned only here, after the whole chain has
+// accepted the event — so a later organizer / ratelimit / group / admitAttributed reject can no longer
+// leave a spent-but-abandoned token on an event that is never stored.
+//
+// It RECOMPUTES the spend plan from the event rather than stashing state between hooks: khatru
+// short-circuits on the first reject (adding.go / ephemeral.go), so a middle-hook reject skips this
+// hook entirely — a stashed pending spend would then leak per rejected event (a DoS vector). The
+// recomputation is cheap (sha256 + dedup, no RSA — already verified) and deterministic, so it burns
+// EXACTLY the ids[:need] the verify phase validated. SpendAllForEvent is atomic and idempotent by
+// event ID (membership/store.go): two concurrent DISTINCT events sharing a token serialize here —
+// exactly one wins, the loser gets ErrTokenSpent and is rejected pre-store (double-spend authority
+// preserved) — while the SAME event retried re-commits idempotently (never double-charged).
+//
+// Invariant: a token is committed to the spent-set only after ALL reject hooks pass. Two pre-existing,
+// non-blocking caveats survive unchanged (this fix narrows the abandonment window to them, widens
+// neither): (a) khatru's post-reject deleted-by-ID check runs AFTER this hook, so an author who
+// pre-published a matching kind-5 can still self-drop their own just-paid event; (b) a StoreEvent
+// failure after this commit yields a paid-but-unstored token, identical to the old membership-hook spend.
+func (m *Membership) CommitSpend(_ context.Context, event *nostr.Event) (reject bool, msg string) {
+	ids, need, ok := m.plannedSpend(event)
+	if !ok {
+		return false, "" // not a token-spending event — nothing to commit
+	}
+	if need > len(ids) {
+		// Unreachable on a single pass: VerifyEvent already rejected len(distinct) < need. Only a
+		// bytes_per_token SIGHUP racing between verify and commit could raise need; fail clean rather
+		// than slice out of range or partial-spend.
+		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids)))
+	}
+	if err := m.store.SpendAllForEvent(ids[:need], event.ID); err != nil {
+		if errors.Is(err, membership.ErrTokenSpent) {
+			return true, reason(codeTokenSpent, "blocked: token already spent")
+		}
+		return true, reason(codeRecordTokenError, "error: could not record token")
+	}
+	return false, ""
+}
+
+// plannedSpend recomputes the token-spend plan for an event that has passed the verify phase:
+// (ids, need, ok) where ids are the deduplicated token IDs in first-seen order and need is the
+// weight-priced count. ok is false for events carrying no committed spend — tokenless content, the
+// kind-9011 binding (its credential is spent via store.Bind in the verify phase, never here, and a
+// binding is never rejected by a later hook), and the ephemeral credential-exchange mailbox kinds
+// (PoW-gated store-and-forward, never token-spending). Every OTHER token-bearing event that reaches
+// the commit hook was routed through gateSpaceTokens or handleBlindPost and validated there, so it
+// spends its distinct tokens — the commit needs no space-vs-blind routing because a mis-routed or
+// unverified token would already have been rejected in the verify phase and never reach here. No RSA
+// (already verified); bytesPerToken is re-snapshotted so weight-pricing stays consistent with verify.
+func (m *Membership) plannedSpend(event *nostr.Event) (ids []string, need int, ok bool) {
+	if !hasToken(event) {
+		return nil, 0, false
+	}
+	switch event.Kind {
+	case KindMembershipBinding:
+		return nil, 0, false
+	case KindEnrollRequest, KindEnrollResponse, KindDrawRequest, KindDrawResponse,
+		KindUnlockRequest, KindUnlockResponse:
+		return nil, 0, false
+	}
+	m.mu.RLock()
+	bytesPerToken := m.bytesPerToken
+	m.mu.RUnlock()
+	return distinctTokenIDs(event), TokenCost(event, bytesPerToken), true
+}
+
 // admitAttributed is the bound-npub admission tail shared by ordinary attributed kinds and
 // (post-token-gate) space content: organizer keys are privileged — admitted without a bound
 // credential so the organizer can publish moderation config (roster, limits, tag policy), still
@@ -605,10 +831,12 @@ func committedDifficulty(event *nostr.Event) int {
 	return 0
 }
 
-// handleBlindPost admits a per-post blind token: verify the issuer signature, ensure the token
-// is unspent, then spend it. Unlike handleBinding it binds no npub — each post spends its own
-// token and is signed by a throwaway key, so posting cannot be rate-limited per-identity (the
-// token count is the limit) and the relay stays blind to the author.
+// handleBlindPost VERIFIES a per-post blind token: it checks the issuer signature, the weight-priced
+// count, and (when enabled) the holder-proof chain — but does NOT spend. The spend is committed later
+// in CommitSpend (the final reject hook), so a token survives a subsequent organizer/ratelimit/group
+// reject (finding F1). Unlike handleBinding it binds no npub — each post spends its own token and is
+// signed by a throwaway key, so posting cannot be rate-limited per-identity (the token count is the
+// limit) and the relay stays blind to the author.
 func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg string) {
 	if _, ok := m.kinds[event.Kind]; !ok {
 		return true, reason(codeKindNotPermitted, fmt.Sprintf("blocked: event kind %d not permitted", event.Kind))
@@ -639,37 +867,27 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 	// to a single distinct pair here and is verified at most ONCE. Without this, an attacker holding
 	// one valid token could pack ~150 identical copies into each of arbitrarily many distinct events
 	// and burn a full verification per copy before the post-verify spent-set check ever runs.
-	distinct := make([]membership.Credential, 0, len(creds))
-	seen := make(map[string]struct{}, len(creds))
-	for _, cred := range creds {
-		id := membership.TokenID(cred.Token)
-		if _, dup := seen[id]; dup {
-			continue // the same token twice counts once toward the cost (and is verified once)
-		}
-		seen[id] = struct{}{}
-		distinct = append(distinct, cred)
-	}
+	// CommitSpend recomputes the identical dedup (distinctTokenIDs) so it burns exactly these tokens.
+	distinct := dedupeCredentials(creds)
 	// Hard ceiling on distinct tokens verified per event: bounds RSA-verification CPU even for an
 	// attacker with a large real token supply, and sits well above any legitimate weight-priced cost.
 	if len(distinct) > maxTokenPairsPerEvent {
 		return true, reason(codeTooManyTokens, fmt.Sprintf("blocked: too many distinct tokens (%d, max %d)", len(distinct), maxTokenPairsPerEvent))
 	}
 	// Verify each DISTINCT (token, sig) pair once — a forged pair ANYWHERE is a hard reject, so an
-	// attacker can't pad `need` with junk. The all-or-nothing SpendAll below plus this dedup is what
-	// makes "pay by size" un-gameable. Route the key set by the post's media-domain claim (stiq_dom):
-	// a post claiming `picture`/`audio` must carry tokens signed under that domain's write key (asks
-	// #3/#4). Falls back to the general posting keys for an unclaimed post or an unconfigured domain,
-	// so this is byte-identical until the operator supplies media write keys.
+	// attacker can't pad `need` with junk. The all-or-nothing commit (CommitSpend) plus this dedup is
+	// what makes "pay by size" un-gameable. Route the key set by the post's media-domain claim
+	// (stiq_dom): a post claiming `picture`/`audio` must carry tokens signed under that domain's write
+	// key (asks #3/#4). Falls back to the general posting keys for an unclaimed post or an unconfigured
+	// domain, so this is byte-identical until the operator supplies media write keys.
 	postingKeys := m.postingKeysForDomain(blindDomain(event))
-	ids := make([]string, 0, len(distinct))
 	for _, cred := range distinct {
 		if !membership.VerifyAny(postingKeys, cred) {
 			return true, reason(codeTokenInvalid, "blocked: invalid blind-post token")
 		}
-		ids = append(ids, membership.TokenID(cred.Token))
 	}
-	if len(ids) < need {
-		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids)))
+	if len(distinct) < need {
+		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(distinct)))
 	}
 	// Bound the number of stiq_spend tags UNCONDITIONALLY — even in dark mode where the full holder
 	// proof below is skipped. stiq_spend tags are weight-exempt (weight.go chargeableSize), so an
@@ -694,15 +912,11 @@ func (m *Membership) handleBlindPost(event *nostr.Event) (reject bool, msg strin
 			return true, hpMsg
 		}
 	}
-	// Spend exactly `need` distinct tokens, all-or-nothing, and bind them to this event ID. A retry
-	// of the exact signed event is idempotent (important when the OK frame is lost after admission);
-	// a different event reusing any token is rejected. Extra tokens beyond `need` stay unspent.
-	if err := m.store.SpendAllForEvent(ids[:need], event.ID); err != nil {
-		if errors.Is(err, membership.ErrTokenSpent) {
-			return true, reason(codeTokenSpent, "blocked: token already spent")
-		}
-		return true, reason(codeRecordTokenError, "error: could not record token")
-	}
+	// VERIFY ONLY: exactly `need` distinct tokens are committed later, all-or-nothing, by CommitSpend
+	// (the final reject hook) — never here — so a subsequent organizer/ratelimit/group reject can't
+	// abandon a spent token on an event that is never stored (F1). Spend semantics are unchanged: a
+	// retry of the exact signed event is idempotent; a different event reusing any token is rejected;
+	// extra tokens beyond `need` stay unspent.
 	return false, ""
 }
 
@@ -736,6 +950,38 @@ func extractCredentials(event *nostr.Event) []membership.Credential {
 		creds = append(creds, membership.Credential{Token: tokens[i], Signature: sigs[i]})
 	}
 	return creds
+}
+
+// dedupeCredentials returns creds with duplicate tokens removed, in first-seen order — the exact set
+// the verify phase RSA-checks (gateSpaceTokens / handleBlindPost) and the commit phase spends
+// (distinctTokenIDs). TokenID is a cheap sha256, so a token repeated to fake the weight-priced count
+// (or to force N RSA verifications) collapses to one entry here and is counted / verified once
+// (findings #36/#73). Both phases route through THIS one helper so their dedup can never diverge.
+func dedupeCredentials(creds []membership.Credential) []membership.Credential {
+	distinct := make([]membership.Credential, 0, len(creds))
+	seen := make(map[string]struct{}, len(creds))
+	for _, cred := range creds {
+		id := membership.TokenID(cred.Token)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		distinct = append(distinct, cred)
+	}
+	return distinct
+}
+
+// distinctTokenIDs returns the deduplicated token IDs the event carries, first-seen order — the same
+// list (and order) the verify phase validated, so CommitSpend can burn ids[:need] without re-running
+// RSA verification. Deterministic: rebuilt purely from the event's tags, matching the verify phase's
+// `distinct` slice element-for-element.
+func distinctTokenIDs(event *nostr.Event) []string {
+	distinct := dedupeCredentials(extractCredentials(event))
+	ids := make([]string, len(distinct))
+	for i, cred := range distinct {
+		ids[i] = membership.TokenID(cred.Token)
+	}
+	return ids
 }
 
 // extractSpendProofs returns every stiq_spend proof carried by the event, in tag order — a
@@ -869,9 +1115,10 @@ func (m *Membership) spaceTokensEnforced() bool {
 // spendMessage(event.pubkey) under that token's x-only pubkey. There is no dark/bearer mode for
 // this chain: it is born holder-bound (no legacy clients exist to migrate).
 //
-// NOTE on spend timing: like handleBlindPost, tokens are spent here (membership runs before the
-// GroupGuard role checks), so an event later refused by GroupGuard has still paid. The client
-// prevents that (it knows its roles before posting), matching the blind path's semantics.
+// NOTE on spend timing (finding F1 fix): this gate now VERIFIES ONLY — it never spends. The token
+// is committed to the spent-set later, in CommitSpend (the final reject hook), AFTER the organizer /
+// ratelimit / GroupGuard hooks have all passed. So an event refused by a later hook (e.g. GroupGuard
+// on a mid-flight kick/close race the client can't see) no longer leaves a paid-but-abandoned token.
 func (m *Membership) gateSpaceTokens(event *nostr.Event) (reject bool, msg string) {
 	if !hasToken(event) {
 		if m.spaceTokensEnforced() {
@@ -896,40 +1143,28 @@ func (m *Membership) gateSpaceTokens(event *nostr.Event) (reject bool, msg strin
 		return true, reason(codeTokenMalformed, "blocked: malformed space token")
 	}
 	// De-duplicate by TokenID BEFORE any RSA verification, exactly like handleBlindPost (findings
-	// #36/#73): a token repeated N times counts once and is verified once.
-	distinct := make([]membership.Credential, 0, len(creds))
-	seen := make(map[string]struct{}, len(creds))
-	for _, cred := range creds {
-		id := membership.TokenID(cred.Token)
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		distinct = append(distinct, cred)
-	}
+	// #36/#73): a token repeated N times counts once and is verified once. CommitSpend recomputes the
+	// identical dedup (distinctTokenIDs, same first-seen order), so the tokens it later burns are
+	// exactly the ones verified here.
+	distinct := dedupeCredentials(creds)
 	if len(distinct) > maxTokenPairsPerEvent {
 		return true, reason(codeTooManyTokens, fmt.Sprintf("blocked: too many distinct tokens (%d, max %d)", len(distinct), maxTokenPairsPerEvent))
 	}
-	ids := make([]string, 0, len(distinct))
 	for _, cred := range distinct {
 		if !membership.VerifyAny(issuers, cred) {
 			return true, reason(codeTokenInvalid, "blocked: invalid space token")
 		}
-		ids = append(ids, membership.TokenID(cred.Token))
 	}
-	if len(ids) < need {
-		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(ids)))
+	if len(distinct) < need {
+		return true, reason(codeTokenInsufficient, fmt.Sprintf("blocked: event needs %d tokens, has %d", need, len(distinct)))
 	}
-	// The all-proofs holder chain — verified BEFORE spending so a failed proof never burns a token.
+	// The all-proofs holder chain — verified here (in the membership hook) so a bad proof rejects
+	// early, before the costly organizer/group hooks.
 	if reject, msg := checkAllSpendProofs(event, creds); reject {
 		return true, msg
 	}
-	if err := m.store.SpendAllForEvent(ids[:need], event.ID); err != nil {
-		if errors.Is(err, membership.ErrTokenSpent) {
-			return true, reason(codeTokenSpent, "blocked: token already spent")
-		}
-		return true, reason(codeRecordTokenError, "error: could not record token")
-	}
+	// VERIFY ONLY: the spend is committed by CommitSpend (the FINAL reject hook), never here — so a
+	// later organizer/ratelimit/group reject can't abandon a spent token on an unstored event (F1).
 	return false, ""
 }
 

@@ -52,6 +52,11 @@ export function calmRejection(message: string): CalmRejection {
     case 'token_spent':
     case 'too_many_tokens':
       return {text: "You're out of posting tokens.", nextStep: getMoreTokens, retryable: false};
+    // Tokens-everywhere (RejectCodesVersion 4, T0.5): a channel/group message or DM published without
+    // the space-write token this community now requires. Same "out of tokens" shape as the posting-
+    // token family above, worded for the space (channel/group/DM) surface instead of the feed's.
+    case 'space_token_required':
+      return {text: "You're out of tokens to send here.", nextStep: getMoreTokens, retryable: false};
     case 'holder_proof_invalid':
       return {
         text: "Your posting token couldn't be verified.",

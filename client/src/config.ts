@@ -81,7 +81,7 @@ export const PUSH_UNIFIEDPUSH = false as boolean;
  * replacing the preset-driven connect. OFF = today's ConnectionSheet presets drive connect;
  * true = App.tsx runs connectGuided() and the Sheet demotes presets to an Advanced escape hatch.
  */
-export const GUIDED_AUTO_LADDER = false as boolean;
+export const GUIDED_AUTO_LADDER = true as boolean;
 
 /**
  * T4 — Tor mobile dormancy: signal the embedded daemon DORMANT on background / ACTIVE on resume

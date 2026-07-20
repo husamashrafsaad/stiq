@@ -6,6 +6,8 @@
  *  2. Prove the SINGLE SOURCE: the constants each de-duplicated module now re-exports must be the
  *     exact same value as the contract module's, so the "declared once" guarantee actually holds.
  */
+import * as fs from 'fs';
+import * as path from 'path';
 import {
   TOKEN_BYTES,
   MAILBOX_TTL_SECONDS,
@@ -28,6 +30,7 @@ import {
   KIND_DRAW_RESPONSE,
   KIND_UNLOCK_REQUEST,
   KIND_UNLOCK_RESPONSE,
+  KIND_READ_AUTH,
   KIND_VOICE_MESSAGE,
   KIND_VOICE_COMMENT,
   KIND_SPEND_WITNESS,
@@ -38,6 +41,11 @@ import {
   SUBSCRIBED_KINDS,
   isSubscribedKind,
   GROUP_KINDS,
+  Purpose,
+  FingerprintKey,
+  StiqDom,
+  SPACE_CONTENT_KINDS,
+  isSpaceContentKind,
 } from './index';
 
 // Re-export sites — must resolve to the SAME value as the contract (single source of truth).
@@ -191,5 +199,115 @@ describe('single source of truth — re-exports resolve to the contract value', 
     expect(EVENTS_SUBSCRIBED).toBe(SUBSCRIBED_KINDS);
     expect(EVENTS_GROUP).toBe(GROUP_KINDS);
     expect(PLAN_FEED_KINDS).toBe(FEED_KINDS);
+  });
+});
+
+// ── T4.1/F13: the wire vocabularies previously scattered as bare literals (purpose/domain strings,
+// NIP-11 fingerprint keys, stiq_dom values, KIND_READ_AUTH, the space-content kind set) — now
+// declared once here. See TOKEN_FIXING_PLAN.md Appendix A / TOKEN_PATHWAY_ANALYSIS.md F13. ──
+
+describe('token wire contract (T4.1/F13) — no value change from the pre-consolidation literals', () => {
+  it('pins KIND_READ_AUTH (must match issuer/organizer-server.mjs KIND_READ_AUTH verbatim)', () => {
+    expect(KIND_READ_AUTH).toBe(9028);
+  });
+
+  it('pins the Purpose vocabulary (client draw / issuer signing-key selection, drawExchange.ts:329)', () => {
+    expect(Purpose).toEqual({
+      Enroll: 'enroll',
+      Post: 'post',
+      Read: 'read',
+      PictureWrite: 'picture-write',
+      PictureRead: 'picture-read',
+      AudioWrite: 'audio-write',
+      AudioRead: 'audio-read',
+      SpaceWrite: 'space-write',
+    });
+  });
+
+  it('pins the FingerprintKey vocabulary (relay NIP-11 issuer_key_fingerprints/issuer_keys) — posting ≠ post', () => {
+    expect(FingerprintKey).toEqual({
+      Enroll: 'enroll',
+      Posting: 'posting',
+      Binding: 'binding',
+      SpaceWrite: 'space_write',
+      Picture: 'picture',
+      Audio: 'audio',
+      Read: 'read',
+    });
+    // The one place the two vocabularies collide in spelling closely enough to confuse (Appendix A).
+    expect(FingerprintKey.Posting).not.toBe(Purpose.Post);
+  });
+
+  it('pins the StiqDom vocabulary (stiq_dom tag values, relay membership.go:94-95)', () => {
+    expect(StiqDom).toEqual({Picture: 'picture', Audio: 'audio'});
+  });
+
+  it('SPACE_CONTENT_KINDS pins the relay spaceContentKinds set (policy/membership.go:206)', () => {
+    expect(SPACE_CONTENT_KINDS).toEqual([42, 1311, 9, 11, 12]);
+  });
+
+  it('isSpaceContentKind matches every SPACE_CONTENT_KINDS member plus the h-tagged-kind-7 rule', () => {
+    for (const k of SPACE_CONTENT_KINDS) {
+      expect(isSpaceContentKind({kind: k})).toBe(true);
+    }
+    expect(isSpaceContentKind({kind: Kind.Reaction, tags: [['h', 'space1']]})).toBe(true);
+    // An UNTAGGED kind-7 is a blind feed vote, not space content (ratelimit.go's isAttributedSpaceContent).
+    expect(isSpaceContentKind({kind: Kind.Reaction})).toBe(false);
+    expect(isSpaceContentKind({kind: Kind.Reaction, tags: [['e', 'x']]})).toBe(false);
+    expect(isSpaceContentKind({kind: Kind.Post})).toBe(false);
+  });
+});
+
+describe('T4.1/F13 regression guard — no bare wire-vocabulary literal outside this module', () => {
+  // Same walk-the-source-tree idiom as media/networkGuards.test.ts.
+  const SRC = path.join(__dirname, '..');
+
+  function walk(dir: string): string[] {
+    const out: string[] = [];
+    for (const entry of fs.readdirSync(dir, {withFileTypes: true})) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        out.push(...walk(full));
+      } else if (/\.(ts|tsx)$/.test(entry.name) && !/\.test\.(ts|tsx)$/.test(entry.name)) {
+        out.push(full);
+      }
+    }
+    return out;
+  }
+
+  const rel = (f: string): string => path.relative(SRC, f).split(path.sep).join('/');
+  const read = (f: string): string => fs.readFileSync(f, 'utf8');
+  // Every non-test source file except the contract module itself — the one legitimate home for
+  // these literals (their `export const` declarations).
+  const FILES = walk(SRC).filter(f => rel(f) !== 'contracts/index.ts');
+
+  it('no bare 9028 outside contracts/index.ts', () => {
+    const offenders = FILES.filter(f => /\b9028\b/.test(read(f))).map(rel);
+    expect(offenders).toEqual([]);
+  });
+
+  it('no bare purpose/fingerprint-key/stiq_dom string literal outside contracts/index.ts', () => {
+    // The 5 unambiguous hyphenated purpose/domain strings, plus the 3 NIP-11 fingerprint keys that
+    // cannot collide with any other vocabulary in this codebase (verified: zero hits anywhere but
+    // contracts/index.ts before this guard existed). Deliberately EXCLUDED: bare `post` / `read` /
+    // `enroll` / `picture` / `audio` — each collides with an unrelated vocabulary elsewhere
+    // (PendingWrite's `type: 'post'`, notifications/readState's read/unread marks, the
+    // notification-kind helper's 'picture', OnboardingScreen's `mode: 'enroll'`) and would
+    // false-positive here; those call sites were reviewed by hand instead (see T4.1 report).
+    const NEEDLES = [
+      "'picture-write'", '"picture-write"',
+      "'picture-read'", '"picture-read"',
+      "'audio-write'", '"audio-write"',
+      "'audio-read'", '"audio-read"',
+      "'space-write'", '"space-write"',
+      "'posting'", '"posting"',
+      "'binding'", '"binding"',
+      "'space_write'", '"space_write"',
+    ];
+    const offenders = FILES.filter(f => {
+      const text = read(f);
+      return NEEDLES.some(n => text.includes(n));
+    }).map(rel);
+    expect(offenders).toEqual([]);
   });
 });

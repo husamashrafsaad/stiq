@@ -37,7 +37,9 @@ describe('parseRelayCapabilities', () => {
       readAuthRequired: true,
       spaceTokensRequired: false,
     });
-    expect(caps.purposeKeyFingerprints).toEqual({posting: 'aaa', binding: 'bbb', read: 'ccc'});
+    // posting/binding are widened to string[] SETS (T1.4/F6); a bare-string input (this legacy/
+    // synthetic doc shape) normalizes into a single-entry array. `read` stays a single string.
+    expect(caps.purposeKeyFingerprints).toEqual({posting: ['aaa'], binding: ['bbb'], read: 'ccc'});
     expect(caps.issuerKeys).toEqual({});
     expect(caps.allowedKinds).toEqual([1, 7, 1111]);
     expect(caps.limitation).toEqual({maxContentLength: 8000, maxEventTags: 100, maxLimit: 500});
@@ -168,7 +170,7 @@ describe('parseRelayCapabilities', () => {
           issuer_keys: {enroll: 'ENROLLKEYB64'},
         },
       });
-      expect(caps.purposeKeyFingerprints.posting).toBe('abc');
+      expect(caps.purposeKeyFingerprints.posting).toEqual(['abc']); // T1.4: posting is now string[]
       expect(caps.issuerKeys.enroll).toBe('ENROLLKEYB64');
     });
   });
@@ -260,21 +262,64 @@ describe('live relay NIP-11 wire format (backend compatibility, captured 2026-07
 
   it('normalizes issuer_key_fingerprints arrays to bare lowercase hex (sha256: stripped)', () => {
     const caps = parseRelayCapabilities(LIVE);
-    expect(caps.purposeKeyFingerprints.posting).toBe(
+    // T1.4/F6: posting/binding/enroll are widened to string[] SETS — each entry normalized, not just
+    // entry[0] — so rotation-safe set-membership has the full list to compare against.
+    expect(caps.purposeKeyFingerprints.posting).toEqual([
       '660093783235c521fbf2bc9551853971c8ac1f5e01700d77a13ed363060a9fef',
-    );
-    expect(caps.purposeKeyFingerprints.binding).toBe(
+    ]);
+    expect(caps.purposeKeyFingerprints.binding).toEqual([
       '81794a5d1532737e35df67b6d32b909819f2ae5c13dc185765a03285acaf6b25',
-    );
+    ]);
+    expect(caps.purposeKeyFingerprints.enroll).toEqual([
+      '81794a5d1532737e35df67b6d32b909819f2ae5c13dc185765a03285acaf6b25',
+    ]);
     // The relay advertises no `read` key yet → undefined (never falsely trips the read-metering trap).
     expect(caps.purposeKeyFingerprints.read).toBeUndefined();
+    // T1.3 media legs (picture/audio) aren't advertised by today's LIVE fixture yet → undefined.
+    expect(caps.purposeKeyFingerprints.picture).toBeUndefined();
+    expect(caps.purposeKeyFingerprints.audio).toBeUndefined();
+    expect(caps.purposeKeyFingerprints.spaceWrite).toBeUndefined();
   });
 
   it('client walletKeyFingerprint (16-hex) is a PREFIX of the relay full hash (prefix compare is valid)', () => {
-    const relayPosting = parseRelayCapabilities(LIVE).purposeKeyFingerprints.posting!;
+    const relayPosting = parseRelayCapabilities(LIVE).purposeKeyFingerprints.posting![0]!;
     // The comparison verifyCommunityProvisioning performs: relay.slice(0, 16) for a matching community.
     expect(relayPosting.slice(0, 16)).toBe('660093783235c521');
     expect(relayPosting.length).toBe(64); // full sha256 hex, not truncated
+  });
+
+  it('T1.4/F6: normalizes a MULTI-ENTRY fingerprint array (rotation overlap), preserving every entry', () => {
+    const caps = parseRelayCapabilities({
+      'stiq-capabilities': {
+        issuer_key_fingerprints: {
+          posting: ['sha256:AAAA', 'sha256:BBBB'],
+          space_write: ['sha256:CCCC'],
+          picture: ['sha256:DDDD'],
+          audio: ['sha256:EEEE'],
+        },
+      },
+    });
+    // Every entry survives normalization (lowercased, prefix stripped) — NOT just entry[0]. This is
+    // the whole point of T1.4: a stale-vs-rotation-overlap decision needs the full set.
+    expect(caps.purposeKeyFingerprints.posting).toEqual(['aaaa', 'bbbb']);
+    expect(caps.purposeKeyFingerprints.spaceWrite).toEqual(['cccc']);
+    expect(caps.purposeKeyFingerprints.picture).toEqual(['dddd']);
+    expect(caps.purposeKeyFingerprints.audio).toEqual(['eeee']);
+  });
+
+  it('T1.4: a bare (non-array) legacy fingerprint string still normalizes into a single-entry array', () => {
+    const caps = parseRelayCapabilities({
+      'stiq-capabilities': {purpose_key_fingerprints: {space_write: 'sha256:FEED'}},
+    });
+    expect(caps.purposeKeyFingerprints.spaceWrite).toEqual(['feed']);
+  });
+
+  it('T1.4: an absent/malformed fingerprint field degrades to undefined, never an empty array', () => {
+    const caps = parseRelayCapabilities({
+      'stiq-capabilities': {issuer_key_fingerprints: {posting: [], space_write: [123, null]}},
+    });
+    expect(caps.purposeKeyFingerprints.posting).toBeUndefined();
+    expect(caps.purposeKeyFingerprints.spaceWrite).toBeUndefined();
   });
 
   it('reads enforced flags + limitation + supported_nips from the live doc', () => {

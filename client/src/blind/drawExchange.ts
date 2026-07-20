@@ -46,13 +46,15 @@ import type {BlindRsaClient} from '../onboarding/blindrsa';
 import type {Community} from '../onboarding/community';
 import {mineEventPow} from '../dm/nip13';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
+import {sha256Hex} from '../util/hash';
+import {utf8ToBytes} from '@noble/hashes/utils.js';
 import type {RelaySocket} from '../nostr/socket';
 import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
-import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS} from '../contracts';
+import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS, Purpose} from '../contracts';
 import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import {newTokenKeypair} from './holderProof';
 import type {Token} from './wallet';
-import type {MediaPurpose} from './mediaWallets';
+import type {MediaPurpose} from './tokenPool';
 
 // Draw request/response kinds are owned by the contract module; re-exported for existing importers.
 export {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE};
@@ -60,15 +62,16 @@ export {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE};
 /**
  * Which purpose a draw MINTS (token domain separation, asks #3/#4/#29). Each maps to its own issuer
  * key so a token from one domain can never be replayed in another. The string values are the WIRE
- * `purpose` the organizer's `signKeyByPurpose` map keys on — they MUST match verbatim.
+ * `purpose` the organizer's `signKeyByPurpose` map keys on — they MUST match verbatim. Sourced from
+ * the shared {@link Purpose} registry (contracts/index.ts, T4.1) so this union can never drift from it.
  */
-export type DrawPurpose = 'post' | 'read' | MediaPurpose | 'space-write';
+export type DrawPurpose = typeof Purpose.Post | typeof Purpose.Read | MediaPurpose | typeof Purpose.SpaceWrite;
 
 /** The READ-family purposes (content-read + media-read). These meter READING, so they carry a
  *  member-signed reader-auth under read-auth enforcement and are subject to the read-fingerprint gate;
  *  the WRITE-family (post / picture-write / audio-write) never does — writing stays blind. */
 function isReadPurpose(p: DrawPurpose): boolean {
-  return p === 'read' || p === 'picture-read' || p === 'audio-read';
+  return p === Purpose.Read || p === Purpose.PictureRead || p === Purpose.AudioRead;
 }
 
 /**
@@ -79,15 +82,15 @@ function isReadPurpose(p: DrawPurpose): boolean {
  */
 function purposeIssuerKey(community: Community, purpose: DrawPurpose): string | undefined {
   const byPurpose: Record<DrawPurpose, string | undefined> = {
-    post: community.postIssuerPublicKey,
-    read: community.readIssuerPublicKey,
-    'picture-write': community.picWriteIssuerPublicKey,
-    'picture-read': community.picReadIssuerPublicKey,
-    'audio-write': community.audWriteIssuerPublicKey,
-    'audio-read': community.audReadIssuerPublicKey,
+    [Purpose.Post]: community.postIssuerPublicKey,
+    [Purpose.Read]: community.readIssuerPublicKey,
+    [Purpose.PictureWrite]: community.picWriteIssuerPublicKey,
+    [Purpose.PictureRead]: community.picReadIssuerPublicKey,
+    [Purpose.AudioWrite]: community.audWriteIssuerPublicKey,
+    [Purpose.AudioRead]: community.audReadIssuerPublicKey,
     // Space-write (tokens-everywhere): meters bound-npub space content (channels/groups/DM wraps).
     // A WRITE purpose — isReadPurpose stays false, so its draws never carry reader-auth.
-    'space-write': community.spaceWriteIssuerPublicKey,
+    [Purpose.SpaceWrite]: community.spaceWriteIssuerPublicKey,
   };
   return byPurpose[purpose];
 }
@@ -133,6 +136,16 @@ const DEFAULT_BACKOFF_MS = 3_000;
  */
 const BLIND_YIELD_EVERY = 6;
 
+/**
+ * Mirrors {@link BLIND_YIELD_EVERY} for the `finalize()` side of the round-trip (audit finding #1 /
+ * P1-2 B2's other half). `finalize()` runs in `handleResponse` the instant the organizer's 9025
+ * lands — for `DRAW_BATCH=100` tokens each does a pure-JS RSA-PSS verify (`emsaPssVerify`/MGF1 +
+ * bigint modPow), and the `await` only defers a microtask, so an unyielded loop blocks the JS thread
+ * for ~100-300ms right as the feed mounts its first paint — the worst *felt* jank of the whole draw.
+ * Same idiom, same cadence: yield a macrotask every N tokens so a queued touch/frame can still get in.
+ */
+const FINALIZE_YIELD_EVERY = 6;
+
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
 /** The enrollment credential a member holds — its anonymous membership proof. */
@@ -147,13 +160,14 @@ export interface DrawOptions {
   /** Parsed community — MUST carry `organizerPubkey` (mailbox) and `issuerPublicKey`. */
   community: Community;
   /**
-   * Which purpose this draw mints (token domain separation, asks #3/#4/#29). Defaults to `'post'`.
-   *   • 'post' / 'picture-write' / 'audio-write' → WRITE tokens, blinded under K_post / K_picwrite /
-   *     K_audwrite; pay to publish (a post, or to attach a picture / audio clip). Never carry
-   *     reader-auth — writing stays blind + uncensorable.
-   *   • 'read' / 'picture-read' / 'audio-read' → READ tokens, blinded under K_read / K_picread /
-   *     K_audread; pay to UNLOCK sealed content (spent at kind 9026, see ../blind/readUnlock). Under
-   *     read-auth enforcement they carry a member-signed reader-auth (see `readerAuth`).
+   * Which purpose this draw mints (token domain separation, asks #3/#4/#29). Defaults to `Purpose.Post`.
+   *   • `post` / `picture-write` / `audio-write` (Purpose.Post / MediaPurpose) → WRITE tokens, blinded
+   *     under K_post / K_picwrite / K_audwrite; pay to publish (a post, or to attach a picture / audio
+   *     clip). Never carry reader-auth — writing stays blind + uncensorable.
+   *   • `read` / `picture-read` / `audio-read` (Purpose.Read / MediaPurpose) → READ tokens, blinded
+   *     under K_read / K_picread / K_audread; pay to UNLOCK sealed content (spent at kind 9026, see
+   *     ../blind/readUnlock). Under read-auth enforcement they carry a member-signed reader-auth (see
+   *     `readerAuth`).
    * When the community lacks the purpose key (domain separation off / older code), the draw falls back
    * to `issuerPublicKey`, so a single-key deployment draws byte-identically to before.
    */
@@ -197,6 +211,19 @@ export interface DrawOptions {
    * fallback) the legacy `/at most N/` self-heal stays active. Absent → 0 → byte-identical to before.
    */
   capsSchemaVersion?: number;
+  /**
+   * Durable draw-staging hook (F10). Called once per session build — right after blinding + signing
+   * the request, BEFORE the first socket attempt — with a {@link DrawMarker} carrying everything
+   * needed to recover this batch if the process dies before the caller can `wallet.add()` it. The
+   * host persists it (see ../blind/drawStaging.ts), keyed per-account/per-purpose; on the next launch
+   * it resumes via {@link resumeTokenDraw} instead of losing an already organizer-paid-for batch. A
+   * cap-adjustment rebuild calls this again with the smaller re-blinded session — overwriting the
+   * prior marker is correct, since a cap response means the oversized request was never charged (see
+   * capFromResponse). Best-effort: this module awaits the hook but swallows a rejection — staging is a
+   * safety net for THIS run, never a reason to fail an otherwise-working draw. Absent → no staging,
+   * byte-identical to before (tests, and any caller that doesn't wire durability).
+   */
+  onMarker?: (marker: DrawMarker) => Promise<void>;
 }
 
 export type DrawResult =
@@ -233,18 +260,25 @@ interface DrawResponsePayload {
  * One blinded token plus the state needed to unblind the organizer's signature. `secret` is the
  * holder-bound `q` such that `prepared == schnorr.getPublicKey(q)` (P3; see ./holderProof) — kept
  * alongside the blinding state so the finished {@link Token} carries it once the signature returns.
+ * `blindingSecret` is the SAME value `state` is built from (RFC 9474's `inv`) but in serializable
+ * form — carried alongside `state` (never in place of it) so a durable draw-in-flight marker (F10,
+ * see {@link DrawMarker}) can persist enough to rebuild `state` after a process restart, since `state`
+ * itself may embed a non-serializable handle (see BlindRsaClient.rebuildState).
  */
 interface BlindItem {
   prepared: Uint8Array;
   blinded: Uint8Array;
   state: unknown;
   secret: Uint8Array;
+  blindingSecret: Uint8Array;
 }
 
 /**
  * Everything that stays FIXED across retries: the blinded tokens, the single signed request event
  * (so the organizer's id-dedupe charges the quota once), and the reply key (so the relay can replay
- * a stored response to a fresh socket). Built once by prepareSession().
+ * a stored response to a fresh socket). Built once by prepareSession() — or, after a process restart,
+ * reconstructed by {@link sessionFromMarker} from a persisted {@link DrawMarker}, which is why every
+ * field here must be either public (safe to store) or reconstructible from something that is.
  */
 interface DrawSession {
   items: BlindItem[];
@@ -253,6 +287,9 @@ interface DrawSession {
   respConvKey: Uint8Array;
   organizerPubkey: string;
   blindRsa: BlindRsaClient;
+  /** The issuer key this batch was blinded under (K_post/K_read/… or the enroll-key fallback) —
+   *  needed by {@link buildMarker} so a resume can rebuild each item's blind-RSA `state`. */
+  issuerPublicKey: string;
 }
 
 type AttemptOutcome =
@@ -260,6 +297,119 @@ type AttemptOutcome =
   | {kind: 'error'; error: string} // fatal (organizer rejected / relay rejected) — stop retrying
   | {kind: 'retry'; error: string} // transient (timeout / socket died) — try a fresh socket
   | {kind: 'cap'; cap: number}; // organizer's per-epoch allowance — re-blind a smaller batch, retry
+
+/**
+ * Durable "draw-in-flight" marker (F10 — TOKEN_FIXING_PLAN.md T3.1). A freshly-blinded, freshly-signed
+ * batch (up to 100 tokens) otherwise exists ONLY in the JS heap between the organizer's 9025 response
+ * and the caller's `wallet.add()` — a process kill in that window (routine: draws run right after a
+ * relay (re)connect, exactly when Android is most likely to background/kill the app) loses the whole
+ * PAID batch with no recovery, since the throwaway reply key lived only in a closure. This marker is
+ * built ONCE per session (before the first socket attempt — see runTokenDraw's `onMarker` call) with
+ * EVERYTHING {@link sessionFromMarker}/`finalize()` need to resume: without the reply key material
+ * (`replyPubkey`/`respConvKey`) the relay's already-stored response can never be fetched again; without
+ * each item's `blindingSecret` the fetched signature can never be unblinded into a spendable token;
+ * without `secret` the unblinded token has no holder proof and is worthless. `credId`/`reqHash` are not
+ * needed to REPLAY (the signed `requestEvent` is self-contained) but pin exactly which credential/batch
+ * this marker belongs to, for diagnostics and as an integrity cross-check against the request.
+ */
+export interface DrawMarker {
+  schemaV: 1;
+  /** sha256(credential.token), hex — which membership credential authorized this draw. */
+  credId: string;
+  epoch: number;
+  purpose: DrawPurpose;
+  /** sha256(JSON.stringify(blinded-tokens-array)), hex — matches the organizer's own dedup key
+   *  (`organizer-server.mjs`'s `reqHash`), so a resumed replay is provably the identical request. */
+  reqHash: string;
+  /** The issuer key this batch was blinded under — reconstructs each item's blind-RSA `state`. */
+  issuerPublicKey: string;
+  organizerPubkey: string;
+  /** The fully-signed 9024 request event. Resending it is idempotent (the organizer dedupes by
+   *  reqHash/event id), so replaying it after a restart never re-charges the epoch quota. */
+  requestEvent: Event;
+  /** Throwaway reply-mailbox pubkey (public, not sensitive) — re-subscribes to the SAME response. */
+  replyPubkey: string;
+  /** base64 NIP-44 conversation key for the reply mailbox — decrypts the (already-stored) response.
+   *  Deliberately NOT the reply secret key: this derived key can decrypt but can't be used to derive
+   *  the secret key back, so the marker carries no more capability than the live session already had. */
+  respConvKey: string;
+  items: DrawMarkerItem[];
+  /** ms since epoch — read back by drawStaging.loadDrawMarker to purge (rather than resume) a marker
+   *  older than its staleness cutoff (F-F: a permanently-stuck marker must not keep its secrets on
+   *  disk forever with no TTL). */
+  savedAt: number;
+}
+
+export interface DrawMarkerItem {
+  /** base64 — Q, the finished Token.token once signed. */
+  prepared: string;
+  /** base64 — the blinded value shown to the issuer (kept for the reqHash cross-check + audit). */
+  blinded: string;
+  /** base64 — RFC 9474 `inv`; REQUIRED to unblind the organizer's signature (see finalize()). */
+  blindingSecret: string;
+  /** base64 — the holder-bound secret `q`; REQUIRED so the finished Token can prove ownership. */
+  secret: string;
+}
+
+/** Build a marker from a live session — pure/sync (no I/O), called once per session build. */
+function buildMarker(
+  session: DrawSession,
+  meta: {credId: string; epoch: number; purpose: DrawPurpose},
+): DrawMarker {
+  const blindedB64 = session.items.map(it => bytesToBase64(it.blinded));
+  return {
+    schemaV: 1,
+    credId: meta.credId,
+    epoch: meta.epoch,
+    purpose: meta.purpose,
+    reqHash: sha256Hex(utf8ToBytes(JSON.stringify(blindedB64))),
+    issuerPublicKey: session.issuerPublicKey,
+    organizerPubkey: session.organizerPubkey,
+    requestEvent: session.requestEvent,
+    replyPubkey: session.replyPubkey,
+    respConvKey: bytesToBase64(session.respConvKey),
+    items: session.items.map(it => ({
+      prepared: bytesToBase64(it.prepared),
+      blinded: bytesToBase64(it.blinded),
+      blindingSecret: bytesToBase64(it.blindingSecret),
+      secret: bytesToBase64(it.secret),
+    })),
+    savedAt: Date.now(),
+  };
+}
+
+/**
+ * Reconstruct a resumable {@link DrawSession} from a persisted marker (F10 cold-start resume). Each
+ * item's blind-RSA `state` is rebuilt via {@link BlindRsaClient.rebuildState} from the marker's
+ * `prepared`/`blindingSecret` — never re-blinded (a fresh blind would mint a DIFFERENT batch the
+ * organizer never signed). The reply key is never reconstructed as a secret key at all: `replyPubkey`
+ * + `respConvKey` are carried directly (see DrawMarker's doc comment).
+ */
+async function sessionFromMarker(marker: DrawMarker, blindRsa: BlindRsaClient): Promise<DrawSession> {
+  const rebuild = blindRsa.rebuildState;
+  if (!rebuild) {
+    throw new Error('this BlindRsaClient cannot resume a staged draw (no rebuildState)');
+  }
+  const items: BlindItem[] = [];
+  for (const it of marker.items) {
+    const prepared = base64ToBytes(it.prepared);
+    const blindingSecret = base64ToBytes(it.blindingSecret);
+    // .call(blindRsa, …): `rebuild` is a plain method reference extracted off `blindRsa` above (for
+    // the TS non-null narrowing to hold across this async loop) — invoking it bare would drop its
+    // `this` binding, breaking RealBlindRsa's internal `this.importIssuerKey(...)` call.
+    const state = await rebuild.call(blindRsa, marker.issuerPublicKey, prepared, blindingSecret);
+    items.push({prepared, blinded: base64ToBytes(it.blinded), state, secret: base64ToBytes(it.secret), blindingSecret});
+  }
+  return {
+    items,
+    requestEvent: marker.requestEvent,
+    replyPubkey: marker.replyPubkey,
+    respConvKey: base64ToBytes(marker.respConvKey),
+    organizerPubkey: marker.organizerPubkey,
+    blindRsa,
+    issuerPublicKey: marker.issuerPublicKey,
+  };
+}
 
 /**
  * When the organizer rejects a draw for exceeding the per-epoch quota, recover the allowance so we
@@ -290,7 +440,7 @@ function capFromResponse(data: DrawResponsePayload, schemaVersion: number): numb
 /** Blind `count` tokens and mine one signed draw request; reused verbatim by every attempt. */
 async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promise<DrawSession> {
   const {community, credential, epoch, count, blindRsa, powDifficulty} = opts;
-  const purpose: DrawPurpose = opts.purpose ?? 'post';
+  const purpose: DrawPurpose = opts.purpose ?? Purpose.Post;
 
   // Token domain separation (#3/#4/#29): blind each token under the issuer key the organizer will
   // sign it with, so the returned blind signature verifies under that key (K_post / K_read / the four
@@ -354,7 +504,7 @@ async function prepareSession(opts: DrawOptions, organizerPubkey: string): Promi
     reqSk,
   );
   const respConvKey = nip44.utils.getConversationKey(replySk, organizerPubkey);
-  return {items, requestEvent, replyPubkey, respConvKey, organizerPubkey, blindRsa};
+  return {items, requestEvent, replyPubkey, respConvKey, organizerPubkey, blindRsa, issuerPublicKey: tokenIssuerKey};
 }
 
 /**
@@ -411,6 +561,10 @@ function runOneAttempt(
         for (let i = 0; i < session.items.length; i++) {
           const sig = await session.blindRsa.finalize(session.items[i]!.state, base64ToBytes(sigs[i]!));
           tokens.push({token: session.items[i]!.prepared, sig, secret: session.items[i]!.secret});
+          // Macrotask yield every FINALIZE_YIELD_EVERY tokens — see the constant's doc comment.
+          if ((i + 1) % FINALIZE_YIELD_EVERY === 0 && i + 1 < session.items.length) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+          }
         }
         done({kind: 'ok', tokens});
       } catch (e) {
@@ -439,6 +593,58 @@ function runOneAttempt(
   });
 }
 
+/**
+ * One session's worth of socket attempts (fresh-connect / retry / backoff), independent of how the
+ * session was built — a freshly-blinded one from {@link prepareSession}, or one rebuilt from a
+ * persisted marker by {@link sessionFromMarker}. Factored out of {@link runTokenDraw} so
+ * {@link resumeTokenDraw} (F10 cold-start resume) can reuse the IDENTICAL attempt/retry semantics
+ * rather than re-implementing them.
+ */
+// Deliberately its OWN union (not `AttemptOutcome | {...}`): 'retry' is an internal per-attempt signal
+// this loop always either retries past or (once attempts are exhausted) folds into 'exhausted' — it is
+// never a final result, so it must not appear in the return type callers switch on.
+type AttemptsResult =
+  | {kind: 'ok'; tokens: Token[]}
+  | {kind: 'error'; error: string}
+  | {kind: 'cap'; cap: number}
+  | {kind: 'exhausted'; error: string};
+
+async function runAttemptsOverSession(
+  session: DrawSession,
+  connect: () => RelaySocket,
+  attempts: number,
+  timeoutMs: number,
+  backoffMs: number,
+  schemaVersion: number,
+): Promise<AttemptsResult> {
+  let lastError = 'the organizer did not respond in time';
+  for (let i = 0; i < attempts; i++) {
+    let socket: RelaySocket;
+    try {
+      socket = connect();
+    } catch (e) {
+      // Tor dropped between attempts — treat as transient and give the next attempt a chance.
+      lastError = `could not open a relay connection: ${(e as Error)?.message ?? e}`;
+      if (i < attempts - 1) await sleep(backoffMs);
+      continue;
+    }
+    let outcome: AttemptOutcome;
+    try {
+      outcome = await runOneAttempt(session, socket, timeoutMs, schemaVersion);
+    } finally {
+      try {
+        socket.close();
+      } catch {
+        /* already closed */
+      }
+    }
+    if (outcome.kind === 'ok' || outcome.kind === 'error' || outcome.kind === 'cap') return outcome;
+    lastError = outcome.error;
+    if (i < attempts - 1) await sleep(backoffMs);
+  }
+  return {kind: 'exhausted', error: lastError};
+}
+
 /** Run the full draw round-trip (with retries) and resolve with the drawn wallet tokens, or a typed failure. */
 export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   const organizerPubkey = opts.community.organizerPubkey;
@@ -450,7 +656,7 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   // enroll/posting key and mint tokens the relay's read meter rejects. Fail cleanly rather than quietly
   // mis-blinding. Only fires for a READ-family purpose with a supplied readFingerprint and no matching
   // key; WRITE draws + caps fallback are untouched.
-  const drawPurpose: DrawPurpose = opts.purpose ?? 'post';
+  const drawPurpose: DrawPurpose = opts.purpose ?? Purpose.Post;
   if (
     isReadPurpose(drawPurpose) &&
     opts.readFingerprint &&
@@ -458,17 +664,20 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   ) {
     return {ok: false, error: 'community mis-provisioned — update your invite'};
   }
-  // C5 write-gate (token draw pipeline): a WRITE-family domain-sep purpose — space-write or
-  // media-write — whose dedicated issuer key is missing while the community clearly runs domain
-  // separation (it carries at least one other purpose key). Under domain sep the enrollment-key
-  // fallback in issuerKeyForPurpose would blind under the WRONG key, so the organizer's unblinded
-  // signature fails RFC-9474 verification in finalize() with an opaque "invalid signature" and the
-  // wallet silently never fills — the exact failure that broke every space-write once
-  // space_tokens_required went on. Fail cleanly and diagnosably instead; the member refreshes the key
-  // live from the stiq:token-keys org-config doc. `post` keeps the legacy single-key fallback, and a
-  // single-issuer-key community carries no purpose keys so this never fires there.
+  // C5 write-gate (token draw pipeline, T1.5/F7 — now covers `post` too): a WRITE-family domain-sep
+  // purpose — post, space-write, or media-write — whose dedicated issuer key is missing while the
+  // community clearly runs domain separation (it carries at least one other purpose key). Under
+  // domain sep the enrollment-key fallback in issuerKeyForPurpose would blind under the WRONG key, so
+  // the organizer's unblinded signature fails RFC-9474 verification in finalize() with an opaque
+  // "invalid signature" and the wallet silently never fills — the exact failure that broke every
+  // space-write once space_tokens_required went on, and (F7) the IDENTICAL failure for `post` once
+  // domain sep is on and a member's invite/token-keys sync predates the dedicated post key. `post`
+  // used to be EXCLUDED here (fell back to the enroll key and mis-blinded silently, bricking feed
+  // posting) — that carve-out is now removed. Fail cleanly and diagnosably instead; the member
+  // refreshes the key live from the stiq:token-keys org-config doc. A single-issuer-key community
+  // carries NO purpose keys at all, so hasDomainSepKeys is false and this never fires there — the
+  // legacy single-key fallback stays byte-identical.
   if (
-    drawPurpose !== 'post' &&
     !isReadPurpose(drawPurpose) &&
     hasDomainSepKeys(opts.community) &&
     !purposeIssuerKey(opts.community, drawPurpose)
@@ -489,51 +698,84 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
   const MAX_CAP_ADJUSTMENTS = 3;
   let count = opts.count;
 
+  // F10: which credential authorized this draw — a stable, non-secret label carried in every marker
+  // built below (see DrawMarker's doc comment). Computed once; unaffected by the cap-adjustment loop.
+  const credId = opts.onMarker ? sha256Hex(opts.credential.token) : '';
+
   for (let capAdjustments = 0; ; capAdjustments++) {
     // Build the request + reply key ONCE per batch size; every socket attempt replays them (header).
     const session = await prepareSession({...opts, count}, organizerPubkey);
 
-    let lastError = 'the organizer did not respond in time';
-    let cap: number | null = null;
-    for (let i = 0; i < attempts; i++) {
-      let socket: RelaySocket;
+    // F10 durable draw staging: persist a recovery marker BEFORE the first socket attempt. A
+    // cap-adjustment rebuild lands here again with the smaller session and simply overwrites the
+    // prior marker — safe, because a 'cap' outcome below means the larger request was never charged.
+    if (opts.onMarker) {
+      const marker = buildMarker(session, {credId, epoch: opts.epoch, purpose: drawPurpose});
       try {
-        socket = opts.connect();
-      } catch (e) {
-        // Tor dropped between attempts — treat as transient and give the next attempt a chance.
-        lastError = `could not open a relay connection: ${(e as Error)?.message ?? e}`;
-        if (i < attempts - 1) await sleep(backoffMs);
-        continue;
+        await opts.onMarker(marker);
+      } catch {
+        // Best-effort: a failed stage means a kill in the next few seconds isn't recoverable — no
+        // worse than before this fix existed — but must never abort an otherwise-working draw.
       }
-      let outcome: AttemptOutcome;
-      try {
-        outcome = await runOneAttempt(session, socket, timeoutMs, schemaVersion);
-      } finally {
-        try {
-          socket.close();
-        } catch {
-          /* already closed */
-        }
-      }
-      if (outcome.kind === 'ok') return {ok: true, tokens: outcome.tokens};
-      if (outcome.kind === 'error') return {ok: false, error: outcome.error};
-      if (outcome.kind === 'cap') {
-        cap = outcome.cap; // no point retrying the same over-quota batch — re-blind a smaller one
-        break;
-      }
-      lastError = outcome.error;
-      if (i < attempts - 1) await sleep(backoffMs);
     }
 
-    if (cap === null) return {ok: false, error: lastError, timedOut: true};
+    const result = await runAttemptsOverSession(session, opts.connect, attempts, timeoutMs, backoffMs, schemaVersion);
+    if (result.kind === 'ok') return {ok: true, tokens: result.tokens};
+    if (result.kind === 'error') return {ok: false, error: result.error};
+    if (result.kind === 'exhausted') return {ok: false, error: result.error, timedOut: true};
 
-    // Draw only what the epoch allowance permits. Nothing left (quota spent) — or a cap that can't
-    // shrink the batch, or too many adjustments — resolves to an empty draw: a valid result, NOT a
-    // failure the caller should surface or endlessly retry.
-    const newCount = Math.min(count, Math.max(0, cap));
+    // result.kind === 'cap': draw only what the epoch allowance permits. Nothing left (quota spent) —
+    // or a cap that can't shrink the batch, or too many adjustments — resolves to an empty draw: a
+    // valid result, NOT a failure the caller should surface or endlessly retry.
+    const newCount = Math.min(count, Math.max(0, result.cap));
     if (newCount <= 0 || newCount >= count || capAdjustments >= MAX_CAP_ADJUSTMENTS) {
       return {ok: true, tokens: []};
     }
     count = newCount; // loop: re-blind `count` tokens and try again at the permitted size
   }
+}
+
+/**
+ * Resume a draw whose marker survived a process kill (F10 cold-start recovery): rebuild the session
+ * from the marker (no re-blind, no re-mine — see {@link sessionFromMarker}) and replay it exactly like
+ * a normal attempt would. Because the request event is byte-identical to the one originally sent, the
+ * organizer's id/reqHash dedupe means this NEVER re-charges the epoch quota, whether the organizer had
+ * already answered (the relay replays its stored 9025) or never saw the request at all (this resend
+ * is simply its first delivery).
+ *
+ * `timedOut: true` on failure means the batch is STILL UNRESOLVED, not lost — the caller must leave the
+ * marker in place for a later resume (next connect / next launch). Any other failure is terminal: a
+ * `cap` means the organizer's allowance shrank since the original request, which is safe to abandon
+ * because a cap response is never charged (see capFromResponse); a plain `error` means the organizer or
+ * relay definitively rejected it. Either way there is nothing left to recover, so the caller clears the
+ * marker — but per the plan's accounting note, this is the one path where a batch the organizer DID
+ * sign-and-charge (client-side finalize failure, e.g. a corrupted/foreign reply) could be lost with no
+ * client-side refund mechanism; callers should log this case rather than swallow it silently.
+ */
+export async function resumeTokenDraw(
+  marker: DrawMarker,
+  opts: {
+    connect: () => RelaySocket;
+    blindRsa: BlindRsaClient;
+    timeoutMs?: number;
+    attempts?: number;
+    backoffMs?: number;
+    capsSchemaVersion?: number;
+  },
+): Promise<DrawResult> {
+  const session = await sessionFromMarker(marker, opts.blindRsa);
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
+  const attempts = Math.max(1, opts.attempts ?? DEFAULT_ATTEMPTS);
+  const backoffMs = opts.backoffMs ?? DEFAULT_BACKOFF_MS;
+  const schemaVersion = opts.capsSchemaVersion ?? 0;
+  const result = await runAttemptsOverSession(session, opts.connect, attempts, timeoutMs, backoffMs, schemaVersion);
+  if (result.kind === 'ok') return {ok: true, tokens: result.tokens};
+  if (result.kind === 'exhausted') return {ok: false, error: result.error, timedOut: true};
+  if (result.kind === 'cap') {
+    return {
+      ok: false,
+      error: `organizer allowance changed (cap ${result.cap}) — resumed draw abandoned, not charged`,
+    };
+  }
+  return {ok: false, error: result.error};
 }

@@ -110,10 +110,12 @@ type Config struct {
 	PictureWriteIssuerPublicKeys []string `json:"picture_write_issuer_public_keys"`
 	AudioWriteIssuerPublicKeys   []string `json:"audio_write_issuer_public_keys"`
 	// MediaTokensEnabled gates the ADVERTISEMENT of the media write domains (media_write_domains in
-	// NIP-11 stiq-capabilities). The keys above load at startup so the relay can always VERIFY a
-	// stiq_dom-claiming post, but a client only ATTACHES media tokens (with stiq_dom) when the
-	// domain is advertised — so this bool is the dashboard-flippable ON/OFF for media token domains
-	// without a relay restart (the keys can't hot-reload; this bool can). false (default) ⇒ domains
+	// NIP-11 stiq-capabilities). The keys above load at startup (and, since T1.1, can ALSO be
+	// hot-reloaded via SIGHUP — see relayapp.Reloader.Apply / Membership.UpdatePictureWriteIssuers /
+	// UpdateAudioWriteIssuers) so the relay can always VERIFY a stiq_dom-claiming post, but a client
+	// only ATTACHES media tokens (with stiq_dom) when the domain is advertised — so this bool is the
+	// dashboard-flippable ON/OFF for media token domains without a relay restart, independent of
+	// whether the underlying keys themselves changed this reload. false (default) ⇒ domains
 	// unadvertised ⇒ media blobs pay from the post wallet, byte-identical to today. SIGHUP-reloadable
 	// (read live by StiqCapabilities from Reloader.Config). Enabling is SOFT (updated clients opt in,
 	// old clients unaffected, media-wallet exhaustion falls back to post tokens), not a fleet-break.
@@ -126,7 +128,7 @@ type Config struct {
 	// an ALL-PROOFS stiq_spend chain (every token carries a proof — no token equals event.pubkey,
 	// unlike the blind path). Empty ⇒ token-tagged space kinds stay rejected exactly as today.
 	SpaceWriteIssuerPublicKeys []string `json:"space_write_issuer_public_keys"`
-	AllowedKinds                 []int    `json:"allowed_kinds"`
+	AllowedKinds               []int    `json:"allowed_kinds"`
 	// OrganizerPubkeys are the hex Nostr pubkeys of the community organizer(s) (PLAN.md §3.4).
 	// Their kind-30078 `stiq:` config events (moderator roster + rate-limit policy) are the
 	// relay's moderation trust root; they are also exempt from the membership gate.

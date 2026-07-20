@@ -66,11 +66,25 @@ export class RealBlindRsa implements BlindRsaClient {
     const {blindedMsg, inv} = await this.suite.blind(publicKey, preparedMsg);
 
     const state: BlindState = {inv, publicKey, preparedMsg};
-    return {prepared: preparedMsg, blinded: blindedMsg, state};
+    // `inv` is the ONLY part of `state` that isn't reconstructible from public information: `publicKey`
+    // is just the imported issuer key (re-derivable from `issuerPublicKeyB64` — see rebuildState) and
+    // `preparedMsg` equals `prepared` below (byte-identical in Deterministic mode). F10 durable draw
+    // staging persists `inv` (as `blindingSecret`) so a killed process can still unblind this token's
+    // signature after a restart, without which the organizer's already-paid-for reply is unusable.
+    return {prepared: preparedMsg, blinded: blindedMsg, state, blindingSecret: inv};
   }
 
   async finalize(state: unknown, blindSignature: Uint8Array): Promise<Uint8Array> {
     const {inv, publicKey, preparedMsg} = state as BlindState;
     return this.suite.finalize(publicKey, preparedMsg, blindSignature, inv);
+  }
+
+  /** Re-import the (public, non-secret) issuer key and pair it back up with the persisted `inv` +
+   *  `prepared` bytes — reconstructs exactly the `BlindState` `blind()` built, so `finalize()` behaves
+   *  identically whether `state` came from this session or a resumed one (F10). */
+  async rebuildState(issuerPublicKeyB64: string, prepared: Uint8Array, blindingSecret: Uint8Array): Promise<unknown> {
+    const publicKey = await this.importIssuerKey(issuerPublicKeyB64);
+    const state: BlindState = {inv: blindingSecret, publicKey, preparedMsg: prepared};
+    return state;
   }
 }

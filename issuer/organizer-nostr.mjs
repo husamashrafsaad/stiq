@@ -166,20 +166,110 @@ export function signPermissions(defaultScopes, modScopesByNpub) {
   return signConfig('stiq:permissions', [], JSON.stringify({def, mods}));
 }
 
+// Per-attempt connect bound (T1.6/F-E). A hung Tor/socket connect must not block a publish
+// attempt — and therefore publishWithRetry's whole backoff loop — indefinitely. nostr-tools' own
+// AbstractRelay#connect(opts) supports `opts.timeout`, but the STATIC `Relay.connect(url, opts)`
+// helper silently drops `opts` before calling the instance's no-args `connect()` (verified against
+// nostr-tools 2.23's compiled relay.js: `static async connect(url, options) { const relay = new
+// Relay(url, options); await relay.connect(); return relay; }` — options never reaches the inner
+// connect() call). So `Relay.connect(relayWs, {timeout: …})` would silently keep hanging forever;
+// the only way to reach the library's real timeout mechanism is to construct the Relay ourselves
+// and call its instance `connect({timeout})` directly.
+const DEFAULT_CONNECT_TIMEOUT_MS = 8000;
+
 /**
  * Best-effort publish a signed event to the relay. Returns {ok, message, event}. Never throws —
- * the caller can fall back to manual publishing of the returned event.
+ * the caller can fall back to manual publishing of the returned event. `opts.connectTimeoutMs`
+ * (default 8s) bounds the connect phase so one hung attempt can't block forever.
  */
-export async function publish(event, relayWs) {
+export async function publish(event, relayWs, opts = {}) {
   if (!relayWs) return {ok: false, message: 'no relay URL configured', event};
+  const {connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS} = opts;
+  const relay = new Relay(relayWs);
   try {
-    const relay = await Relay.connect(relayWs);
+    await relay.connect({timeout: connectTimeoutMs});
     await relay.publish(event);
     relay.close();
     return {ok: true, message: `published to ${relayWs}`, event};
   } catch (e) {
+    // Best-effort socket reclaim: on a timed-out/failed connect, nostr-tools' own timeout path
+    // rejects the connect promise but never closes the underlying raw WebSocket (AbstractRelay#
+    // handleHardClose only clears timers/subs, and AbstractRelay#close() only calls ws.close() when
+    // readyState is already OPEN) — so a socket stuck in CONNECTING would otherwise leak, one per
+    // failed attempt, which is exactly the "accumulating sockets" half of F-E. `relay.ws` is a plain
+    // (not truly private — TS `private` is erased at compile time) instance field, and
+    // WebSocket#close() is valid from any readyState per spec, including CONNECTING, so reach in and
+    // ask it to close. Never let this best-effort cleanup mask the real failure below.
+    try { relay.close(); } catch { /* best-effort */ }
+    try { relay.ws?.close?.(); } catch { /* best-effort */ }
     return {ok: false, message: `publish failed: ${e?.message ?? e}`, event};
   }
+}
+
+/**
+ * Publish with capped exponential-backoff retry (T1.6, fixes F8). `publish()` above already awaits
+ * the relay's OK frame for a single attempt (nostr-tools' `relay.publish` resolves on `["OK",id,true,
+ * …]` and rejects on `false`/timeout) — but a single attempt is exactly the swk-class failure mode:
+ * one relay hiccup or Tor blip and the fleet's key-sync silently no-ops, with no recovery. This
+ * retries that single attempt up to `maxAttempts` times, doubling the wait each time (capped at
+ * `maxDelayMs`), and stops the instant one attempt's OK frame confirms acceptance. Exhausting every
+ * attempt is NOT a thrown rejection — it resolves a terminal `{ok:false, attempts, message}` so a
+ * caller can always await this and get an answer to log/surface, rather than looping forever or
+ * leaving the caller to handle an uncaught rejection.
+ *
+ * `publishFn`/`sleep` are injectable so tests can simulate relay accept/reject sequences and skip
+ * real wall-clock delay without a live socket (see token_keys_publish_test.mjs).
+ *
+ * `connectTimeoutMs` (F-E) is forwarded to each attempt so a hung Tor/socket connect can't stall a
+ * single attempt — and therefore this whole loop — indefinitely; omit it to use `publishFn`'s own
+ * default (8s for the real `publish`). This makes the "bounded to a handful of attempts/seconds"
+ * behavior actually true: previously an attempt with no relay response could hang forever, silently
+ * pinning the loop on attempt 1 and never advancing/backing off.
+ *
+ * @param {object} event         the signed event to publish
+ * @param {string} relayWs       relay websocket URL (passed through to `publishFn`)
+ * @param {object} [opts]
+ * @param {number} [opts.maxAttempts=5]   bounded attempts — never retries forever
+ * @param {number} [opts.baseDelayMs=500] first backoff wait; doubles each subsequent attempt
+ * @param {number} [opts.maxDelayMs=8000] backoff cap
+ * @param {(event:object, relayWs:string, publishOpts?:object) => Promise<{ok:boolean,message:string,event:object}>} [opts.publishFn=publish]
+ * @param {(ms:number) => Promise<void>} [opts.sleep]  injectable delay, defaults to a real setTimeout
+ * @param {number} [opts.connectTimeoutMs] per-attempt connect bound, forwarded to `publishFn`'s own opts
+ * @returns {Promise<{ok:boolean, attempts:number, message:string, event:object}>}
+ */
+export async function publishWithRetry(event, relayWs, opts = {}) {
+  const {
+    maxAttempts = 5,
+    baseDelayMs = 500,
+    maxDelayMs = 8000,
+    publishFn = publish,
+    sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms)),
+    connectTimeoutMs,
+  } = opts;
+  const publishOpts = connectTimeoutMs !== undefined ? {connectTimeoutMs} : undefined;
+  let last = {ok: false, message: 'publishWithRetry: no attempt made', event};
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      last = await publishFn(event, relayWs, publishOpts);
+    } catch (e) {
+      // publishFn (publish() above) is itself designed to never throw, but an injected/alternate
+      // implementation might — guard so retry accounting is never bypassed by an uncaught throw.
+      last = {ok: false, message: `publish threw: ${e?.message ?? e}`, event};
+    }
+    if (last?.ok) {
+      return {ok: true, attempts: attempt, message: last.message, event};
+    }
+    if (attempt < maxAttempts) {
+      const delay = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      await sleep(delay);
+    }
+  }
+  return {
+    ok: false,
+    attempts: maxAttempts,
+    message: `no relay OK after ${maxAttempts} attempts — last error: ${last?.message ?? 'unknown'}`,
+    event,
+  };
 }
 
 /**

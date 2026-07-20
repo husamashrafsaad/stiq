@@ -1,4 +1,5 @@
 import {calmRejection} from './rejectionMessages';
+import {isRetryable, parseRejection} from '../nostr/rejection';
 
 /** Guard the acceptance rule: no calm text/next-step may leak a bracket, a bare "blocked:", or a code. */
 function assertClean(c: {text: string; nextStep?: string}): void {
@@ -15,6 +16,20 @@ describe('calmRejection — token family', () => {
     const c = calmRejection('[token_required] blocked: this community requires a posting token');
     expect(c).toEqual({
       text: "You're out of posting tokens.",
+      nextStep: 'Get more tokens, then resend.',
+      retryable: false,
+    });
+    assertClean(c);
+  });
+
+  // T0.5 (tokens-everywhere, RejectCodesVersion 4): space_token_required is the channel/group/DM
+  // sibling of token_required — same "out of tokens" shape, worded for the space surface. Previously
+  // this code fell through to the raw-prose default, leaking the relay's "blocked: this community
+  // requires a space token for this content" wire prose straight to the user (F4).
+  it('space_token_required → out-of-tokens copy worded for a space, terminal', () => {
+    const c = calmRejection('[space_token_required] blocked: this community requires a space token for this content');
+    expect(c).toEqual({
+      text: "You're out of tokens to send here.",
       nextStep: 'Get more tokens, then resend.',
       retryable: false,
     });
@@ -195,5 +210,31 @@ describe('calmRejection — unknown-code fallback (raw prose, no throw)', () => 
   it('never throws on empty input', () => {
     expect(() => calmRejection('')).not.toThrow();
     expect(calmRejection('').text).toBe('');
+  });
+});
+
+/**
+ * T0.5 — "both mappers agree" regression guard (Fable NB-2, "parallel-dev trap").
+ *
+ * `calmRejection` (this file) and `../nostr/rejection`'s {@link RETRYABLE_CODES}/{@link isRetryable}
+ * are two INDEPENDENT encodings of the same fact — whether re-sending a rejected event could ever land.
+ * calmRejection hardcodes `retryable` per case as advisory copy metadata (its own doc: "the actual
+ * outbox retry DECISION is made elsewhere"); rejection.ts's RETRYABLE_CODES is the table that decision
+ * actually consults. Nothing enforces they stay in sync — a future edit to one and not the other would
+ * silently show "Retry" copy for a code the outbox has ALREADY decided never to auto-resend, or vice
+ * versa. This test pins the three tokens-everywhere codes (T0.1-T0.5) agree across both files.
+ */
+describe('calmRejection / isRetryable — cross-file agreement on the token family (T0.5)', () => {
+  const cases = [
+    ['token_required', '[token_required] blocked: this community requires a posting token'],
+    ['token_invalid', '[token_invalid] blocked: token failed verification'],
+    ['space_token_required', '[space_token_required] blocked: this community requires a space token for this content'],
+  ] as const;
+
+  it.each(cases)('%s: calmRejection.retryable matches nostr/rejection isRetryable (trusted)', (_code, message) => {
+    const calm = calmRejection(message);
+    const trusted = isRetryable(parseRejection(message), {trustCodes: true});
+    expect(calm.retryable).toBe(trusted);
+    expect(calm.retryable).toBe(false); // and both agree it is specifically terminal, not merely equal
   });
 });

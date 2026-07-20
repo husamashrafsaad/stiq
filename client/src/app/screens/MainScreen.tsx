@@ -360,6 +360,11 @@ export interface MainScreenProps {
   onCheckForUpdate?: () => Promise<import('../../update/updater').UpdateInfo | null>;
   /** Download the offered APK over Tor, verify its signer/version, and launch the OS install prompt. */
   onInstallUpdate?: (info: import('../../update/updater').UpdateInfo) => Promise<void>;
+  /** Token/economy status (T5.1/F18) — forwarded to the `__DEV__`-gated Settings → Diagnostics →
+   *  Token status screen. See AppRuntime.ts's AppSnapshot.tokenStatus doc. */
+  tokenStatus?: import('../tokenEconomyStatus').TokenEconomyStatus;
+  /** Force-refresh the per-purpose wallet counts backing tokenStatus (an async SecureStorage read). */
+  onRefreshTokenStatus?: () => void;
   /** Active community's tag policy (organizer-defined). */
   tagPolicy?: import('../../feed/tagPolicy').TagPolicy;
   /** Organizer-defined post labels (composer picker + feed/detail chips). */
@@ -646,6 +651,8 @@ export function MainScreen({
   apkUpdatesEnabled,
   onCheckForUpdate,
   onInstallUpdate,
+  tokenStatus,
+  onRefreshTokenStatus,
   tagPolicy,
   labels = DEFAULT_LABELS,
   postRules = DEFAULT_POST_RULES,
@@ -2349,6 +2356,8 @@ export function MainScreen({
         apkUpdatesEnabled={apkUpdatesEnabled}
         onCheckForUpdate={onCheckForUpdate}
         onInstallUpdate={onInstallUpdate}
+        tokenStatus={tokenStatus}
+        onRefreshTokenStatus={onRefreshTokenStatus}
       />}
 
 

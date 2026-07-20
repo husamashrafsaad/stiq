@@ -415,6 +415,11 @@ input.lim:focus{border-color:var(--acc)}
   <div id="activation-unavailable" class="sub" style="display:none;margin-bottom:12px"></div>
 
   <div class="divider" style="margin-top:4px"></div>
+  <h3 style="margin:0 0 4px;font-size:14px">Fleet key-sync (stiq:token-keys)</h3>
+  <p class="sub" style="margin-top:0">Every purpose key (post / read / picture / audio / space-write) is re-broadcast to the whole community at startup and on every flip below, so already-enrolled members converge without re-inviting — this is the fix for the "swk" incident (a key added after members joined never reaching them). This line reports whether that broadcast actually reached the relay.</p>
+  <p class="sub" id="act-tokenkeys-note" style="margin:6px 0 0"></p>
+
+  <div class="divider"></div>
   <h3 style="margin:0 0 4px;font-size:14px">Space tokens — channels, groups &amp; DMs</h3>
   <p class="sub" style="margin-top:0">Requires an anonymous token for every channel message, group post, and DM — the same anti-spam brake feed posts already use, extended to every space. Messages stay signed by the member (roles &amp; names unaffected); the token just proves they paid the spam price. Posting stays uncensorable.</p>
   <label style="display:flex;align-items:center;gap:8px;margin-top:8px;cursor:pointer">

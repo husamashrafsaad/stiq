@@ -277,8 +277,8 @@ func TestSpaceTokensRequiredGatedOnKeys(t *testing.T) {
 
 // TestMediaWriteDomainsGatedOnEnabled (tokens-everywhere / Phase 4d) locks in that
 // media_write_domains is advertised ONLY when MediaTokensEnabled is true AND the domain's keys are
-// configured — so the dashboard-flippable bool is the ON/OFF, and the keys (which can't hot-reload)
-// stay loaded and dark until the operator enables the advertisement.
+// configured — so the dashboard-flippable bool is the ON/OFF, and the keys (hot-reloadable in their
+// own right since T1.1) stay loaded and dark until the operator enables the advertisement.
 func TestMediaWriteDomainsGatedOnEnabled(t *testing.T) {
 	_, enrollPEM := issuerKeyPEM(t)
 	_, picPEM := issuerKeyPEM(t)
@@ -329,6 +329,218 @@ func TestMediaWriteDomainsGatedOnEnabled(t *testing.T) {
 	if len(domains2) != 1 || domains2[0].(string) != "picture" {
 		t.Errorf("expected only picture, got %v", picOnly["media_write_domains"])
 	}
+}
+
+// TestMediaFingerprintsUnconditionalUnlikeMediaWriteDomains (T1.3, enables F6) locks in that
+// issuer_key_fingerprints.picture/audio are advertised UNCONDITIONALLY from configured keys — unlike
+// media_write_domains (TestMediaWriteDomainsGatedOnEnabled above), which additionally requires
+// MediaTokensEnabled. A client's drift-detector needs the true enforced-key fingerprint regardless
+// of whether the operator has also flipped the advertisement bool, so these two gates must stay
+// independent.
+func TestMediaFingerprintsUnconditionalUnlikeMediaWriteDomains(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+	_, picPEM := issuerKeyPEM(t)
+	_, audPEM := issuerKeyPEM(t)
+
+	// Keys present but MediaTokensEnabled=false: media_write_domains stays omitted (existing
+	// behaviour), but the fingerprints must STILL be advertised.
+	m := roundTrip(t, &config.Config{
+		IssuerPublicKeys:             []string{enrollPEM},
+		PictureWriteIssuerPublicKeys: []string{picPEM},
+		AudioWriteIssuerPublicKeys:   []string{audPEM},
+	})
+	if _, present := m["media_write_domains"]; present {
+		t.Error("media_write_domains must stay omitted while MediaTokensEnabled is false")
+	}
+	fps := m["issuer_key_fingerprints"].(map[string]any)
+	picture, ok := fps["picture"].([]any)
+	if !ok || len(picture) != 1 {
+		t.Fatalf("issuer_key_fingerprints.picture = %v, want 1 entry even with media_write_domains dark", fps["picture"])
+	}
+	audio, ok := fps["audio"].([]any)
+	if !ok || len(audio) != 1 {
+		t.Fatalf("issuer_key_fingerprints.audio = %v, want 1 entry even with media_write_domains dark", fps["audio"])
+	}
+	if fp := picture[0].(string); !strings.HasPrefix(fp, "sha256:") {
+		t.Errorf("picture fingerprint %q missing sha256: prefix", fp)
+	}
+	if fp := audio[0].(string); !strings.HasPrefix(fp, "sha256:") {
+		t.Errorf("audio fingerprint %q missing sha256: prefix", fp)
+	}
+
+	// No media keys configured at all → both fingerprint arrays are empty, non-nil.
+	dark := roundTrip(t, &config.Config{IssuerPublicKeys: []string{enrollPEM}})
+	darkFPs := dark["issuer_key_fingerprints"].(map[string]any)
+	if p := darkFPs["picture"].([]any); len(p) != 0 {
+		t.Errorf("issuer_key_fingerprints.picture = %v, want empty with no picture keys configured", p)
+	}
+	if a := darkFPs["audio"].([]any); len(a) != 0 {
+		t.Errorf("issuer_key_fingerprints.audio = %v, want empty with no audio keys configured", a)
+	}
+}
+
+// rsaKeyFingerprints computes the "sha256:<hex>" fingerprint of each ENFORCED *rsa.PublicKey the
+// same way capabilities.go's keyFingerprints hashes a PEM-configured key: sha256 over the
+// STANDARD-BASE64 ENCODING of the DER SPKI bytes (see CLIENT_C5_FINGERPRINT_CONTRACT.md), not the
+// raw DER bytes. x509.MarshalPKIXPublicKey re-derives the identical DER encoding
+// config.ParseIssuerKeys parsed it FROM, so this reproduces keyFingerprints' output byte-for-byte
+// for the same key.
+func rsaKeyFingerprints(t *testing.T, keys []*rsa.PublicKey) []string {
+	t.Helper()
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		der, err := x509.MarshalPKIXPublicKey(k)
+		if err != nil {
+			t.Fatalf("marshal enforced key: %v", err)
+		}
+		b64 := base64.StdEncoding.EncodeToString(der)
+		sum := sha256.Sum256([]byte(b64))
+		out = append(out, "sha256:"+hex.EncodeToString(sum[:]))
+	}
+	return out
+}
+
+// stringsFromAny converts a decoded-JSON []any (each element expected to be a string) into []string,
+// failing loudly on any non-string entry rather than panicking on the type assertion.
+func stringsFromAny(t *testing.T, raw []any) []string {
+	t.Helper()
+	out := make([]string, 0, len(raw))
+	for _, r := range raw {
+		s, ok := r.(string)
+		if !ok {
+			t.Fatalf("expected a string fingerprint entry, got %v (%T)", r, r)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func toStringSet(strs []string) map[string]bool {
+	set := make(map[string]bool, len(strs))
+	for _, s := range strs {
+		set[s] = true
+	}
+	return set
+}
+
+// assertAdvertisedMatchesEnforced is the T1.2 core assertion: the ADVERTISED fingerprint array for
+// one domain (as read off the live capabilities map) must be the exact same SET as the fingerprints
+// of the key set Membership actually ENFORCES for that domain. A mismatch means either a stale
+// advertisement (enforcement rotated, the advertised NIP-11 doc didn't) or a stale enforcement
+// (config/advertisement rotated, enforcement didn't) — the exact advertise-vs-enforce divergence
+// that bricked space-write (F5) and left the client's drift-detector blind (F6).
+func assertAdvertisedMatchesEnforced(t *testing.T, phase, domain string, advertisedAny []any, enforced []*rsa.PublicKey) {
+	t.Helper()
+	advertised := stringsFromAny(t, advertisedAny)
+	enforcedFPs := rsaKeyFingerprints(t, enforced)
+	want, got := toStringSet(enforcedFPs), toStringSet(advertised)
+	if len(want) != len(got) {
+		t.Fatalf("%s: issuer_key_fingerprints.%s: advertised=%v (n=%d) but Membership enforces fingerprints=%v (n=%d)",
+			phase, domain, advertised, len(got), enforcedFPs, len(want))
+	}
+	for fp := range want {
+		if !got[fp] {
+			t.Errorf("%s: issuer_key_fingerprints.%s does not advertise enforced fingerprint %s (advertised=%v)", phase, domain, fp, advertised)
+		}
+	}
+}
+
+// assertFingerprintRotated fails unless oldKey's fingerprint is ABSENT from the currently-enforced
+// key set — the belt-and-suspenders half of the T1.1/T1.2 reload proof: without it, a
+// Reloader.Apply that silently no-ops the reload would still pass assertAdvertisedMatchesEnforced
+// (advertised and enforced would agree with each other, just both wrongly still holding the OLD
+// key), so this additionally pins that the value actually changed.
+func assertFingerprintRotated(t *testing.T, domain string, oldKey *rsa.PublicKey, enforcedNow []*rsa.PublicKey) {
+	t.Helper()
+	oldFP := rsaKeyFingerprints(t, []*rsa.PublicKey{oldKey})[0]
+	for _, fp := range rsaKeyFingerprints(t, enforcedNow) {
+		if fp == oldFP {
+			t.Fatalf("%s issuer fingerprint unchanged after SIGHUP rotation — the reload did not actually take effect", domain)
+		}
+	}
+}
+
+// TestCapabilitiesAdvertisedMatchesEnforcedAcrossDomains is the T1.2 regression guard for F5/F6:
+// for every relay-ENFORCED domain (enroll, posting, binding, space_write, picture, audio), the
+// NIP-11 issuer_key_fingerprints.<domain> the relay ADVERTISES must equal the fingerprint SET of the
+// key set Membership actually ENFORCES — both immediately after construction and after a SIGHUP
+// Reloader.Apply reload. Before T1.1, posting/binding/picture/audio were "construction-only": a
+// SIGHUP that rotated their config-file keys updated the ADVERTISED fingerprint (capabilities reads
+// the live cfg Reloader.Config() returns) while leaving ENFORCEMENT on the stale key in memory —
+// exactly the advertise-vs-enforce divergence that bricked space-write (F5). This test fails loudly
+// if any domain regresses to that shape.
+//
+// `read` is intentionally NOT one of the domains asserted here: it is organizer-verified, not
+// relay-verified (the relay never touches read tokens), so its fingerprint provenance is deferred to
+// Phase 5/T5.2 per the plan's Appendix A / NB-6.
+func TestCapabilitiesAdvertisedMatchesEnforcedAcrossDomains(t *testing.T) {
+	_, enrollPEM := issuerKeyPEM(t)
+	postingSK, postingPEM := issuerKeyPEM(t)
+	bindingSK, bindingPEM := issuerKeyPEM(t)
+	spaceSK, spacePEM := issuerKeyPEM(t)
+	pictureSK, picturePEM := issuerKeyPEM(t)
+	audioSK, audioPEM := issuerKeyPEM(t)
+
+	cfg := config.Config{
+		Listen:                       "127.0.0.1:0",
+		IssuerPublicKeys:             []string{enrollPEM},
+		PostingIssuerPublicKeys:      []string{postingPEM},
+		BindingIssuerPublicKeys:      []string{bindingPEM},
+		SpaceWriteIssuerPublicKeys:   []string{spacePEM},
+		PictureWriteIssuerPublicKeys: []string{picturePEM},
+		AudioWriteIssuerPublicKeys:   []string{audioPEM},
+		AllowedKinds:                 config.DefaultAllowedKinds,
+	}
+	_, closeStore, reloader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	t.Cleanup(closeStore)
+
+	checkAllDomains := func(phase string) {
+		t.Helper()
+		fps, ok := roundTrip(t, reloader.Config())["issuer_key_fingerprints"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: stiq-capabilities missing issuer_key_fingerprints", phase)
+		}
+		assertAdvertisedMatchesEnforced(t, phase, "enroll", fps["enroll"].([]any), reloader.m.EnrollIssuers())
+		assertAdvertisedMatchesEnforced(t, phase, "posting", fps["posting"].([]any), reloader.m.PostingIssuers())
+		assertAdvertisedMatchesEnforced(t, phase, "binding", fps["binding"].([]any), reloader.m.BindingIssuers())
+		assertAdvertisedMatchesEnforced(t, phase, "space_write", fps["space_write"].([]any), reloader.m.SpaceWriteIssuers())
+		assertAdvertisedMatchesEnforced(t, phase, "picture", fps["picture"].([]any), reloader.m.PictureWriteIssuers())
+		assertAdvertisedMatchesEnforced(t, phase, "audio", fps["audio"].([]any), reloader.m.AudioWriteIssuers())
+	}
+
+	// Phase 1: immediately at construction.
+	checkAllDomains("construction")
+
+	// Phase 2: SIGHUP with ROTATED keys for every hot-reloadable domain. `enroll` is deliberately
+	// left UNCHANGED — the general issuer_public_keys are restart-only / out of T1.1's scope (see
+	// Membership.EnrollIssuers' doc) — so its construction-time equality trivially continues to
+	// hold; a real config.Load()-driven SIGHUP always re-supplies the same on-disk value unless an
+	// operator deliberately edits it (an explicitly unsupported, restart-required change).
+	_, postingPEM2 := issuerKeyPEM(t)
+	_, bindingPEM2 := issuerKeyPEM(t)
+	_, spacePEM2 := issuerKeyPEM(t)
+	_, picturePEM2 := issuerKeyPEM(t)
+	_, audioPEM2 := issuerKeyPEM(t)
+	reloaded := cfg
+	reloaded.PostingIssuerPublicKeys = []string{postingPEM2}
+	reloaded.BindingIssuerPublicKeys = []string{bindingPEM2}
+	reloaded.SpaceWriteIssuerPublicKeys = []string{spacePEM2}
+	reloaded.PictureWriteIssuerPublicKeys = []string{picturePEM2}
+	reloaded.AudioWriteIssuerPublicKeys = []string{audioPEM2}
+	reloader.Apply(reloaded)
+
+	checkAllDomains("post-SIGHUP")
+
+	// Belt-and-suspenders: prove the reload ACTUALLY rotated every hot-reloadable domain's enforced
+	// key (not a vacuous no-op that would still pass checkAllDomains if Apply silently did nothing).
+	assertFingerprintRotated(t, "posting", &postingSK.PublicKey, reloader.m.PostingIssuers())
+	assertFingerprintRotated(t, "binding", &bindingSK.PublicKey, reloader.m.BindingIssuers())
+	assertFingerprintRotated(t, "space_write", &spaceSK.PublicKey, reloader.m.SpaceWriteIssuers())
+	assertFingerprintRotated(t, "picture", &pictureSK.PublicKey, reloader.m.PictureWriteIssuers())
+	assertFingerprintRotated(t, "audio", &audioSK.PublicKey, reloader.m.AudioWriteIssuers())
 }
 
 // TestStiqCapabilitiesPushBlock asserts the optional T1 push discovery block round-trips: it is
@@ -575,6 +787,100 @@ func TestFirstKeyB64EmptyAndBadPEM(t *testing.T) {
 	}
 	if got := firstKeyB64([]string{"not a pem"}); got != "" {
 		t.Errorf("firstKeyB64 with undecodable PEM = %q, want \"\"", got)
+	}
+}
+
+// TestKeyFingerprintsHashesBase64OfDER (F-A regression) pins the exact preimage keyFingerprints
+// must hash: the STANDARD-BASE64 ENCODING of the decoded DER SPKI bytes, not the raw DER bytes
+// themselves. It builds a PEM from a freshly generated key, computes the fingerprint two ways —
+// via keyFingerprints and via the formula spelled out in CLIENT_C5_FINGERPRINT_CONTRACT.md
+// (sha256(base64.StdEncoding(der))) — and asserts they're byte-identical. A relay that regresses
+// to hashing the raw DER (the pre-fix bug) would fail this test.
+func TestKeyFingerprintsHashesBase64OfDER(t *testing.T) {
+	_, goodPEM := issuerKeyPEM(t)
+	block, _ := pem.Decode([]byte(goodPEM))
+	if block == nil {
+		t.Fatal("test fixture PEM failed to decode")
+	}
+
+	b64 := base64.StdEncoding.EncodeToString(block.Bytes)
+	sum := sha256.Sum256([]byte(b64))
+	want := "sha256:" + hex.EncodeToString(sum[:])
+
+	got := keyFingerprints([]string{goodPEM})
+	if len(got) != 1 {
+		t.Fatalf("keyFingerprints returned %d entries, want 1: %v", len(got), got)
+	}
+	if got[0] != want {
+		t.Errorf("keyFingerprints = %q, want %q (sha256 of the base64-STRING encoding of the DER, not the raw DER bytes)", got[0], want)
+	}
+
+	// The wrong (pre-fix) preimage — sha256 of the raw DER bytes directly — must NOT match, else
+	// this test would pass vacuously for a key whose base64 and DER hashes happen to collide.
+	rawDERSum := sha256.Sum256(block.Bytes)
+	wrongFP := "sha256:" + hex.EncodeToString(rawDERSum[:])
+	if got[0] == wrongFP {
+		t.Fatalf("keyFingerprints matches the OLD raw-DER hash %q — the base64 and DER hashes cannot both be right; the fix did not take effect", wrongFP)
+	}
+}
+
+// TestKeyFingerprintsReproducesClientC5ContractVector (F-A regression) drives the degenerate test
+// vector published in CLIENT_C5_FINGERPRINT_CONTRACT.md ("aXNz", the client unit-test issuer key)
+// — which the client's walletKeyFingerprint (client/src/blind/wallet.ts) and the organizer's
+// pubB64 fingerprint (issuer/organizer-server.mjs) both already satisfy — through keyFingerprints
+// and asserts the relay reproduces the same 16-hex prefix. The vector's INPUT_STRING is
+// standard-base64; it is decoded to raw bytes, wrapped in a PEM block (pem.Decode does not
+// validate ASN.1 structure, so a degenerate non-SPKI byte string round-trips fine), and fed
+// through the real keyFingerprints function exactly as a configured issuer key would be.
+//
+// NOTE: the contract doc's SECOND ("realistic RSA DER-SPKI") test vector is not exercised here —
+// its INPUT_STRING as published (301 chars) is not a valid base64 length (not a multiple of 4;
+// verified independently with `base64 -d`), so it cannot decode at all. That looks like a
+// transcription bug in CLIENT_C5_FINGERPRINT_CONTRACT.md itself (outside relay/**, not touched by
+// this fix) rather than anything about the relay's algorithm — the degenerate vector plus
+// TestKeyFingerprintsHashesBase64OfDER (which pins the formula against a freshly generated real
+// key) already cover the two things that vector would have: a real-shaped key and exact-value
+// pinning.
+func TestKeyFingerprintsReproducesClientC5ContractVector(t *testing.T) {
+	vectors := []struct {
+		name      string
+		inputB64  string
+		want16Hex string
+	}{
+		{
+			name:      "degenerate short vector (client unit-test issuer key)",
+			inputB64:  "aXNz",
+			want16Hex: "7d8bfd74a49541a4",
+		},
+	}
+
+	for _, v := range vectors {
+		t.Run(v.name, func(t *testing.T) {
+			der, err := base64.StdEncoding.DecodeString(v.inputB64)
+			if err != nil {
+				t.Fatalf("test vector INPUT_STRING is not valid base64: %v", err)
+			}
+			pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der})
+			if pemBytes == nil {
+				t.Fatal("pem.EncodeToMemory returned nil")
+			}
+
+			got := keyFingerprints([]string{string(pemBytes)})
+			if len(got) != 1 {
+				t.Fatalf("keyFingerprints returned %d entries, want 1: %v", len(got), got)
+			}
+			fp := strings.TrimPrefix(got[0], "sha256:")
+			if len(fp) < 16 || fp[:16] != v.want16Hex {
+				t.Errorf("keyFingerprints[0] = %q, want 16-hex prefix %q per CLIENT_C5_FINGERPRINT_CONTRACT.md", got[0], v.want16Hex)
+			}
+
+			// Cross-check against the contract's own Go reference formula for the same input.
+			sum := sha256.Sum256([]byte(v.inputB64))
+			refFP := hex.EncodeToString(sum[:])[:16]
+			if refFP != v.want16Hex {
+				t.Fatalf("contract self-check failed: sha256(utf8(%q))[:16] = %q, want %q — the test vector itself is wrong", v.inputB64, refFP, v.want16Hex)
+			}
+		})
 	}
 }
 

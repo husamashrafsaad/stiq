@@ -3,6 +3,7 @@ package relayapp
 
 import (
 	"context"
+	"crypto/rsa"
 	"io"
 	"log"
 	"os"
@@ -32,7 +33,7 @@ const maxNegentropyEvents = 65536
 // Reloader holds the live policy objects that can be updated on SIGHUP without restarting
 // the relay. Call Apply with a freshly-loaded config to atomically update the mutable fields
 // (organizer_pubkeys, rate limits, max_tags_per_post). Fields that require a restart (listen
-// address, issuer keys, storage path) are silently ignored.
+// address, storage path, the general enrollment issuer_public_keys) are silently ignored.
 type Reloader struct {
 	holder *policy.ConfigHolder
 	m      *policy.Membership
@@ -47,11 +48,33 @@ type Reloader struct {
 // must treat the returned *config.Config as read-only (it is shared with future readers).
 func (r *Reloader) Config() *config.Config { return r.cfg.Load() }
 
+// issuerKeySet pairs one hot-reloadable issuer-key domain's raw PEM list (read fresh off disk on
+// every SIGHUP) with the Membership setter that installs its parsed form. T1.1 (finding F5): before
+// this table existed, Apply hard-coded a single bespoke `if len(cfg.SpaceWriteIssuerPublicKeys) > 0
+// { ... UpdateSpaceWriteIssuers(...) }` block — space-write was the only domain that ever got a
+// hot-reload path, while posting/picture-write/audio-write/binding stayed "construction-only" even
+// though capabilities.go advertises all of them from the SAME live config. Driving the reload loop
+// off this table instead means a domain can never again go silently un-reloaded by omission: adding
+// a new hot-reloadable issuer set means adding one row here, not writing (and possibly forgetting)
+// another bespoke if-block.
+type issuerKeySet struct {
+	// name identifies the domain in a reload-failure log line. Deliberately NOT the wire "purpose"
+	// vocabulary (post/read/picture-write/...) or the NIP-11 fingerprint-key vocabulary — just a
+	// human-readable label; see Appendix A in TOKEN_FIXING_PLAN.md on why those two must not be
+	// conflated.
+	name string
+	pems []string
+	// update installs the freshly-parsed key set into Membership. Always one of the mutex-guarded
+	// Update*Issuers methods, so the swap is race-free against concurrent request handling.
+	update func([]*rsa.PublicKey)
+}
+
 // Apply atomically updates the organizer pubkeys in both the ConfigHolder and the Membership
 // guard. Rate limits and tag policy are applied live whenever the organizer republishes their
 // kind-30078 events; no extra action is needed here for those. The config.json fields that affect
 // live behaviour and need explicit Apply are the STATIC (not organizer-published) ones:
-// organizer_pubkeys (who may publish kind-30078 at all), blind_required, and bytes_per_token.
+// organizer_pubkeys (who may publish kind-30078 at all), blind_required, bytes_per_token,
+// space_tokens_required, and EVERY hot-reloadable issuer key set (see issuerKeySet above).
 func (r *Reloader) Apply(cfg config.Config) {
 	r.holder.UpdateOrganizers(cfg.OrganizerPubkeys)
 	r.m.UpdateOrganizers(r.holder.Organizers())
@@ -69,20 +92,33 @@ func (r *Reloader) Apply(cfg config.Config) {
 	// space_tokens_required (tokens-everywhere) is likewise a static config.json flag, reloadable so
 	// the operator can flip space-token enforcement on via SIGHUP once the fleet updates. Dark (false).
 	r.m.UpdateSpaceTokensRequired(cfg.SpaceTokensRequired)
-	// space_write_issuer_public_keys is static too, but the VERIFYING key set was historically loaded
-	// only at construction — so a SIGHUP that flipped space_tokens_required ON left the relay
-	// ADVERTISING the requirement (capabilities read the fresh config below) while its ENFORCEMENT had
-	// zero issuer keys in memory: the advertise-vs-enforce divergence. Re-parse + reload the keys here
-	// so the two can never disagree across a SIGHUP-only activation. A parse failure keeps the
-	// previously-loaded keys (log + skip) rather than dropping them — a bad reload must not brick
-	// verification — and an empty list is left to a full restart, mirroring New() (which only sets when
-	// non-empty; the dark default is nil).
-	if len(cfg.SpaceWriteIssuerPublicKeys) > 0 {
-		if issuers, err := config.ParseIssuerKeys(cfg.SpaceWriteIssuerPublicKeys); err != nil {
-			log.Printf("relay: SIGHUP reload of space_write_issuer_public_keys failed, keeping previous keys: %v", err)
-		} else {
-			r.m.UpdateSpaceWriteIssuers(issuers)
+	// Every issuer key set that can hot-reload (T1.1, finding F5): binding / posting /
+	// picture-write / audio-write / space-write, all under ONE table so no domain can be added here
+	// and silently stay construction-only — the exact advertise-vs-enforce gap that originally
+	// bricked space-write. (The general enrollment/draw issuer_public_keys are deliberately NOT in
+	// this table: main.go documents them as restart-only, and rotating that key set mid-stream is an
+	// unscoped decision — see EnrollIssuers' doc in membership.go.)
+	//
+	// A parse failure keeps the previously-loaded keys for that domain (log + skip) rather than
+	// dropping them — a bad reload must not brick verification — and an empty list is left to a full
+	// restart, mirroring New() (which only sets when non-empty; the dark default is nil/empty).
+	issuerKeySets := []issuerKeySet{
+		{"binding", cfg.BindingIssuerPublicKeys, r.m.UpdateBindingIssuers},
+		{"posting", cfg.PostingIssuerPublicKeys, r.m.UpdatePostingIssuers},
+		{"picture", cfg.PictureWriteIssuerPublicKeys, r.m.UpdatePictureWriteIssuers},
+		{"audio", cfg.AudioWriteIssuerPublicKeys, r.m.UpdateAudioWriteIssuers},
+		{"space_write", cfg.SpaceWriteIssuerPublicKeys, r.m.UpdateSpaceWriteIssuers},
+	}
+	for _, set := range issuerKeySets {
+		if len(set.pems) == 0 {
+			continue
 		}
+		issuers, err := config.ParseIssuerKeys(set.pems)
+		if err != nil {
+			log.Printf("relay: SIGHUP reload of %s issuer keys failed, keeping previous keys: %v", set.name, err)
+			continue
+		}
+		set.update(issuers)
 	}
 	// Retain the freshly-loaded config so the NIP-11 capabilities builder reflects this reload
 	// (blind_required / bytes_per_token / organizer_pubkeys / issuer keys). Store a copy so a later
@@ -370,17 +406,18 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 
 	// Order matters: verify the signature first (so a binding event's npub is authentic), then
 	// the weight gate (cheap, body-only), then enforce membership (bound npub OR a valid per-post
-	// blind token + kind allow-list), then the organizer-config gate, then per-user rate limits,
-	// then NIP-29 group role/membership rules.
+	// blind token + kind allow-list) — VERIFY ONLY, no token spend — then the organizer-config gate,
+	// then per-user rate limits, then NIP-29 group role/membership rules, and finally the token
+	// COMMIT (see the F1 note on the commit hook below).
 	//
 	// PINNED INVARIANT (P3 crypto red-team mustFix #3, see policy.TestHolderProofHookOrderInvariant
 	// and TestHolderProofHookOrderRegression): signature MUST stay ordered before membership.
 	// policy.Membership.checkHolderProof's "token 0 == event.pubkey needs no proof" shortcut is
 	// sound ONLY because an event with a forged/invalid signature is already rejected by
-	// RequireValidSignature before m.RejectEvent ever runs. (On this khatru-driven WebSocket path
+	// RequireValidSignature before m.VerifyEvent ever runs. (On this khatru-driven WebSocket path
 	// event.ID/signature are ALSO checked upstream, before any RejectEvent hook — see
 	// khatru/handlers.go — so this ordering is currently belt-and-suspenders for that specific path;
-	// it remains the load-bearing guarantee for any other caller of Membership.RejectEvent, so do
+	// it remains the load-bearing guarantee for any other caller of Membership.VerifyEvent, so do
 	// not reorder these two hooks.)
 	//
 	// The rate limiter runs BEFORE the group guard (finding #40): GroupGuard.Apply rewrites the whole
@@ -390,14 +427,24 @@ func New(cfg config.Config) (*khatru.Relay, func(), *Reloader, error) {
 	// tradeoff is that a management event which passes the cap but then fails group validation still
 	// consumes quota; that is acceptable (it deters failed-management spam) since group-chat kinds
 	// aren't rate-limited (categorize → catNone) and content kinds are unaffected by the group guard.
+	//
+	// F1 (token committed before later rejects): the membership hook is now m.VerifyEvent (verify the
+	// blind/space token chain, no spend) and the token is committed only in m.CommitSpend, appended as
+	// the LAST reject hook. khatru runs the reject chain sequentially with a first-reject short-circuit
+	// and stores only after the WHOLE chain passes (adding.go/ephemeral.go), so a token can no longer
+	// be burned for an event that organizer/ratelimit/group/admitAttributed then rejects. Double-spend
+	// authority is preserved: two concurrent same-token distinct events both pass verify, then serialize
+	// at the commit — the loser gets ErrTokenSpent and is rejected pre-store; the same event retried
+	// re-commits idempotently by event ID. INVARIANT: a token is committed only after all reject hooks pass.
 	eventDiagnostics := os.Getenv("STIQ_RELAY_EVENT_DIAGNOSTICS") == "1"
 	relay.RejectEvent = append(relay.RejectEvent,
 		diagnosticRejectHook(eventDiagnostics, "signature", policy.RequireValidSignature),
 		diagnosticRejectHook(eventDiagnostics, "weight", weight.RejectEvent),
-		diagnosticRejectHook(eventDiagnostics, "membership", m.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "membership", m.VerifyEvent),
 		diagnosticRejectHook(eventDiagnostics, "organizer", holder.RejectEvent),
 		diagnosticRejectHook(eventDiagnostics, "ratelimit", limiter.RejectEvent),
 		diagnosticRejectHook(eventDiagnostics, "group", groupGuard.RejectEvent),
+		diagnosticRejectHook(eventDiagnostics, "commit", m.CommitSpend),
 	)
 	enableEventDiagnostics(relay)
 	// Anti-enumeration: discovery (profile/channel) and group queries must be scoped (§3.8).

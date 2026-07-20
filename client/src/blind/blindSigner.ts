@@ -34,6 +34,7 @@ import {tokenCost, getBytesPerToken} from './tokenCost';
 import {TAG_ATTR, TAG_ENC, ENC_NIP44, TAG_KE} from './protocol';
 import {TAG_DOM} from '../contracts';
 import type {EpochWallet} from './wallet';
+import type {DrawPurpose} from './drawExchange';
 
 /**
  * Optional per-event MEDIA routing (Phase 4d, SHIPS DARK). For a media-blob event the router returns
@@ -43,11 +44,22 @@ import type {EpochWallet} from './wallet';
  */
 export type MediaTokenRouter = (unsigned: UnsignedEvent) => {wallet: EpochWallet; domain: string} | null;
 
-/** Thrown when the community is blind but the wallet has no tokens left to spend. */
+/**
+ * Thrown when a blind wallet has no tokens left to spend — feed posting (this file), and (T0.1)
+ * space-write sends (channels/groups/DMs) via AppRuntime.spendSpaceTokens.
+ *
+ * `purpose` records WHICH wallet ran dry (space-write, post, media, …), for a future caller that wants
+ * to distinguish. None does today: EVERY purpose surfaces the exact same calm message below, on
+ * purpose — a raw "out of tokens, draw more" string reaching a user is precisely the bug this class
+ * exists to prevent (F2/F4/B6), so the message can't vary by call site and accidentally regress one of
+ * them. `purpose` is optional so the many pre-existing zero-arg call sites keep compiling unchanged.
+ */
 export class BlindTokensExhausted extends Error {
-  constructor() {
-    super('no posting tokens left — draw more before posting');
+  readonly purpose?: DrawPurpose;
+  constructor(purpose?: DrawPurpose) {
+    super('We couldn’t reach your community — check your connection and try again in a moment.');
     this.name = 'BlindTokensExhausted';
+    this.purpose = purpose;
   }
 }
 

@@ -455,9 +455,13 @@ describe('channel broadcasts split their media — durability and recovery', () 
   afterEach(() => jest.useRealTimers());
 
   it('an empty wallet leaves the broadcast durable + retryable, never lost', async () => {
-    // A broadcast's own signature can't exhaust tokens — but its blobs can, which is the whole reason
-    // it queues on the PendingWrite path at all. The sender must see a failed message with a Retry,
-    // not a message that silently evaporated.
+    // This suite's failure mode is the broadcast's MEDIA: minting blobs (mintMediaBlobs) draws from the
+    // POST wallet independently of the broadcast's own bound-npub signature, and that draw can exhaust
+    // on its own — which is why a broadcast queues on the PendingWrite path even with space_tokens_
+    // required off (T0.2's suite covers the OTHER reason: once that flag is on, the broadcast's own
+    // signature can ALSO exhaust the separate space wallet via spaceTokenTagsFor — see
+    // AppRuntime.groups.test.ts / channel-edit equivalents). Either way the sender must see a failed
+    // message with a Retry, not a message that silently evaporated (F2).
     const ctx = await enrolledWithChannel(newRuntime());
     const wallet = new EpochWallet(ctx.secure, await slotIdFor(ctx.secure, RELAY_A), ISSUER_FP);
     while ((await wallet.count()) > 0) await wallet.spendMany(1);

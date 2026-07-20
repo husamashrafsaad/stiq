@@ -1,11 +1,15 @@
 import {finalizeEvent, generateSecretKey, getPublicKey, getEventHash} from 'nostr-tools/pure';
 import {v2 as nip44} from 'nostr-tools/nip44';
 import {NativeModules} from 'react-native';
-import {bytesToBase64} from '../util/base64';
-import {runTokenDraw, KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE} from './drawExchange';
+import {RSABSSA} from '@cloudflare/blindrsa-ts';
+import {bytesToBase64, base64ToBytes} from '../util/base64';
+import {sha256Hex} from '../util/hash';
+import {utf8ToBytes} from '@noble/hashes/utils.js';
+import {runTokenDraw, resumeTokenDraw, KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, type DrawMarker} from './drawExchange';
 import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import {countLeadingZeroBits} from '../dm/nip13';
 import {MockBlindRsa} from '../onboarding/blindrsa';
+import {RealBlindRsa} from '../onboarding/blindrsaReal';
 import {FakeRelaySocket} from '../nostr/socket.fake';
 import type {Community} from '../onboarding/community';
 
@@ -148,6 +152,66 @@ describe('runTokenDraw', () => {
       // With the mock, finalize passes the sig through and prepared === token.
       expect(result.tokens[0]!.sig[0]).toBe(100);
     }
+  });
+
+  // ── Audit finding #1: the finalize() loop (handleResponse, run the instant the organizer's 9025
+  // lands) must yield a macrotask every FINALIZE_YIELD_EVERY tokens — mirroring the sibling blind()
+  // loop's BLIND_YIELD_EVERY — instead of unblinding a whole batch as one unbroken JS-thread block.
+  it('finalize() yields a macrotask mid-batch (finding #1) without dropping, reordering, or duplicating any token', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    // > FINALIZE_YIELD_EVERY (6) so the loop must yield at least once before finishing the batch.
+    const BATCH = 8;
+
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 7,
+      count: BATCH,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+
+    await tick();
+    socket.simulateOpen();
+    await tick();
+
+    const {subId, request} = readSent(socket);
+    expect(request).toBeDefined();
+    expect(readBlindedCount(org.sk, request)).toBe(BATCH);
+
+    // Only count setTimeout calls made from here on — everything before this point (PoW mining,
+    // the blind() loop's own yields) is irrelevant to the claim under test. A manual monkeypatch
+    // (not jest.spyOn) is used here: this custom RN jest environment's vm-contextified global
+    // doesn't reliably let jest.spyOn intercept calls made from a DIFFERENT module's compiled code
+    // (verified empirically — spyOn saw zero calls despite the yield demonstrably firing and
+    // resuming), whereas a plain reassignment of `global.setTimeout` is a normal property write
+    // every module's lookup honours.
+    const originalSetTimeout = global.setTimeout;
+    const delays: unknown[] = [];
+    global.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      delays.push(ms);
+      return originalSetTimeout(fn as never, ms, ...args);
+    }) as typeof global.setTimeout;
+
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
+    const result = await resultP;
+    global.setTimeout = originalSetTimeout;
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // Correctness first: exactly BATCH tokens, still in the original order, none dropped or
+    // duplicated — the yield must never reorder or skip an item.
+    expect(result.tokens).toHaveLength(BATCH);
+    for (let i = 0; i < BATCH; i++) {
+      expect(result.tokens[i]!.sig[0]).toBe(100 + i); // craftResponse's firstSigByte=100 + index
+    }
+    // The yield actually happened: at least one real 0-delay macrotask hand-back occurred while
+    // finalizing this response — the exact mechanism that lets a queued touch/frame interleave.
+    expect(delays.filter(ms => ms === 0).length).toBeGreaterThanOrEqual(1);
   });
 
   it('mines the request via the async miner (StiqPow absent → JS fallback) with the same shape', async () => {
@@ -769,4 +833,427 @@ describe('runTokenDraw — token domain separation (#3/#4/#29)', () => {
     expect(readReq.credToken).toBe(postReq.credToken);
     expect(readReq.credSig).toBe(postReq.credSig);
   });
+
+  // T1.5/F7: the swk write-gate (hasDomainSepKeys, drawExchange.ts:~471) used to EXCLUDE `post`, so a
+  // domain-sep community missing its dedicated post key silently fell back to blinding under K_enroll
+  // — the organizer signs with K_post, finalize() then fails RFC-9474 verification, and feed posting
+  // bricks with no diagnosis. This section proves: (1) the same gate already protected space-write
+  // (untested until now), and (2) `post` gets the identical protection as of this fix.
+  describe('C5 write-gate (T1.5/F7): missing purpose key under domain-sep fails clean, never mis-blinds', () => {
+    it('space-write purpose + domain-sep community missing swk → errors, never blinds/connects', async () => {
+      const org = organizer();
+      const rec = new RecordingBlindRsa();
+      const domainSepNoSwk: Community = {
+        relayUrl: ONION,
+        issuerPublicKey: 'K_ENROLL',
+        organizerPubkey: org.pub,
+        postIssuerPublicKey: 'K_POST', // proves domain sep is on (at least one OTHER purpose key)
+        // spaceWriteIssuerPublicKey intentionally ABSENT
+      };
+      const result = await runTokenDraw({
+        // A connect that throws proves the gate returns BEFORE any socket is opened / token blinded.
+        connect: () => {
+          throw new Error('write-gate must not open a socket');
+        },
+        attempts: 1,
+        community: domainSepNoSwk,
+        blindRsa: rec,
+        credential,
+        epoch: 1,
+        count: 3,
+        purpose: 'space-write',
+        powDifficulty: 0,
+        timeoutMs: 5_000,
+      });
+      expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite'});
+      expect(rec.blindedUnder).toEqual([]); // nothing was blinded under the enroll/post key
+    });
+
+    it('blinds space-write tokens under K_spacewrite and sends purpose:space-write when swk IS present', async () => {
+      const org = organizer();
+      const socket = new FakeRelaySocket();
+      const rec = new RecordingBlindRsa();
+      const withSwk: Community = {
+        relayUrl: ONION,
+        issuerPublicKey: 'K_ENROLL',
+        organizerPubkey: org.pub,
+        spaceWriteIssuerPublicKey: 'K_SPACEWRITE',
+      };
+      const resultP = runTokenDraw({
+        connect: () => socket,
+        attempts: 1,
+        community: withSwk,
+        blindRsa: rec,
+        credential,
+        epoch: 1,
+        count: 2,
+        purpose: 'space-write',
+        powDifficulty: 0,
+        timeoutMs: 5_000,
+      });
+      await tick();
+      socket.simulateOpen();
+      await tick();
+      const {subId, request} = readSent(socket);
+      expect(rec.blindedUnder).toEqual(['K_SPACEWRITE', 'K_SPACEWRITE']);
+      expect(readPayload(org.sk, request).purpose).toBe('space-write');
+      socket.emitEvent(subId, craftResponse(org.sk, request).event);
+      expect((await resultP).ok).toBe(true);
+    });
+
+    it('F7 FIX: post purpose + domain-sep community missing pk → errors, never blinds/connects (previously excluded)', async () => {
+      // Before T1.5, `post` was explicitly excluded from this gate (`drawPurpose !== 'post'`), so this
+      // exact scenario — domain sep clearly ON (a READ key present) but the dedicated POST key absent —
+      // silently fell back to blinding under K_ENROLL. This test proves the carve-out is gone: the draw
+      // now fails clean, before ever opening a socket or blinding under the wrong key.
+      const org = organizer();
+      const rec = new RecordingBlindRsa();
+      const domainSepNoPk: Community = {
+        relayUrl: ONION,
+        issuerPublicKey: 'K_ENROLL',
+        organizerPubkey: org.pub,
+        readIssuerPublicKey: 'K_READ', // proves domain sep is on (at least one OTHER purpose key)
+        // postIssuerPublicKey intentionally ABSENT — the exact F7 scenario
+      };
+      const result = await runTokenDraw({
+        connect: () => {
+          throw new Error('write-gate must not open a socket');
+        },
+        attempts: 1,
+        community: domainSepNoPk,
+        blindRsa: rec,
+        credential,
+        epoch: 1,
+        count: 3,
+        // purpose omitted → defaults to 'post'
+        powDifficulty: 0,
+        timeoutMs: 5_000,
+      });
+      expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite'});
+      expect(rec.blindedUnder).toEqual([]); // nothing was blinded under the enroll key
+    });
+  });
+});
+
+// F10 (TOKEN_FIXING_PLAN.md T3.1) — durable draw staging: a freshly-blinded, organizer-signed batch
+// otherwise lives only in the JS heap between the 9025 response and wallet.add(). These tests prove
+// (a) the marker onMarker hands the caller carries everything finalize() needs, staged BEFORE the
+// mailbox round-trip, and (b) resumeTokenDraw can recover a batch from that marker alone — including a
+// REAL blind-RSA round trip, so a mistake in reconstructing the RSA blinding state would show up as a
+// failed unblind, not just a type error.
+describe('F10 durable draw staging: onMarker', () => {
+  it('is called with a complete marker BEFORE any socket is opened', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    let connectCalls = 0;
+    let captured: DrawMarker | undefined;
+    const resultP = runTokenDraw({
+      connect: () => {
+        connectCalls++;
+        return socket;
+      },
+      attempts: 1,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 20,
+      count: 2,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+      onMarker: async m => {
+        expect(connectCalls).toBe(0); // staged before the mailbox round-trip, not after
+        captured = m;
+      },
+    });
+
+    await tick();
+    socket.simulateOpen();
+    await tick();
+
+    expect(captured).toBeDefined();
+    const marker = captured!;
+    expect(marker.epoch).toBe(20);
+    expect(marker.purpose).toBe('post');
+    expect(marker.organizerPubkey).toBe(org.pub);
+    expect(marker.credId).toBe(sha256Hex(credential.token)); // matches an independent recomputation
+    expect(marker.requestEvent.kind).toBe(KIND_DRAW_REQUEST);
+    expect(marker.requestEvent.id).toBeTruthy();
+    expect(marker.replyPubkey).toBeTruthy();
+    expect(marker.respConvKey).toBeTruthy();
+    expect(marker.items).toHaveLength(2);
+    for (const item of marker.items) {
+      // Every field finalize() needs: the blinded value, the RSA unblinding secret, the plaintext
+      // token, AND the holder-bound ownership secret — not just the blinded messages (Fable NB-4).
+      expect(typeof item.prepared).toBe('string');
+      expect(typeof item.blinded).toBe('string');
+      expect(typeof item.blindingSecret).toBe('string');
+      expect(typeof item.secret).toBe('string');
+    }
+    // reqHash matches an independent recomputation over the same blinded-array shape the organizer
+    // itself hashes for its dedup key (organizer-server.mjs's reqHash).
+    const expectedReqHash = sha256Hex(utf8ToBytes(JSON.stringify(marker.items.map(i => i.blinded))));
+    expect(marker.reqHash).toBe(expectedReqHash);
+
+    const {subId, request} = readSent(socket);
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
+    expect((await resultP).ok).toBe(true);
+  });
+
+  it('a cap-adjustment rebuild calls onMarker again with the smaller session (overwrite semantics)', async () => {
+    const org = organizer();
+    const sockets: FakeRelaySocket[] = [];
+    const markers: DrawMarker[] = [];
+    const resultP = runTokenDraw({
+      connect: () => {
+        const s = new FakeRelaySocket();
+        sockets.push(s);
+        return s;
+      },
+      attempts: 2,
+      backoffMs: 5,
+      timeoutMs: 5_000,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 21,
+      count: 10,
+      powDifficulty: 0,
+      onMarker: async m => {
+        markers.push(m);
+      },
+    });
+
+    await waitFor(() => sockets.length >= 1);
+    sockets[0]!.simulateOpen();
+    await tick();
+    const {subId: sub0, request: req0} = readSent(sockets[0]!);
+    expect(markers).toHaveLength(1);
+    expect(markers[0]!.items).toHaveLength(10);
+    sockets[0]!.emitEvent(sub0, craftErrorResponse(org.sk, req0, {error: 'epoch token limit reached (100/epoch)', cap: 4}));
+
+    await waitFor(() => sockets.length >= 2);
+    sockets[1]!.simulateOpen();
+    await tick();
+    const {subId: sub1, request: req1} = readSent(sockets[1]!);
+    expect(markers).toHaveLength(2); // rebuilt session staged its OWN marker
+    expect(markers[1]!.items).toHaveLength(4);
+    sockets[1]!.emitEvent(sub1, craftResponse(org.sk, req1, 70).event);
+
+    expect((await resultP).ok).toBe(true);
+  });
+});
+
+describe('F10 durable draw staging: resumeTokenDraw', () => {
+  /** Build a marker via a real (mock-crypto) draw whose original attempt never gets a response —
+   *  models "the process died before the organizer answered" without needing real RSA for tests that
+   *  only care about resumeTokenDraw's outcome plumbing, not the unblind math itself. */
+  async function captureMarker(count = 2): Promise<{marker: DrawMarker; org: ReturnType<typeof organizer>}> {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    let captured: DrawMarker | undefined;
+    const p = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 40,
+      count,
+      powDifficulty: 0,
+      timeoutMs: 20,
+      onMarker: async m => {
+        captured = m;
+      },
+    });
+    await tick();
+    socket.simulateOpen();
+    const result = await p; // no response ever delivered → times out fast
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.timedOut).toBe(true);
+    return {marker: captured!, org};
+  }
+
+  it('a fatal organizer rejection resolves WITHOUT timedOut — the caller should clear the marker', async () => {
+    const {marker, org} = await captureMarker();
+    const socket = new FakeRelaySocket();
+    const resumeP = resumeTokenDraw(marker, {
+      connect: () => socket,
+      blindRsa: new MockBlindRsa(),
+      attempts: 2,
+      backoffMs: 5,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {subId, request} = readSent(socket);
+    expect(request.id).toBe(marker.requestEvent.id); // byte-identical replay of the original request
+    socket.emitEvent(subId, craftErrorResponse(org.sk, request, {error: 'invalid membership credential'}));
+
+    const result = await resumeP;
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.timedOut).toBeFalsy();
+      expect(result.error).toContain('invalid membership credential');
+    }
+  });
+
+  it('a cap response resolves WITHOUT timedOut (never charged — safe to abandon)', async () => {
+    const {marker, org} = await captureMarker();
+    const socket = new FakeRelaySocket();
+    const resumeP = resumeTokenDraw(marker, {
+      connect: () => socket,
+      blindRsa: new MockBlindRsa(),
+      attempts: 2,
+      backoffMs: 5,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {subId, request} = readSent(socket);
+    socket.emitEvent(subId, craftErrorResponse(org.sk, request, {error: 'epoch token limit reached (0/epoch)', cap: 0}));
+
+    const result = await resumeP;
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.timedOut).toBeFalsy();
+      expect(result.error).toContain('cap');
+    }
+  });
+
+  it('exhausting every attempt with no answer resolves timedOut:true — the caller must KEEP the marker', async () => {
+    const {marker} = await captureMarker();
+    const socket = new FakeRelaySocket();
+    const result = await resumeTokenDraw(marker, {
+      connect: () => socket,
+      blindRsa: new MockBlindRsa(),
+      attempts: 1,
+      timeoutMs: 20,
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.timedOut).toBe(true);
+  });
+
+  it('recovers a response the organizer already stored, on a fresh socket with the replayed request', async () => {
+    // Mirrors the existing "recovers a response the organizer already stored" runTokenDraw test, but
+    // for the COLD-START path: the marker alone (no in-memory session) must be enough to re-subscribe
+    // with the same reply key and finalize the already-stored 9025.
+    const {marker, org} = await captureMarker(3);
+    const socket = new FakeRelaySocket();
+    const resumeP = resumeTokenDraw(marker, {
+      connect: () => socket,
+      blindRsa: new MockBlindRsa(),
+      attempts: 1,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {subId, request} = readSent(socket);
+    expect(request.id).toBe(marker.requestEvent.id);
+    socket.emitEvent(subId, craftResponse(org.sk, request, 33).event);
+
+    const result = await resumeP;
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.tokens).toHaveLength(3);
+      expect(result.tokens[0]!.sig[0]).toBe(33);
+    }
+  });
+
+  it('REAL blind-RSA round trip: a resumed draw finalizes a batch the organizer signs for real, after a fresh restart (no shared in-memory state)', async () => {
+    // The critical correctness test: if rebuildState() reconstructed the wrong RSA blinding state
+    // (inv / imported public key / prepared message) from the marker alone, blindrsa-ts's finalize()
+    // internally re-verifies the unblinded signature (RSASSA-PSS-VERIFY) and THROWS — so a passing
+    // result here is proof the marker carries everything needed to unblind, not just that the code
+    // compiles.
+    const org = organizer();
+    const suite = RSABSSA.SHA384.PSS.Deterministic();
+    const kp = (await crypto.subtle.generateKey(
+      {name: 'RSA-PSS', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-384'},
+      true,
+      ['sign', 'verify'],
+    )) as CryptoKeyPair;
+    const issuerPubB64 = bytesToBase64(new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey)));
+    const realCommunity: Community = {relayUrl: ONION, issuerPublicKey: issuerPubB64, organizerPubkey: org.pub};
+
+    let captured: DrawMarker | undefined;
+    const firstSocket = new FakeRelaySocket();
+    const firstAttempt = runTokenDraw({
+      connect: () => firstSocket,
+      attempts: 1,
+      community: realCommunity,
+      blindRsa: new RealBlindRsa(),
+      credential,
+      epoch: 30,
+      count: 3,
+      powDifficulty: 0,
+      timeoutMs: 30, // nobody ever answers this original attempt — models the kill
+      onMarker: async m => {
+        captured = m;
+      },
+    });
+    // Real WebCrypto RSA blinding (x3) + key import can take longer than a couple of microtask ticks,
+    // so poll rather than assume a fixed number of ticks is enough — simulateOpen() is safe to call
+    // before onOpen() is even registered (FakeRelaySocket latches `isOpen` and fires on registration).
+    firstSocket.simulateOpen();
+    await waitFor(() => firstSocket.sent.length > 0, 10_000);
+    const first = readSent(firstSocket);
+    expect(first.request).toBeDefined();
+
+    const firstResult = await firstAttempt;
+    expect(firstResult.ok).toBe(false);
+    if (!firstResult.ok) expect(firstResult.timedOut).toBe(true);
+    expect(captured).toBeDefined();
+
+    // "Cold start": resume from the persisted marker on a FRESH socket + a FRESH RealBlindRsa instance
+    // (a brand new instance, with its own empty importedKeys cache — proving nothing carried over
+    // except what the marker itself contains).
+    const secondSocket = new FakeRelaySocket();
+    const resumeP = resumeTokenDraw(captured!, {
+      connect: () => secondSocket,
+      blindRsa: new RealBlindRsa(),
+      attempts: 1,
+      timeoutMs: 5_000,
+    });
+    secondSocket.simulateOpen();
+    await waitFor(() => secondSocket.sent.length > 0, 10_000);
+    const second = readSent(secondSocket);
+    expect(second.request.id).toBe(first.request.id); // byte-identical replay — the organizer's own
+    // reqHash/event-id dedupe means this never re-charges the epoch quota.
+
+    // The organizer blind-signs the (replayed) request for real.
+    const reqConvKey = nip44.utils.getConversationKey(org.sk, second.request.pubkey);
+    const payload = JSON.parse(nip44.decrypt(second.request.content, reqConvKey)) as {
+      blinded: string[];
+      replyPubkey: string;
+    };
+    const sigs: string[] = [];
+    for (const b of payload.blinded) {
+      const sig = await suite.blindSign(kp.privateKey, base64ToBytes(b));
+      sigs.push(bytesToBase64(sig));
+    }
+    const respConvKey = nip44.utils.getConversationKey(org.sk, payload.replyPubkey);
+    const responseEvent = finalizeEvent(
+      {
+        kind: KIND_DRAW_RESPONSE,
+        created_at: Math.floor(Date.now() / 1000),
+        tags: [['p', payload.replyPubkey]],
+        content: nip44.encrypt(JSON.stringify({sigs}), respConvKey),
+      },
+      org.sk,
+    );
+    secondSocket.emitEvent(second.subId, responseEvent);
+
+    const resumed = await resumeP;
+    expect(resumed.ok).toBe(true);
+    if (resumed.ok) {
+      expect(resumed.tokens).toHaveLength(3);
+      for (const t of resumed.tokens) {
+        // A full 2048-bit RSA signature that passed finalize()'s internal PSS verification.
+        expect(t.sig.length).toBe(256);
+      }
+    }
+  }, 20000);
 });

@@ -26,6 +26,7 @@ import type {GroupMeta} from '../groups';
 import type {LogOffer} from '../logOffer';
 import type {PostInteractions} from '../interactions';
 import type {SendStatus} from '../../nostr/outbox';
+import {calmRejection} from '../../feed/rejectionMessages';
 import type {GradientSpec} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
@@ -427,9 +428,11 @@ const MessageItem = React.memo(function MessageItem({
   pinnedExpanded?: boolean;
   /** Toggle the pinned-bar expand/collapse. */
   onTogglePinExpand?: () => void;
-  /** Optimistic send status (broadcast/private-channel posts only; parity with ChannelView). */
+  /** Optimistic send status — broadcast/private-channel posts (BroadcastCard's SendProgress) AND
+   *  plain group-chat bubbles (T0.4: the ✕/reason/Retry/Cancel block below). */
   status?: SendStatus;
-  /** Relay's rejection reason (shown as muted subtext under "failed"). */
+  /** Relay rejection reason, or (T0.3) the calm exhaustion reason from a sign-time compose placeholder
+   *  — shown as muted subtext under "failed" on both surfaces above. */
   reason?: string;
   onRetry?: () => void;
   onCancel?: () => void;
@@ -504,8 +507,20 @@ const MessageItem = React.memo(function MessageItem({
   // outbox is tracking this message (the sender's fresh optimistic write); relay history has none.
   const statusIcon =
     status === 'sending' || status === 'accepted' ? '·' :
-    status === 'failed' || status === 'rejected' ? '✕' :
     status === 'confirmed' ? '✓' : '';
+  // T0.4: a failed/rejected group send now shows WHY + Retry/Cancel (copies DmBubble's pattern) —
+  // previously this bubble rendered only a bare, unexplained "✕" with no tap target at all, so a
+  // relay-rejected or token-exhausted message was stuck forever with a fully-capable backend retry
+  // (AppRuntime.retry) sitting unreachable. The raw reason is mapped to calm copy at render time
+  // (calmRejection), matching how SendProgress/DmBubble surface Outbox.reasons()/the awaitingSign
+  // reason (T0.3). Retry is offered only for 'failed' (a permanent 'rejected' re-earns the same "no" —
+  // see SendProgress's doc); Cancel is offered for either, mirroring BroadcastCard's authored-card path.
+  const failed = status === 'failed' || status === 'rejected';
+  const failReason = (() => {
+    if (!failed || !reason) return '';
+    const calm = calmRejection(reason);
+    return [calm.text, calm.nextStep].filter(Boolean).join(' ');
+  })();
   return (
     <SwipeToReply onReply={onReply ?? (() => {})} enabled={!!onReply}>
     <View style={s.msgBubble}>
@@ -524,10 +539,27 @@ const MessageItem = React.memo(function MessageItem({
         onOpenNostrPost={onOpenRef}
         onOpenInviteLink={onOpenInviteLink}
       />
-      {isMine && statusIcon ? (
-        <Text style={[s.msgStatus, (status === 'failed' || status === 'rejected') && s.msgStatusFailed]}>
-          {statusIcon}
-        </Text>
+      {isMine && failed ? (
+        <View style={s.failedBlock}>
+          <View style={s.failedRow}>
+            <Text style={s.msgStatusFailed} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕ failed</Text>
+            {status === 'failed' && onRetry ? (
+              <Pressable onPress={onRetry} hitSlop={8} accessibilityRole="button" accessibilityLabel="retry-message">
+                <Text style={s.retryLink} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Retry</Text>
+              </Pressable>
+            ) : null}
+            {onCancel ? (
+              <Pressable onPress={onCancel} hitSlop={8} accessibilityRole="button" accessibilityLabel="cancel-message">
+                <Text style={s.cancelLink} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
+              </Pressable>
+            ) : null}
+          </View>
+          {failReason ? (
+            <Text style={s.failReason} numberOfLines={2} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{failReason}</Text>
+          ) : null}
+        </View>
+      ) : isMine && statusIcon ? (
+        <Text style={s.msgStatus}>{statusIcon}</Text>
       ) : null}
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <Pressable style={s.actionBackdrop} onPress={() => setMenuOpen(false)} />
@@ -1829,7 +1861,15 @@ const s = StyleSheet.create({
   msgBubble: {marginVertical: 4, paddingHorizontal: space.md},
   // Delivery glyph under the user's own group-chat bubble — mirrors the DM bubble's status style.
   msgStatus: {alignSelf: 'flex-end', fontSize: 10, color: colors.textMuted, marginTop: 1, marginRight: 2},
-  msgStatusFailed: {color: colors.danger},
+  // T0.4: failed/rejected block — "✕ failed" + Retry/Cancel + calm reason, mirroring DmBubble's
+  // failedBlock/failedRow/statusFailed/retryLink/failReason exactly (+ a Cancel link DmBubble has no
+  // equivalent for, styled like SendProgress's muted Cancel).
+  msgStatusFailed: {color: colors.danger, fontSize: 11, fontWeight: weight.bold},
+  failedBlock: {alignSelf: 'flex-end', alignItems: 'flex-end', maxWidth: '82%', marginTop: 1, marginRight: 2},
+  failedRow: {flexDirection: 'row', alignItems: 'center'},
+  retryLink: {color: colors.accent, fontSize: 11, fontWeight: weight.bold, marginLeft: 10},
+  cancelLink: {color: colors.textMuted, fontSize: 11, fontWeight: weight.semibold, marginLeft: 10},
+  failReason: {color: colors.textMuted, fontSize: 10, textAlign: 'right', marginTop: 1},
   // Reply rows (kept lightweight; the card/bubble visuals come from the shared primitives).
   msgHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8, marginLeft: 2},
   msgTime: {color: colors.textMuted, fontSize: typeScale.micro, marginLeft: 'auto'},
