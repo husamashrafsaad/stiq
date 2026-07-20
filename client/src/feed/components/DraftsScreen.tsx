@@ -43,6 +43,8 @@ export interface DraftsScreenProps {
   onDelete: (id: string) => void;
   /** Persist a duplicated draft to the store. */
   onDuplicate?: (draft: Draft) => void;
+  /** Save this draft to the embed picker as a self-contained `stiq:draft:` token (share it as an embed). */
+  onSaveEmbed?: (draft: Draft) => void;
 }
 
 const FILTERS: {key: Filter; label: string}[] = [
@@ -71,6 +73,7 @@ export function DraftsScreen({
   onOpen,
   onDelete,
   onDuplicate,
+  onSaveEmbed,
 }: DraftsScreenProps): React.JSX.Element {
   const labels = useMemo(() => normalizeLabels(labelsProp) ?? DEFAULT_LABELS, [labelsProp]);
   // Local, optimistic copy so delete can animate + be undone before it commits to the store.
@@ -218,6 +221,11 @@ export function DraftsScreen({
               <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) duplicate(d); }}>
                 <Text style={s.sheetItemText}>Duplicate</Text>
               </Pressable>
+              {onSaveEmbed && (
+                <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onSaveEmbed(d); }}>
+                  <Text style={s.sheetItemText}>Save to embed</Text>
+                </Pressable>
+              )}
               <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) deleteDraft(d); }}>
                 <Text style={[s.sheetItemText, s.sheetDanger]}>Delete draft</Text>
               </Pressable>

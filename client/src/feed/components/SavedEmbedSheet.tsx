@@ -7,14 +7,14 @@
  * `getSummary` to show the referenced post's name/snippet; without it, rows show a generic title.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {colors, weight} from '../../ui/theme';
 import {decodeNameHeader} from '../../profile/displayName';
 import {
   ensureSavedEmbedsLoaded,
   listSavedEmbeds,
-  savedEmbedLabel,
-  spaceEmbedLabel,
+  savedEmbedIsPrivate,
+  savedEmbedRowLabel,
   type SavedEmbed,
 } from '../../channels/savedEmbeds';
 
@@ -35,6 +35,23 @@ export function SavedEmbedSheet({
   useEffect(() => { void ensureSavedEmbedsLoaded().then(() => setVer(v => v + 1)); }, []);
   const saved: SavedEmbed[] = listSavedEmbeds().slice();
 
+  // A private-sourced embed (a post from a private space) carries its content wherever it's inserted —
+  // confirm before handing it to the composer, so private content is never leaked by a stray tap.
+  const pick = (item: SavedEmbed): void => {
+    if (savedEmbedIsPrivate(item)) {
+      Alert.alert(
+        'Embed from a private space?',
+        'This post is from a private space. Its content travels inside the embed — anyone who can see where you post it will be able to read it.',
+        [
+          {text: 'Cancel', style: 'cancel'},
+          {text: 'Insert anyway', style: 'destructive', onPress: () => onPick(item)},
+        ],
+      );
+      return;
+    }
+    onPick(item);
+  };
+
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <Pressable style={s.scrim} onPress={onClose} />
@@ -49,20 +66,25 @@ export function SavedEmbedSheet({
           ) : (
             <ScrollView style={s.list}>
               {saved.map(item => {
-                // A SPACE embed (channel/private group) and an EVENT embed render as label + name
-                // rows, no post snippet — getSummary resolves post ids, not coordinates.
-                const isSpace = item.kind === 30311 || item.kind === 39000;
-                const isEvent = item.kind === 31923;
-                const summary = isSpace || isEvent ? undefined : getSummary?.(item.id);
-                const label = isSpace ? spaceEmbedLabel(item.kind!, item.private) : isEvent ? 'EVENT' : savedEmbedLabel(item);
-                const title = isSpace
+                // SPACE (channel/private group), EVENT, DRAFT, and PRIVATE-POST embeds are all
+                // self-contained rows (label + carried name) — getSummary resolves post ids, not
+                // coordinates/tokens, so it only enriches a plain referenced post.
+                const isSelfContained =
+                  item.kind === 30311 || item.kind === 39000 || item.kind === 31923 || !!item.draftToken || !!item.msgToken;
+                const summary = isSelfContained ? undefined : getSummary?.(item.id);
+                const label = savedEmbedRowLabel(item);
+                const title = item.draftToken
+                  ? item.name?.trim() || 'Untitled draft'
+                  : item.msgToken
+                  ? item.name?.trim() || 'Private post'
+                  : item.kind === 30311 || item.kind === 39000
                   ? item.name?.trim() || 'Saved space'
-                  : isEvent
+                  : item.kind === 31923
                   ? item.name?.trim() || 'Saved event'
                   : summary?.name?.trim() || 'Saved post';
-                const snippet = isSpace || isEvent ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                const snippet = isSelfContained ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                 return (
-                  <Pressable key={item.id} style={s.row} onPress={() => onPick(item)}>
+                  <Pressable key={item.id} style={s.row} onPress={() => pick(item)}>
                     <Text style={s.rowLabel}>{label}</Text>
                     <Text style={s.rowTitle} numberOfLines={1}>{title}</Text>
                     {snippet ? <Text style={s.rowSnippet} numberOfLines={2}>{snippet}</Text> : null}

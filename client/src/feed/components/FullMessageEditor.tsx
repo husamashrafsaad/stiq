@@ -11,6 +11,7 @@
  */
 import React, {useMemo, useRef, useState} from 'react';
 import {
+  Alert,
   Dimensions,
   Modal,
   Pressable,
@@ -49,6 +50,8 @@ export interface FullMessageEditorEmbed {
    * `savedEmbedUri(item)` (equivalent to the previous `nostr:nevent…` behaviour).
    */
   uri?: string;
+  /** Private CONTENT (a post carried out of a private space) — insert asks to confirm first. */
+  private?: boolean;
 }
 
 export function FullMessageEditor({
@@ -116,8 +119,21 @@ export function FullMessageEditor({
     // A SPACE row carries its precomputed `stiq:space:…` token (the row builder is the only one with
     // the full SavedEmbed — kind/name/gradient — needed to encode it); a plain post falls back to the
     // existing savedEmbedUri(nevent) path.
-    edRef.current?.insertToken(item.uri ?? savedEmbedUri(item));
+    const uri = item.uri ?? savedEmbedUri(item);
     setSavedOpen(false);
+    // A private-sourced post carries its content wherever it's inserted — confirm first.
+    if (item.private) {
+      Alert.alert(
+        'Embed from a private space?',
+        'This post is from a private space. Its content travels inside the embed — anyone who can see where you post it will be able to read it.',
+        [
+          {text: 'Cancel', style: 'cancel'},
+          {text: 'Insert anyway', style: 'destructive', onPress: () => edRef.current?.insertToken(uri)},
+        ],
+      );
+      return;
+    }
+    edRef.current?.insertToken(uri);
   };
 
   const canSend = value.trim().length > 0;

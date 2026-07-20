@@ -75,14 +75,22 @@ import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {CreateChannel} from '../../channels/components/CreateChannel';
 import {GroupView} from '../../channels/components/GroupView';
 import {parseSpaceEmbed, encodeSpaceEmbed} from '../../channels/spaceEmbed';
+import {parseMsgEmbed} from '../../channels/msgEmbed';
+import {parseDraftEmbed, encodeDraftEmbed, draftBodyWouldTrim} from '../../feed/draftEmbed';
 import {
   ensureSavedEmbedsLoaded,
+  isEmbedSaved,
   listSavedEmbeds,
   removeEmbed,
   saveChannelEmbed,
+  saveDraftEmbed,
+  savedEmbedIsPrivate,
+  savedEmbedRowLabel,
+  saveMessageEmbed,
   savedEmbedUri,
   saveSpaceEmbed,
 } from '../../channels/savedEmbeds';
+import {EmbedReader, type EmbedReaderTarget} from '../../feed/components/EmbedReader';
 import {parseEventEmbed} from '../../events/eventEmbed';
 import {EventDetailHost} from '../../events/components/EventDetailHost';
 import {EventsOrganizerHost} from '../../events/components/EventsOrganizerHost';
@@ -875,6 +883,11 @@ export function MainScreen({
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
   /** The open event detail's 31923 coordinate (embed tap / reminder tap / organizer preview). */
   const [openEventCoord, setOpenEventCoord] = useState<string | null>(null);
+  // The open read-only embed (a draft or a private-space post shared as an embed). Opened by
+  // openEmbedTarget when its card is tapped; `readerSavedToken` reflects a just-saved onward-copy so
+  // the reader's action can flip to "Saved ✓" without a store re-read.
+  const [embedReader, setEmbedReader] = useState<EmbedReaderTarget | null>(null);
+  const [readerSavedToken, setReaderSavedToken] = useState<string | null>(null);
   /** The Events — Organizer flow (reached from Settings). */
   const [eventsOrgOpen, setEventsOrgOpen] = useState(false);
   /** The live-derived notification center (bell). Items are snapshotted at open time. */
@@ -1282,6 +1295,20 @@ export function MainScreen({
     const pushIfOrigin = (target: NavDestination): void => {
       if (origin) pushNavOriginRef.current(origin, target);
     };
+
+    // Self-contained `stiq:draft:…` (unpublished writing) and `stiq:msg:…` (a decrypted snapshot of a
+    // PRIVATE-space post) tokens resolve FIRST and open the read-only EmbedReader overlay — neither has
+    // a published event to navigate to, so they can never be found by the store-scanning fallback below.
+    const draftRef = parseDraftEmbed(id);
+    if (draftRef) {
+      setEmbedReader({token: id, draft: draftRef});
+      return;
+    }
+    const msgRef = parseMsgEmbed(id);
+    if (msgRef) {
+      setEmbedReader({token: id, msg: msgRef});
+      return;
+    }
 
     // Self-contained `stiq:event:…` tokens (event cards) resolve FIRST for the same reason as
     // spaces below: they never appear in any store the fallback logic scans. A raw 31923
@@ -1789,15 +1816,67 @@ export function MainScreen({
     () =>
       !composerOpen
         ? []
-        : listSavedEmbeds()
-            .filter(it => it.kind === 31923 && !!it.eventToken)
-            .map(it => ({id: it.id, label: 'EVENT', title: it.name?.trim() || 'Saved event', uri: savedEmbedUri(it)})),
+        : // Every saved embed is offered here — posts/comments, public channel posts, spaces, events,
+          // private-space posts, and drafts — so the feed composer can embed anything the user saved,
+          // not just event cards. Each carries `private` so the composer confirms before inserting a
+          // private-sourced token (its content travels with it).
+          listSavedEmbeds().map(it => ({
+            id: it.id,
+            label: savedEmbedRowLabel(it),
+            title: it.name?.trim() || (it.draftToken ? 'Untitled draft' : it.msgToken ? 'Private post' : 'Saved post'),
+            uri: savedEmbedUri(it),
+            private: savedEmbedIsPrivate(it),
+          })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [composerOpen, savedEmbedsVersion],
   );
   const removeSavedEmbedToken = useCallback((id: string): void => {
     void removeEmbed(id).then(() => setSavedEmbedsVersion(v => v + 1)).catch(() => {});
   }, []);
+  // Save a read-only embed (draft / private-space post) onward into the viewer's OWN embed picker —
+  // the token is self-contained, so this is just storing it verbatim keyed by the token itself.
+  const saveReaderEmbedOnward = useCallback((t: EmbedReaderTarget): void => {
+    const savedAt = Math.floor(Date.now() / 1000);
+    const done = (): void => { setReaderSavedToken(t.token); setSavedEmbedsVersion(v => v + 1); };
+    if (t.draft) {
+      void saveDraftEmbed({token: t.token, title: t.draft.title, author: t.draft.author}, savedAt).then(done).catch(() => {});
+    } else if (t.msg) {
+      void saveMessageEmbed(
+        {id: t.token, token: t.token, author: t.msg.author, kind: t.msg.kind, name: t.msg.name},
+        savedAt,
+      ).then(done).catch(() => {});
+    }
+  }, []);
+  // Save a DRAFT to the embed picker (the author sharing their own unpublished writing). Encodes a
+  // self-contained `stiq:draft:` token carrying the author's identity; a long draft is trimmed to fit
+  // a post, so we confirm first (the full draft always stays in the Drafts list untouched).
+  const saveDraftAsEmbed = useCallback((draft: Draft): void => {
+    const author = currentUserPubkey ?? undefined;
+    const token = encodeDraftEmbed({
+      title: draft.title,
+      body: draft.content,
+      tags: draft.tags,
+      label: draft.label,
+      contentWarning: draft.contentWarning,
+      author,
+      authorName: author ? onGetProfile?.(author)?.name : undefined,
+      authorGradient: myGradient,
+    });
+    const commit = (): void => {
+      void saveDraftEmbed({token, title: draft.title, author}, Math.floor(Date.now() / 1000))
+        .then(() => setSavedEmbedsVersion(v => v + 1))
+        .catch(() => {});
+    };
+    if (draftBodyWouldTrim(draft.content)) {
+      Alert.alert(
+        'Long draft',
+        'This draft is long — the embed will carry a trimmed copy so it fits inside a post. The full draft stays saved in your Drafts.',
+        [{text: 'Cancel', style: 'cancel'}, {text: 'Save embed', onPress: commit}],
+      );
+    } else {
+      commit();
+    }
+  }, [currentUserPubkey, myGradient, onGetProfile]);
   // Phone book = everyone you can recognise: people you DM, channel owners, and group members —
   // deduped by pubkey, you excluded (bech32 encode + profile store scan per contact + a group-member
   // store scan per group). Extracted so it feeds BOTH the NewMessageScreen memo (below) and the
@@ -2527,7 +2606,17 @@ export function MainScreen({
           void draftStore?.save(copy);
           setDraftList(list => [copy, ...list]);
         }}
+        onSaveEmbed={saveDraftAsEmbed}
       />}
+
+      {/* ── Read-only embed reader — a draft or a private-space post shared as an embed. Opened from
+          any embed card tap (openEmbedTarget); a viewer can save it onward to their own picker. ── */}
+      <EmbedReader
+        target={embedReader}
+        onClose={() => setEmbedReader(null)}
+        onSaveEmbed={saveReaderEmbedOnward}
+        saved={!!embedReader && (readerSavedToken === embedReader.token || isEmbedSaved(embedReader.token))}
+      />
 
       {/* ── Events surface — the viewer's event detail (embed tap / reminder tap / preview) and
           the Events — Organizer flow (reached from Settings). Both are always-mounted Modals with

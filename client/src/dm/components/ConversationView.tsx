@@ -10,7 +10,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, FlatList, Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {decodeNameHeader} from '../../profile/displayName';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedLabel, savedEmbedUri, spaceEmbedLabel, type SavedEmbed} from '../../channels/savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedIsPrivate, savedEmbedUri, toSavedEmbedRow, type SavedEmbed} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {blockPeer, unblockPeer, useBlocklist} from '../blocklist';
 import type {Conversation} from '../conversations';
@@ -169,45 +169,30 @@ export function ConversationView({
   // Refresh the saved list whenever the picker opens (it may have changed since mount).
   useEffect(() => { if (savedOpen) setSaved(listSavedEmbeds().slice()); }, [savedOpen]);
   const embedSaved = (item: SavedEmbed): void => {
-    setPendingEmbed(savedEmbedUri(item));
     setSavedOpen(false);
+    // A private-content embed (a post from a private space) confirms first — it travels with its text.
+    if (savedEmbedIsPrivate(item)) {
+      Alert.alert(
+        'Embed from a private space?',
+        'This post is from a private space. Its content travels inside the embed — anyone who can see where you post it will be able to read it.',
+        [
+          {text: 'Cancel', style: 'cancel'},
+          {text: 'Insert anyway', style: 'destructive', onPress: () => setPendingEmbed(savedEmbedUri(item))},
+        ],
+      );
+      return;
+    }
+    setPendingEmbed(savedEmbedUri(item));
   };
-  // The saved posts, shaped for the full editor's embed picker (`+` → Expand to editor).
+  // The saved posts, shaped for the full editor's embed picker (`+` → Expand to editor). One shared
+  // row builder handles every embed kind (post, space, event, private-space post, draft) identically.
   const editorEmbeds: FullMessageEditorEmbed[] = useMemo(
-    () => saved.map(item => {
-      // A SPACE embed (channel/private group) renders as a channel-card row — label/name only, no
-      // post snippet — and carries its precomputed stiq:space token (name isn't recoverable from
-      // lookupEvent, which resolves post ids, not space coordinates).
-      if (item.kind === 30311 || item.kind === 39000) {
-        return {
-          id: item.id,
-          pubkey: item.pubkey,
-          label: spaceEmbedLabel(item.kind, item.private),
-          title: item.name?.trim() || 'Saved space',
-          snippet: '',
-          uri: savedEmbedUri(item),
-        };
-      }
-      // An EVENT embed row: label + title, carrying its stored stiq:event token verbatim.
-      if (item.kind === 31923) {
-        return {
-          id: item.id,
-          pubkey: item.pubkey,
-          label: 'EVENT',
-          title: item.name?.trim() || 'Saved event',
-          snippet: '',
-          uri: savedEmbedUri(item),
-        };
-      }
-      const summary = lookupEvent?.(item.id);
-      return {
-        id: item.id,
-        pubkey: item.pubkey,
-        label: savedEmbedLabel(item),
-        title: summary?.name?.trim() || 'Saved post',
-        snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
-      };
-    }),
+    () =>
+      saved.map(item => {
+        const selfContained =
+          item.kind === 30311 || item.kind === 39000 || item.kind === 31923 || !!item.draftToken || !!item.msgToken;
+        return toSavedEmbedRow(item, selfContained ? undefined : lookupEvent?.(item.id));
+      }),
     [saved, lookupEvent],
   );
   const muteId = dmMuteId(conversation.peer);
@@ -430,18 +415,14 @@ export function ConversationView({
             ) : (
               <ScrollView style={s.savedList}>
                 {saved.map(item => {
-                  // A SPACE embed renders as a channel-card row (label + name, no snippet —
-                  // lookupEvent resolves post ids, not space coordinates).
-                  const isSpace = item.kind === 30311 || item.kind === 39000;
-                  const summary = isSpace ? undefined : lookupEvent?.(item.id);
-                  const label = isSpace ? spaceEmbedLabel(item.kind!, item.private) : savedEmbedLabel(item);
-                  const title = isSpace ? (item.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
-                  const snippet = isSpace ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                  const selfContained =
+                    item.kind === 30311 || item.kind === 39000 || item.kind === 31923 || !!item.draftToken || !!item.msgToken;
+                  const row = toSavedEmbedRow(item, selfContained ? undefined : lookupEvent?.(item.id));
                   return (
-                    <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)} accessibilityRole="button" accessibilityLabel={`${title}, tap to embed`}>
-                      <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
-                      <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{title}</Text>
-                      {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{snippet}</Text> : null}
+                    <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)} accessibilityRole="button" accessibilityLabel={`${row.title}, tap to embed`}>
+                      <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.label}</Text>
+                      <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.title}</Text>
+                      {row.snippet ? <Text style={s.savedRowSnippet} numberOfLines={2} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.snippet}</Text> : null}
                     </Pressable>
                   );
                 })}

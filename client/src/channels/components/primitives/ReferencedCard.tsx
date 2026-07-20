@@ -10,10 +10,12 @@ import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
 import {safeNpubEncode, shortenNpub} from '../../../util/npub';
 import {paragraphAlign} from '../../../ui/textDirection';
-import {embedFromSummary, embedFromSpaceRef, embedFromInviteLink} from '../../../feed/components/RefEmbed';
+import {RefEmbed, embedFromSummary, embedFromSpaceRef, embedFromInviteLink, embedFromMsgRef, embedFromDraftRef} from '../../../feed/components/RefEmbed';
 import {colors, ctType, ctTracking, ctWeight, ctRadius, ctAvatar, ctSpace, DENSE_MAX_FONT_SCALE} from '../../tokens';
 import {npubFor, shortNpub} from './format';
 import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../../spaceEmbed';
+import {MSG_EMBED_PREFIX, parseMsgEmbed} from '../../msgEmbed';
+import {DRAFT_EMBED_PREFIX, parseDraftEmbed} from '../../../feed/draftEmbed';
 import {parseInviteLink} from '../../invite';
 import {spaceCtaFor} from '../../spaceCta';
 import {EVENT_EMBED_PREFIX, parseEventEmbed} from '../../../events/eventEmbed';
@@ -131,6 +133,19 @@ export function ReferencedCard({
         {cta ? <Text style={s.cta}>{cta}</Text> : null}
       </Pressable>
     );
+  }
+  // A `stiq:draft:…` (unpublished writing) or `stiq:msg:…` (decrypted snapshot of a PRIVATE post)
+  // token is SELF-CONTAINED — render the shared referenced-card offline and hand the RAW token to
+  // onOpenRef so the host opens the read view. Malformed → nothing (untrusted body content).
+  if (uri.startsWith(DRAFT_EMBED_PREFIX)) {
+    const draftRef = parseDraftEmbed(uri);
+    if (!draftRef) return null;
+    return <RefEmbed view={embedFromDraftRef(draftRef)} onPress={onOpenRef ? () => onOpenRef(uri) : undefined} />;
+  }
+  if (uri.startsWith(MSG_EMBED_PREFIX)) {
+    const msgRef = parseMsgEmbed(uri);
+    if (!msgRef) return null;
+    return <RefEmbed view={embedFromMsgRef(msgRef)} onPress={onOpenRef ? () => onOpenRef(uri) : undefined} />;
   }
   const ref = decodeRef(uri);
   // Resolve by direct id (nevent/note) when present, else by the full URI so addressable `naddr`
