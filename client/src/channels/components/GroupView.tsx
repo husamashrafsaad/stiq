@@ -33,14 +33,15 @@ import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
-import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, shortNpub, referencedLabel} from './primitives';
+import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, shortNpub} from './primitives';
 import {shortenNpub} from '../../util/npub';
 import {relTimeShort} from '../../ui/relTime';
 import type {Contact} from './NewMessageScreen';
 import {BroadcastCard} from './BroadcastCard';
 import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
 import {EditChannelModal} from './EditChannelModal';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveEmbed, removeEmbed, nostrLinkForEvent, savedEmbedUri, spaceEmbedLabel, type SavedEmbed} from '../savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveMessageEmbed, removeEmbed, nostrLinkForEvent, savedEmbedUri, savedEmbedIsPrivate, toSavedEmbedRow, type SavedEmbed} from '../savedEmbeds';
+import {encodeMsgEmbed} from '../msgEmbed';
 
 /** Stable empty reaction-palette — a module constant so it never changes identity across renders
  * (keeps the reaction-tally useMemo dependencies stable). An unconfigured space has NO one-tap
@@ -790,51 +791,33 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   // the module-level saved-embeds cache synchronously, and the bump forces a re-read after load.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const savedEmbeds: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVersion]);
+  // One shared row builder (toSavedEmbedRow) shapes every saved embed — post, public channel post,
+  // space, event, private-space post, and draft — so a new embed kind is handled identically here and
+  // in the feed/DM/comment composers. A self-contained embed carries its own token; a plain post
+  // resolves its name/snippet via onLookupEvent (which keys on post ids, not coordinates/tokens).
   const editorEmbeds: ChannelEditorEmbed[] = useMemo(
-    () => savedEmbeds.map(it => {
-      // A SPACE embed (channel/private group) renders as a channel-card row — label/name only, no
-      // post snippet — and carries its precomputed stiq:space token (name isn't recoverable from
-      // onLookupEvent, which resolves post ids, not space coordinates).
-      if (it.kind === 30311 || it.kind === 39000) {
-        return {
-          id: it.id,
-          pubkey: it.pubkey,
-          label: spaceEmbedLabel(it.kind, it.private),
-          title: it.name?.trim() || 'Saved space',
-          snippet: '',
-          uri: savedEmbedUri(it),
-        };
-      }
-      // An EVENT embed row: label + title, carrying its stored stiq:event token verbatim.
-      if (it.kind === 31923) {
-        return {
-          id: it.id,
-          pubkey: it.pubkey,
-          label: 'EVENT',
-          title: it.name?.trim() || 'Saved event',
-          snippet: '',
-          uri: savedEmbedUri(it),
-        };
-      }
-      const summary = onLookupEvent?.(it.id);
-      return {
-        id: it.id,
-        pubkey: it.pubkey,
-        label: referencedLabel(it.kind),
-        title: summary?.name?.trim() || 'Saved post',
-        snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
-      };
-    }),
+    () =>
+      savedEmbeds.map(it => {
+        const selfContained =
+          it.kind === 30311 || it.kind === 39000 || it.kind === 31923 || !!it.draftToken || !!it.msgToken;
+        return toSavedEmbedRow(it, selfContained ? undefined : onLookupEvent?.(it.id));
+      }),
     [savedEmbeds, onLookupEvent],
   );
-  const handleSaveEmbed = (id: string, pubkey: string, kind: number): void => {
-    void saveEmbed({id, pubkey, kind}, Math.floor(Date.now() / 1000))
+  const handleSaveEmbed = (id: string, pubkey: string, kind: number, content: string): void => {
+    // NIP-29 group content is scope-gated (a non-member can't fetch it by id) and, in a private space,
+    // stored encrypted — so a bare `nostr:nevent` embed would render blank for exactly the audience the
+    // author wants to show it to. Carry a SELF-CONTAINED `stiq:msg:` token built from the decrypted
+    // snapshot instead. `private` flags a private-space source so the composer confirms before inserting.
+    const decoded = decodeNameHeader(content);
+    const token = encodeMsgEmbed({author: pubkey, name: decoded.name ?? memberName(pubkey), body: decoded.text, kind, spaceName: name});
+    void saveMessageEmbed({id, token, author: pubkey, kind, name: decoded.name, private: !!isPrivate}, Math.floor(Date.now() / 1000))
       .then(added => {
         setSavedVersion(v => v + 1);
         Alert.alert(added ? 'Saved to embed later' : 'Already saved');
       })
       .catch(() => {
-        // saveEmbed already reverted its in-memory list on a failed write — just surface it.
+        // saveMessageEmbed already reverted its in-memory list on a failed write — just surface it.
         Alert.alert('Could not save', 'Please try again.');
       });
   };
@@ -845,13 +828,22 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         Alert.alert('Could not remove', 'Please try again.');
       });
   };
-  // Tap a saved item → append its embed token to the draft. A SPACE embed appends the stiq:space
-  // token (renders as a channel card); anything else appends the nostr:nevent reference — savedEmbedUri
-  // branches on item.kind so this is correct for both.
+  // Tap a saved item → append its embed token to the draft. savedEmbedUri branches on the item's kind/
+  // token so this is correct for a post, space, event, private-space post, or draft. A private-content
+  // embed (a post from a private space) confirms first — its content travels wherever it's posted.
   const embedSaved = (it: SavedEmbed): void => {
     const uri = savedEmbedUri(it);
-    setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
     setSavedSheetOpen(false);
+    const append = (): void => setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
+    if (savedEmbedIsPrivate(it)) {
+      Alert.alert(
+        'Embed from a private space?',
+        'This post is from a private space. Its content travels inside the embed — anyone who can see where you post it will be able to read it.',
+        [{text: 'Cancel', style: 'cancel'}, {text: 'Insert anyway', style: 'destructive', onPress: append}],
+      );
+      return;
+    }
+    append();
   };
   const listRef = useRef<FlatList<Event>>(null);
   // Return-to-latest: a channelFeed puts newest at the TOP (offset 0); a chat puts it at the
@@ -1008,7 +1000,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       onSaveToEmbed: () => {
         const h = msgHandlersRef.current;
         const ev = h.byId.get(id);
-        if (ev) h.handleSaveEmbed(ev.id, ev.pubkey, ev.kind);
+        if (ev) h.handleSaveEmbed(ev.id, ev.pubkey, ev.kind, ev.content);
       },
       onShowReactors: () => {
         const h = msgHandlersRef.current;
@@ -1700,22 +1692,15 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             ) : (
               <ScrollView style={s.savedList}>
                 {savedEmbeds.map(it => {
-                  // A SPACE embed renders as a channel-card row (label + name, no snippet —
-                  // onLookupEvent resolves post ids, not space coordinates).
-                  const isSpace = it.kind === 30311 || it.kind === 39000;
-                  const isEventEmbed = it.kind === 31923;
-                  const summary = isSpace || isEventEmbed ? undefined : onLookupEvent?.(it.id);
-                  const label = isEventEmbed ? 'EVENT' : isSpace ? spaceEmbedLabel(it.kind!, it.private) : referencedLabel(it.kind);
-                  const title = isEventEmbed
-                    ? it.name?.trim() || 'Saved event'
-                    : isSpace ? (it.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
-                  const snippet = isSpace || isEventEmbed ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                  const selfContained =
+                    it.kind === 30311 || it.kind === 39000 || it.kind === 31923 || !!it.draftToken || !!it.msgToken;
+                  const row = toSavedEmbedRow(it, selfContained ? undefined : onLookupEvent?.(it.id));
                   return (
                     <View key={it.id} style={s.savedRow}>
                       <Pressable style={s.savedRowBody} onPress={() => embedSaved(it)}>
-                        <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
-                        <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{title}</Text>
-                        {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
+                        <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.label}</Text>
+                        <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.title}</Text>
+                        {row.snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{row.snippet}</Text> : null}
                       </Pressable>
                       <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(it.id)}>
                         <Text style={s.savedRemove} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>

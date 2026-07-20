@@ -24,6 +24,8 @@ import {decodeNameHeader} from '../../profile/displayName';
 import {dirAlign, firstStrongDir} from '../../ui/textDirection';
 import type {ImageMeta} from '../../nostr/imeta';
 import {SPACE_EMBED_RE} from '../../channels/spaceEmbed';
+import {MSG_EMBED_RE} from '../../channels/msgEmbed';
+import {DRAFT_EMBED_RE} from '../draftEmbed';
 import {INVITE_LINK_RE} from '../../channels/invite';
 import {EVENT_EMBED_RE} from '../../events/eventEmbed';
 
@@ -89,7 +91,7 @@ const LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s]+)/g;
 // pattern has exactly one definition (bug #12 lesson: every detector must recognize the token, and
 // they must never drift from each other). All three render as trailing embed cards.
 const EMBED_RE = new RegExp(
-  `nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|${SPACE_EMBED_RE.source}|${INVITE_LINK_RE.source}|${EVENT_EMBED_RE.source}`,
+  `nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|${SPACE_EMBED_RE.source}|${INVITE_LINK_RE.source}|${EVENT_EMBED_RE.source}|${MSG_EMBED_RE.source}|${DRAFT_EMBED_RE.source}`,
   'g',
 );
 

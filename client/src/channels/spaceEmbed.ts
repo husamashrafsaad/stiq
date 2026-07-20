@@ -83,6 +83,25 @@ export function sanitizeSpaceName(s: string): string {
     .trim();
 }
 
+/** ASCII control chars EXCEPT tab (U+0009) and newline (U+000A), which a multi-line body legitimately
+ * carries. CR is normalized to LF before this runs, so U+000D is dropped here too. */
+// eslint-disable-next-line no-control-regex
+const ASCII_CONTROL_KEEP_NL_RE = /[\x00-\x08\x0B-\x1F\x7F]/g;
+
+/**
+ * Multi-line body sanitizer for a carried message/draft body (as opposed to a single-line name):
+ * normalizes CRLF→LF, strips bidi/zero-width and ASCII control chars but KEEPS `\n`/`\t`, and clamps
+ * to `max`. Shared by the self-contained message and draft embed codecs so the untrusted body is
+ * cleaned at exactly one place before it ever reaches a Text component.
+ */
+export function sanitizeBody(s: string, max: number): string {
+  return s
+    .replace(/\r\n?/g, '\n')
+    .replace(ASCII_CONTROL_KEEP_NL_RE, '')
+    .replace(BIDI_AND_ZERO_WIDTH_RE, '')
+    .slice(0, max);
+}
+
 function toBase64Url(bytes: Uint8Array): string {
   return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }

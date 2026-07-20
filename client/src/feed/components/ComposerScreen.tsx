@@ -112,7 +112,7 @@ export interface ComposerScreenProps {
    * Saved self-contained embed TOKENS (event cards — "Add to my embeds") offered in the same 🔖
    * picker: tapping one inserts `uri` verbatim into the body, where it renders as a live card.
    */
-  savedEmbedTokens?: {id: string; label: string; title: string; uri: string}[];
+  savedEmbedTokens?: {id: string; label: string; title: string; uri: string; private?: boolean}[];
   /** Remove a saved embed token (the ✕ on its picker row). */
   onRemoveSavedToken?: (id: string) => void;
   /** When set, the composer is promoting a channel post to the feed — shows this banner. */
@@ -626,6 +626,26 @@ export function ComposerScreen({
     }
     edRef.current?.insertToken(uri);
     setSavedPickerOpen(false);
+  };
+  /**
+   * Insert a saved embed token. A private-sourced token (a post from a private space) gets a one-tap
+   * confirm first — its content travels inside the token, so posting it anywhere it can be seen is a
+   * deliberate disclosure. Everything else inserts straight away.
+   */
+  const insertEmbedToken = (uri: string, isPrivate?: boolean): void => {
+    setSavedPickerOpen(false);
+    if (isPrivate) {
+      Alert.alert(
+        'Embed from a private space?',
+        'This post is from a private space. Its content travels inside the embed — anyone who can see where you post it will be able to read it.',
+        [
+          {text: 'Cancel', style: 'cancel'},
+          {text: 'Insert anyway', style: 'destructive', onPress: () => edRef.current?.insertToken(uri)},
+        ],
+      );
+      return;
+    }
+    edRef.current?.insertToken(uri);
   };
 
   // ── publish ─────────────────────────────────────────────────────────────────
@@ -1303,10 +1323,7 @@ export function ComposerScreen({
                   <View key={se.id} style={s.savedRow}>
                     <Pressable
                       style={s.savedRowMain}
-                      onPress={() => {
-                        edRef.current?.insertToken(se.uri);
-                        setSavedPickerOpen(false);
-                      }}>
+                      onPress={() => insertEmbedToken(se.uri, se.private)}>
                       <Text style={s.savedKind}>{se.label}</Text>
                       <Text style={s.savedTitle} numberOfLines={1}>{se.title}</Text>
                     </Pressable>

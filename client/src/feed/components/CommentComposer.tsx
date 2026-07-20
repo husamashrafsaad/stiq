@@ -6,13 +6,11 @@
  * appear only when the organizer allows them, exactly as on the other surfaces).
  */
 import React, {useEffect, useState} from 'react';
-import {decodeNameHeader} from '../../profile/displayName';
 import {
   ensureSavedEmbedsLoaded,
   listSavedEmbeds,
-  savedEmbedLabel,
   savedEmbedUri,
-  spaceEmbedLabel,
+  toSavedEmbedRow,
 } from '../../channels/savedEmbeds';
 import {MessageComposer} from './MessageComposer';
 import {SavedEmbedSheet} from './SavedEmbedSheet';
@@ -69,29 +67,13 @@ export function CommentComposer({
   const appendToken = (token: string): void =>
     setContent(prev => `${prev}${prev && !/\s$/.test(prev) ? ' ' : ''}${token} `);
 
-  // The saved posts (and spaces), shaped for the full editor's embed picker. A SPACE embed
-  // (channel/private group) renders as a channel-card row — label/name only, no post snippet — and
-  // carries its precomputed stiq:space token (name isn't recoverable from onGetEvent, which resolves
-  // post ids, not space coordinates).
+  // The saved posts (and spaces/events/drafts/private posts), shaped for the full editor's embed
+  // picker via the one shared row builder — a self-contained embed carries its own token; a plain post
+  // resolves its name/snippet via onGetEvent (which keys on post ids, not coordinates/tokens).
   const editorEmbeds: FullMessageEditorEmbed[] = listSavedEmbeds().map(item => {
-    if (item.kind === 30311 || item.kind === 39000) {
-      return {
-        id: item.id,
-        pubkey: item.pubkey,
-        label: spaceEmbedLabel(item.kind, item.private),
-        title: item.name?.trim() || 'Saved space',
-        snippet: '',
-        uri: savedEmbedUri(item),
-      };
-    }
-    const summary = onGetEvent?.(item.id);
-    return {
-      id: item.id,
-      pubkey: item.pubkey,
-      label: savedEmbedLabel(item),
-      title: summary?.name?.trim() || 'Saved post',
-      snippet: decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim(),
-    };
+    const selfContained =
+      item.kind === 30311 || item.kind === 39000 || item.kind === 31923 || !!item.draftToken || !!item.msgToken;
+    return toSavedEmbedRow(item, selfContained ? undefined : onGetEvent?.(item.id));
   });
 
   return (

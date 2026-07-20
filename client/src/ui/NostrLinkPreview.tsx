@@ -7,8 +7,10 @@
  */
 import React from 'react';
 import * as nip19 from 'nostr-tools/nip19';
-import {RefEmbed, embedFromSummary, embedFromSpaceRef, embedFromInviteLink} from '../feed/components/RefEmbed';
+import {RefEmbed, embedFromSummary, embedFromSpaceRef, embedFromInviteLink, embedFromMsgRef, embedFromDraftRef} from '../feed/components/RefEmbed';
 import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../channels/spaceEmbed';
+import {MSG_EMBED_PREFIX, parseMsgEmbed} from '../channels/msgEmbed';
+import {DRAFT_EMBED_PREFIX, parseDraftEmbed} from '../feed/draftEmbed';
 import {parseInviteLink} from '../channels/invite';
 import {EVENT_EMBED_PREFIX, parseEventEmbed} from '../events/eventEmbed';
 import {eventCardPropsFrom} from '../events/cardProps';
@@ -96,6 +98,19 @@ export function NostrLinkPreview({uri, onLookup, onOpen, onOpenInvite, eventDens
     const ref = parseSpaceEmbed(uri);
     if (!ref) return <></>;
     return <RefEmbed view={embedFromSpaceRef(ref)} onPress={() => onOpen?.(uri)} />;
+  }
+  // A `stiq:draft:…` token (an unpublished piece of writing) and a `stiq:msg:…` token (a decrypted
+  // snapshot of a PRIVATE channel/group post) are both SELF-CONTAINED — render fully offline and hand
+  // the RAW token to onOpen so the host opens the read view (a draft/private post has no navigable id).
+  if (uri.startsWith(DRAFT_EMBED_PREFIX)) {
+    const ref = parseDraftEmbed(uri);
+    if (!ref) return <></>;
+    return <RefEmbed view={embedFromDraftRef(ref)} onPress={() => onOpen?.(uri)} />;
+  }
+  if (uri.startsWith(MSG_EMBED_PREFIX)) {
+    const ref = parseMsgEmbed(uri);
+    if (!ref) return <></>;
+    return <RefEmbed view={embedFromMsgRef(ref)} onPress={() => onOpen?.(uri)} />;
   }
   // Resolve straight from the URI so addressable refs (naddr / articles) work too — the resolver
   // returns the event's hex id for navigation. Fall back to the id/coordinate decodable directly

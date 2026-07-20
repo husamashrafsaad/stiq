@@ -34,7 +34,6 @@ import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal'
 import {promotedFeedId} from '../promote';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
-import {inlineMediaSummary} from '../../feed/inlineMedia';
 import type {GradientSpec} from '../../media/gradient';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
@@ -47,10 +46,11 @@ import {
   saveEmbed,
   removeEmbed,
   savedEmbedUri,
-  spaceEmbedLabel,
+  savedEmbedIsPrivate,
+  toSavedEmbedRow,
   type SavedEmbed,
 } from '../savedEmbeds';
-import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill, referencedLabel, npubFor} from './primitives';
+import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill, npubFor} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
 import {colors as ct, ctType, ctTracking, ctRadius, ctSpace, ctWeight} from '../tokens';
 
@@ -214,42 +214,16 @@ export function ChannelView({
   // the module-level saved-embeds cache synchronously, and the bump forces a re-read after load.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const savedEmbeds: SavedEmbed[] = useMemo(() => listSavedEmbeds().slice(), [savedVersion]);
-  // The same saved posts, shaped for the full editor's embed picker (No.8).
+  // The same saved posts, shaped for the full editor's embed picker (No.8). One shared row builder
+  // (toSavedEmbedRow) handles every embed kind — post, public channel post, space, event, private-space
+  // post, and draft — so a new kind is surfaced here and in every other composer at once.
   const editorEmbeds: ChannelEditorEmbed[] = useMemo(
-    () => savedEmbeds.map(item => {
-      // A SPACE embed (channel/private group) renders as a channel-card row — label/name only, no
-      // post snippet — and carries its precomputed stiq:space token (name isn't recoverable from
-      // onGetEvent, which resolves post ids, not space coordinates).
-      if (item.kind === 30311 || item.kind === 39000) {
-        return {
-          id: item.id,
-          pubkey: item.pubkey,
-          label: spaceEmbedLabel(item.kind, item.private),
-          title: item.name?.trim() || 'Saved space',
-          snippet: '',
-          uri: savedEmbedUri(item),
-        };
-      }
-      // An EVENT embed row: label + title, carrying its stored stiq:event token verbatim.
-      if (item.kind === 31923) {
-        return {
-          id: item.id,
-          pubkey: item.pubkey,
-          label: 'EVENT',
-          title: item.name?.trim() || 'Saved event',
-          snippet: '',
-          uri: savedEmbedUri(item),
-        };
-      }
-      const summary = onGetEvent?.(item.id);
-      return {
-        id: item.id,
-        pubkey: item.pubkey,
-        label: referencedLabel(item.kind),
-        title: summary?.name?.trim() || 'Saved post',
-        snippet: inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text),
-      };
-    }),
+    () =>
+      savedEmbeds.map(item => {
+        const selfContained =
+          item.kind === 30311 || item.kind === 39000 || item.kind === 31923 || !!item.draftToken || !!item.msgToken;
+        return toSavedEmbedRow(item, selfContained ? undefined : onGetEvent?.(item.id));
+      }),
     [savedEmbeds, onGetEvent],
   );
 
@@ -278,8 +252,18 @@ export function ChannelView({
   // card) — savedEmbedUri branches on item.kind so this is correct for both.
   const embedSaved = (item: SavedEmbed): void => {
     const uri = savedEmbedUri(item);
-    setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
     setSavedSheetOpen(false);
+    const append = (): void => setDraft(prev => (prev.trim() ? `${prev.trimEnd()}\n${uri}` : uri));
+    // A private-content embed (a post from a private space) confirms first — it travels with its text.
+    if (savedEmbedIsPrivate(item)) {
+      Alert.alert(
+        'Embed from a private space?',
+        'This post is from a private space. Its content travels inside the embed — anyone who can see where you post it will be able to read it.',
+        [{text: 'Cancel', style: 'cancel'}, {text: 'Insert anyway', style: 'destructive', onPress: append}],
+      );
+      return;
+    }
+    append();
   };
 
   const [initialScrollDone, setInitialScrollDone] = useState(false);
@@ -715,22 +699,15 @@ export function ChannelView({
           ) : (
             <ScrollView style={s.savedList}>
               {savedEmbeds.map(item => {
-                // A SPACE embed renders as a channel-card row (label + name, no snippet — onGetEvent
-                // resolves post ids, not space coordinates, so it has nothing to look up here).
-                const isSpace = item.kind === 30311 || item.kind === 39000;
-                const isEventEmbed = item.kind === 31923;
-                const summary = isSpace || isEventEmbed ? undefined : onGetEvent?.(item.id);
-                const label = isEventEmbed ? 'EVENT' : isSpace ? spaceEmbedLabel(item.kind!, item.private) : referencedLabel(item.kind);
-                const title = isEventEmbed
-                  ? item.name?.trim() || 'Saved event'
-                  : isSpace ? (item.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
-                const snippet = isSpace || isEventEmbed ? '' : inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text);
+                const selfContained =
+                  item.kind === 30311 || item.kind === 39000 || item.kind === 31923 || !!item.draftToken || !!item.msgToken;
+                const row = toSavedEmbedRow(item, selfContained ? undefined : onGetEvent?.(item.id));
                 return (
                   <View key={item.id} style={s.savedRow}>
                     <Pressable style={s.savedRowBody} onPress={() => embedSaved(item)}>
-                      <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
-                      <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{title}</Text>
-                      {snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{snippet}</Text> : null}
+                      <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.label}</Text>
+                      <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.title}</Text>
+                      {row.snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{row.snippet}</Text> : null}
                     </Pressable>
                     <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(item.id)} accessibilityRole="button" accessibilityLabel="remove saved embed">
                       <Text style={s.savedRemove} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>

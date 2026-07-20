@@ -18,6 +18,8 @@ import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
 import type {SpaceRef} from '../../channels/spaceEmbed';
 import {spaceEmbedLabel} from '../../channels/savedEmbeds';
 import type {ParsedInvite} from '../../channels/invite';
+import type {MsgRef} from '../../channels/msgEmbed';
+import type {DraftRef} from '../draftEmbed';
 
 /** The display fields a reference embed renders. */
 export interface RefEmbedView {
@@ -139,6 +141,42 @@ export function embedFromSpaceRef(ref: SpaceRef): RefEmbedView {
     seed: ref.coordinate,
     shape: SPACE_SHAPE[ref.kind],
     owner: ref.owner,
+  };
+}
+
+/**
+ * Map a decoded `stiq:msg:…` token (a quoted post/message from a PRIVATE space) into the embed's
+ * display fields — FULLY OFFLINE (the decrypted body + author identity are carried in the token). The
+ * body leads as the title so the quoted content is what a viewer reads; the author sits in the chip.
+ */
+export function embedFromMsgRef(ref: MsgRef): RefEmbedView {
+  const author = ref.name?.trim() || shortNpub(ref.author);
+  const excerpt = truncate(ref.body, 120);
+  return {
+    kind: 'Referenced post',
+    where: ref.spaceName || 'a private space',
+    title: excerpt || author || 'Tap to read',
+    name: author,
+    gradient: ref.gradient,
+    seed: ref.author,
+  };
+}
+
+/**
+ * Map a decoded `stiq:draft:…` token (an unpublished piece of writing) into the embed's display
+ * fields — FULLY OFFLINE. Tapping it opens the full read view; the card shows the title/excerpt and,
+ * when carried, the author. A draft is not a post: there is no "where" (it lives in no space).
+ */
+export function embedFromDraftRef(ref: DraftRef): RefEmbedView {
+  const author = ref.authorName?.trim() || (ref.author ? shortNpub(ref.author) : '');
+  const excerpt = truncate(ref.body, 90);
+  return {
+    kind: 'Draft',
+    title: ref.title || excerpt || 'Untitled draft',
+    snip: ref.title ? truncate(ref.body, 140) || undefined : undefined,
+    name: author || 'Read draft',
+    gradient: ref.authorGradient,
+    seed: ref.author || ref.title || 'draft',
   };
 }
 

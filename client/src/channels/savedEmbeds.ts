@@ -14,6 +14,7 @@ import * as nip19 from 'nostr-tools/nip19';
 import {referencedLabel} from './components/primitives/format';
 import type {GradientSpec} from '../media/gradient';
 import {encodeSpaceEmbed} from './spaceEmbed';
+import {decodeNameHeader} from '../profile/displayName';
 
 const KEY = 'stiq.savedEmbeds';
 const MAX = 50; // newest-first cap so the picker stays small
@@ -42,6 +43,12 @@ export interface SavedEmbed {
   /** EVENT embed only (kind 31923): the full self-contained `stiq:event:…` token, stored verbatim
    * so re-insertion reproduces the exact public card snapshot (renders offline, upgrades live). */
   eventToken?: string;
+  /** PRIVATE MESSAGE embed only: the full self-contained `stiq:msg:…` token (decrypted snapshot of a
+   * private channel/group post), stored verbatim — a private post can't be re-fetched by its id. */
+  msgToken?: string;
+  /** DRAFT embed only: the full self-contained `stiq:draft:…` token (an unpublished piece of writing),
+   * stored verbatim — a draft was never published, so the token IS the content. */
+  draftToken?: string;
 }
 
 let _loaded = false;
@@ -107,8 +114,15 @@ export function nostrLinkForNote(id: string): string {
  * composer surface so "embed" behaves identically in channels, groups, DMs, and comments.
  */
 export function savedEmbedUri(
-  item: Pick<SavedEmbed, 'id' | 'pubkey' | 'kind' | 'name' | 'gradient' | 'groupId' | 'eventToken'>,
+  item: Pick<
+    SavedEmbed,
+    'id' | 'pubkey' | 'kind' | 'name' | 'gradient' | 'groupId' | 'eventToken' | 'msgToken' | 'draftToken'
+  >,
 ): string {
+  // A DRAFT / PRIVATE-MESSAGE embed re-inserts its stored self-contained token verbatim — neither has
+  // a relay-resolvable id (a draft was never published; a private post is stored still-encrypted).
+  if (item.draftToken) return item.draftToken;
+  if (item.msgToken) return item.msgToken;
   // An EVENT embed re-inserts its stored self-contained token verbatim (see saveEventEmbed).
   if (item.kind === 31923 && item.eventToken) return item.eventToken;
   if (item.kind === 30311) {
@@ -140,6 +154,72 @@ export function savedEmbedLabel(item: Pick<SavedEmbed, 'kind'>): string {
 /** Uppercase row label for a SPACE embed — 'PRIVATE SPACE' for a 39000 group, else 'CHANNEL'. */
 export function spaceEmbedLabel(kind: number, isPrivate?: boolean): string {
   return kind === 39000 || isPrivate ? 'PRIVATE SPACE' : 'CHANNEL';
+}
+
+/** Uppercase row label for ANY saved embed, used by the composer picker rows. Distinguishes the
+ * self-contained kinds (draft/private-message/event/space) from a plain referenced post/comment. */
+export function savedEmbedRowLabel(
+  item: Pick<SavedEmbed, 'kind' | 'msgToken' | 'draftToken' | 'private'>,
+): string {
+  if (item.draftToken) return 'DRAFT';
+  if (item.msgToken) return 'PRIVATE POST';
+  if (item.kind === 31923) return 'EVENT';
+  if (item.kind === 30311 || item.kind === 39000) return spaceEmbedLabel(item.kind, item.private);
+  return referencedLabel(item.kind);
+}
+
+/** True when re-inserting this saved embed exposes PRIVATE CONTENT (a post carried out of a private
+ * space via a self-contained `stiq:msg:` token) — the composer confirms before inserting one. A
+ * private-space CARD (kind 39000) is deliberately NOT flagged: it's navigate-only (name/gradient only,
+ * no content), exactly like the invite links the app already lets you share without a prompt. */
+export function savedEmbedIsPrivate(item: Pick<SavedEmbed, 'msgToken'>): boolean {
+  return !!item.msgToken;
+}
+
+/** The composer-picker row shape shared by every editor (feed, channels, groups, DMs, comments). */
+export interface SavedEmbedRow {
+  id: string;
+  pubkey: string;
+  label: string;
+  title: string;
+  snippet: string;
+  /** Insertion token — the self-contained/nevent URI, precomputed so every editor inserts identically. */
+  uri: string;
+  /** Private CONTENT (a `stiq:msg:` token) — the editor confirms before inserting. */
+  private?: boolean;
+}
+
+/**
+ * Build a composer-picker row from a saved embed. ONE definition of "how a saved embed appears + what
+ * gets inserted", used by every editor so channels, groups, DMs, and the feed can never disagree (and
+ * so a new embed kind — draft, private post — is handled everywhere at once). `summary` enriches a
+ * plain referenced post with its resolved name/body; self-contained embeds ignore it.
+ */
+export function toSavedEmbedRow(
+  it: SavedEmbed,
+  summary?: {name?: string; content?: string} | null,
+): SavedEmbedRow {
+  const selfContained =
+    it.kind === 30311 || it.kind === 39000 || it.kind === 31923 || !!it.draftToken || !!it.msgToken;
+  const title = it.draftToken
+    ? it.name?.trim() || 'Untitled draft'
+    : it.msgToken
+      ? it.name?.trim() || 'Private post'
+      : it.kind === 30311 || it.kind === 39000
+        ? it.name?.trim() || 'Saved space'
+        : it.kind === 31923
+          ? it.name?.trim() || 'Saved event'
+          : summary?.name?.trim() || 'Saved post';
+  const snippet = selfContained ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+  return {
+    id: it.id,
+    pubkey: it.pubkey,
+    label: savedEmbedRowLabel(it),
+    title,
+    snippet,
+    uri: savedEmbedUri(it),
+    private: savedEmbedIsPrivate(it),
+  };
 }
 
 /** Save a reference (no-op if already saved). Returns true if it was newly added. */
@@ -214,6 +294,37 @@ export async function saveSpaceEmbed(
       private: true,
       groupId: group.id,
     },
+    savedAt,
+  );
+}
+
+/**
+ * Save a post/message from a PRIVATE channel or group as an embeddable reference (no-op if already
+ * saved). Because a private post is stored still-encrypted and can't be re-fetched by id, the caller
+ * passes the full self-contained `stiq:msg:…` token (built from the DECRYPTED snapshot it was
+ * showing) — stored verbatim, keyed by the source event id. Dedupes/caps/reverts like {@link saveEmbed}.
+ */
+export async function saveMessageEmbed(
+  msg: {id: string; token: string; author: string; kind?: number; name?: string; private?: boolean},
+  savedAt: number,
+): Promise<boolean> {
+  return saveEmbed(
+    {id: msg.id, pubkey: msg.author, kind: msg.kind, name: msg.name, private: msg.private ?? true, msgToken: msg.token},
+    savedAt,
+  );
+}
+
+/**
+ * Save an unpublished DRAFT as an embeddable reference (no-op if already saved). The full self-contained
+ * `stiq:draft:…` token is both the stored payload and the dedupe key (a draft has no published id).
+ * Dedupes/caps/reverts exactly like {@link saveEmbed}.
+ */
+export async function saveDraftEmbed(
+  draft: {token: string; title?: string; author?: string},
+  savedAt: number,
+): Promise<boolean> {
+  return saveEmbed(
+    {id: draft.token, pubkey: draft.author ?? '', name: draft.title, draftToken: draft.token},
     savedAt,
   );
 }
