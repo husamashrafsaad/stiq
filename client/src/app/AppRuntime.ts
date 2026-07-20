@@ -103,7 +103,7 @@ import {KeyRing, newSlotId, type KeySlot} from '../keys/keyRing';
 import {wipeEncryptedCache, wipeLegacyCidStore} from '../nostr/sqliteFactory';
 import {SwappableEventStore, type EventStore, type CacheDeleteOpts} from '../nostr/store';
 import {clearRenderedMedia} from '../media/renderedMediaCache';
-import {migrateToSlots, migrateCidToSlot, migrateWipeLegacyCidStores, wipeLegacyGlobals} from './migration';
+import {migrateToSlots, migrateCidToSlot, migrateWipeLegacyCidStores, wipeLegacyGlobals, preflightMigrationFlags} from './migration';
 import {
   reloadBlocklistFor,
   blockPeer as blocklistBlockPeer,
@@ -1883,16 +1883,90 @@ export class AppRuntime {
     // per-community/global into the per-account (slot) namespace. Both are idempotent + copy-not-move,
     // so this is safe on every launch and no-ops after the first run.
     if (this.deps.secureStorage && this.keyRing && this.communities) {
-      await migrateToSlots(this.deps.secureStorage, this.keyRing, this.communities);
-      await migrateCidToSlot(this.deps.secureStorage, this.keyRing);
+      // Fold the three migration-flag reads into ONE multiGet (audit finding #2 hygiene) instead of
+      // three serial getItem round-trips — every launch forever after the first hits each function's
+      // "already migrated" fast return, so this collapses that steady-state cost 3→1 round-trips.
+      const migrationFlags = await preflightMigrationFlags(this.deps.secureStorage);
+      await migrateToSlots(this.deps.secureStorage, this.keyRing, this.communities, migrationFlags);
+      await migrateCidToSlot(this.deps.secureStorage, this.keyRing, migrationFlags);
       // Finding #4: drop the orphaned pre-per-account per-cid event store now that the cache is
       // per-(cid, account). No content copy — each account re-syncs into its own fresh file.
-      await migrateWipeLegacyCidStores(this.deps.secureStorage, this.keyRing);
+      await migrateWipeLegacyCidStores(this.deps.secureStorage, this.keyRing, migrationFlags);
     }
     // Resolve which identity slot + community are active and bind the Identity to that slot's key.
     await this.resolveActiveNamespace();
     this.rebuildIdentity();
 
+    // Finding #2 (audit P2 — phase-split init): on a genuinely FRESH install (no legacy key, no
+    // migrated slot, nothing ever enrolled) there is nothing under the active namespace to hydrate
+    // FOR yet. Read just this one cheap signal to tell that case apart from a real account, and take
+    // a FAST PATH that paints the onboarding/lock UI immediately instead of paying for a SQLCipher
+    // open + ~25 more serial keystore reads for state that doesn't exist. This is the SAME
+    // isEnrolled() read loadWorkspaceState() would otherwise do first (its "enrolled must resolve
+    // FIRST" comment below) — threading it through the ENROLLED branch means that path pays for it
+    // exactly once, not twice.
+    const earlyEnrolled = this.identity ? await this.identity.isEnrolled() : false;
+
+    if (!earlyEnrolled) {
+      this.enrolled = false;
+      this.pinEnabled = await loadPinEnabled();
+      // Skip swapActiveStore()/createEncryptedEventStore ENTIRELY here: opening (or minting a fresh
+      // key for) a SQLCipher DB has nothing to cache pre-account — the event cache is never migrated
+      // forward (migrateWipeLegacyCidStores above drops the orphaned legacy file outright) and no
+      // relay is even known before a community is joined. completeEnrollment() runs its OWN real
+      // swapActiveStore()+loadWorkspaceState() the moment the user actually enrolls (see its call
+      // site), so the store simply stays the constructor's in-memory default for onboarding.
+      //
+      // Emit the first snapshot IMMEDIATELY. buildIdleSnapshot() (still gated by the _deferHeavy set
+      // above) never touches the store, so this is safe before anything below even starts.
+      this.emit();
+      // Phase 2, fire-and-forget — same pattern refreshInbox() already uses below: device-wide
+      // settings + workspace hydration run in the BACKGROUND instead of blocking the splash.
+      //
+      // `phase2Gen` guards against a real enrollment (or a teardown) completing WHILE this is still
+      // in flight: completeEnrollment() bumps `_initPhase2Gen` and then runs its OWN real
+      // swapActiveStore()+loadWorkspaceState() against the freshly-minted slot, so a stale phase-2
+      // re-running loadWorkspaceState()/emit() afterwards would at best redundantly redo that work
+      // against whatever is now active, and at worst race it. Checked before every side-effecting
+      // step below; superseded → bail without touching anything (mirrors the _scorePassGen/
+      // _switchWarmGen idiom used for the analogous community-switch/dispose race elsewhere in this
+      // class). Never rejects — the tail's `finally` always runs scheduleDeferredHeavy (when not
+      // superseded) so a failure here can't strand the app on the idle snapshot.
+      const phase2Gen = this._initPhase2Gen;
+      this._initPhase2Ready = (async (): Promise<void> => {
+        try {
+          await Promise.all([
+            this.mediaSettings.load(),
+            this.torSettings.load(),
+            this.browserSettings.load(),
+            this.browserSession.load(),
+            ensurePrefsLoaded(),
+          ]);
+          if (this._initPhase2Gen !== phase2Gen) return; // superseded — completeEnrollment()/dispose() own it now
+          await this.loadWorkspaceState();
+          if (this._initPhase2Gen !== phase2Gen) return; // superseded mid-hydration — its own emit is newer
+          this.emit();
+          if (this.enrolled) {
+            this._inboxReady = this.refreshInbox();
+            void this._inboxReady;
+          }
+        } catch (e) {
+          log.error('init-phase2', e);
+        } finally {
+          if (this._initPhase2Gen === phase2Gen) {
+            this._attributionWarmupReady = this.warmColdStartAttribution().finally(() => this.scheduleDeferredHeavy());
+            void this._attributionWarmupReady;
+            this.schedulePrewarmWhileLocked();
+          }
+        }
+      })();
+      void this._initPhase2Ready;
+      return;
+    }
+
+    // ENROLLED path — byte-for-byte unchanged from before this fix, aside from reusing
+    // `earlyEnrolled` so loadWorkspaceState() below doesn't re-read isEnrolled() a second time.
+    //
     // Device-wide settings (NOT siloed — see workspaceKeys.ts): five independent keystore/AsyncStorage
     // reads, each writing a disjoint accessor, with no cross-dependency. Load them concurrently rather
     // than as serial awaits so they dispatch back-to-back instead of stalling the JS thread between each.
@@ -1920,7 +1994,7 @@ export class AppRuntime {
     ]);
 
     // Hydrate every per-community/per-identity store under the active namespace.
-    await this.loadWorkspaceState();
+    await this.loadWorkspaceState(earlyEnrolled);
 
     // Emit the first snapshot IMMEDIATELY — do NOT block it on the historical DM decrypt (finding #1).
     // A large persisted gift-wrap backlog is seconds of pure-JS ECDH on the single Hermes thread; the
@@ -2038,13 +2112,45 @@ export class AppRuntime {
    */
   private scheduleDeferredHeavy(): void {
     if (this._deferHeavyTimer !== undefined) return;
-    this._deferHeavyTimer = setTimeout(() => {
-      this._deferHeavyTimer = undefined;
-      this._deferHeavy = false;
-      this.emit();
-    }, 0);
-    // Don't let this off-critical-path handoff keep the process alive (mirrors scheduleRetentionPrune).
-    (this._deferHeavyTimer as unknown as {unref?: () => void}).unref?.();
+    // Best-effort, like every other link in this fire-and-forget chain (warmColdStartAttribution's
+    // own doc comment: "never throws"): this runs from a `.finally()` that init() never awaits
+    // (`void this._attributionWarmupReady`), so a throw here would surface as an unhandled rejection
+    // with no relation to whatever the host is doing by the time it lands — e.g. a torn-down test
+    // harness whose global `setTimeout` no longer exists. Never let that escape.
+    try {
+      this._deferHeavyTimer = setTimeout(() => {
+        this._deferHeavyTimer = undefined;
+        this._deferHeavy = false;
+        this.emit();
+      }, 0);
+      // Don't let this off-critical-path handoff keep the process alive (mirrors scheduleRetentionPrune).
+      (this._deferHeavyTimer as unknown as {unref?: () => void}).unref?.();
+    } catch {
+      // best-effort — see above
+    }
+  }
+
+  /**
+   * Resolves once init()'s fire-and-forget PHASE 2 (audit finding #2's un-enrolled fast path —
+   * device-wide settings + loadWorkspaceState + the attribution warmup tail) has finished. Stays the
+   * already-resolved default on the ENROLLED path, which has no separate phase 2 — everything runs
+   * before init()'s own promise settles there, exactly as before this fix. Tests await this to
+   * observe the un-enrolled fast path's background work complete; normal UI does not need to.
+   */
+  private _initPhase2Ready: Promise<void> = Promise.resolve();
+
+  /**
+   * Generation guard for the un-enrolled fast path's fire-and-forget phase 2 (mirrors
+   * `_scorePassGen`/`_switchWarmGen`). Bumped by `completeEnrollment()` and `dispose()` — either
+   * means a stale phase 2 must stop touching this runtime instead of racing the real
+   * enrollment/teardown. Captured once at phase-2 kickoff; a mismatch at any checkpoint means
+   * "superseded", so phase 2 bails without emitting or scheduling anything further.
+   */
+  private _initPhase2Gen = 0;
+
+  /** Await the un-enrolled fast path's fire-and-forget init phase 2, kicked off by init(). */
+  whenInitPhase2Ready(): Promise<void> {
+    return this._initPhase2Ready;
   }
 
   /** Resolves when the most recently kicked-off historical DM decrypt has fully drained. Tests and
@@ -2132,11 +2238,14 @@ export class AppRuntime {
    * (`activeSlotId` / `activeCid`). Shared by init() and by activateWorkspace() after a switch, so a
    * switch reloads exactly what a cold start would for the target community — nothing carries over.
    */
-  private async loadWorkspaceState(): Promise<void> {
+  private async loadWorkspaceState(knownEnrolled?: boolean): Promise<void> {
     const slotId = this.activeSlotId;
     const cid = this.activeCid;
-    // enrolled must resolve FIRST — loadPubkey() below guards on this.enrolled.
-    this.enrolled = this.identity ? await this.identity.isEnrolled() : false;
+    // enrolled must resolve FIRST — loadPubkey() below guards on this.enrolled. `knownEnrolled` lets
+    // a caller that already paid for this exact isEnrolled() read (init()'s early phase-split gate)
+    // pass it through instead of reading it again; every other caller (switch, resume) omits it and
+    // this reads fresh exactly as before.
+    this.enrolled = knownEnrolled ?? (this.identity ? await this.identity.isEnrolled() : false);
     // drafts.reload is synchronous (no keystore await) and order-free — fire it now.
     this.drafts.reload(slotId);
     // Point ALL notification state (mutes + HWM + read/seen + center read-state) at THIS account and
@@ -8508,6 +8617,10 @@ export class AppRuntime {
     if (!this.identity || !this.pins || !this.deps.secureStorage) {
       throw new Error('secure storage unavailable; cannot enroll on this build');
     }
+    // Finding #2 phase-split: a real enrollment supersedes init()'s un-enrolled fast-path phase 2
+    // (see `_initPhase2Gen`'s doc comment) — bump it FIRST, synchronously, before any await gives a
+    // stale phase 2 a chance to act on this runtime concurrently with the real hydration below.
+    this._initPhase2Gen++;
     // Whether the device already has an unlock PIN (i.e. this is an ADDITIONAL community joined via
     // "add mode", not the first-run enrollment). Captured up front, before setPins could change it.
     const isAddMode = await this.pins.isConfigured();
@@ -10477,6 +10590,9 @@ export class AppRuntime {
     // P1-3/A3: mirrors the bump above — stop an in-flight community-switch structural warm
     // (warmSwitchKindsChunked) from emitting against a torn-down runtime too.
     this._switchWarmGen++;
+    // Finding #2 phase-split: mirrors the bumps above — stop a still-in-flight un-enrolled init
+    // phase 2 from touching/emitting against a torn-down runtime.
+    this._initPhase2Gen++;
     if (this._placeholderEmitTimer !== undefined) {
       clearTimeout(this._placeholderEmitTimer);
       this._placeholderEmitTimer = undefined;

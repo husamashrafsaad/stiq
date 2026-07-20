@@ -1458,6 +1458,97 @@ describe('AppRuntime.init() reentrancy guard', () => {
   });
 });
 
+// ── Audit finding #2 (phase-split init): on a genuinely FRESH install, init() should paint the
+//    onboarding/lock UI off just the cheap enrolled/pinEnabled reads, running store-open + workspace
+//    hydration as a fire-and-forget phase 2 — and skip the SQLCipher open entirely, since there is
+//    nothing to cache pre-account. The ENROLLED path is untouched (covered by every other describe
+//    block in this file, which all keep passing unchanged). ──────────────────────────────────────
+describe('AppRuntime phase-split init — un-enrolled fast path (finding #2)', () => {
+  it('a fresh un-enrolled init() never opens/creates the per-account event store (SQLCipher skip)', async () => {
+    const secure = new InMemorySecureStorage();
+    let createStoreCalls = 0;
+    const makeStore = async (): Promise<EventStore> => {
+      createStoreCalls++;
+      return new InMemoryEventStore();
+    };
+    const store = new SwappableEventStore(new InMemoryEventStore());
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store,
+      createStore: makeStore,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+
+    await runtime.init();
+    expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
+    expect(createStoreCalls).toBe(0); // nothing to cache pre-account — SQLCipher open skipped entirely
+
+    // Phase 2 (device-wide settings + loadWorkspaceState) settles too, still without ever opening
+    // a store — the skip is total, not just deferred past init()'s own promise.
+    await runtime.whenInitPhase2Ready();
+    expect(createStoreCalls).toBe(0);
+
+    runtime.dispose();
+  });
+
+  it('emits the phase-1 (early) snapshot before phase-2 (settings load + loadWorkspaceState) settles', async () => {
+    const secure = new InMemorySecureStorage();
+    const runtime = new AppRuntime({
+      secureStorage: secure,
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+
+    // Gate phase 2's loadWorkspaceState open until explicitly released, so we can prove init()
+    // already resolved (and already emitted) long before phase 2 gets anywhere near done.
+    let releaseWorkspaceLoad: () => void = () => {};
+    const gate = new Promise<void>(resolve => {
+      releaseWorkspaceLoad = resolve;
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const original = (runtime as any).loadWorkspaceState.bind(runtime);
+    const spy = jest
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .spyOn(runtime as any, 'loadWorkspaceState')
+      .mockImplementation(async (...args: unknown[]) => {
+        await gate;
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-return
+        return original(...args);
+      });
+
+    let emitCount = 0;
+    const unsubscribe = runtime.subscribe(() => {
+      emitCount++;
+    });
+
+    await runtime.init(); // must resolve WITHOUT waiting for the still-gated loadWorkspaceState
+    expect(emitCount).toBeGreaterThanOrEqual(1); // phase-1's emit() already fired
+    expect(resolveScreen(runtime.getSnapshot())).toBe('onboarding');
+    expect(spy).toHaveBeenCalledTimes(1); // phase 2 kicked off...
+
+    // ...but is still gated — whenInitPhase2Ready() must not have settled yet.
+    let phase2Done = false;
+    void runtime.whenInitPhase2Ready().then(() => {
+      phase2Done = true;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(phase2Done).toBe(false);
+
+    releaseWorkspaceLoad();
+    await runtime.whenInitPhase2Ready();
+    expect(phase2Done).toBe(true);
+
+    spy.mockRestore();
+    unsubscribe();
+    runtime.dispose();
+  });
+});
+
 // ── #8: getProfile resolves posts/ideaCount through the RESOLVED feed (blind-attribution-aware),
 //    not a raw {authors:[pubkey]} store query — buildProfile alone can never match a blind post,
 //    since it's signed by a per-post THROWAWAY key, not the real author's pubkey. ─────────────────

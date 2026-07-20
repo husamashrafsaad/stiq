@@ -154,6 +154,66 @@ describe('runTokenDraw', () => {
     }
   });
 
+  // ── Audit finding #1: the finalize() loop (handleResponse, run the instant the organizer's 9025
+  // lands) must yield a macrotask every FINALIZE_YIELD_EVERY tokens — mirroring the sibling blind()
+  // loop's BLIND_YIELD_EVERY — instead of unblinding a whole batch as one unbroken JS-thread block.
+  it('finalize() yields a macrotask mid-batch (finding #1) without dropping, reordering, or duplicating any token', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    // > FINALIZE_YIELD_EVERY (6) so the loop must yield at least once before finishing the batch.
+    const BATCH = 8;
+
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 7,
+      count: BATCH,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+
+    await tick();
+    socket.simulateOpen();
+    await tick();
+
+    const {subId, request} = readSent(socket);
+    expect(request).toBeDefined();
+    expect(readBlindedCount(org.sk, request)).toBe(BATCH);
+
+    // Only count setTimeout calls made from here on — everything before this point (PoW mining,
+    // the blind() loop's own yields) is irrelevant to the claim under test. A manual monkeypatch
+    // (not jest.spyOn) is used here: this custom RN jest environment's vm-contextified global
+    // doesn't reliably let jest.spyOn intercept calls made from a DIFFERENT module's compiled code
+    // (verified empirically — spyOn saw zero calls despite the yield demonstrably firing and
+    // resuming), whereas a plain reassignment of `global.setTimeout` is a normal property write
+    // every module's lookup honours.
+    const originalSetTimeout = global.setTimeout;
+    const delays: unknown[] = [];
+    global.setTimeout = ((fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      delays.push(ms);
+      return originalSetTimeout(fn as never, ms, ...args);
+    }) as typeof global.setTimeout;
+
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
+    const result = await resultP;
+    global.setTimeout = originalSetTimeout;
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // Correctness first: exactly BATCH tokens, still in the original order, none dropped or
+    // duplicated — the yield must never reorder or skip an item.
+    expect(result.tokens).toHaveLength(BATCH);
+    for (let i = 0; i < BATCH; i++) {
+      expect(result.tokens[i]!.sig[0]).toBe(100 + i); // craftResponse's firstSigByte=100 + index
+    }
+    // The yield actually happened: at least one real 0-delay macrotask hand-back occurred while
+    // finalizing this response — the exact mechanism that lets a queued touch/frame interleave.
+    expect(delays.filter(ms => ms === 0).length).toBeGreaterThanOrEqual(1);
+  });
+
   it('mines the request via the async miner (StiqPow absent → JS fallback) with the same shape', async () => {
     // Jest has no native StiqPow, so mineEventPow must fall back to the chunked-yield JS miner.
     expect((NativeModules as {StiqPow?: unknown}).StiqPow).toBeUndefined();

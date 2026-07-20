@@ -136,6 +136,16 @@ const DEFAULT_BACKOFF_MS = 3_000;
  */
 const BLIND_YIELD_EVERY = 6;
 
+/**
+ * Mirrors {@link BLIND_YIELD_EVERY} for the `finalize()` side of the round-trip (audit finding #1 /
+ * P1-2 B2's other half). `finalize()` runs in `handleResponse` the instant the organizer's 9025
+ * lands — for `DRAW_BATCH=100` tokens each does a pure-JS RSA-PSS verify (`emsaPssVerify`/MGF1 +
+ * bigint modPow), and the `await` only defers a microtask, so an unyielded loop blocks the JS thread
+ * for ~100-300ms right as the feed mounts its first paint — the worst *felt* jank of the whole draw.
+ * Same idiom, same cadence: yield a macrotask every N tokens so a queued touch/frame can still get in.
+ */
+const FINALIZE_YIELD_EVERY = 6;
+
 const sleep = (ms: number): Promise<void> => new Promise(r => setTimeout(r, ms));
 
 /** The enrollment credential a member holds — its anonymous membership proof. */
@@ -551,6 +561,10 @@ function runOneAttempt(
         for (let i = 0; i < session.items.length; i++) {
           const sig = await session.blindRsa.finalize(session.items[i]!.state, base64ToBytes(sigs[i]!));
           tokens.push({token: session.items[i]!.prepared, sig, secret: session.items[i]!.secret});
+          // Macrotask yield every FINALIZE_YIELD_EVERY tokens — see the constant's doc comment.
+          if ((i + 1) % FINALIZE_YIELD_EVERY === 0 && i + 1 < session.items.length) {
+            await new Promise<void>(resolve => setTimeout(resolve, 0));
+          }
         }
         done({kind: 'ok', tokens});
       } catch (e) {

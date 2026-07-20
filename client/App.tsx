@@ -12,7 +12,7 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Alert, AppState, DeviceEventEmitter, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
+import {Alert, AppState, DeviceEventEmitter, InteractionManager, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
@@ -2140,17 +2140,32 @@ function App(): React.JSX.Element {
       const clearProactiveTimer = (): void => {
         if (proactiveTimer) { clearTimeout(proactiveTimer); proactiveTimer = null; }
       };
+      // Audit finding #1: the very first post-enrollment top-up lands right as the user taps "Enter
+      // the community" and the feed mounts its first-paint animation. Deferring only THIS kickoff
+      // behind InteractionManager keeps it off that contended moment; every later trigger (the
+      // proactive retry's own setTimeout, or a later relay reconnect) already runs well clear of the
+      // mount animation, so it fires immediately as before. Draw correctness (watermark check,
+      // retry/backoff, in-flight coalescing) is unchanged — only the first call's timing moves.
+      let firstTokenTopUpDeferred = false;
       const maybeDrawTokens = (): void => {
-        void (async () => {
-          await drawTokens(false);
-          // No community key / no relay: nothing to stock. Otherwise reschedule while still low.
-          if (getActiveCommunityKey() == null || !activeRelayUrl) { proactiveRetries = 0; return; }
-          if ((await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) { proactiveRetries = 0; return; }
-          if (proactiveRetries >= MAX_PROACTIVE_RETRIES) return; // give up until next connect/foreground
-          proactiveRetries += 1;
-          clearProactiveTimer();
-          proactiveTimer = setTimeout(() => { proactiveTimer = null; maybeDrawTokens(); }, PROACTIVE_RETRY_MS);
-        })();
+        const kickoff = (): void => {
+          void (async () => {
+            await drawTokens(false);
+            // No community key / no relay: nothing to stock. Otherwise reschedule while still low.
+            if (getActiveCommunityKey() == null || !activeRelayUrl) { proactiveRetries = 0; return; }
+            if ((await runtime.walletBalance()) >= WALLET_LOW_WATERMARK) { proactiveRetries = 0; return; }
+            if (proactiveRetries >= MAX_PROACTIVE_RETRIES) return; // give up until next connect/foreground
+            proactiveRetries += 1;
+            clearProactiveTimer();
+            proactiveTimer = setTimeout(() => { proactiveTimer = null; maybeDrawTokens(); }, PROACTIVE_RETRY_MS);
+          })();
+        };
+        if (!firstTokenTopUpDeferred) {
+          firstTokenTopUpDeferred = true;
+          InteractionManager.runAfterInteractions(kickoff);
+        } else {
+          kickoff();
+        }
       };
       // The runtime forces a draw through this when a write finds the wallet empty (invisible retry).
       doDrawTokens = () => drawTokens(true);
@@ -2997,8 +3012,19 @@ function App(): React.JSX.Element {
         if (coldCascadeStarted || disposed) {
           return;
         }
+        // coldCascadeStarted flips synchronously so a second caller (the timeout path racing the
+        // init().finally() path, or vice versa) can never double-schedule — only the deferred call
+        // below is new here.
         coldCascadeStarted = true;
-        void runCascade();
+        // Audit finding #4: on a fresh install the native Tor daemon's first-ever consensus
+        // fetch/parse otherwise runs concurrently with Hermes bundle load + the app's very first
+        // frames. Deferring past first paint/interactions is a small additive delay (Tor's own
+        // bootstrap dwarfs it) that removes that CPU contention window. `disposed` is rechecked
+        // inside the callback since unmount can race the deferral.
+        InteractionManager.runAfterInteractions(() => {
+          if (disposed) return;
+          void runCascade();
+        });
       };
 
       const attemptInit = (): void => {
