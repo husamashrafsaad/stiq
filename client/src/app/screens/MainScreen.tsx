@@ -2586,7 +2586,7 @@ export function MainScreen({
           <Text style={styles.bannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
         </Pressable>
       )}
-      {/* Primary Feed/Channels/Log navigation now lives in the floating <BottomDock> (rendered near the
+      {/* Primary Current/Spaces/Updates navigation now lives in the floating <BottomDock> (rendered near the
           end of this SafeAreaView), not a top tab bar. It binds to the same `tab`/`setTab` state. */}
 
       {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
@@ -3835,9 +3835,9 @@ export function MainScreen({
             // FIX 1: a dock press is a fresh top-level navigation, not a "back" — clear the whole
             // nav-origin stack so a later back press never restores a return point from wherever
             // the reader was before this tap.
-            {key: 'feed', label: 'Feed', active: tab === 'feed', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('feed'); setOpenPost(null); }},
-            {key: 'channels', label: 'Channels', active: tab === 'channels', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
-            {key: 'log', label: 'Log', active: tab === 'log', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('log'); }},
+            {key: 'feed', label: 'Current', active: tab === 'feed', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('feed'); setOpenPost(null); }},
+            {key: 'channels', label: 'Spaces', active: tab === 'channels', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
+            {key: 'log', label: 'Updates', active: tab === 'log', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('log'); }},
           ]}
           // The feed's return-to-top control lives IN the dock row now (the ↑ bubble mirroring the
           // ≡ bubble). Other tabs pass nothing; sub-screens keep their own standalone JumpButtons
