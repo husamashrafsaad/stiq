@@ -6,7 +6,7 @@
  * show. This evolves the earlier fluid-bubble dock (a ≡ circle that sprang open a pill) per user
  * direction: drop the toggle, keep the pill always on, centred.
  *
- *  - The ACTIVE tab is always the LEFTMOST item, so the current place reads first.
+ *  - The ACTIVE tab always sits in the CENTRE slot, flanked by the other tabs in their given order.
  *  - Tapping a tab switches to it AND persists it as the user's default (dockPrefs — the app opens
  *    on it next launch). This tap mechanic is unchanged from the earlier bubble dock.
  *  - The pill keeps the dark surface + faint identity aurora treatment (the Log hearth's
@@ -115,9 +115,12 @@ export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: Do
     return () => jumpAnim.stopAnimation();
   }, [jumpVisible, jumpAnim]);
 
-  // The ACTIVE tab always sits leftmost in the pill; the rest keep their given order. Stable — no
-  // churn while active doesn't change.
-  const ordered = [...items.filter(i => i.active), ...items.filter(i => !i.active)];
+  // The ACTIVE tab sits in the CENTRE slot of the pill; the other tabs keep their given order and
+  // flank it (for the 3-tab row: one to its left, one to its right). Stable — no churn while active
+  // doesn't change.
+  const inactive = items.filter(i => !i.active);
+  const mid = Math.floor(items.length / 2);
+  const ordered = [...inactive.slice(0, mid), ...items.filter(i => i.active), ...inactive.slice(mid)];
 
   return (
     // Full-width strip pinned to the bottom; `box-none` keeps it transparent to touches everywhere
