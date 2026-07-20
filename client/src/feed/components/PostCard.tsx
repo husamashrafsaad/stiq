@@ -201,7 +201,7 @@ export const PostCard = React.memo(function PostCard({
         eventDensity="Feed"
       />
     );
-  }, [item, cwRevealed, onLookupEvent, onOpenNostrPost, onUnlockContent]);
+  }, [item, cwRevealed, onLookupEvent, onOpenNostrPost]);
 
   // ── Shared footer pieces ──
   const votePill = (
