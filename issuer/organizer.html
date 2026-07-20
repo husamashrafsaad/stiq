@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Stiq Organizer</title>
-<script src="/jsqr.js"></script>
+<script>window.__ASSET_V__="__ASSET_V__";</script>
 <style>
 :root{--bg:#0b0b0b;--surf:#111;--bdr:#222;--acc:#2b5fac;--acc2:#3d74cc;--tx:#e8e8e8;--mu:#777;--red:#b33;--mono:'Courier New',monospace}
 *{box-sizing:border-box;margin:0;padding:0}
@@ -95,6 +95,7 @@ input.lim:focus{border-color:var(--acc)}
   <button onclick="switchTab('safebrowsing')">Safe Browsing</button>
   <button onclick="switchTab('relays')">Relays</button>
   <button onclick="switchTab('guidelines')">Guidelines</button>
+  <button onclick="switchTab('maintenance')">Maintenance</button>
 </nav>
 
 <main>
@@ -990,8 +991,35 @@ input.lim:focus{border-color:var(--acc)}
   <div id="guidelines-pub" class="ok" style="display:none"></div>
 </section>
 
+<!-- MAINTENANCE -->
+<section id="tab-maintenance">
+  <h2>Maintenance</h2>
+  <p class="sub">Housekeeping to keep the dashboard fast and tidy. Nothing here touches live members or
+    active invites.</p>
+
+  <h3 style="margin-top:22px">Spent invite codes</h3>
+  <p class="sub">Delete every invite that's expired or fully used. Active and partially-used codes are
+    kept. This shrinks the invite list the dashboard loads each time you open it. A leftover code that
+    was still mid-redemption simply re-issues a fresh credential — never a duplicate member.</p>
+  <div class="row" style="margin-top:12px">
+    <button class="btn danger" id="mnt-purge-btn" onclick="purgeSpentInvites()">Delete spent codes</button>
+  </div>
+  <div id="mnt-purge-out" class="ok" style="display:none;margin-top:10px"></div>
+
+  <div class="divider"></div>
+
+  <h3>Dashboard app files</h3>
+  <p class="sub">The dashboard now caches its own code (about 360 KB) so it doesn't re-download on every
+    page load — a big deal over Tor. It refreshes automatically whenever the organizer service
+    restarts. Use this only if the interface looks stale or you've just deployed an update and want to
+    force every device to pull the newest files.</p>
+  <div class="row" style="margin-top:12px">
+    <button class="btn" id="mnt-bust-btn" onclick="bustAssetCache()">Refresh app files</button>
+  </div>
+</section>
+
 </main>
 
-<script src="/organizer-ui.js?v=20260712b"></script>
+<script src="/organizer-ui.js?v=__ASSET_V__"></script>
 </body>
 </html>

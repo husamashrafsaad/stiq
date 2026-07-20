@@ -3,7 +3,7 @@ var mods = [];
 var communityTags = [];
 var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
 var mirrors = [];
-var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'activation', 'labels', 'postrules', 'pictures', 'audio', 'readaccess', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays', 'guidelines'];
+var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'activation', 'labels', 'postrules', 'pictures', 'audio', 'readaccess', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays', 'guidelines', 'maintenance'];
 
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
@@ -380,8 +380,26 @@ function clearSign() {
 
 var camStream = null, camRaf = null;
 
+// jsQR (~256 KB) is only needed to scan a member-request QR with the camera, which most organizers
+// never do — pasting the code is the common path. So it's kept off the initial page load entirely and
+// fetched on demand the first time the scanner opens. Loaded at most once; a failure surfaces inline.
+var _jsqrPromise = null;
+function ensureJsQR() {
+  if (window.jsQR) return Promise.resolve();
+  if (_jsqrPromise) return _jsqrPromise;
+  _jsqrPromise = new Promise(function (resolve, reject) {
+    var s = document.createElement('script');
+    s.src = '/jsqr.js?v=' + (window.__ASSET_V__ || '1');
+    s.onload = function () { resolve(); };
+    s.onerror = function () { _jsqrPromise = null; reject(new Error('Could not load the QR scanner.')); };
+    document.head.appendChild(s);
+  });
+  return _jsqrPromise;
+}
+
 async function startCam() {
   try {
+    await ensureJsQR();
     camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
     var video   = document.getElementById('cam-video');
     var canvas  = document.getElementById('cam-canvas');
@@ -1955,27 +1973,72 @@ function copyEl(id) { copyText(document.getElementById(id).textContent); }
 function copyText(t) { navigator.clipboard.writeText(t); }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
-
-loadHealth();
+// Every panel is hydrated up front, but two of these calls are Tor round-trips — loadHealth opens a
+// WebSocket to the relay (up to a 5 s probe) and loadSafeBrowsing may probe the Tor SOCKS port — and
+// over the dashboard's own onion they'd hold a connection slot for seconds, starving the ~16 cheap
+// config reads queued behind them. So we let the parsed page paint first, fire the cheap reads, then
+// run the two slow probes a beat later. The health pill still auto-refreshes every 30 s, so nothing
+// is lost by not blocking first paint on it.
+function hydrateDashboard() {
+  loadCommunityCode();
+  loadInvites();
+  loadLimits();
+  loadMods();
+  loadTagPolicy();
+  loadLabels();
+  loadPostRules();
+  loadPictureRules();
+  loadAudioRules();
+  loadReadAccess();
+  loadReasons();
+  loadModLimits();
+  loadGov();
+  loadCommunity();
+  loadRanking();
+  wireRankPreview();
+  loadStorage();
+  setTimeout(function () { loadHealth(); loadSafeBrowsing(); }, 400);
+}
 setInterval(loadHealth, 30000); // periodic refresh so a relay that drops mid-session is noticed
-loadCommunityCode();
-loadInvites();
-loadLimits();
-loadMods();
-loadTagPolicy();
-loadLabels();
-loadPostRules();
-loadPictureRules();
-loadAudioRules();
-loadReadAccess();
-loadReasons();
-loadModLimits();
-loadGov();
-loadCommunity();
-loadRanking();
-wireRankPreview();
-loadStorage();
-loadSafeBrowsing();
+// Yield once so the already-parsed HTML paints before the fetch fan-out begins.
+setTimeout(hydrateDashboard, 0);
+
+// ── Maintenance ─────────────────────────────────────────────────────────────────
+
+async function purgeSpentInvites() {
+  var btn = document.getElementById('mnt-purge-btn');
+  var out = document.getElementById('mnt-purge-out');
+  if (!window.confirm('Delete all expired and fully-used invite codes? Active codes are kept.')) return;
+  out.style.display = 'none';
+  var prev = btn.textContent; btn.disabled = true; btn.textContent = 'Deleting…';
+  try {
+    var r = await fetch('/api/invites/purge', { method: 'POST' });
+    var d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || 'purge failed');
+    out.className = 'ok';
+    out.textContent = d.removed
+      ? 'Removed ' + d.removed + ' spent code' + (d.removed === 1 ? '' : 's') + '.'
+      : 'No spent codes to remove.';
+    out.style.display = 'block';
+    loadInvites();
+  } catch (e) {
+    out.className = 'err';
+    out.textContent = 'Could not purge: ' + e.message;
+    out.style.display = 'block';
+  } finally {
+    btn.disabled = false; btn.textContent = prev;
+  }
+}
+
+async function bustAssetCache() {
+  var btn = document.getElementById('mnt-bust-btn');
+  btn.disabled = true; btn.textContent = 'Refreshing…';
+  // Rotate the server's asset version, then reload: the freshly-served shell references the new ?v=,
+  // so the browser re-fetches the bundle instead of serving the cached copy. Reload even if the POST
+  // fails so the operator is never stranded on a half-refreshed page.
+  try { await fetch('/api/bust-cache', { method: 'POST' }); } catch (e) { /* reload regardless */ }
+  location.reload();
+}
 
 // ── Safe Browsing (relay secret; writes the relay config, NOT a Nostr event) ──────
 async function loadSafeBrowsing() {

@@ -1834,10 +1834,42 @@ async function readInviteMintOptions(req) {
   return {expiresAt: parseExpiresAt(body?.expiresAt), maxUses: parseMaxUses(body?.maxUses)};
 }
 
-function serveFile(res, filePath, contentType) {
+// Asset version stamps the ?v= query on the dashboard's own JS. It's the process start time, so a
+// deploy (systemd restart) auto-busts every member's cached bundle, and POST /api/bust-cache rotates
+// it on demand ("clear cache"). Because every bundle URL carries this token, the bytes themselves are
+// safe to cache immutably: a change → a new ?v= → a new URL → a fresh fetch, and the old entry is
+// simply abandoned. Over a Tor onion this turns a ~360 KB re-download on every page load into one.
+let ASSET_VERSION = String(Date.now());
+
+// The big static files (organizer-ui.js ~105 KB, jsQR ~256 KB) never change while the process runs,
+// so read each from disk once and serve the buffer thereafter — no per-request readFileSync stalling
+// the event loop while the initial fan-out of ~18 API calls is also in flight. cacheControl defaults
+// to no-store; versioned bundles pass an immutable policy so the browser keeps them across reloads.
+const staticFileCache = new Map();
+function serveFile(res, filePath, contentType, cacheControl = 'no-store') {
   try {
-    res.writeHead(200, {'Content-Type': contentType, 'Cache-Control': 'no-store', ...SECURITY_HEADERS});
-    res.end(readFileSync(filePath));
+    let buf = staticFileCache.get(filePath);
+    if (!buf) { buf = readFileSync(filePath); staticFileCache.set(filePath, buf); }
+    res.writeHead(200, {'Content-Type': contentType, 'Cache-Control': cacheControl, ...SECURITY_HEADERS});
+    res.end(buf);
+  } catch {
+    res.writeHead(404); res.end('Not found');
+  }
+}
+
+// The dashboard shell is templated (its ?v= placeholders → ASSET_VERSION) and always served no-store,
+// so a reload re-reads it and picks up the current bundle version. The substituted HTML is memoised
+// per version so the replace only reruns when ASSET_VERSION actually rotates.
+let htmlShell = null, htmlShellVersion = null;
+function serveHtmlShell(res) {
+  try {
+    if (htmlShell === null || htmlShellVersion !== ASSET_VERSION) {
+      const raw = readFileSync(join(__dirname, 'organizer.html'), 'utf8');
+      htmlShell = raw.replace(/__ASSET_V__/g, ASSET_VERSION);
+      htmlShellVersion = ASSET_VERSION;
+    }
+    res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SECURITY_HEADERS});
+    res.end(htmlShell);
   } catch {
     res.writeHead(404); res.end('Not found');
   }
@@ -2099,15 +2131,23 @@ const server = createServer(async (req, res) => {
     res.writeHead(401); return res.end('{"error":"unauthorized"}');
   }
 
-  // Static UI files
+  // Static UI files. The shell is templated + no-store; the two bundles are versioned via ?v= so they
+  // can be cached immutably — over Tor that's the difference between re-pulling ~360 KB every load and
+  // pulling it once (jsQR is only fetched at all if the operator opens the camera scanner).
+  const IMMUTABLE = 'public, max-age=31536000, immutable';
   if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
-    return serveFile(res, join(__dirname, 'organizer.html'), 'text/html; charset=utf-8');
+    return serveHtmlShell(res);
   }
   if (req.method === 'GET' && url.pathname === '/organizer-ui.js') {
-    return serveFile(res, join(__dirname, 'organizer-ui.js'), 'text/javascript');
+    return serveFile(res, join(__dirname, 'organizer-ui.js'), 'text/javascript', IMMUTABLE);
   }
   if (req.method === 'GET' && url.pathname === '/jsqr.js') {
-    return serveFile(res, join(__dirname, 'node_modules/jsqr/dist/jsQR.js'), 'text/javascript');
+    return serveFile(res, join(__dirname, 'node_modules/jsqr/dist/jsQR.js'), 'text/javascript', IMMUTABLE);
+  }
+  // "Clear cache" — rotate the asset version so every device's next reload re-fetches the bundle.
+  if (req.method === 'POST' && url.pathname === '/api/bust-cache') {
+    ASSET_VERSION = String(Date.now());
+    return json(res, {ok: true, version: ASSET_VERSION});
   }
 
   // Health check (org-4): reachability + config diagnostics for automated monitoring (deliberately
@@ -2219,6 +2259,23 @@ const server = createServer(async (req, res) => {
     delete inv[code];
     saveInvites(inv);
     return json(res, {ok: true});
+  }
+
+  // Bulk-delete every SPENT invite (expired, or fully redeemed) in one write — the housekeeping the
+  // dashboard offers so invites.json (rewritten on every redemption) and the /api/invites payload
+  // don't grow forever. Only spent records go: an active or partially-used code is never touched. A
+  // late lost-response retry against a purged fully-used code just re-enrolls with a fresh token
+  // (issueInviteCredential's evicted-slot path), never a double-mint.
+  if (req.method === 'POST' && url.pathname === '/api/invites/purge') {
+    const inv = loadInvites();
+    const nowMs = Date.now();
+    let removed = 0;
+    for (const [code, info] of Object.entries(inv)) {
+      const s = summarizeInvite(info, nowMs);
+      if (s.expired || s.exhausted) { delete inv[code]; removed += 1; }
+    }
+    if (removed) saveInvites(inv);
+    return json(res, {ok: true, removed});
   }
 
   // Adjust an invite's expiry and/or use cap. Fields are INDEPENDENT: only a field present in the body
