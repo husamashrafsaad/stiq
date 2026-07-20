@@ -77,7 +77,7 @@ describe('AppShell', () => {
     // from the persisted default, and what App.tsx's pre-hydration INITIAL snapshot hardcodes. They
     // must land in the app, not on a lock screen they could never dismiss.
     expect(text).not.toContain('Enter your PIN');
-    expect(text).toContain('Log'); // the feed chrome — MainScreen mounted instead
+    expect(text).toContain('Updates'); // the feed chrome — MainScreen mounted instead
   });
 
   it('renders the feed (with the post) when enrolled and unlocked', () => {
@@ -101,6 +101,6 @@ describe('AppShell', () => {
       />,
     );
     expect(text).toContain('hello feed');
-    expect(text).toContain('Log');
+    expect(text).toContain('Updates');
   });
 });

@@ -1,5 +1,5 @@
 /**
- * BottomDock — the app's primary navigation (Feed · Channels · Log) as a floating CENTRED PILL: a
+ * BottomDock — the app's primary navigation (Current · Spaces · Updates) as a floating CENTRED PILL: a
  * compact dark pill, horizontally centred toward the bottom of the screen, ALWAYS visible while the
  * dock is mounted. There is no collapse toggle and no ≡ bubble — the parent screen decides when the
  * dock is "on" (root tabs only; hidden on drill-in sub-screens), and while it is on the tabs simply
@@ -144,7 +144,9 @@ export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: Do
             accessibilityLabel={it.label}
             style={[s.item, it.active && s.itemActive]}>
             {({pressed}) => (
-              <Text style={[s.label, it.active ? s.labelActive : pressed && s.labelPressed]}>
+              <Text
+                numberOfLines={1}
+                style={[s.label, it.active ? s.labelActive : pressed && s.labelPressed]}>
                 {it.label}
               </Text>
             )}
@@ -253,9 +255,16 @@ const s = StyleSheet.create({
   // The aurora layer: absolutely fills its container and clips itself to the rounded shape. A large
   // radius clips correctly for both the pill and the circle (the circle's own radius is smaller).
   auroraFill: {...StyleSheet.absoluteFillObject, borderRadius: radius.pill, overflow: 'hidden'},
+  // Every tab gets an identical fixed footprint so the pill stays symmetrical no matter which tab is
+  // reordered into the centre slot. The fixed width (not intrinsic text width) supplies the spacing,
+  // so paddingHorizontal is trimmed right down and the centred label floats in an equal-width chip.
+  // Sized to fit the longest label (~7 chars at 13.5px) while keeping the 3-tab pill compact enough
+  // to still clear the right-pinned ↑ bubble on a 360dp screen.
   item: {
+    width: 62,
+    alignItems: 'center',
     paddingVertical: 10,
-    paddingHorizontal: 11,
+    paddingHorizontal: 4,
     borderRadius: radius.pill,
   },
   // Selected = a soft glass chip on the dark aurora, for an unmistakable "you are here".

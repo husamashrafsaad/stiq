@@ -372,7 +372,7 @@ describe('ChannelPostView onOpenRef wiring from MainScreen (finding 2)', () => {
     });
 
     // Channels tab → open the channel → open m2 as the single-post overlay.
-    const channelsTab = tree.root.findAll(n => typeof n.children?.[0] === 'string' && n.children[0] === 'Channels')[0]!;
+    const channelsTab = tree.root.findAll(n => typeof n.children?.[0] === 'string' && n.children[0] === 'Spaces')[0]!;
     let tabBtn: renderer.ReactTestInstance | null = channelsTab;
     while (tabBtn && typeof tabBtn.props.onPress !== 'function') tabBtn = tabBtn.parent;
     act(() => { (tabBtn!.props.onPress as () => void)(); });
@@ -419,7 +419,7 @@ describe('ChannelDetail onSaveToEmbed — saves the currently-open channel as a 
     });
 
     // Navigate: Channels tab → open channel → open detail sheet.
-    const channelsTab = tree.root.findAll(n => typeof n.children?.[0] === 'string' && n.children[0] === 'Channels')[0]!;
+    const channelsTab = tree.root.findAll(n => typeof n.children?.[0] === 'string' && n.children[0] === 'Spaces')[0]!;
     let tabBtn: renderer.ReactTestInstance | null = channelsTab;
     while (tabBtn && typeof tabBtn.props.onPress !== 'function') tabBtn = tabBtn.parent;
     act(() => { (tabBtn!.props.onPress as () => void)(); });
