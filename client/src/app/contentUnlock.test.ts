@@ -39,6 +39,7 @@ import {
   setContentKeyStorage,
 } from '../blind/contentKey';
 import {setBytesPerToken} from '../blind/tokenCost';
+import {isEpochUnlockUnavailable, clearEpochUnlockDisplay} from '../blind/unlockState';
 import type {Community} from '../onboarding/community';
 import {getPublicKey, type Event} from 'nostr-tools/pure';
 
@@ -59,7 +60,7 @@ async function makeSession(): Promise<Session> {
   return result.session;
 }
 
-function newRuntime(relayInfo: () => unknown) {
+function newRuntime(relayInfo: () => unknown, extraDeps: Record<string, unknown> = {}) {
   const secure = new InMemorySecureStorage();
   const stores = new Map<string, EventStore>();
   const makeStore = async (cid: string | null): Promise<EventStore> => {
@@ -83,6 +84,7 @@ function newRuntime(relayInfo: () => unknown) {
       return {accepted: true, message: 'ok'};
     },
     fetchRelayInfo: async () => relayInfo(),
+    ...extraDeps,
   });
   return {runtime, secure, published};
 }
@@ -108,15 +110,21 @@ async function seedPostWallet(secure: InMemorySecureStorage, n = 5): Promise<voi
 /** Seed the active account's READ wallet (unbound, matching the runtime's rk-less read wallet). */
 async function seedReadWallet(secure: InMemorySecureStorage, n = 3): Promise<void> {
   const wallet = makePoolWallet(Purpose.Read, secure, await slotIdFor(secure));
-  // Read tokens are opaque bearer proofs (never sign anything), so the secret is a filler of matching width.
+  // Read tokens are opaque bearer proofs (never sign anything), so the secret is a filler of matching
+  // width. Each token's bytes MUST be unique: add() dedupes by token value, so n identical fillers
+  // would collapse to a single held token and any test spending more than once would silently draw.
   await wallet.add(
     0,
-    Array.from({length: n}, () => ({token: new Uint8Array(8), sig: new Uint8Array(4), secret: new Uint8Array(8)})),
+    Array.from({length: n}, (_, i) => ({
+      token: new Uint8Array(8).fill(i + 1),
+      sig: new Uint8Array(4),
+      secret: new Uint8Array(8),
+    })),
   );
 }
 
-async function enrolled(relayInfo: () => unknown) {
-  const h = newRuntime(relayInfo);
+async function enrolled(relayInfo: () => unknown, extraDeps: Record<string, unknown> = {}) {
+  const h = newRuntime(relayInfo, extraDeps);
   await h.runtime.init();
   await h.runtime.completeEnrollment(await makeSession(), '1234', '9999');
   expect(await h.runtime.submitPin('1234')).toBe('unlocked');
@@ -261,6 +269,80 @@ describe('unlockContentEpoch — ACTIVE when the relay advertises content encryp
     // Second call short-circuits on hasContentEpochKey — no second round-trip.
     expect((await runtime.unlockContentEpoch(noConnect, 6)).ok).toBe(true);
     expect(unlockSpy).toHaveBeenCalledTimes(1);
+    runtime.dispose();
+  });
+});
+
+// The invisible-unlock redesign (2026-07-21 incident): sealed items auto-unlock in the background
+// with no tap and no flag dependency, and only an organizer REFUSAL ever becomes user-visible.
+describe('invisible auto-unlock (noteLockedEpochs / sealedItem gate)', () => {
+  const waitFor = async (cond: () => boolean, timeoutMs = 3_000): Promise<void> => {
+    const start = Date.now();
+    while (!cond()) {
+      if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out');
+      await new Promise<void>(r => setTimeout(r, 10));
+    }
+  };
+
+  afterEach(() => {
+    clearEpochUnlockDisplay();
+  });
+
+  it('a sealed item unlocks even with the relay flag OFF — content sealed before a flag flip-off must not strand', async () => {
+    const {runtime, secure} = await enrolled(() => ({})); // relay advertises nothing → flag off
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure);
+    const key = mintContentKey();
+    jest.spyOn(readUnlockMod, 'runReadUnlock').mockResolvedValue({ok: true, epoch: 4, key});
+
+    const res = await runtime.unlockContentEpoch(noConnect, 4, {sealedItem: true});
+
+    expect(res).toEqual({ok: true});
+    expect(getContentEpochKey(4)).toEqual(key);
+    runtime.dispose();
+  });
+
+  it('noteLockedEpochs background-unlocks a sealed epoch exactly once (deduped)', async () => {
+    const {runtime, secure} = await enrolled(() => ({}));
+    (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () =>
+      ({}) as never; // mocked round-trips → the socket is never used
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure);
+    const key = mintContentKey();
+    const unlockSpy = jest
+      .spyOn(readUnlockMod, 'runReadUnlock')
+      .mockResolvedValue({ok: true, epoch: 8, key});
+
+    runtime.noteLockedEpochs([8, 8]);
+    runtime.noteLockedEpochs([8]); // second sweep while in flight — must not double-spend
+    await waitFor(() => hasContentEpochKey(8));
+
+    expect(unlockSpy).toHaveBeenCalledTimes(1);
+    expect(getContentEpochKey(8)).toEqual(key);
+    runtime.dispose();
+  });
+
+  it('an organizer REFUSAL flips the epoch to unavailable (the one user-visible state); a transient failure stays pending', async () => {
+    const {runtime, secure} = await enrolled(() => ({}));
+    (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () =>
+      ({}) as never;
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure, 5);
+    const unlockSpy = jest
+      .spyOn(readUnlockMod, 'runReadUnlock')
+      .mockImplementation(async opts =>
+        opts.epoch === 9
+          ? {ok: false, error: 'read access revoked for this member'} // organizer-signed refusal → fatal
+          : {ok: false, error: 'the organizer did not respond in time', timedOut: true},
+      );
+
+    runtime.noteLockedEpochs([9, 10]);
+    await waitFor(() => unlockSpy.mock.calls.length >= 2);
+    await waitFor(() => runtime.epochAccessState(9) === 'unavailable');
+
+    expect(isEpochUnlockUnavailable(9)).toBe(true); // render layer shows the quiet members-only card
+    expect(runtime.epochAccessState(10)).toBe('pending'); // Tor flake → invisible retry, no card
+    expect(isEpochUnlockUnavailable(10)).toBe(false);
     runtime.dispose();
   });
 });

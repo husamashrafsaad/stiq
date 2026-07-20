@@ -13,6 +13,7 @@ import {paragraphAlign} from '../../../ui/textDirection';
 import {colors, DENSE_MAX_FONT_SCALE} from '../../tokens';
 import {npubFor, shortNpub, relTimeShort} from './format';
 import {resolveAuthor} from '../../../blind/identity';
+import {resolveContent} from '../../../blind/blindPost';
 
 export function CommentThread({
   nodes,
@@ -41,7 +42,12 @@ export function CommentThread({
         // author.gradient is the raw attestation wire form (a string) — decode it to the same
         // GradientSpec shape getAuthorGradient returns before handing it to GradientAvatar.
         const gradient = (author.gradient ? decodeGradient(author.gradient) : undefined) ?? getAuthorGradient?.(author.pubkey);
-        const body = decodeNameHeader(node.event.content).text;
+        // Channel comments can't be sealed today (channels sign with the bound npub, never the
+        // blind feedSigner) — resolveContent is a no-op passthrough for them. Routed through it
+        // anyway as cheap, permanent insurance: it is only ever true "by an out-of-band fact"
+        // (client code, not something this render can verify), and this guarantees a body that
+        // somehow did arrive sealed renders '' rather than raw ciphertext.
+        const body = decodeNameHeader(resolveContent(node.event).text).text;
         return (
           <View key={node.event.id} style={[s.node, {marginLeft: depth * 20}]}>
             <View style={s.row}>

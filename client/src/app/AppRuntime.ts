@@ -34,7 +34,7 @@ import {
 } from './tokenEconomyStatus';
 import {buildSpaceTokenTags} from '../blind/spaceProofs';
 import type {Token} from '../blind/wallet';
-import {BlindSigner, BlindTokensExhausted, type MediaTokenRouter} from '../blind/blindSigner';
+import {BlindSigner, BlindTokensExhausted, SealKeyUnavailable, type MediaTokenRouter} from '../blind/blindSigner';
 import {detectImageType} from '../media/image';
 import {
   setActiveCommunityKey,
@@ -58,7 +58,22 @@ import {
   isUnattributedBlindPost,
   warmAuthorResolutionCold,
 } from '../blind/identity';
-import {runTokenDraw, resumeTokenDraw, type DrawPurpose, type DrawMarker} from '../blind/drawExchange';
+import {
+  runTokenDraw,
+  resumeTokenDraw,
+  isStaleKeyDrawFailure,
+  type DrawOptions,
+  type DrawPurpose,
+  type DrawMarker,
+  type DrawResult,
+} from '../blind/drawExchange';
+import {fetchOrgConfigDocs} from '../blind/orgConfigFetch';
+import {
+  setEpochUnlockUnavailable,
+  clearEpochUnlockDisplay,
+  registerEpochUnlockRequester,
+  requestEpochUnlock,
+} from '../blind/unlockState';
 import {saveDrawMarker, loadDrawMarker, clearDrawMarker} from '../blind/drawStaging';
 import {base64ToBytes, bytesToBase64} from '../util/base64';
 import {runReadUnlock} from '../blind/readUnlock';
@@ -500,7 +515,7 @@ import {
 } from '../notifications/prefs';
 import {isNotifRead, markNotifRead, markAllNotifsRead} from '../notifications/readState';
 import {bodyForMeasure, inlineMediaSummary} from '../feed/inlineMedia';
-import {resolveContent} from '../blind/blindPost';
+import {resolveContent, contentEpochOf, isSealedContent} from '../blind/blindPost';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
 // Stable empty constants for the idle snapshot returned while the app is locked behind the PIN screen
@@ -1122,6 +1137,30 @@ export class AppRuntime {
   /** In-flight guard for ensureWriteEpoch so overlapping relay syncs don't each spend a read token
    *  provisioning the SAME epoch (mirrors _lowWaterRefillInFlight). */
   private _writeEpochProvisionInFlight = false;
+  /**
+   * The most recent token-draw failure, with its machine code when the organizer supplied one
+   * (DrawErrorCode — the stale-key family drives the self-heal). Read by {@link exhaustionReason} so
+   * a write that fails on an EMPTY wallet can say WHY the wallet is empty ("keys re-syncing", not
+   * "check your connection") — the 2026-07-21 incident's misleading-message fix. Never rendered raw.
+   */
+  private _lastDrawFailure: {purpose: DrawPurpose; error: string; code?: string; at: number} | null =
+    null;
+  /** In-flight one-shot `stiq:token-keys` fetch (deduped — concurrent stale-key draws share it). */
+  private _tokenKeysSync: Promise<boolean> | null = null;
+  /** Last time a background key re-sync was scheduled off a C5 advisory, for throttling. */
+  private _lastKeyResyncAt = 0;
+  /**
+   * Sealed-epoch AUTO-unlock state (invisible members-only reads): epoch → retry bookkeeping. The
+   * feature is deliberately not user-visible — a sealed item on screen triggers a background
+   * read-token unlock (noteLockedEpochs), the item re-renders decrypted when the key lands, and only
+   * a member whose unlocks keep being REFUSED (read-revoked) ever sees a persistent members-only
+   * card. `lastFatal` distinguishes that refusal (long backoff, quiet card) from transient Tor
+   * failures (short backoff, still treated as pending). Cleared on community/account switch.
+   */
+  private readonly _epochUnlock = new Map<
+    number,
+    {inFlight: boolean; attempts: number; nextAt: number; lastFatal: boolean}
+  >();
   /** Signs blind-eligible content (feed posts/comments/reactions/polls/voice) as relay-blind when
    *  the community is provisioned; falls back to plain npub signing otherwise. */
   private contentSigner: BlindSigner | null = null;
@@ -1849,6 +1888,11 @@ export class AppRuntime {
     // Until then nothing writes a content key, so this changes nothing (ships dark). The per-account
     // namespace is applied later via loadContentKeys(slotId) once the active slot is resolved.
     setContentKeyStorage(deps.secureStorage);
+    // Render → runtime unlock seam: any surface that meets a sealed body (comment thread, embed
+    // card, pinned note, moderation snippet) requests its epoch's background unlock through the
+    // unlockState module instead of a prop chain; all requests land in the ONE deduped/backoff
+    // state machine. Latest runtime wins the registration (community switch rebuilds runtimes).
+    registerEpochUnlockRequester(epoch => this.noteLockedEpochs([epoch]));
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(state => {
       // Unlock lifts the heavy-build gate: the user is now in, so this very emit must render the real
@@ -1869,7 +1913,12 @@ export class AppRuntime {
       // ever drawn/spent once its own gate opens (content_encryption / media domain / space tokens).
       this.tokenPool = new TokenPool(deps.secureStorage);
       this.identity.setPreSignHook(unsigned => this.spaceTokenTagsFor(unsigned));
-      this.contentSigner = new BlindSigner(this.identity, this.wallet, u => this.routeMediaToken(u));
+      this.contentSigner = new BlindSigner(
+        this.identity,
+        this.wallet,
+        u => this.routeMediaToken(u),
+        () => this.sealRequiredNow(),
+      );
       this.pins = new PinVault(deps.secureStorage, deps.hash);
       this.communities = new CommunityStore(deps.secureStorage);
       this.keyRing = new KeyRing(deps.secureStorage);
@@ -2251,7 +2300,12 @@ export class AppRuntime {
     // (which would read no key → "no key enrolled" on the next post) or spending the wrong wallet.
     this.contentSigner =
       this.identity && this.wallet
-        ? new BlindSigner(this.identity, this.wallet, u => this.routeMediaToken(u))
+        ? new BlindSigner(
+            this.identity,
+            this.wallet,
+            u => this.routeMediaToken(u),
+            () => this.sealRequiredNow(),
+          )
         : null;
     // Install the space-token pre-sign hook on the fresh identity (tokens-everywhere, dark). Bound
     // in lock-step so a slot swap never leaves it spending the wrong slot's space wallet. The hook
@@ -2538,6 +2592,16 @@ export class AppRuntime {
           return event;
         } catch (e) {
           if (!(e instanceof BlindTokensExhausted)) throw e;
+          // Seal key missing (content encryption required, no epoch key loaded): the remedy is NOT a
+          // token draw — provision the write epoch (spends one read token over Tor) and retry once.
+          // A second SealKeyUnavailable propagates into the durable queue, and the write auto-sends
+          // when unlockContentEpoch eventually lands the key (its drainPendingPosts hook).
+          if (e instanceof SealKeyUnavailable) {
+            const connect = this.deps.connectForDraw;
+            if (!connect) throw e;
+            await this.ensureWriteEpoch(connect);
+            return inner.sign(unsigned);
+          }
           // Top up behind the scenes, then retry exactly once. A second exhaustion (draw yielded
           // nothing — offline, or the organizer's per-epoch cap is genuinely hit) propagates. No
           // maybeRefillWallet here — drawNow() just topped the wallet up as part of handling the
@@ -2625,21 +2689,26 @@ export class AppRuntime {
     // F10: resume any batch a prior kill left signed-but-unstaged BEFORE starting a fresh draw — a
     // fresh draw's own marker would otherwise silently overwrite (and strand) the old one.
     await this.resumeStagedDraw(Purpose.Post, wallet, connect);
+    // Fresh-enroll gap (2026-07-21 incident): a short-link invite carries ZERO purpose keys, so the
+    // first draw would fall back to blinding under the enrollment key — wrong-key draws the organizer
+    // rejects (or signs unusably). Fetch the live `stiq:token-keys` doc FIRST when it's missing.
+    await this.ensureFreshPurposeKeys(connect, Purpose.Post);
     const epoch = currentEpoch();
-    const res = await runTokenDraw({
+    // Posting-token draw: blinds under K_post (postIssuerPublicKey) when the community carries it
+    // (token domain separation, #3/#4/#29), else falls back to the single issuer key. purpose
+    // defaults to 'post'. The credential presented for authorization stays the K_enroll credential.
+    // `EnrolledCommunity.issuerPublicKey` is optional (a v2 record can persist before the deferred
+    // key is fetched/verified) while `Community.issuerPublicKey` (drawExchange's input type) stays
+    // required; `?? ''` keeps this a no-op for every existing (resolved) community. Built via a
+    // closure so the stale-key heal can rebuild the SAME options from a freshly re-synced record.
+    const buildOpts = (c: NonNullable<typeof active>): DrawOptions => ({
       connect,
-      // Posting-token draw: blinds under K_post (postIssuerPublicKey) when the community carries it
-      // (token domain separation, #3/#4/#29), else falls back to the single issuer key. purpose
-      // defaults to 'post'. The credential presented for authorization stays the K_enroll credential.
       community: {
-        relayUrl: active.relayUrl,
-        // `EnrolledCommunity.issuerPublicKey` is optional (a v2 record can persist before the
-        // deferred key is fetched/verified) while `Community.issuerPublicKey` (drawExchange's input
-        // type) stays required; `?? ''` keeps this a no-op for every existing (resolved) community.
-        issuerPublicKey: active.issuerPublicKey ?? '',
-        organizerPubkey: active.organizerPubkey,
-        postIssuerPublicKey: active.postIssuerPublicKey,
-        readIssuerPublicKey: active.readIssuerPublicKey,
+        relayUrl: c.relayUrl,
+        issuerPublicKey: c.issuerPublicKey ?? '',
+        organizerPubkey: c.organizerPubkey,
+        postIssuerPublicKey: c.postIssuerPublicKey,
+        readIssuerPublicKey: c.readIssuerPublicKey,
       },
       blindRsa: new RealBlindRsa(),
       credential,
@@ -2658,7 +2727,17 @@ export class AppRuntime {
       // F10 durable draw staging: persist a recovery marker before the mailbox round-trip.
       onMarker: marker => this.stageDrawMarker(Purpose.Post, marker),
     });
+    const res = await this.healedTokenDraw(
+      buildOpts(this.activeCommunity ?? active),
+      async () => {
+        const fresh = this.activeCommunity ?? (await this.communities?.active()) ?? null;
+        return fresh?.organizerPubkey ? buildOpts(fresh) : null;
+      },
+    );
     if (!res.ok) {
+      // Remember WHY (with the organizer's machine code when present) so a write failing on the
+      // empty wallet can surface the true cause via exhaustionReason — never a raw error string.
+      this._lastDrawFailure = {purpose: Purpose.Post, error: res.error, code: res.code, at: Date.now()};
       // Terminal (organizer/relay rejected, or exhausted every attempt without a definitive answer is
       // NOT terminal — see below): only clear the marker when there is nothing left to recover.
       if (!res.timedOut) await this.clearStagedDraw(Purpose.Post);
@@ -2906,20 +2985,23 @@ export class AppRuntime {
     if (!credential) return {ok: false, drawn: 0, error: 'no membership credential'};
     // F10: resume any batch a prior kill left staged for this exact purpose before drawing a fresh one.
     await this.resumeStagedDraw(purpose, wallet, connect);
+    // Fresh-enroll gap: fetch the live key set before the first draw of a purpose whose dedicated
+    // key is missing (short-link invites carry none) — see drawTokens for the incident rationale.
+    await this.ensureFreshPurposeKeys(connect, purpose);
     const epoch = currentEpoch();
-    const res = await runTokenDraw({
+    const buildOpts = (c: NonNullable<typeof active>): DrawOptions => ({
       connect,
       community: {
-        relayUrl: active.relayUrl,
-        issuerPublicKey: active.issuerPublicKey ?? '',
-        organizerPubkey: active.organizerPubkey,
-        postIssuerPublicKey: active.postIssuerPublicKey,
-        readIssuerPublicKey: active.readIssuerPublicKey,
-        picWriteIssuerPublicKey: active.picWriteIssuerPublicKey,
-        picReadIssuerPublicKey: active.picReadIssuerPublicKey,
-        audWriteIssuerPublicKey: active.audWriteIssuerPublicKey,
-        audReadIssuerPublicKey: active.audReadIssuerPublicKey,
-        spaceWriteIssuerPublicKey: active.spaceWriteIssuerPublicKey,
+        relayUrl: c.relayUrl,
+        issuerPublicKey: c.issuerPublicKey ?? '',
+        organizerPubkey: c.organizerPubkey,
+        postIssuerPublicKey: c.postIssuerPublicKey,
+        readIssuerPublicKey: c.readIssuerPublicKey,
+        picWriteIssuerPublicKey: c.picWriteIssuerPublicKey,
+        picReadIssuerPublicKey: c.picReadIssuerPublicKey,
+        audWriteIssuerPublicKey: c.audWriteIssuerPublicKey,
+        audReadIssuerPublicKey: c.audReadIssuerPublicKey,
+        spaceWriteIssuerPublicKey: c.spaceWriteIssuerPublicKey,
       },
       purpose,
       blindRsa: new RealBlindRsa(),
@@ -2930,7 +3012,15 @@ export class AppRuntime {
       capsSchemaVersion: this._relayCaps.schemaVersion,
       onMarker: marker => this.stageDrawMarker(purpose, marker),
     });
+    const res = await this.healedTokenDraw(
+      buildOpts(this.activeCommunity ?? active),
+      async () => {
+        const fresh = this.activeCommunity ?? (await this.communities?.active()) ?? null;
+        return fresh?.organizerPubkey ? buildOpts(fresh) : null;
+      },
+    );
     if (!res.ok) {
+      this._lastDrawFailure = {purpose, error: res.error, code: res.code, at: Date.now()};
       if (!res.timedOut) await this.clearStagedDraw(purpose);
       return {ok: false, drawn: 0, error: res.error};
     }
@@ -3105,9 +3195,18 @@ export class AppRuntime {
   async unlockContentEpoch(
     connect: () => RelaySocket,
     epoch: number,
-  ): Promise<{ok: boolean; error?: string}> {
-    // Dark-ship master gate — inert until a relay advertises the content-encryption capability.
-    if (!this._relayCaps.enforcedFlags.contentEncryption) {
+    opts?: {
+      /** True when the unlock was triggered BY an actual sealed item (noteLockedEpochs): a sealed
+       *  post in the store is itself proof the community provisioned content encryption, so the
+       *  unlock proceeds even when the relay flag is currently OFF — otherwise content sealed while
+       *  the flag was on becomes permanently unreadable the moment an operator turns it off (the
+       *  2026-07-21 incident's stranded posts). Absent (write-side provisioning) keeps the gate. */
+      sealedItem?: boolean;
+    },
+  ): Promise<{ok: boolean; error?: string; transient?: boolean}> {
+    // Dark-ship master gate — inert until a relay advertises the content-encryption capability OR a
+    // sealed item is actually in front of us (see opts.sealedItem above).
+    if (!this._relayCaps.enforcedFlags.contentEncryption && !opts?.sealedItem) {
       return {ok: false, error: 'content encryption not enabled'};
     }
     if (!Number.isInteger(epoch) || epoch < 0) return {ok: false, error: 'invalid content epoch'};
@@ -3153,18 +3252,21 @@ export class AppRuntime {
             content: '',
           })
         : undefined;
-      const drawn = await runTokenDraw({
+      // Fresh-enroll gap: a short-link invite carries no `rk` — fetch the live key set before the
+      // first read draw rather than mis-blinding (or dead-ending on the C5 read-gate).
+      await this.ensureFreshPurposeKeys(connect, Purpose.Read);
+      const buildOpts = (c: NonNullable<typeof active>): DrawOptions => ({
         connect,
         // Read-token draw: blinds under K_read (readIssuerPublicKey) when the community carries it,
         // else falls back to the single issuer key. The credential presented stays the K_enroll one.
         community: {
-          relayUrl: active.relayUrl,
+          relayUrl: c.relayUrl,
           // See the matching note in drawTokens() above: EnrolledCommunity.issuerPublicKey is
           // optional (v2 pre-fetch), Community.issuerPublicKey stays required.
-          issuerPublicKey: active.issuerPublicKey ?? '',
-          organizerPubkey: active.organizerPubkey,
-          postIssuerPublicKey: active.postIssuerPublicKey,
-          readIssuerPublicKey: active.readIssuerPublicKey,
+          issuerPublicKey: c.issuerPublicKey ?? '',
+          organizerPubkey: c.organizerPubkey,
+          postIssuerPublicKey: c.postIssuerPublicKey,
+          readIssuerPublicKey: c.readIssuerPublicKey,
         },
         purpose: Purpose.Read,
         readerAuth,
@@ -3180,9 +3282,17 @@ export class AppRuntime {
         // F10 durable draw staging: persist a recovery marker before the mailbox round-trip.
         onMarker: marker => this.stageDrawMarker(Purpose.Read, marker),
       });
+      const drawn = await this.healedTokenDraw(
+        buildOpts(this.activeCommunity ?? active),
+        async () => {
+          const fresh = this.activeCommunity ?? (await this.communities?.active()) ?? null;
+          return fresh?.organizerPubkey ? buildOpts(fresh) : null;
+        },
+      );
       if (!drawn.ok) {
+        this._lastDrawFailure = {purpose: Purpose.Read, error: drawn.error, code: drawn.code, at: Date.now()};
         if (!drawn.timedOut) await this.clearStagedDraw(Purpose.Read);
-        return {ok: false, error: drawn.error};
+        return {ok: false, error: drawn.error, transient: drawn.timedOut === true};
       }
       await readWallet.add(drawEpoch, drawn.tokens);
       await this.clearStagedDraw(Purpose.Read);
@@ -3199,7 +3309,7 @@ export class AppRuntime {
       // 9024), so it mines to the relay's advertised enroll PoW — same as drawTokens.
       powDifficulty: this._relayCaps.enrollPow,
     });
-    if (!res.ok) return {ok: false, error: res.error};
+    if (!res.ok) return {ok: false, error: res.error, transient: res.timedOut === true};
 
     // Persist under the account that PAID (captured at entry) so an account switch during the long Tor
     // unlock can't file this key under a sibling slot — a cross-silo leak of a metered read capability.
@@ -3208,7 +3318,16 @@ export class AppRuntime {
     await storeContentEpochKey(slot ?? '', res.epoch, res.key);
     if (this.activeSlotId === slot) {
       setContentEpochKey(res.epoch, res.key);
+      setEpochUnlockUnavailable(res.epoch, false);
+      // The whole-feed cache's key has NO lock component (feedVer/moderators/…): without dropping it
+      // here, the just-unlocked items would keep rendering LOCKED off the cached feed until some
+      // unrelated store change bumped feedVer. The per-item cache (contentLockState 'L'→'u' in its
+      // key) then rebuilds exactly the affected items on the next build.
+      this._feedCache = undefined;
       this.emit();
+      // A write queued by SealKeyUnavailable (content encryption on, no write key yet) is waiting on
+      // exactly this key — retry the durable queue now, mirroring drawTokens' post-draw drain.
+      void this.drainPendingPosts();
     }
     return {ok: true};
   }
@@ -3236,6 +3355,218 @@ export class AppRuntime {
     } finally {
       this._writeEpochProvisionInFlight = false;
     }
+  }
+
+  /**
+   * True when new writes MUST seal (relay advertises content_encryption + the organizer announced a
+   * current epoch): BlindSigner then throws {@link SealKeyUnavailable} on a missing write key instead
+   * of silently posting plaintext — the 2026-07-21 leak (ensureWriteEpoch's provision failed and
+   * members posted plaintext with no warning). False whenever the feature is off/dark, keeping every
+   * existing deployment byte-identical.
+   */
+  private sealRequiredNow(): boolean {
+    return this._relayCaps.enforcedFlags.contentEncryption && this._announcedContentEpoch !== null;
+  }
+
+  /**
+   * Fresh-enroll preflight for a token draw (2026-07-21 incident). `STIQ_SHORT_LINKS` join codes
+   * carry ZERO purpose issuer keys, so until the live `stiq:token-keys` doc is ingested every draw
+   * falls back to blinding under the enrollment key — the organizer then either throws "signature
+   * representative out of range" or signs a batch the client can't unblind, and the wallet never
+   * fills no matter how often the member retries. When the relay advertises domain-separated keys
+   * but this community record has NO key for `purpose`, fetch the organizer's live key doc FIRST
+   * (bounded, deduped) so the very first draw blinds correctly. A key that is PRESENT but stale is
+   * handled downstream by {@link healedTokenDraw}; nothing here blocks the draw on failure — the
+   * fallback path is no worse than before this preflight existed.
+   */
+  private async ensureFreshPurposeKeys(connect: () => RelaySocket, purpose: DrawPurpose): Promise<void> {
+    const fps = this._relayCaps.purposeKeyFingerprints;
+    const domainSepAdvertised = !!(fps.posting || fps.read || fps.spaceWrite || fps.picture || fps.audio);
+    if (!domainSepAdvertised) return;
+    const active = this.activeCommunity ?? (await this.communities?.active()) ?? undefined;
+    if (!active) return;
+    const keyByPurpose: Record<DrawPurpose, string | undefined> = {
+      [Purpose.Post]: active.postIssuerPublicKey,
+      [Purpose.Read]: active.readIssuerPublicKey,
+      [Purpose.PictureWrite]: active.picWriteIssuerPublicKey,
+      [Purpose.PictureRead]: active.picReadIssuerPublicKey,
+      [Purpose.AudioWrite]: active.audWriteIssuerPublicKey,
+      [Purpose.AudioRead]: active.audReadIssuerPublicKey,
+      [Purpose.SpaceWrite]: active.spaceWriteIssuerPublicKey,
+    };
+    if (keyByPurpose[purpose]) return;
+    await this.syncTokenKeysNow(connect);
+  }
+
+  /**
+   * One-shot fetch of the organizer's `stiq:token-keys` (+ `stiq:content-epoch`) docs over a
+   * dedicated socket, piped through {@link handleIncomingEvent} — the single ingestion path that
+   * validates authorship, applies the patch to the active community, persists it, and re-runs the C5
+   * fingerprint rebind. Deduped: concurrent callers (several stale draws at once) share one fetch.
+   * Resolves true when a token-keys doc was seen (the caller re-reads the community record for the
+   * actual keys — truth lives there, not in this boolean).
+   */
+  private syncTokenKeysNow(connect: () => RelaySocket): Promise<boolean> {
+    const existing = this._tokenKeysSync;
+    if (existing) return existing;
+    const run = (async (): Promise<boolean> => {
+      const organizerHex = this.activeOrganizerHex();
+      if (!organizerHex) return false;
+      const docs = await fetchOrgConfigDocs({
+        connect,
+        organizerHex,
+        dTags: [TOKEN_KEYS_D_TAG, CONTENT_EPOCH_D_TAG],
+      });
+      let sawTokenKeys = false;
+      for (const doc of docs) {
+        if (doc.tags.find(t => t[0] === 'd')?.[1] === TOKEN_KEYS_D_TAG) sawTokenKeys = true;
+        this.handleIncomingEvent(doc);
+      }
+      return sawTokenKeys;
+    })();
+    this._tokenKeysSync = run.finally(() => {
+      this._tokenKeysSync = null;
+    });
+    return this._tokenKeysSync;
+  }
+
+  /**
+   * Run a token draw and, on a WRONG-KEY failure (the stale-key family — organizer-reported
+   * `stale-blind-key`, a client-side unblind failure, or the C5 mis-provision gate), re-fetch the
+   * live `stiq:token-keys` doc and retry EXACTLY ONCE with options rebuilt from the freshly-adopted
+   * record. This is what turns the 2026-07-21 "retrying never helps" outage into one extra
+   * round-trip: the retry blinds under the organizer's actual signing key. `rebuild` returns null
+   * when no fresh community is available — the original failure then stands. Bounded by design (no
+   * loop): a retry that fails again is returned as-is, with its own (fresher) error.
+   */
+  private async healedTokenDraw(
+    opts: DrawOptions,
+    rebuild: () => Promise<DrawOptions | null>,
+  ): Promise<DrawResult> {
+    const first = await runTokenDraw(opts);
+    if (first.ok || !isStaleKeyDrawFailure(first)) return first;
+    log.warn(
+      'wallet',
+      `stale-key draw failure (${first.code ?? 'legacy-prose'}) — re-syncing token keys and retrying once`,
+    );
+    await this.syncTokenKeysNow(opts.connect);
+    const retry = await rebuild();
+    if (!retry) return first;
+    return runTokenDraw(retry);
+  }
+
+  /** Backoff ladder for transient auto-unlock failures (Tor flakiness): quick early retries, then
+   *  settling to hourly so a dead mailbox never spins. A FATAL organizer refusal (read-revoked
+   *  member, spent token) retries far more slowly — the quiet members-only card stands meanwhile. */
+  private static readonly UNLOCK_RETRY_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000, 3_600_000];
+  private static readonly UNLOCK_FATAL_BACKOFF_MS = 30 * 60_000;
+
+  /**
+   * The INVISIBLE unlock path (members-only content, 2026-07-21 redesign): the render layer calls
+   * this with the epochs of sealed items it just built, and each still-locked epoch gets a background
+   * read-token unlock — no tap, no prompt. When the key lands, emit() re-renders the items decrypted
+   * (their cache key carries contentLockState, so L→u rebuilds). Members in good standing therefore
+   * never SEE the feature: at worst a brief neutral placeholder on the very first sealed item per
+   * epoch. Only a member whose unlocks are REFUSED (read-revoked) keeps a persistent members-only
+   * card — see {@link epochAccessState}. Deduped per epoch, backoff on failure, cleared on
+   * community/account switch. Safe to call on every feed build (cheap no-op for unlocked epochs).
+   */
+  noteLockedEpochs(epochs: Iterable<number>): void {
+    const connect = this.deps.connectForDraw;
+    if (!connect || !this.identity) return;
+    for (const epoch of epochs) {
+      if (!Number.isInteger(epoch) || epoch < 0 || hasContentEpochKey(epoch)) continue;
+      const st = this._epochUnlock.get(epoch) ?? {inFlight: false, attempts: 0, nextAt: 0, lastFatal: false};
+      if (st.inFlight || Date.now() < st.nextAt) continue;
+      st.inFlight = true;
+      this._epochUnlock.set(epoch, st);
+      // SEQUENTIAL, never parallel: each unlock spends from the ONE read wallet, and concurrent
+      // spend()s on the same EpochWallet race its read-modify-write persistence (observed to strand
+      // the whole balance). One Tor round-trip at a time also mirrors stockAuxiliaryWallets'
+      // deliberate pacing. The chain never rejects (both continuations settle it).
+      this._epochUnlockChain = this._epochUnlockChain
+        .then(() => this.unlockContentEpoch(connect, epoch, {sealedItem: true}))
+        .then(res => {
+          st.inFlight = false;
+          if (res.ok) {
+            this._epochUnlock.delete(epoch);
+            return;
+          }
+          st.attempts++;
+          if (res.transient) {
+            const ladder = AppRuntime.UNLOCK_RETRY_BACKOFF_MS;
+            st.nextAt = Date.now() + ladder[Math.min(st.attempts - 1, ladder.length - 1)]!;
+          } else {
+            // Organizer refused (revoked reader / allowance spent / spent token). The members-only
+            // card stays; retry slowly so a lifted revocation still heals without a reinstall.
+            st.lastFatal = true;
+            st.nextAt = Date.now() + AppRuntime.UNLOCK_FATAL_BACKOFF_MS;
+            setEpochUnlockUnavailable(epoch, true);
+            this._feedCache = undefined; // same array identity would keep memoized rows on 'pending'
+            this.emit(); // flip the card from pending → unavailable
+          }
+        })
+        .catch(() => {
+          st.inFlight = false;
+          st.attempts++;
+          st.nextAt = Date.now() + 60_000;
+        });
+    }
+  }
+
+  /** Serializes every auto-unlock (see noteLockedEpochs) — settled links only, never rejects. */
+  private _epochUnlockChain: Promise<void> = Promise.resolve();
+
+  /**
+   * How a still-locked epoch should render: 'pending' (an unlock is in flight / will retry — show a
+   * neutral loading treatment, the member is not meant to notice) vs 'unavailable' (the organizer
+   * REFUSED an unlock — the one deliberately user-visible state, shown as a quiet members-only
+   * card). An unlocked epoch never reaches this (resolveContent already decrypted it).
+   */
+  epochAccessState(epoch: number): 'pending' | 'unavailable' {
+    return this._epochUnlock.get(epoch)?.lastFatal ? 'unavailable' : 'pending';
+  }
+
+  /** The calm reason shown when a write fails on an empty wallet WHOSE refill failed on stale keys:
+   *  honest about the actual cause (key re-sync, fixes itself) instead of blaming the connection. */
+  private static readonly KEY_RESYNC_REASON =
+    'Your community updated its security keys — the app is re-syncing them now. This will send automatically in a moment.';
+  /** How long a recorded draw failure may explain a subsequent exhaustion before it goes stale. */
+  private static readonly DRAW_FAILURE_REASON_TTL_MS = 10 * 60_000;
+
+  /**
+   * The user-facing reason for a failed send. For a token-exhaustion failure, consults the most
+   * recent draw failure: when the wallet is empty BECAUSE the community's issuer keys changed under
+   * us (the stale-key family), says so — "check your connection" was the 2026-07-21 incident's
+   * misleading dead-end, sending members off to debug their network while retries could never help.
+   * Every string returned for the exhaustion family is one of the two calm, pre-written messages —
+   * raw draw/token prose still never reaches a user (F2/F4/B6 unchanged).
+   */
+  exhaustionReason(e: unknown): string {
+    if (e instanceof BlindTokensExhausted) {
+      const f = this._lastDrawFailure;
+      const staleRecent =
+        f !== null &&
+        Date.now() - f.at < AppRuntime.DRAW_FAILURE_REASON_TTL_MS &&
+        isStaleKeyDrawFailure({ok: false, error: f.error, code: f.code});
+      return staleRecent ? AppRuntime.KEY_RESYNC_REASON : e.message;
+    }
+    return e instanceof Error ? e.message : String(e);
+  }
+
+  /**
+   * Throttled background key re-sync, kicked when the C5 check finds a fingerprint mismatch it
+   * cannot enforce (advisory mode): instead of only logging a warning and waiting for the live
+   * stream to happen to deliver a corrected doc, actively fetch it — a present-but-wrong key then
+   * heals within one round-trip of being detected, before any draw fails on it.
+   */
+  private scheduleKeyResync(): void {
+    const connect = this.deps.connectForDraw;
+    if (!connect) return;
+    const now = Date.now();
+    if (now - this._lastKeyResyncAt < 10 * 60_000) return;
+    this._lastKeyResyncAt = now;
+    void this.syncTokenKeysNow(connect).catch(() => {});
   }
 
   /** Persist my DM reactions so they survive a restart (the peer's copy lives in the wrap cache). */
@@ -3561,6 +3892,10 @@ export class AppRuntime {
     // boundary. Ships dark: the store is empty until unlockContentEpoch persists a key (caps-gated),
     // so today this loads nothing and _writeEpoch stays -1 (BlindSigner keeps posts plaintext).
     await loadContentKeys(this.activeSlotId ?? '');
+    // Auto-unlock bookkeeping is per-(community, account) — epochs are community-scoped and the read
+    // budget is per-account — so a switch starts it fresh (a denial there isn't a denial here).
+    this._epochUnlock.clear();
+    clearEpochUnlockDisplay();
     // Keep the active onion-auth reach credential (lever 2) in lock-step with the ACTIVE community
     // too, so the Tor manager reconnects to the members-only onion with the current community's key.
     // Null for a public onion. App.tsx reads getActiveOnionAuth() before (re)connecting.
@@ -3741,6 +4076,10 @@ export class AppRuntime {
         'caps',
         `C5 provisioning advisory (schemaVersion ${this._relayCaps.schemaVersion} < ${CAPS_SCHEMA_PURPOSE_FINGERPRINTS}; advisory only, not blocking): ${reason}`,
       );
+      // Don't just warn — actively re-fetch the live key doc (throttled) so a present-but-stale key
+      // heals BEFORE a draw fails on it, rather than waiting for the live stream to happen to
+      // redeliver one (2026-07-21: the dormant advisory left wrong keys in place all night).
+      this.scheduleKeyResync();
     }
   }
 
@@ -3755,6 +4094,13 @@ export class AppRuntime {
     // landed, so this is the natural place to retry — independent of secureStorage/enrolled below
     // (drainPendingPosts is a no-op without an identity).
     void this.drainPendingPosts();
+
+    // A fresh connect is also the natural moment to retry TRANSIENTLY-failed auto-unlocks (the
+    // backoff was waiting out a dead circuit that just got replaced). Refused (fatal) epochs keep
+    // their slow schedule — reconnecting doesn't lift a revocation.
+    for (const st of this._epochUnlock.values()) {
+      if (!st.inFlight && !st.lastFatal) st.nextAt = 0;
+    }
 
     const storage = this.deps.secureStorage;
     if (!storage || !this.enrolled) return;
@@ -4768,12 +5114,30 @@ export class AppRuntime {
       const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg, opts, this._ownPostOrder);
       this._feedCache = {feedVer, moderatorsKey, myPubkey: this.myPubkey, autoKey, identityVersion, feed};
       if (skipScores) this.scheduleScorePass();
+      this.noteFeedLocks(feed.items);
       return feed;
     }
     // Fallback: versionOf unavailable — always recompute.
     const feed = buildFeed(this.deps.store, moderators, this.myPubkey, this.displayNames, this.gradients, overlay, autoCfg, opts, this._ownPostOrder);
     if (skipScores) this.scheduleScorePass();
+    this.noteFeedLocks(feed.items);
     return feed;
+  }
+
+  /**
+   * Kick the invisible auto-unlock for every still-locked item a fresh feed build produced (see
+   * noteLockedEpochs). Deferred a macrotask so the (render-path) feed build never synchronously
+   * starts Tor work; the per-epoch dedup/backoff inside noteLockedEpochs makes repeated builds free.
+   */
+  private noteFeedLocks(items: readonly FeedItem[]): void {
+    const epochs = new Set<number>();
+    for (const it of items) {
+      if (it.locked && it.lockedEpoch !== undefined && !hasContentEpochKey(it.lockedEpoch)) {
+        epochs.add(it.lockedEpoch);
+      }
+    }
+    if (epochs.size === 0) return;
+    setTimeout(() => this.noteLockedEpochs(epochs), 0);
   }
 
   /**
@@ -5376,6 +5740,20 @@ export class AppRuntime {
   // These take effect community-wide only when the signer is in the organizer's roster; the
   // filter ignores actions from non-moderators, so the UI gates these on snapshot.isModerator.
 
+  /**
+   * The removal-report content snapshot for `targetId` (report.ts's CONTENT_SNAPSHOT_TAG): the
+   * cached body when it's plaintext or already unlocked, else undefined. A kind-1984 report is
+   * append-only and PUBLISHED — a still-sealed target's ciphertext must never be embedded in one
+   * (it would be frozen there forever), so a locked target omits the snapshot entirely rather than
+   * degrading it; buildRemoveReport already treats an absent snapshot as "attach none".
+   */
+  private contentSnapshotFor(targetId: string): string | undefined {
+    const ev = this.deps.store.getById(targetId);
+    if (!ev) return undefined;
+    const body = resolveContent(ev);
+    return body.locked ? undefined : body.text;
+  }
+
   /** Moderator: hide a post or comment for everyone (append-only kind-1984 report). */
   async moderatorHide(
     targetId: string,
@@ -5384,7 +5762,7 @@ export class AppRuntime {
     note?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(targetId)?.content}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.contentSnapshotFor(targetId)}));
     await this.publishOptimistic(event);
   }
 
@@ -5689,6 +6067,15 @@ export class AppRuntime {
     const gradient = this.gradientFor(ev.pubkey);
     const titleOf = (e: typeof ev): string | undefined =>
       e.tags.find(t => (t[0] === 'subject' || t[0] === 'title') && t[1])?.[1];
+    // The quoted/referenced event itself may be sealed (a post/article/comment riding the blind
+    // feedSigner) — resolve before deriving the preview text so a still-locked embed shows '' (the
+    // neutral state RefEmbed/ReferencedCard/NostrLinkPreview already render for empty content)
+    // rather than raw ciphertext, and kick its epoch's background unlock so the embed self-heals.
+    const body = resolveContent(ev);
+    if (body.locked) {
+      const epoch = contentEpochOf(ev);
+      if (epoch !== null) requestEpochUnlock(epoch);
+    }
     // A comment embed names the post it lives under ("in <root title>").
     const isComment = ev.kind === Kind.Comment || isStiqComment(ev);
     let rootTitle: string | undefined;
@@ -5696,12 +6083,19 @@ export class AppRuntime {
     if (isComment) {
       rootId = commentRootId(ev) ?? undefined;
       const root = rootId ? this.deps.store.getById(rootId) : null;
-      if (root) rootTitle = titleOf(root) ?? decodeNameHeader(root.content).text.replace(/\s+/g, ' ').slice(0, 64);
+      if (root) {
+        const rootBody = resolveContent(root);
+        if (rootBody.locked) {
+          const rootEpoch = contentEpochOf(root);
+          if (rootEpoch !== null) requestEpochUnlock(rootEpoch);
+        }
+        rootTitle = titleOf(root) ?? decodeNameHeader(rootBody.text).text.replace(/\s+/g, ' ').slice(0, 64);
+      }
     }
     return {
       id: ev.id,
       pubkey: ev.pubkey,
-      content: decodeNameHeader(ev.content).text,
+      content: decodeNameHeader(body.text).text,
       name,
       kind: ev.kind,
       title: titleOf(ev),
@@ -5796,7 +6190,7 @@ export class AppRuntime {
     note?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(targetId)?.content}));
+    const event = await this.identity.sign(buildRemoveReport(targetId, {authorPubkey, reasonId, note, contentSnapshot: this.contentSnapshotFor(targetId)}));
     await this.publishOptimistic(event);
   }
 
@@ -6137,7 +6531,14 @@ export class AppRuntime {
     if (event.kind === GroupKind.Chat && event.tags.some(t => t[0] === 'encrypted' && t[1] === 'nip44')) {
       return;
     }
-    this.learnNameFromContent(event.pubkey, event.content, event.created_at);
+    // A post/article/comment can likewise be SEALED under a content epoch key (the blind
+    // feedSigner's content-encryption meter) — same risk as FIX 4 above, a different mechanism.
+    // Resolve first; a still-locked body has no plaintext header to learn yet — never poison
+    // displayNames with a header parsed out of ciphertext. Not a stuck state: the author's name is
+    // learned the next time this device sees any of their unsealed/already-unlocked content.
+    const body = resolveContent(event);
+    if (body.locked) return;
+    this.learnNameFromContent(event.pubkey, body.text, event.created_at);
   }
 
   /**
@@ -6281,8 +6682,29 @@ export class AppRuntime {
       : this.gradients.gradientFor(pubkey);
   }
 
+  /**
+   * The narrow choke point every author's-note render (MainScreen's "current note" panel and its
+   * prior-edits history dialog) reads through — an author's-note pin is an ordinary comment and can
+   * therefore itself be sealed under a content epoch (like any other blind post). Resolve every
+   * returned version's content here so neither caller ever touches ciphertext; a still-locked
+   * version renders '' (MainScreen already guards empty note text with `?.trim()`) and its epoch
+   * gets a background unlock kick so the note self-heals, mirroring feed.ts's toFeedItem.
+   */
   getPinnedHistory(postId: string, postAuthor: string): PinnedCommentHistory {
-    return loadPinnedHistory(this.deps.store, postId, postAuthor);
+    const raw = loadPinnedHistory(this.deps.store, postId, postAuthor);
+    const resolved = (ev: Event): Event => {
+      if (!isSealedContent(ev)) return ev;
+      const body = resolveContent(ev);
+      if (body.locked) {
+        const epoch = contentEpochOf(ev);
+        if (epoch !== null) requestEpochUnlock(epoch);
+      }
+      return {...ev, content: body.text};
+    };
+    return {
+      latest: raw.latest ? resolved(raw.latest) : null,
+      history: raw.history.map(resolved),
+    };
   }
 
   private listChannels(): Channel[] {
@@ -6406,8 +6828,9 @@ export class AppRuntime {
     if (!this.identity) return;
     // `reasonId` is an organizer reason-bucket id (RemovalSheet picks from snapshot.reasons), so a
     // member report aggregates under the same buckets the moderator queue + mod log resolve. The
-    // content snapshot keeps the reported body searchable in the mod log even if it leaves cache.
-    const unsigned = buildRemoveReport(postId, {authorPubkey, reasonId, note, contentSnapshot: this.deps.store.getById(postId)?.content});
+    // content snapshot keeps the reported body searchable in the mod log even if it leaves cache —
+    // contentSnapshotFor omits it entirely for a still-sealed target (never publish ciphertext).
+    const unsigned = buildRemoveReport(postId, {authorPubkey, reasonId, note, contentSnapshot: this.contentSnapshotFor(postId)});
     const event = await this.identity.sign(unsigned);
     await this.deliver(event);
   }
@@ -8128,7 +8551,9 @@ export class AppRuntime {
       // thread's DmBubble reads failureReason). NOT the offline-relay case handled below. The common
       // trigger is space-token exhaustion once space_tokens_required is on (spendSpaceTokens throws).
       echo.status = 'failed';
-      echo.failureReason = err instanceof Error ? err.message : 'Something went wrong — please try again.';
+      // exhaustionReason: a token-drought DM says WHY (keys re-syncing vs connection) with the same
+      // calm-message guarantee; every other error keeps its own message as before.
+      echo.failureReason = err instanceof Error ? this.exhaustionReason(err) : 'Something went wrong — please try again.';
       this.saveSentMessages();
       await this.refreshInbox(true);
       return;
@@ -10180,7 +10605,9 @@ export class AppRuntime {
         // events — this was the one gap, since exhaustion previously only ever THREW, never logged).
         // Purely additive: no effect on the durable-queue behavior below.
         log.warn('wallet', `${intent.type ?? 'post'} write exhausted its ${e.purpose ?? 'post'} tokens — queued for retry`);
-        this.awaitingSign.set(intent.id, {status: 'failed', reason: e.message});
+        // exhaustionReason, not e.message: when the wallet is empty because the community's keys
+        // changed (stale-key draw failures), the placeholder says THAT — not "check your connection".
+        this.awaitingSign.set(intent.id, {status: 'failed', reason: this.exhaustionReason(e)});
         this._awaitingSignVersion++;
         if (!this.pendingPosts.some(p => p.id === intent.id)) this.pendingPosts.push(intent);
         this.emit();

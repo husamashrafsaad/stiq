@@ -63,6 +63,24 @@ export class BlindTokensExhausted extends Error {
   }
 }
 
+/**
+ * Thrown when the community runs content encryption (relay flag on + an announced epoch) but this
+ * device holds NO write key for it — sealing is REQUIRED and unavailable, and posting plaintext
+ * would silently leak the body to the relay/host (the exact 2026-07-21 failure: ensureWriteEpoch's
+ * best-effort provision failed and members posted plaintext with no warning). Subclasses
+ * {@link BlindTokensExhausted} deliberately: every durable-write catch (signPendingWrite's queue +
+ * 'failed'+Retry placeholder, feedSigner's retry-once) already treats that class as "transient
+ * infrastructure, keep the write and self-heal", which is exactly right here — the runtime provisions
+ * the epoch key in the background and the queued write sends automatically once it lands. Same calm
+ * user-facing message, same no-raw-prose rule.
+ */
+export class SealKeyUnavailable extends BlindTokensExhausted {
+  constructor() {
+    super();
+    this.name = 'SealKeyUnavailable';
+  }
+}
+
 /** What the BlindSigner needs from the identity: a fallback signer + guarded key access. */
 export interface BlindSignerDeps {
   /** Normal npub signing, used when the community is not (yet) blind. */
@@ -78,6 +96,11 @@ export class BlindSigner {
     /** Optional media-token router (Phase 4d, dark). Absent ⇒ every event pays from the post wallet
      *  with no `stiq_dom`, byte-identical to before this seam existed. */
     private readonly mediaRouter?: MediaTokenRouter,
+    /** When this returns true, the community REQUIRES content sealing (relay advertises
+     *  content_encryption + an epoch is announced) — a missing write key then throws
+     *  {@link SealKeyUnavailable} instead of silently posting plaintext. Absent ⇒ the pre-incident
+     *  behaviour (no key → plaintext), which stays correct for every dark/off deployment. */
+    private readonly sealRequired?: () => boolean,
   ) {}
 
   /**
@@ -108,6 +131,10 @@ export class BlindSigner {
     // attribution is a SEPARATE key (always member-readable), so authorship survives even when the
     // reader hasn't unlocked this epoch. Ships dark: no content key → plaintext, unchanged.
     const wk = getWriteContentKey();
+    // Fail CLOSED when sealing is required but no epoch key is loaded: a plaintext fallback here is
+    // a silent leak of the body to the relay/host. The caller's durable pipeline keeps the write and
+    // retries once the runtime provisions the key (see SealKeyUnavailable's doc).
+    if (!wk && this.sealRequired?.()) throw new SealKeyUnavailable();
     const sealed: UnsignedEvent = wk
       ? {
           ...clean,

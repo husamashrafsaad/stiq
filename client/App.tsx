@@ -2215,17 +2215,15 @@ function App(): React.JSX.Element {
       // against the current relay. Inert until the relay advertises space/media token requirements.
       connectForDrawFn = () => createTorRelaySocket(manager, activeRelayUrl);
 
-      // Read-meter unlock bridge (C7, ships dark): the tapped locked-post affordance calls this to
-      // spend a read-token and unlock its content epoch over a FRESH dedicated Tor socket (same
-      // isolation as the token draw). The runtime owns the draw+unlock+persist flow; here we only
-      // supply the connect factory bound to the ACTIVE relay, snapshotted so a mid-flight community
-      // switch can't redirect the unlock to the wrong onion. Inert today — nothing is ever locked.
+      // Invisible auto-unlock bridge (members-only content): a sealed card's silent mount kick
+      // routes here with its epoch. The runtime owns the whole flow — per-epoch dedup, backoff, the
+      // read-token draw+unlock over its own dedicated Tor socket (deps.connectForDraw), and the
+      // refusal state that alone ever surfaces to the user. This bridge just hands it the epoch;
+      // there is deliberately NO direct unlock call here anymore, so every trigger (feed build,
+      // card mount) shares one state machine and can never double-spend a read token.
       unlockContentRef.current = (epoch: number): Promise<boolean> => {
-        const relayUrl = activeRelayUrl;
-        if (getActiveCommunityKey() == null || !relayUrl) return Promise.resolve(false);
-        const connect = (): ReturnType<typeof createTorRelaySocket> =>
-          createTorRelaySocket(manager, relayUrl);
-        return runtime.unlockContentEpoch(connect, epoch).then(r => r.ok).catch(() => false);
+        runtime.noteLockedEpochs([epoch]);
+        return Promise.resolve(true);
       };
 
       // ── T1 UnifiedPush registration (ship-dark behind PUSH_UNIFIEDPUSH) ─────────────────────────
@@ -3240,12 +3238,15 @@ function App(): React.JSX.Element {
   // a `.catch`. Never mentions the token — a failed background refill reads as a transient
   // connectivity hiccup, never "draw more tokens".
   const postFailureAlert = useCallback((e: unknown): void => {
-    const tokenExhausted = e instanceof Error && e.name === 'BlindTokensExhausted';
+    // exhaustionReason keeps the calm no-token-jargon contract but is HONEST about cause: when the
+    // wallet is empty because the community's issuer keys changed (stale-key draws), it says the app
+    // is re-syncing keys and the post will send itself — not "check your connection", which sent the
+    // 2026-07-21 member off to debug a network that was fine.
     Alert.alert(
       'Couldn’t post right now',
-      tokenExhausted
-        ? 'We couldn’t reach your community — check your connection and try again in a moment.'
-        : e instanceof Error ? e.message : 'Something went wrong — please try again.',
+      e instanceof Error
+        ? runtimeRef.current?.exhaustionReason(e) ?? e.message
+        : 'Something went wrong — please try again.',
     );
   }, []);
 
@@ -3266,15 +3267,16 @@ function App(): React.JSX.Element {
     return p.then(
       () => true,
       (e: unknown) => {
-        const offlineish = e instanceof Error && e.name === 'BlindTokensExhausted';
         const spaceKeyMissing = e instanceof Error && e.message === 'SPACE_KEY_UNAVAILABLE';
         Alert.alert(
           spaceKeyMissing ? 'Couldn’t send' : 'Couldn’t do that',
           spaceKeyMissing
             ? 'This space is still unlocking on your device — that usually resolves in a moment. Try again shortly.'
-            : offlineish
-              ? 'We couldn’t reach your community — check your connection and try again in a moment.'
-              : e instanceof Error ? e.message : 'Something went wrong — please try again.',
+            : e instanceof Error
+              // exhaustionReason: a token drought keeps its calm message, but a stale-key drought
+              // says the keys are re-syncing (honest cause) — see postFailureAlert above.
+              ? runtimeRef.current?.exhaustionReason(e) ?? e.message
+              : 'Something went wrong — please try again.',
         );
         return false;
       },
@@ -3600,13 +3602,13 @@ function App(): React.JSX.Element {
           {id: parentId, pubkey: parentPubkey, kind: parentKind},
         )?.catch(e => {
           // A comment is typed content, so give feedback like the composer does — but NEVER mention
-          // tokens; a failed background refill reads as a transient connectivity hiccup.
-          const offlineish = e instanceof Error && e.name === 'BlindTokensExhausted';
+          // tokens. exhaustionReason keeps that contract while being honest about a stale-key
+          // drought (keys re-syncing) vs a genuine connectivity hiccup — see postFailureAlert.
           Alert.alert(
             'Couldn’t post your comment',
-            offlineish
-              ? 'We couldn’t reach your community — check your connection and try again in a moment.'
-              : e instanceof Error ? e.message : 'Something went wrong — please try again.',
+            e instanceof Error
+              ? runtimeRef.current?.exhaustionReason(e) ?? e.message
+              : 'Something went wrong — please try again.',
           );
         });
       }}

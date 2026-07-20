@@ -3,6 +3,12 @@ import {nip19} from 'nostr-tools';
 import {InMemoryEventStore} from '../nostr/store';
 import {autoHiddenPosts, type AutoModConfig} from './autoModeration';
 import {DEFAULT_POST_RULES, type PostRules} from '../feed/postRules';
+import {assembleBlindEvent} from '../blind/blindPost';
+import {newTokenKeypair} from '../blind/holderProof';
+import {encryptForSpace} from '../channels/groupCrypto';
+import {mintContentKey, setContentEpochKey, clearActiveContentKeys} from '../blind/contentKey';
+import {TAG_ENC, ENC_NIP44, TAG_KE} from '../blind/protocol';
+import type {Token} from '../blind/wallet';
 
 const modPub = getPublicKey(generateSecretKey());
 const modNpub = nip19.npubEncode(modPub);
@@ -106,5 +112,35 @@ describe('autoHiddenPosts', () => {
     const s = storeWith(note('PIC', `${'x'.repeat(300)}${pic}`, 1000));
     const hidden = autoHiddenPosts(s, cfg(rules({note: {min: 0, max: 280, mediaMax: 0, labelRequired: false}})));
     expect(hidden.get('PIC')?.code).toBe('too-long'); // 300 chars of real prose is still over 280
+  });
+
+  // 2026-07-21 members-only invisible-unlock incident: a note/article can itself be SEALED under a
+  // content epoch key (the blind feedSigner's content-encryption meter). Its ciphertext must never
+  // be measured as if it were prose — a false "too-long" (or missed one) derived from ciphertext
+  // bytes, not the real body.
+  describe('sealed (locked) posts are exempt from length auto-hide, never judged on ciphertext', () => {
+    afterEach(() => clearActiveContentKeys());
+
+    it('a still-locked sealed note is exempt even though its true body would violate the rule; catches it once unlocked', () => {
+      const key = mintContentKey();
+      const {q, Q} = newTokenKeypair();
+      const token: Token = {token: Q, sig: new Uint8Array(32), secret: q};
+      const ct = encryptForSpace('way too long', key);
+      const sealed = assembleBlindEvent(
+        {kind: 1, created_at: 1000, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, '2']], content: ct},
+        [token],
+        'attr',
+      );
+      const s = storeWith(sealed);
+      const c = cfg(rules({note: {min: 0, max: 5, mediaMax: 0, labelRequired: false}}));
+
+      // Locked: never judged on the ciphertext bytes — exempt from this pass entirely.
+      expect(autoHiddenPosts(s, c).has(sealed.id)).toBe(false);
+
+      setContentEpochKey(2, key);
+      const hidden = autoHiddenPosts(s, c);
+      expect(hidden.has(sealed.id)).toBe(true);
+      expect(hidden.get(sealed.id)?.code).toBe('too-long');
+    });
   });
 });

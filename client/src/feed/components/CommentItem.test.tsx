@@ -12,13 +12,16 @@ import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {CommentItem} from './CommentItem';
 import type {CommentNode} from '../thread';
 import type {Event} from 'nostr-tools/pure';
-import {toBlindEvent} from '../../blind/blindPost';
+import {toBlindEvent, assembleBlindEvent} from '../../blind/blindPost';
 import {setActiveCommunityKey} from '../../blind/communityKey';
 import {clearAuthorCache} from '../../blind/identity';
 import {newTokenKeypair} from '../../blind/holderProof';
-import {mintGroupKey} from '../../channels/groupCrypto';
+import {mintGroupKey, encryptForSpace} from '../../channels/groupCrypto';
 import type {Token} from '../../blind/wallet';
 import {safeNpubEncode} from '../../util/npub';
+import {TAG_ENC, ENC_NIP44, TAG_KE} from '../../blind/protocol';
+import {mintContentKey, setContentEpochKey, clearActiveContentKeys} from '../../blind/contentKey';
+import {setEpochUnlockUnavailable, clearEpochUnlockDisplay} from '../../blind/unlockState';
 
 const ID = 'e'.repeat(64);
 const AUTHOR = 'a'.repeat(64);
@@ -91,5 +94,75 @@ describe('CommentItem — blind-comment author resolution (finding #2 last-#7-st
     // GradientAvatar's seed prop must key on the resolved author too.
     const avatar = tree.root.findAll(n => n.props.seed !== undefined)[0];
     expect(avatar!.props.seed).toBe(realNpub);
+  });
+});
+
+describe('CommentItem — members-only sealed body (2026-07-21 invisible auto-unlock)', () => {
+  const PLAINTEXT = 'this comment is for members only';
+  const EPOCH = 5;
+
+  /** A blind (throwaway-signed) comment whose body is sealed under `epoch`'s content key. */
+  function sealedCommentNode(epoch = EPOCH): {node: CommentNode; key: Uint8Array} {
+    const {q, Q} = newTokenKeypair();
+    const token: Token = {token: Q, sig: Uint8Array.of(3), secret: q};
+    const key = mintContentKey();
+    const ct = encryptForSpace(PLAINTEXT, key);
+    const ev = assembleBlindEvent(
+      {kind: 1111, created_at: 100, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, String(epoch)]], content: ct},
+      [token],
+      'attr',
+    );
+    return {node: {event: ev, depth: 0, children: []}, key};
+  }
+
+  afterEach(() => {
+    clearActiveContentKeys();
+    clearEpochUnlockDisplay();
+  });
+
+  it('never renders ciphertext while the epoch is pending — a neutral placeholder instead', () => {
+    const {node} = sealedCommentNode();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <CommentItem node={node} collapsed={false} onToggle={() => {}} onReply={() => {}} />,
+      );
+    });
+    const json = JSON.stringify(tree.toJSON());
+    // The ciphertext itself, the plaintext, and the members-only refusal copy must all be absent —
+    // a pending unlock is neutral (no lock iconography, no visible text at all).
+    expect(json).not.toContain(node.event.content);
+    expect(json).not.toContain(PLAINTEXT);
+    expect(json).not.toContain('Members-only');
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'loading').length).toBeGreaterThan(0);
+  });
+
+  it('shows the quiet members-only card when the organizer refused this epoch\'s unlock', () => {
+    const {node} = sealedCommentNode();
+    setEpochUnlockUnavailable(EPOCH, true);
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <CommentItem node={node} collapsed={false} onToggle={() => {}} onReply={() => {}} />,
+      );
+    });
+    const json = JSON.stringify(tree.toJSON());
+    expect(json).toContain('Members-only content');
+    expect(json).not.toContain(node.event.content);
+    expect(json).not.toContain(PLAINTEXT);
+  });
+
+  it('renders the decrypted body once this device holds the epoch key', () => {
+    const {node, key} = sealedCommentNode();
+    setContentEpochKey(EPOCH, key);
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <CommentItem node={node} collapsed={false} onToggle={() => {}} onReply={() => {}} />,
+      );
+    });
+    const json = JSON.stringify(tree.toJSON());
+    expect(json).toContain(PLAINTEXT);
+    expect(json).not.toContain(node.event.content);
   });
 });

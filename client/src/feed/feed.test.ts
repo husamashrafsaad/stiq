@@ -104,3 +104,59 @@ describe('feed view-model', () => {
     expect('sortAt' in b).toBe(false);
   });
 });
+
+// Members-only sealed bodies through the feed view-model (invisible auto-unlock): a sealed post's
+// body/media must be WITHHELD while locked (never ciphertext), carry the epoch the runtime's
+// background unlock needs, and resolve to plaintext once the epoch key lands.
+describe('toFeedItem sealed-content lock flow', () => {
+  // Isolated import so this block owns the epoch-key module state it mutates.
+  const {mintContentKey, setContentEpochKey, clearActiveContentKeys} = require('../blind/contentKey') as typeof import('../blind/contentKey');
+  const {encryptForSpace} = require('../channels/groupCrypto') as typeof import('../channels/groupCrypto');
+
+  afterEach(() => clearActiveContentKeys());
+
+  function sealedPost(key: Uint8Array, epoch: number, body: string): Event {
+    return {
+      id: 'sealed-1',
+      pubkey: 'b'.repeat(64),
+      created_at: 50,
+      kind: 1,
+      // A real sealed post is a BLIND post (token) + the nip44 marker + its `ke` epoch tag.
+      tags: [['stiq_token', 'AA'], ['stiq_sig', 'BB'], ['encrypted', 'nip44'], ['ke', String(epoch)]],
+      content: encryptForSpace(body, key),
+      sig: 's',
+    };
+  }
+
+  it('locked: withholds body + media, sets locked/lockedEpoch, never leaks ciphertext', () => {
+    const key = mintContentKey();
+    const ev = sealedPost(key, 3, 'secret body https://example.com/x.png');
+    // Epoch 3 NOT unlocked on this device.
+    const item = toFeedItem(ev);
+    expect(item.locked).toBe(true);
+    expect(item.lockedEpoch).toBe(3);
+    expect(item.content).toBe('');
+    expect(item.imageUrl).toBeUndefined();
+    expect(item.voice).toBeUndefined();
+  });
+
+  it('unlocked: the same event resolves to plaintext with no lock flags', () => {
+    const key = mintContentKey();
+    const ev = sealedPost(key, 3, 'secret body');
+    setContentEpochKey(3, key);
+    const item = toFeedItem(ev);
+    expect(item.locked).toBeUndefined();
+    expect(item.lockedEpoch).toBeUndefined();
+    expect(item.content).toBe('secret body');
+  });
+
+  it('a sealed post with a stripped/malformed ke tag is locked with NO lockedEpoch (nothing to unlock)', () => {
+    const key = mintContentKey();
+    const ev = sealedPost(key, 3, 'secret');
+    ev.tags = ev.tags.filter(t => t[0] !== 'ke');
+    const item = toFeedItem(ev);
+    expect(item.locked).toBe(true);
+    expect(item.lockedEpoch).toBeUndefined();
+    expect(item.content).toBe('');
+  });
+});

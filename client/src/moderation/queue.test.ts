@@ -4,6 +4,12 @@ import {InMemoryEventStore} from '../nostr/store';
 import {pendingReports} from './queue';
 import {DEFAULT_REASONS, type ReasonsConfig} from './reasons';
 import {buildLogUser, buildUnlogUser, buildLogEvent} from './advisory';
+import {assembleBlindEvent} from '../blind/blindPost';
+import {newTokenKeypair} from '../blind/holderProof';
+import {encryptForSpace} from '../channels/groupCrypto';
+import {mintContentKey, setContentEpochKey, clearActiveContentKeys} from '../blind/contentKey';
+import {TAG_ENC, ENC_NIP44, TAG_KE} from '../blind/protocol';
+import type {Token} from '../blind/wallet';
 
 const modPub = getPublicKey(generateSecretKey());
 const mods = [nip19.npubEncode(modPub)];
@@ -138,5 +144,33 @@ describe('pendingReports', () => {
     const s = storeWith(post('p1'), memberReport('p1', memberA, 200, 'deleted-bucket'));
     const row = pendingReports(s, mods, DEFAULT_REASONS, 1000)[0]!;
     expect(row.reasons[0]).toEqual({id: 'deleted-bucket', name: 'deleted-bucket', color: '#8a8f98'});
+  });
+
+  // 2026-07-21 members-only invisible-unlock incident: a reported post/comment can itself be SEALED
+  // under a content epoch key (the blind feedSigner's content-encryption meter). The queue's snippet
+  // must never surface that ciphertext.
+  describe('snippet of a sealed (locked) reported target', () => {
+    afterEach(() => clearActiveContentKeys());
+
+    it('reports \'\' while locked; the real excerpt once its epoch unlocks', () => {
+      const key = mintContentKey();
+      const {q, Q} = newTokenKeypair();
+      const token: Token = {token: Q, sig: Uint8Array.of(7), secret: q};
+      const ct = encryptForSpace('a members-only reported body', key);
+      const sealed = assembleBlindEvent(
+        {kind: 1, created_at: 100, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, '11']], content: ct},
+        [token],
+        'attr',
+      );
+      const s = storeWith(sealed, memberReport(sealed.id, memberA, 200));
+
+      const lockedRow = pendingReports(s, mods, DEFAULT_REASONS, 1000).find(r => r.targetId === sealed.id);
+      expect(lockedRow?.snippet).toBe('');
+      expect(lockedRow?.snippet).not.toContain(sealed.content);
+
+      setContentEpochKey(11, key);
+      const unlockedRow = pendingReports(s, mods, DEFAULT_REASONS, 1000).find(r => r.targetId === sealed.id);
+      expect(unlockedRow?.snippet).toBe('a members-only reported body');
+    });
   });
 });

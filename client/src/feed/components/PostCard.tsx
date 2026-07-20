@@ -29,6 +29,7 @@ import {relTimeShort} from '../../ui/relTime';
 import {shortenNpub} from '../../util/npub';
 import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 import {withNostrScheme} from '../../channels/savedEmbeds';
+import {isEpochUnlockUnavailable} from '../../blind/unlockState';
 
 function shortNpub(npub: string): string {
   return shortenNpub(npub, {lead: 8, tail: 4, minLen: 16});
@@ -124,6 +125,13 @@ export const PostCard = React.memo(function PostCard({
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => () => { if (copiedTimerRef.current != null) clearTimeout(copiedTimerRef.current); }, []);
 
+  // Invisible auto-unlock kick for a sealed body: the feed build already noted this epoch, but a
+  // card can also render off an older cached feed before any build ran (cold start) — one extra
+  // kick is free, the runtime dedups per epoch. Silent by design: no tap, no visible affordance.
+  useEffect(() => {
+    if (item.locked && item.lockedEpoch !== undefined) onUnlockContent?.();
+  }, [item.locked, item.lockedEpoch, onUnlockContent]);
+
   const copyLink = (): void => {
     const uri = withNostrScheme(item.identifier);
     Clipboard.setString(uri);
@@ -143,18 +151,30 @@ export const PostCard = React.memo(function PostCard({
 
   // ── Shared body renderer (voice / poll / content-warning / rich text) ──
   const renderBody = useCallback((numberOfLines?: number, textStyle?: object): React.ReactNode => {
-    // Members-only sealed body (C7): the plaintext is withheld until this device spends a read-token
-    // to unlock its content epoch. Show a tappable placeholder instead of the (empty) body. Ships
-    // dark — no item carries `locked` until content encryption is live, so this branch never renders.
+    // Members-only sealed body (invisible auto-unlock): the runtime already has a background
+    // read-token unlock under way for this epoch (noteLockedEpochs fires on every feed build; the
+    // mount effect below re-kicks it as belt-and-braces), so a member in good standing sees only a
+    // brief neutral loading placeholder — never a lock, never a prompt — and the card re-renders
+    // decrypted the moment the key lands. The quiet members-only card renders ONLY when the
+    // organizer REFUSED the unlock (a read-revoked member — deliberately the one user-visible
+    // state) or the seal is unresolvable (no `ke` epoch to unlock).
     if (item.locked) {
+      const unavailable = item.lockedEpoch === undefined || isEpochUnlockUnavailable(item.lockedEpoch);
+      if (!unavailable) {
+        return (
+          <View style={s.lockedPending} accessibilityLabel="loading">
+            <View style={s.lockedPendingBar} />
+            <View style={[s.lockedPendingBar, s.lockedPendingBarShort]} />
+          </View>
+        );
+      }
       return (
-        <Pressable style={s.lockedBanner} onPress={onUnlockContent} disabled={!onUnlockContent}>
+        <View style={s.lockedBanner}>
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
             <Icon name="🔒" size={14} />
             <Text style={s.lockedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Members-only content</Text>
           </View>
-          {onUnlockContent ? <Text style={s.lockedTap} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Tap to unlock</Text> : null}
-        </Pressable>
+        </View>
       );
     }
     if (item.contentWarning && !cwRevealed) {
@@ -468,7 +488,9 @@ const s = StyleSheet.create({
   cwLabel: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
   cwTap: {fontSize: 11.5, color: colors.textMuted, marginTop: 2, fontWeight: '400'},
 
-  // ── Members-only sealed body (C7 content-encryption read meter; ships dark) ──
+  // ── Members-only sealed body (invisible auto-unlock) ──
+  // The banner renders ONLY for a refused (read-revoked) unlock; a pending one shows the neutral
+  // placeholder bars below instead — deliberately free of lock iconography.
   lockedBanner: {
     paddingVertical: 8,
     paddingHorizontal: 10,
@@ -480,7 +502,9 @@ const s = StyleSheet.create({
     borderLeftColor: colors.accent,
   },
   lockedLabel: {fontSize: 13, fontWeight: '600', color: colors.textSecondary},
-  lockedTap: {fontSize: 11.5, color: colors.accent, marginTop: 2, fontWeight: '500'},
+  lockedPending: {paddingVertical: 6, gap: 6},
+  lockedPendingBar: {height: 10, borderRadius: 5, backgroundColor: colors.surfaceAlt, alignSelf: 'stretch'},
+  lockedPendingBarShort: {width: '62%', alignSelf: 'flex-start'},
 
   // ── Action sheet ──
   sheetBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end'},

@@ -23,6 +23,7 @@ import {safeNpubEncode} from '../util/npub';
 import {filterFeed, moderatorMutedAuthors} from './filter';
 import {advisoryActionOf, advisoryOverlay} from './advisory';
 import {resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
+import {resolveContent} from '../blind/blindPost';
 import {KIND_VOICE_MESSAGE} from '../feed/voice';
 
 export type ModAction = 'hide' | 'restore' | 'lock' | 'unlock' | 'retag' | 'pin' | 'unpin' | 'ban' | 'unban';
@@ -72,6 +73,17 @@ function targetTypeOf(store: EventStore, targetId: string): {type: ModTargetType
   const ev = store.getById(targetId);
   if (!ev) return {type: 'post'}; // not cached — assume post; refined if we ever see it
   return {type: isComment(ev) ? 'comment' : 'post', ev};
+}
+
+/**
+ * The log's display body for a cached target — resolveContent already collapses a still-locked
+ * sealed body to '' (passthrough for everything else), so this is the one place every mod-log
+ * entry's `targetContent` reads through: ciphertext can never reach search, the snippet, or the
+ * detail sheet. Returns undefined for an uncached target so callers keep their existing
+ * content-snapshot fallback.
+ */
+function bodyOf(ev: Event | undefined): string | undefined {
+  return ev ? resolveContent(ev).text : undefined;
 }
 
 /**
@@ -168,8 +180,11 @@ export function buildModLog(
       target: targetId,
       targetAuthorPubkey: ev?.pubkey,
       // Prefer the live cached body; fall back to the snapshot captured on the report at action
-      // time so removed posts stay searchable once the original event leaves the cache.
-      targetContent: ev?.content ?? contentSnapshotOf(r),
+      // time so removed posts stay searchable once the original event leaves the cache. A live
+      // body still sealed under a locked epoch resolves to '' (never the fallback) — an untrusted
+      // pre-fix snapshot could itself carry ciphertext (see report.ts), so a lock must never spill
+      // into a "try the snapshot instead" path.
+      targetContent: bodyOf(ev) ?? contentSnapshotOf(r),
       moderatorPubkey: r.pubkey,
       moderatorNpub: nip19.npubEncode(r.pubkey),
       timestamp: r.created_at,
@@ -219,7 +234,7 @@ export function buildModLog(
         targetType: 'post',
         target: id,
         targetAuthorPubkey: ev?.pubkey,
-        targetContent: ev?.content,
+        targetContent: bodyOf(ev),
         moderatorPubkey: '',
         moderatorNpub: '',
         timestamp: ev?.created_at ?? 0,
@@ -243,7 +258,7 @@ export function buildModLog(
           targetType: 'post',
           target: id,
           targetAuthorPubkey: ev?.pubkey,
-          targetContent: ev?.content,
+          targetContent: bodyOf(ev),
           moderatorPubkey: '',
           moderatorNpub: '',
           timestamp: ev?.created_at ?? 0,
@@ -290,7 +305,7 @@ export function buildModLog(
       action: 'hide',
       targetType: ev.kind === Kind.Comment || isStiqComment(ev) ? 'comment' : 'post',
       target: ev.id,
-      targetContent: ev.content,
+      targetContent: resolveContent(ev).text,
       moderatorPubkey: '',
       moderatorNpub: '',
       timestamp: ev.created_at,
@@ -316,14 +331,18 @@ function hiddenContentEntry(store: EventStore, post: Event, report: Event): ModL
   // A plain kind-1984 hide carries a reason bucket / note; advisory directives and mute lists don't.
   const plainHide =
     report.kind === Kind.Report && stiqActionOf(report) === null && advisoryActionOf(report) === null;
+  const body = resolveContent(post);
   return {
     key: `${report.id}:${post.id}`,
     action: 'hide',
     targetType: isComment ? 'comment' : 'post',
     target: post.id,
     targetAuthorPubkey: resolveAuthorPubkey(post),
-    // The body is live (the post is still on the relay); fall back to a report snapshot if present.
-    targetContent: post.content || contentSnapshotOf(report),
+    // The body is live (the post is still on the relay); fall back to a report snapshot if present —
+    // but NEVER for a still-locked sealed post: an old snapshot may itself predate the
+    // ciphertext-snapshot fix (see report.ts's contentSnapshot capture) and must not be trusted as a
+    // substitute for a body this device simply hasn't unlocked yet.
+    targetContent: body.locked ? '' : body.text || contentSnapshotOf(report),
     moderatorPubkey: report.pubkey,
     moderatorNpub: nip19.npubEncode(report.pubkey),
     // A per-event hide happens after the post exists; a standing rule can predate an author's later

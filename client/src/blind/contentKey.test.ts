@@ -1,5 +1,5 @@
 import {finalizeEvent, generateSecretKey} from 'nostr-tools/pure';
-import {BlindSigner, type BlindSignerDeps} from './blindSigner';
+import {BlindSigner, BlindTokensExhausted, SealKeyUnavailable, type BlindSignerDeps} from './blindSigner';
 import {setActiveCommunityKey} from './communityKey';
 import {setBytesPerToken} from './tokenCost';
 import {
@@ -190,6 +190,50 @@ describe('BlindSigner content sealing + round-trip', () => {
     expect(isSealedContent(spaceMsg)).toBe(false);
     expect(resolveContent(spaceMsg)).toEqual({text: 'ciphertext', locked: false});
     expect(contentLockState(spaceMsg)).toBe('');
+  });
+});
+
+// 2026-07-21 incident: with content encryption REQUIRED (relay flag on + announced epoch) a missing
+// write key silently posted PLAINTEXT — a body leak with no warning. The sealRequired hook makes
+// that fail closed; the caller's durable pipeline (which already handles BlindTokensExhausted)
+// queues the write and retries once the runtime provisions the key.
+describe('BlindSigner fail-closed sealing (sealRequired)', () => {
+  afterEach(() => {
+    setActiveCommunityKey(null);
+    clearActiveContentKeys();
+  });
+
+  it('throws SealKeyUnavailable instead of posting plaintext when sealing is required and no key is loaded', async () => {
+    setActiveCommunityKey(communityKey);
+    const signer = new BlindSigner(deps, await walletWith(2), undefined, () => true);
+    await expect(
+      signer.sign({kind: 1, created_at: 0, tags: [], content: 'must never leak'}),
+    ).rejects.toThrow(SealKeyUnavailable);
+    // Subclass contract: every existing durable catch treats it as the exhaustion family.
+    const err = await signer
+      .sign({kind: 1, created_at: 0, tags: [], content: 'x'})
+      .then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(BlindTokensExhausted);
+  });
+
+  it('seals normally when required and the epoch key IS loaded', async () => {
+    setActiveCommunityKey(communityKey);
+    setContentEpochKey(4, mintContentKey());
+    const signer = new BlindSigner(deps, await walletWith(2), undefined, () => true);
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'sealed fine'});
+    expect(isSealedContent(ev)).toBe(true);
+    expect(resolveContent(ev)).toEqual({text: 'sealed fine', locked: false});
+  });
+
+  it('keeps the pre-incident plaintext fallback when sealing is NOT required (dark/off deployments)', async () => {
+    setActiveCommunityKey(communityKey);
+    const off = new BlindSigner(deps, await walletWith(2), undefined, () => false);
+    const ev = await off.sign({kind: 1, created_at: 0, tags: [], content: 'plain ok'});
+    expect(isSealedContent(ev)).toBe(false);
+    expect(ev.content).toBe('plain ok');
+    const absent = new BlindSigner(deps, await walletWith(2));
+    const ev2 = await absent.sign({kind: 1, created_at: 0, tags: [], content: 'plain ok 2'});
+    expect(ev2.content).toBe('plain ok 2');
   });
 });
 

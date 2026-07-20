@@ -88,13 +88,16 @@ import {
 import {encodeGradient} from '../media/gradient';
 import {encodeIdentityHeader, decodeGradientHeader} from '../profile/displayName';
 import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY_PROFILE} from '../profile/identityDoc';
-import {toBlindEvent} from '../blind/blindPost';
+import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
 import {decodeCommunityKey, setActiveCommunityKey} from '../blind/communityKey';
 import {clearAuthorCache} from '../blind/identity';
 import {newTokenKeypair} from '../blind/holderProof';
 import {EpochWallet, walletKeyFingerprint, type Token} from '../blind/wallet';
 import * as drawExchange from '../blind/drawExchange';
 import {BlindTokensExhausted} from '../blind/blindSigner';
+import {encryptForSpace} from '../channels/groupCrypto';
+import {mintContentKey, setContentEpochKey, clearActiveContentKeys} from '../blind/contentKey';
+import {TAG_ENC, ENC_NIP44, TAG_KE} from '../blind/protocol';
 
 const identityHash = async (d: Uint8Array) => d;
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
@@ -2997,6 +3000,123 @@ describe('AppRuntime M2 — low-water background refill after a blind spend', ()
     await runtime.vote('3'.repeat(64), 'a'.repeat(64), 'up');
     await jest.advanceTimersByTimeAsync(0);
     expect(drawNowCalls).toBe(2);
+
+    runtime.dispose();
+  });
+});
+
+// 2026-07-21 members-only invisible-unlock incident: every AppRuntime surface that reads a
+// possibly-sealed event's content must resolve it first (blind/blindPost.ts's resolveContent) so a
+// still-locked body never reaches an embed card, a moderation snapshot, or an author-name learn.
+describe('getEvent — sealed quoted/referenced post embed (members-only invisible unlock)', () => {
+  afterEach(() => clearActiveContentKeys());
+
+  it('resolves a locked sealed post to empty content, and the plaintext once its epoch unlocks', () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({secureStorage: null, store});
+    const key = mintContentKey();
+    const ct = encryptForSpace('members only body', key);
+    const ev = assembleBlindEvent(
+      {kind: 1, created_at: 100, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, '5']], content: ct},
+      [makeToken()],
+      'attr',
+    );
+    store.save(ev);
+
+    // Locked: never the ciphertext, never a throw — a neutral empty summary.
+    const locked = runtime.getEvent(ev.id);
+    expect(locked).not.toBeNull();
+    expect(locked!.content).toBe('');
+    expect(locked!.content).not.toBe(ev.content);
+
+    // Once this device holds epoch 5's key, the SAME lookup resolves the plaintext.
+    setContentEpochKey(5, key);
+    const unlocked = runtime.getEvent(ev.id);
+    expect(unlocked!.content).toBe('members only body');
+  });
+});
+
+describe("moderatorHide / reportPost — never publish a sealed target's ciphertext as a report snapshot", () => {
+  afterEach(() => clearActiveContentKeys());
+
+  it('omits the content-snapshot tag while the target is locked; embeds the plaintext once unlocked', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+
+    const key = mintContentKey();
+    const ct = encryptForSpace('a members-only post someone reported', key);
+    const target = assembleBlindEvent(
+      {kind: 1, created_at: 100, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, '3']], content: ct},
+      [makeToken()],
+      'attr',
+    );
+    store.save(target);
+
+    await runtime.moderatorHide(target.id, target.pubkey, 'other');
+    const reportsLocked = store.query({kinds: [Kind.Report]});
+    const report1 = reportsLocked.find(r => r.tags.some(t => t[0] === 'e' && t[1] === target.id));
+    expect(report1).toBeDefined();
+    // Never the tag at all while locked — an omitted snapshot, not an empty/ciphertext one.
+    expect(report1!.tags.some(t => t[0] === 'content-snapshot')).toBe(false);
+
+    setContentEpochKey(3, key);
+    await runtime.moderatorHide(target.id, target.pubkey, 'other');
+    const reportsUnlocked = store.query({kinds: [Kind.Report]});
+    const report2 = reportsUnlocked.find(
+      r => r.id !== report1!.id && r.tags.some(t => t[0] === 'e' && t[1] === target.id),
+    );
+    expect(report2).toBeDefined();
+    expect(report2!.tags.find(t => t[0] === 'content-snapshot')?.[1]).toBe(
+      'a members-only post someone reported',
+    );
+
+    runtime.dispose();
+  });
+});
+
+// Beyond-the-audit finding: handleIncomingEvent → learnNameFrom ran decodeNameHeader over a
+// post/article/comment's RAW content, unconditionally — a still-sealed body's ciphertext could
+// poison the display-name phonebook exactly like FIX 4 already guards against for private-group
+// nip44 messages (a different mechanism, same risk).
+describe("learnNameFrom — a sealed post's identity header is never parsed from ciphertext", () => {
+  afterEach(() => clearActiveContentKeys());
+
+  it('learns nothing while locked; learns the real name once the epoch unlocks', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+
+    const key = mintContentKey();
+    const withHeader = encodeIdentityHeader('hi everyone', 'Peer', '');
+    const ct = encryptForSpace(withHeader, key);
+    const sealedPost = assembleBlindEvent(
+      {kind: 1, created_at: 900, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, '13']], content: ct},
+      [makeToken()],
+      'attr',
+    );
+    store.save(sealedPost);
+    runtime.handleIncomingEvent(sealedPost);
+    // Locked: no plaintext header to learn from — never a name parsed out of ciphertext.
+    expect(runtime.getProfile(sealedPost.pubkey).name).toBeUndefined();
+
+    setContentEpochKey(13, key);
+    runtime.handleIncomingEvent(sealedPost); // re-sighted now that this device holds the key
+    expect(runtime.getProfile(sealedPost.pubkey).name).toBe('Peer');
 
     runtime.dispose();
   });

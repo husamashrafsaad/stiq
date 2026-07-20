@@ -50,7 +50,7 @@ import {sha256Hex} from '../util/hash';
 import {utf8ToBytes} from '@noble/hashes/utils.js';
 import type {RelaySocket} from '../nostr/socket';
 import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nostr/protocol';
-import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS, Purpose} from '../contracts';
+import {KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, MAILBOX_TTL_SECONDS, Purpose, DrawErrorCode} from '../contracts';
 import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import {newTokenKeypair} from './holderProof';
 import type {Token} from './wallet';
@@ -228,7 +228,28 @@ export interface DrawOptions {
 
 export type DrawResult =
   | {ok: true; tokens: Token[]}
-  | {ok: false; error: string; timedOut?: boolean};
+  | {ok: false; error: string; timedOut?: boolean; code?: string};
+
+/**
+ * True when a failed draw is the WRONG-KEY family — the client blinded under a key that doesn't
+ * match the organizer's signing key for that purpose (stale invite / zero-key short-link enroll /
+ * pre-rotation cache). Matches the structured {@link DrawErrorCode} when present, and falls back to
+ * scraping the organizer's legacy prose ("signature representative out of range" is the RSASP1
+ * m ≥ n check that fires ~half the time a wrong-modulus blind reaches it) so an organizer that
+ * predates the `code` field still triggers the same self-heal. The remedy for every arm is identical:
+ * re-fetch `stiq:token-keys`, rebuild purpose keys, retry once (AppRuntime.healedTokenDraw).
+ */
+export function isStaleKeyDrawFailure(res: DrawResult): boolean {
+  if (res.ok) return false;
+  if (
+    res.code === DrawErrorCode.StaleBlindKey ||
+    res.code === DrawErrorCode.UnblindFailed ||
+    res.code === DrawErrorCode.MisProvisioned
+  ) {
+    return true;
+  }
+  return /signature representative out of range/i.test(res.error);
+}
 
 interface DrawRequestPayload {
   credToken: string; // base64 — membership credential (K_enroll; UNCHANGED by domain separation)
@@ -254,6 +275,11 @@ interface DrawResponsePayload {
   // credential may still draw right now. The client re-draws `cap` tokens instead of failing, so
   // lowering the community's token quota below the draw batch can never brick the wallet.
   cap?: number;
+  // Machine-readable failure class, additive next to `error` (2026-07-21 contract — see
+  // DrawErrorCode in ../contracts). `stale-blind-key` marks the wrong-key family so the client can
+  // self-heal (re-fetch stiq:token-keys, retry once) instead of surfacing a dead-end network error.
+  // Old organizers omit it; isStaleKeyDrawFailure then falls back to prose-matching `error`.
+  code?: string;
 }
 
 /**
@@ -294,7 +320,7 @@ interface DrawSession {
 
 type AttemptOutcome =
   | {kind: 'ok'; tokens: Token[]}
-  | {kind: 'error'; error: string} // fatal (organizer rejected / relay rejected) — stop retrying
+  | {kind: 'error'; error: string; code?: string} // fatal (organizer/relay rejected) — stop retrying
   | {kind: 'retry'; error: string} // transient (timeout / socket died) — try a fresh socket
   | {kind: 'cap'; cap: number}; // organizer's per-epoch allowance — re-blind a smaller batch, retry
 
@@ -552,7 +578,15 @@ function runOneAttempt(
       // recoverable: re-blind a smaller batch (handled by runTokenDraw). Any other error is fatal.
       if (data.error) {
         const cap = capFromResponse(data, schemaVersion);
-        return done(cap !== null ? {kind: 'cap', cap} : {kind: 'error', error: data.error});
+        return done(
+          cap !== null
+            ? {kind: 'cap', cap}
+            : {
+                kind: 'error',
+                error: data.error,
+                code: typeof data.code === 'string' ? data.code : undefined,
+              },
+        );
       }
       const sigs = data.sigs;
       if (!sigs || sigs.length !== session.items.length) return; // malformed — keep waiting
@@ -568,8 +602,16 @@ function runOneAttempt(
         }
         done({kind: 'ok', tokens});
       } catch (e) {
-        // Sigs don't match our blinds — a corrupt/foreign reply, not something a retry fixes.
-        done({kind: 'error', error: `could not unblind tokens: ${(e as Error)?.message ?? e}`});
+        // Sigs don't match our blinds — not something a retry fixes. This is the SILENT half of the
+        // wrong-key incident: an organizer whose signing key differs from our blinding key produces
+        // signatures that fail RFC-9474 verification only HERE, client-side (the other half throws
+        // "signature representative out of range" at the organizer). Classify it as the stale-key
+        // family so the healed-draw path re-syncs token keys instead of dead-ending.
+        done({
+          kind: 'error',
+          error: `could not unblind tokens: ${(e as Error)?.message ?? e}`,
+          code: DrawErrorCode.UnblindFailed,
+        });
       }
     };
 
@@ -605,7 +647,7 @@ function runOneAttempt(
 // never a final result, so it must not appear in the return type callers switch on.
 type AttemptsResult =
   | {kind: 'ok'; tokens: Token[]}
-  | {kind: 'error'; error: string}
+  | {kind: 'error'; error: string; code?: string}
   | {kind: 'cap'; cap: number}
   | {kind: 'exhausted'; error: string};
 
@@ -662,7 +704,7 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
     opts.readFingerprint &&
     !purposeIssuerKey(opts.community, drawPurpose)
   ) {
-    return {ok: false, error: 'community mis-provisioned — update your invite'};
+    return {ok: false, error: 'community mis-provisioned — update your invite', code: DrawErrorCode.MisProvisioned};
   }
   // C5 write-gate (token draw pipeline, T1.5/F7 — now covers `post` too): a WRITE-family domain-sep
   // purpose — post, space-write, or media-write — whose dedicated issuer key is missing while the
@@ -682,7 +724,7 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
     hasDomainSepKeys(opts.community) &&
     !purposeIssuerKey(opts.community, drawPurpose)
   ) {
-    return {ok: false, error: 'community mis-provisioned — update your invite'};
+    return {ok: false, error: 'community mis-provisioned — update your invite', code: DrawErrorCode.MisProvisioned};
   }
   if (opts.count <= 0) return {ok: true, tokens: []};
 
@@ -721,7 +763,7 @@ export async function runTokenDraw(opts: DrawOptions): Promise<DrawResult> {
 
     const result = await runAttemptsOverSession(session, opts.connect, attempts, timeoutMs, backoffMs, schemaVersion);
     if (result.kind === 'ok') return {ok: true, tokens: result.tokens};
-    if (result.kind === 'error') return {ok: false, error: result.error};
+    if (result.kind === 'error') return {ok: false, error: result.error, code: result.code};
     if (result.kind === 'exhausted') return {ok: false, error: result.error, timedOut: true};
 
     // result.kind === 'cap': draw only what the epoch allowance permits. Nothing left (quota spent) —
@@ -777,5 +819,5 @@ export async function resumeTokenDraw(
       error: `organizer allowance changed (cap ${result.cap}) — resumed draw abandoned, not charged`,
     };
   }
-  return {ok: false, error: result.error};
+  return {ok: false, error: result.error, code: result.code};
 }
