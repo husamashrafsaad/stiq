@@ -44,12 +44,19 @@ const MAX_GRADIENT_WIRE = 64;
 //   SOH 'i' <wire> SOH      — a space-invite payload (base64url; see channels/membership.ts).
 //                             Parsed here ONLY so every renderer strips it like the identity
 //                             headers — the invite semantics live entirely in membership.ts.
+//   SOH 'a' <wire> SOH      — an event application/control frame (base64url; see
+//                             events/eventFrames.ts). Same deal: parsed here ONLY so every
+//                             renderer strips it; the RSVP semantics live in the events layer.
 const NAME_RE = new RegExp(`^${SOH}n([^${SOH}\\n]{0,${MAX_DISPLAY_NAME}})${SOH}`);
 const GRAD_RE = new RegExp(`^${SOH}g([^${SOH}\\n]{0,${MAX_GRADIENT_WIRE}})${SOH}`);
 /** Max length of an invite frame's wire (matches membership.ts MAX_INVITE_WIRE). Sized to carry an
  *  optional relay-verifiable invite grant (a base64 kind-9010 event) alongside the render snapshot. */
 const MAX_INVITE_WIRE = 1600;
 const INVITE_RE = new RegExp(`^${SOH}i([A-Za-z0-9_-]{0,${MAX_INVITE_WIRE}})${SOH}`);
+/** Max length of an event control frame's wire (matches events/eventFrames.ts MAX_EVENT_FRAME_WIRE).
+ *  Sized for the approve frame — the largest, carrying the post-approval reveal payload. */
+const MAX_EVENT_WIRE = 2048;
+const EVENT_FRAME_RE = new RegExp(`^${SOH}a([A-Za-z0-9_-]{0,${MAX_EVENT_WIRE}})${SOH}`);
 
 /** Strip control characters and clamp length so a name can't break the header framing. */
 export function sanitizeName(name: string): string {
@@ -69,12 +76,19 @@ function sanitizeWire(wire: string): string {
   return out.slice(0, MAX_GRADIENT_WIRE);
 }
 
-/** Consume any leading identity/invite headers (any order) off `body`. */
-function parseHeaders(body: string): {name?: string; gradient?: string; invite?: string; text: string} {
+/** Consume any leading identity/invite/event headers (any order) off `body`. */
+function parseHeaders(body: string): {
+  name?: string;
+  gradient?: string;
+  invite?: string;
+  eventFrame?: string;
+  text: string;
+} {
   let rest = body;
   let name: string | undefined;
   let gradient: string | undefined;
   let invite: string | undefined;
+  let eventFrame: string | undefined;
   for (;;) {
     const nm = NAME_RE.exec(rest);
     if (nm) {
@@ -94,9 +108,15 @@ function parseHeaders(body: string): {name?: string; gradient?: string; invite?:
       rest = rest.slice(im[0].length);
       continue;
     }
+    const em = EVENT_FRAME_RE.exec(rest);
+    if (em) {
+      eventFrame = em[1] ?? '';
+      rest = rest.slice(em[0].length);
+      continue;
+    }
     break;
   }
-  return {name, gradient, invite, text: rest};
+  return {name, gradient, invite, eventFrame, text: rest};
 }
 
 /** Prefix an outgoing body with the sender's display-name header (no-op if name is empty). */
@@ -137,6 +157,21 @@ export function encodeInviteHeader(text: string, inviteWire: string): string {
 /** The space-invite wire (if any) framed at the head of a received body. */
 export function decodeInviteHeader(body: string): string | undefined {
   return parseHeaders(body).invite || undefined;
+}
+
+/** Prefix an outgoing body with an event control frame (opaque base64url wire; see
+ *  events/eventFrames.ts). Mirrors encodeInviteHeader: producer-controlled base64url only, and an
+ *  oversized/dirty wire is dropped whole rather than half-framed. */
+export function encodeEventFrameHeader(text: string, frameWire: string): string {
+  if (!frameWire || frameWire.length > MAX_EVENT_WIRE || !/^[A-Za-z0-9_-]+$/.test(frameWire)) {
+    return text;
+  }
+  return `${SOH}a${frameWire}${SOH}${text}`;
+}
+
+/** The event control-frame wire (if any) framed at the head of a received body. */
+export function decodeEventFrameHeader(body: string): string | undefined {
+  return parseHeaders(body).eventFrame || undefined;
 }
 
 /** Split a received body into the author's claimed name (if any) and the visible text. Strips the

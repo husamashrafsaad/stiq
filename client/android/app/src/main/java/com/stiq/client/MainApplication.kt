@@ -33,6 +33,7 @@ class MainApplication : Application(), ReactApplication {
               add(StiqAudioPackage())
               add(StiqBiometricPackage())
               add(StiqPowerPackage())
+              add(StiqFilesPackage())
               add(NoCabPackage())
             }
 

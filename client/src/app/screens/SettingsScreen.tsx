@@ -55,6 +55,8 @@ export interface SettingsScreenProps {
   onOpenProfile?: () => void;
   /** Open the drafts list. */
   onOpenDrafts?: () => void;
+  /** Open the Events — Organizer flow (Your events; README fact #2: reached from Settings). */
+  onOpenYourEvents?: () => void;
   /** Called when the user requests a media cache clear (all rendered media). */
   onClearMediaCache?: () => void;
   /** Called when the user requests the quick "clear 30+ day events" action. */
@@ -155,6 +157,7 @@ export function SettingsScreen({
   profile,
   onOpenProfile,
   onOpenDrafts,
+  onOpenYourEvents,
   onClearMediaCache,
   onClearEventCache,
   onCountCachedEvents,
@@ -558,6 +561,13 @@ export function SettingsScreen({
             onPress={() => { onOpenDrafts?.(); onClose(); }}
             c={c}
           />
+          {onOpenYourEvents !== undefined && (
+            <NavRow
+              label="Your events"
+              onPress={() => { onOpenYourEvents(); onClose(); }}
+              c={c}
+            />
+          )}
           <NavRow
             label="Your npub"
             value={profile ? shortenNpub(profile.npub, {lead: 16, tail: 0}) : '—'}

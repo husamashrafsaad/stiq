@@ -39,6 +39,9 @@ export interface SavedEmbed {
   private?: boolean;
   /** SPACE embed only, kind 39000: the group's `h`/`d` identifier (the coordinate's third segment). */
   groupId?: string;
+  /** EVENT embed only (kind 31923): the full self-contained `stiq:event:…` token, stored verbatim
+   * so re-insertion reproduces the exact public card snapshot (renders offline, upgrades live). */
+  eventToken?: string;
 }
 
 let _loaded = false;
@@ -104,8 +107,10 @@ export function nostrLinkForNote(id: string): string {
  * composer surface so "embed" behaves identically in channels, groups, DMs, and comments.
  */
 export function savedEmbedUri(
-  item: Pick<SavedEmbed, 'id' | 'pubkey' | 'kind' | 'name' | 'gradient' | 'groupId'>,
+  item: Pick<SavedEmbed, 'id' | 'pubkey' | 'kind' | 'name' | 'gradient' | 'groupId' | 'eventToken'>,
 ): string {
+  // An EVENT embed re-inserts its stored self-contained token verbatim (see saveEventEmbed).
+  if (item.kind === 31923 && item.eventToken) return item.eventToken;
   if (item.kind === 30311) {
     // id = '30311:<owner>:<d>' — the owner segment is fixed (a 64-char hex pubkey has no ':'), but
     // the `d` identifier could in principle contain ':', so re-join everything after it.
@@ -165,6 +170,27 @@ export async function saveChannelEmbed(
 ): Promise<boolean> {
   return saveEmbed(
     {id: channel.id, pubkey: channel.owner, kind: 30311, name: channel.name, gradient: channel.gradient, private: false},
+    savedAt,
+  );
+}
+
+/**
+ * Save an event as an embeddable reference (no-op if already saved). `coordinate` is the
+ * `31923:<host>:<d>` address (the dedupe key); the full `stiq:event:…` token is stored verbatim
+ * for re-insertion. Dedupes/caps/reverts exactly like {@link saveEmbed}.
+ */
+export async function saveEventEmbed(
+  ev: {coordinate: string; token: string; title?: string},
+  savedAt: number,
+): Promise<boolean> {
+  return saveEmbed(
+    {
+      id: ev.coordinate,
+      pubkey: ev.coordinate.split(':')[1] ?? '',
+      kind: 31923,
+      name: ev.title,
+      eventToken: ev.token,
+    },
     savedAt,
   );
 }

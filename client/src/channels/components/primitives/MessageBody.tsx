@@ -14,6 +14,7 @@ import {colors, ctType} from '../../tokens';
 import {ReferencedCard} from './ReferencedCard';
 import {SPACE_EMBED_PREFIX, SPACE_EMBED_RE} from '../../spaceEmbed';
 import {INVITE_LINK_RE} from '../../invite';
+import {EVENT_EMBED_PREFIX, EVENT_EMBED_RE} from '../../../events/eventEmbed';
 
 /** Prefix of a `stiq://channel/<id>` navigate-only invite link. */
 const INVITE_LINK_PREFIX = 'stiq://channel/';
@@ -24,7 +25,7 @@ const INVITE_LINK_PREFIX = 'stiq://channel/';
 // must recognize it, and never drift from each other). The invite alternative precedes the http one
 // so a `stiq://` link never falls into the external-link chip.
 const CONTENT_RE = new RegExp(
-  `nostr:(?:nevent1|note1|naddr1|nprofile1|npub1)[a-z0-9]+|${SPACE_EMBED_RE.source}|${INVITE_LINK_RE.source}|https?://[^\\s]+`,
+  `nostr:(?:nevent1|note1|naddr1|nprofile1|npub1)[a-z0-9]+|${SPACE_EMBED_RE.source}|${INVITE_LINK_RE.source}|${EVENT_EMBED_RE.source}|https?://[^\\s]+`,
   'g',
 );
 
@@ -45,8 +46,11 @@ function splitContent(text: string): ContentPart[] {
     // `stiq://channel/<id>` invite link is its OWN bucket — a tappable card whose tap runs the
     // in-app accept-invite flow, never the external-link chip.
     if (m.startsWith(INVITE_LINK_PREFIX)) parts.push({type: 'invite', url: m});
-    else if (m.startsWith('nostr:') || m.startsWith(SPACE_EMBED_PREFIX)) parts.push({type: 'nostr', uri: m});
-    else parts.push({type: 'link', url: m});
+    else if (m.startsWith('nostr:') || m.startsWith(SPACE_EMBED_PREFIX) || m.startsWith(EVENT_EMBED_PREFIX)) {
+      // stiq:event: rides the same 'nostr' bucket — ReferencedCard detects the prefix itself and
+      // renders the real EventCard (Compact).
+      parts.push({type: 'nostr', uri: m});
+    } else parts.push({type: 'link', url: m});
     last = match.index! + m.length;
   }
   if (last < text.length) parts.push({type: 'text', value: text.slice(last)});

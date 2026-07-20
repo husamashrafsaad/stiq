@@ -16,6 +16,10 @@ import {npubFor, shortNpub} from './format';
 import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../../spaceEmbed';
 import {parseInviteLink} from '../../invite';
 import {spaceCtaFor} from '../../spaceCta';
+import {EVENT_EMBED_PREFIX, parseEventEmbed} from '../../../events/eventEmbed';
+import {eventCardPropsFrom} from '../../../events/cardProps';
+import {eventLiveFor} from '../../../events/eventCardState';
+import {EventCard} from '../../../events/components/EventCard';
 
 /** Prefix of a `stiq://channel/<id>` navigate-only invite link. */
 const INVITE_LINK_PREFIX = 'stiq://channel/';
@@ -80,6 +84,17 @@ export function ReferencedCard({
         ) : null}
       </Pressable>
     );
+  }
+  // A `stiq:event:…` token renders as the REAL EventCard, Compact density (channel messages +
+  // channel-post comments are inline surfaces). Self-contained offline payload, live-upgraded via
+  // the events/eventCardState resolver. Tap hands the RAW token to onOpenRef (same contract as
+  // spaces). Malformed → nothing.
+  if (uri.startsWith(EVENT_EMBED_PREFIX)) {
+    const eventRef = parseEventEmbed(uri);
+    if (!eventRef) return null;
+    const live = eventLiveFor(eventRef.coordinate);
+    const props = eventCardPropsFrom(eventRef, live, 'Compact', onOpenRef ? () => onOpenRef(uri) : undefined);
+    return <EventCard {...props} />;
   }
   // A `stiq:space:…` token is SELF-CONTAINED (name + gradient carried in the token) — render it
   // fully offline, no onLookup round-trip. Per the tap contract, the FULL raw token (not a decoded

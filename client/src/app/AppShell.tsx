@@ -147,6 +147,8 @@ export interface AppShellProps {
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
   onGetProfile?: (pubkey: string) => import('../profile/profile').Profile;
+  /** The Events surface's one runtime seam (events/api.ts) — forwarded to MainScreen. */
+  events?: import('../events/api').EventsApi;
   /** Look up a single event by ID for Nostr link preview / reference embed cards. */
   onGetEvent?: (id: string) => import('../ui/NostrLinkPreview').NostrEventSummary | null;
   /** Aggregate reaction score + the viewer's vote for an event (drives the ✦ like on comments). */
@@ -459,6 +461,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onComment={props.onComment}
           onSetPinnedComment={props.onSetPinnedComment}
           onGetProfile={props.onGetProfile}
+          events={props.events}
           onGetPinnedHistory={props.onGetPinnedHistory}
           onGetLogPage={props.onGetLogPage}
           onGetModLog={props.onGetModLog}

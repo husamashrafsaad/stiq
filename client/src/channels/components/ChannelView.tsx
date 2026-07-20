@@ -230,6 +230,17 @@ export function ChannelView({
           uri: savedEmbedUri(item),
         };
       }
+      // An EVENT embed row: label + title, carrying its stored stiq:event token verbatim.
+      if (item.kind === 31923) {
+        return {
+          id: item.id,
+          pubkey: item.pubkey,
+          label: 'EVENT',
+          title: item.name?.trim() || 'Saved event',
+          snippet: '',
+          uri: savedEmbedUri(item),
+        };
+      }
       const summary = onGetEvent?.(item.id);
       return {
         id: item.id,
@@ -707,10 +718,13 @@ export function ChannelView({
                 // A SPACE embed renders as a channel-card row (label + name, no snippet — onGetEvent
                 // resolves post ids, not space coordinates, so it has nothing to look up here).
                 const isSpace = item.kind === 30311 || item.kind === 39000;
-                const summary = isSpace ? undefined : onGetEvent?.(item.id);
-                const label = isSpace ? spaceEmbedLabel(item.kind!, item.private) : referencedLabel(item.kind);
-                const title = isSpace ? (item.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
-                const snippet = isSpace ? '' : inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text);
+                const isEventEmbed = item.kind === 31923;
+                const summary = isSpace || isEventEmbed ? undefined : onGetEvent?.(item.id);
+                const label = isEventEmbed ? 'EVENT' : isSpace ? spaceEmbedLabel(item.kind!, item.private) : referencedLabel(item.kind);
+                const title = isEventEmbed
+                  ? item.name?.trim() || 'Saved event'
+                  : isSpace ? (item.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
+                const snippet = isSpace || isEventEmbed ? '' : inlineMediaSummary(decodeNameHeader(summary?.content ?? '').text);
                 return (
                   <View key={item.id} style={s.savedRow}>
                     <Pressable style={s.savedRowBody} onPress={() => embedSaved(item)}>

@@ -73,6 +73,8 @@ import {
   KIND_VOICE_MESSAGE,
   KIND_MEDIA_BLOB,
   KIND_READ_AUTH,
+  KIND_EVENT,
+  KIND_EVENT_RSVP,
   Purpose,
   StiqDom,
   isSpaceContentKind,
@@ -129,6 +131,7 @@ import {
   gradientSelfKey,
   draftsKey,
   eventsCacheKey,
+  eventStateKey,
   outboxKey,
   displayNameBookKey,
   gradientBookKey,
@@ -176,10 +179,30 @@ import {
   DisplayNameStore,
   encodeIdentityHeader,
   encodeInviteHeader,
+  encodeEventFrameHeader,
   decodeNameHeader,
   decodeGradientHeader,
   decodeInviteHeader,
+  decodeEventFrameHeader,
 } from '../profile/displayName';
+import {parseEventFrame, encodeEventFrame, type EventFrame} from '../events/eventFrames';
+import {
+  buildEventDocContent,
+  buildEventDocTemplate,
+  buildRsvpTemplate,
+  eventStatusOf,
+  foldLatestEventDocs,
+  interestedTallies,
+  parseEventDoc,
+  type EventDocView,
+  type InterestedTally,
+  type PublicEventInput,
+} from '../events/eventsStore';
+import {encodeEventEmbed, eventCoordinate} from '../events/eventEmbed';
+import type {EventCardLive} from '../events/eventCardState';
+import type {EventDraft, EventReveal, ManagedApplication, ManagedGuest, RsvpState} from '../events/types';
+import {EventDraftStore, newEventDraftId} from '../events/drafts';
+import {relTimeShort as eventRelTimeShort} from '../events/format';
 import {GradientStore} from '../profile/gradientIdentity';
 import type {GradientSpec} from '../media/gradient';
 import {decodeGradient, encodeGradient, gradientSpecEqual, randomGradient} from '../media/gradient';
@@ -476,7 +499,7 @@ import {
   type PostType,
 } from '../notifications/prefs';
 import {isNotifRead, markNotifRead, markAllNotifsRead} from '../notifications/readState';
-import {inlineMediaSummary} from '../feed/inlineMedia';
+import {bodyForMeasure, inlineMediaSummary} from '../feed/inlineMedia';
 import {resolveContent} from '../blind/blindPost';
 
 const EMPTY_FEED: Feed = {items: [], log: []};
@@ -1104,6 +1127,7 @@ export class AppRuntime {
   private contentSigner: BlindSigner | null = null;
   /** Persistent post drafts (autosave / resume). */
   readonly drafts: DraftStore;
+  readonly eventDrafts: EventDraftStore;
   /** Relay-blind display names (own name + learned npub→name book). */
   readonly displayNames: DisplayNameStore;
   /** Relay-blind identity gradients (own set-once gradient + learned npub→gradient book). */
@@ -1669,6 +1693,9 @@ export class AppRuntime {
   private dmFailedWrapsItem(): string {
     return this.activeSlotId ? dmFailedWrapsKey(this.activeSlotId) : LEGACY_DM_FAILED_WRAPS;
   }
+  private eventStateItem(): string {
+    return eventStateKey(this.activeSlotId ?? undefined);
+  }
 
   /**
    * Kinds that buildFeed (+ buildModeratedFeed) reads from the store. Now the shared contract export
@@ -1804,6 +1831,7 @@ export class AppRuntime {
   constructor(private readonly deps: AppRuntimeDeps) {
     this.outbox = new Outbox(deps.secureStorage);
     this.drafts = new DraftStore(deps.secureStorage);
+    this.eventDrafts = new EventDraftStore(deps.secureStorage, '');
     this.displayNames = new DisplayNameStore(deps.secureStorage);
     this.gradients = new GradientStore(deps.secureStorage);
     this.mediaSettings = new MediaSettingsStore(deps.secureStorage);
@@ -2267,6 +2295,13 @@ export class AppRuntime {
     this.enrolled = knownEnrolled ?? (this.identity ? await this.identity.isEnrolled() : false);
     // drafts.reload is synchronous (no keystore await) and order-free — fire it now.
     this.drafts.reload(slotId);
+    this.eventDrafts.reload(slotId ?? '');
+    // Events state (my RSVPs + host decisions) is per-slot: clear the outgoing account's records
+    // before hydratePerSlotSecureReads re-reads this slot's own (session folds rebuild from DMs).
+    this.myEventRsvps.clear();
+    this.eventDecisions.clear();
+    this.eventApplications.clear();
+    this.eventWaitlists.clear();
     // Point ALL notification state (mutes + HWM + read/seen + center read-state) at THIS account and
     // reload it, so two identities on one device never share notification state (finding D1). Runs on
     // init AND on every switch (activateWorkspace → loadWorkspaceState), mirroring drafts.reload(slotId).
@@ -2344,12 +2379,14 @@ export class AppRuntime {
     const idKey = this.identityAtItem();
     const rxKey = this.dmReactionsItem();
     const fwKey = this.dmFailedWrapsItem();
+    const evKey = this.eventStateItem();
     const raw = storage
-      ? await multiGet([idKey, rxKey, fwKey], storage)
-      : {[idKey]: null, [rxKey]: null, [fwKey]: null};
+      ? await multiGet([idKey, rxKey, fwKey, evKey], storage)
+      : {[idKey]: null, [rxKey]: null, [fwKey]: null, [evKey]: null};
     this._myIdentityAt = this.parseIdentityAt(raw[idKey]);
     this.applyDmReactions(raw[rxKey]);
     this.applyFailedWraps(raw[fwKey]);
+    this.applyEventState(raw[evKey] ?? null);
   }
 
   /**
@@ -7884,6 +7921,16 @@ export class AppRuntime {
           }
         }
       }
+      // Event control frame (application rail): lift + fold BEFORE decodeNameHeader strips it.
+      // Routing is by role: a frame about an event I host folds into the host-side queue; a frame
+      // FROM an event's host about my own application updates my RSVP record. My own outgoing
+      // frames never round-trip (we can't read our own wraps) — sender-side state is set directly
+      // by the action methods, so a self-sent frame here is ignored defensively.
+      const evtWire = decodeEventFrameHeader(m.text);
+      if (evtWire && m.sender !== this.myPubkey) {
+        const frame = parseEventFrame(evtWire);
+        if (frame) this.ingestEventFrame(frame, m.sender, m.createdAt);
+      }
       const {name, text} = decodeNameHeader(m.text);
       const prevGrad = wire ? this.gradients.gradientFor(m.sender) : undefined;
       const prevName = name ? this.displayNames.nameFor(m.sender) : undefined;
@@ -8030,7 +8077,13 @@ export class AppRuntime {
    * queued (·) — NOT failed — while the relay is still offline (auto-resending on reconnect), and
    * only shows 'failed' (✕) on a genuine relay rejection or a sealing error.
    */
-  async sendDM(peerPubkey: string, text: string, replyTo?: string, inviteWire?: string): Promise<void> {
+  async sendDM(
+    peerPubkey: string,
+    text: string,
+    replyTo?: string,
+    inviteWire?: string,
+    eventFrameWire?: string,
+  ): Promise<void> {
     if (!this.identity) {
       return;
     }
@@ -8060,7 +8113,10 @@ export class AppRuntime {
       // A space invite additionally leads with its SOH-i frame (membership handoff): the recipient's
       // client lifts it into the inbox invitation card; every text renderer strips it like the
       // identity headers, so the visible message is just `text` (fallback line + embed card).
-      const framed = inviteWire ? encodeInviteHeader(text, inviteWire) : text;
+      // An event control frame (application rail) leads the body the same way — every renderer
+      // strips it via parseHeaders; the recipient's client lifts it in ingestDecrypted.
+      const framed0 = eventFrameWire ? encodeEventFrameHeader(text, eventFrameWire) : text;
+      const framed = inviteWire ? encodeInviteHeader(framed0, inviteWire) : framed0;
       const body = encodeIdentityHeader(framed, this.displayNames.getMyName(), this.gradients.myWire());
       // Capability-driven DM PoW (C4): mine to the relay's advertised dm_pow (caps fallback = DM_POW_DIFFICULTY).
       const sealed = await this.identity.sealDM(peerPubkey, body, replyTo, this._relayCaps.dmPow, this.dmTokenAttach); // mines PoW (can take a while)
@@ -10760,6 +10816,830 @@ export class AppRuntime {
     }
   }
 
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  // Events surface — kind-31923 docs, kind-31925 interested RSVPs, and the encrypted DM
+  // application rail (events/eventFrames.ts). The relay sees the public doc + anonymous RSVPs and
+  // nothing else: applications, approvals, declines, the guest list, and the exact-location
+  // reveal all ride NIP-17 gift wraps, so the privacy invariants hold by construction.
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+
+  /** My RSVP per event coordinate (viewer side). Holds the post-approval reveal payload — the only
+   * copy of an exact address a guest ever has. Persisted per slot (eventStateItem). */
+  private readonly myEventRsvps = new Map<string, MyEventRsvp>();
+  /** Host-side decisions per coordinate → applicant pubkey. Persisted; the application queue
+   * itself is re-folded from the decrypted DM history each session (ingestEventFrame). */
+  private readonly eventDecisions = new Map<string, Map<string, EventDecision>>();
+  /** Session folds from received DM frames (host side). */
+  private readonly eventApplications = new Map<string, Map<string, EventApplicationRecord>>();
+  private readonly eventWaitlists = new Map<string, Map<string, EventWaitlistRecord>>();
+  private _eventDocsCache?: {ver: number; docs: Map<string, EventDocView>};
+  private _eventTallyCache?: {ver: number; tallies: Map<string, InterestedTally>};
+  private readonly requestedEventCoords = new Set<string>();
+
+  private applyEventState(raw: string | null): void {
+    this.myEventRsvps.clear();
+    this.eventDecisions.clear();
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as {
+        rsvps?: Record<string, MyEventRsvp>;
+        decisions?: Record<string, Record<string, EventDecision>>;
+      } | null;
+      if (!parsed || typeof parsed !== 'object') return;
+      for (const [coord, r] of Object.entries(parsed.rsvps ?? {})) {
+        if (r && typeof r === 'object' && typeof r.at === 'number' && r.state) this.myEventRsvps.set(coord, r);
+      }
+      for (const [coord, m] of Object.entries(parsed.decisions ?? {})) {
+        const per = new Map<string, EventDecision>();
+        for (const [pk, dec] of Object.entries(m ?? {})) {
+          if (dec && (dec.d === 'approved' || dec.d === 'declined') && typeof dec.at === 'number') per.set(pk, dec);
+        }
+        if (per.size) this.eventDecisions.set(coord, per);
+      }
+    } catch {
+      // corrupt → start empty
+    }
+  }
+
+  private async saveEventState(): Promise<void> {
+    if (!this.deps.secureStorage) return;
+    try {
+      const rsvps: Record<string, MyEventRsvp> = {};
+      for (const [k, v] of this.myEventRsvps) rsvps[k] = v;
+      const decisions: Record<string, Record<string, EventDecision>> = {};
+      for (const [k, m] of this.eventDecisions) decisions[k] = Object.fromEntries(m);
+      await this.deps.secureStorage.setItem(this.eventStateItem(), JSON.stringify({rsvps, decisions}));
+    } catch {
+      // best effort
+    }
+  }
+
+  private eventHostPk(coordinate: string): string {
+    return coordinate.split(':')[1] ?? '';
+  }
+
+  /** The `d` identifier — everything after the second colon (a d-tag may itself contain colons). */
+  private eventDTag(coordinate: string): string {
+    const first = coordinate.indexOf(':');
+    const second = first >= 0 ? coordinate.indexOf(':', first + 1) : -1;
+    return second >= 0 ? coordinate.slice(second + 1) : '';
+  }
+
+  private static nowSec(): number {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  /** Latest parsed 31923 per coordinate, version-cached (reactionTally idiom). */
+  private eventDocs(): Map<string, EventDocView> {
+    const ver = this.storeVersionOf([KIND_EVENT]);
+    const c = this._eventDocsCache;
+    if (ver !== undefined && c && c.ver === ver) return c.docs;
+    const docs = new Map<string, EventDocView>();
+    for (const [coord, ev] of foldLatestEventDocs(this.deps.store.query({kinds: [KIND_EVENT], unordered: true}))) {
+      const doc = parseEventDoc(ev);
+      if (doc) docs.set(coord, doc);
+    }
+    if (ver !== undefined) this._eventDocsCache = {ver, docs};
+    return docs;
+  }
+
+  /** Interested tallies per coordinate, deduped per real author, version-cached. */
+  private eventTallies(): Map<string, InterestedTally> {
+    const ver = this.storeVersionOf([KIND_EVENT_RSVP]);
+    const c = this._eventTallyCache;
+    if (ver !== undefined && c && c.ver === ver) return c.tallies;
+    const tallies = interestedTallies(
+      this.deps.store.query({kinds: [KIND_EVENT_RSVP], unordered: true}),
+      ev => resolveAuthorPubkey(ev),
+      this.myPubkey ?? null,
+    );
+    if (ver !== undefined) this._eventTallyCache = {ver, tallies};
+    return tallies;
+  }
+
+  /** Lazily fetch an event doc we've only seen referenced (an embed token) — fetchNaddr idiom. */
+  private fetchEventDoc(coordinate: string): void {
+    if (this.requestedEventCoords.has(coordinate)) return;
+    const pk = this.eventHostPk(coordinate);
+    const d = this.eventDTag(coordinate);
+    if (!/^[0-9a-f]{64}$/.test(pk) || !d) return;
+    this.requestedEventCoords.add(coordinate);
+    this.deps.fetchByFilter?.([{kinds: [KIND_EVENT], authors: [pk], '#d': [d]}]);
+  }
+
+  /** Live card state for an embed (the events/eventCardState.ts resolver backend). */
+  eventLive(coordinate: string): EventCardLive | null {
+    const doc = this.eventDocs().get(coordinate);
+    if (!doc) this.fetchEventDoc(coordinate);
+    const tally = this.eventTallies().get(coordinate);
+    const mine = this.myEventRsvps.get(coordinate);
+    if (!doc && !tally && !mine) return null;
+    return {
+      interestedCount: tally?.count ?? 0,
+      attendingCount: doc?.going ?? 0,
+      status: doc ? eventStatusOf(doc, AppRuntime.nowSec()) : 'upcoming',
+      rsvp: mine?.state ?? null,
+    };
+  }
+
+  /** The parsed public doc for a coordinate (lazy-fetching when unknown). */
+  getEventDocView(coordinate: string): EventDocView | null {
+    const doc = this.eventDocs().get(coordinate) ?? null;
+    if (!doc) this.fetchEventDoc(coordinate);
+    return doc;
+  }
+
+  /** My RSVP record (state + waitlist position + post-approval reveal). */
+  myEventRsvpFor(coordinate: string): MyEventRsvp | null {
+    return this.myEventRsvps.get(coordinate) ?? null;
+  }
+
+  /** A self-contained `stiq:event:` embed token for a known event (Copy card / Forward / attach). */
+  eventEmbedTokenFor(coordinate: string): string | null {
+    const doc = this.eventDocs().get(coordinate);
+    if (!doc) return null;
+    const p = doc.public;
+    return encodeEventEmbed({
+      addr: doc.addr,
+      title: p.title || undefined,
+      type: p.type,
+      startsAt: p.startsAt,
+      endsAt: p.endsAt,
+      tz: p.tz,
+      recurrence: p.recurrence,
+      area: p.area,
+      hostName: p.hostName,
+      hostGrad: p.hostGrad,
+      cover: p.cover,
+      capacityMode: p.capacityMode,
+      capacity: p.capacity,
+      waitlistEnabled: p.waitlistEnabled,
+      tag: p.tag,
+      external: p.external,
+      externalSource: p.externalSource,
+      externalLink: p.externalLink,
+      autoAddLabel: p.autoAdd?.label,
+    });
+  }
+
+  /**
+   * Self-contained embed token for an event that may not be PUBLISHED yet — encoded straight from
+   * the draft (public view: hide flags applied by publicInputFromDraft). The address uses the
+   * draft's id, which publishEvent keeps, so a card saved to the embeds list before publishing
+   * upgrades live the moment the doc lands. Null when the draft has no id yet or no identity.
+   */
+  eventEmbedTokenForDraft(draft: EventDraft): string | null {
+    if (!this.myPubkey || !draft.id) return null;
+    const p = this.publicInputFromDraft(draft);
+    return encodeEventEmbed({
+      addr: {pubkey: this.myPubkey, d: draft.id},
+      title: p.title || undefined,
+      type: p.type,
+      startsAt: p.startsAt,
+      endsAt: p.endsAt,
+      tz: p.tz,
+      recurrence: p.recurrence,
+      area: p.area,
+      hostName: p.hostName,
+      hostGrad: p.hostGrad,
+      cover: p.cover,
+      capacityMode: p.capacityMode,
+      capacity: p.capacity,
+      waitlistEnabled: p.waitlistEnabled,
+      tag: p.tag,
+      external: p.external,
+      externalSource: p.externalSource,
+      externalLink: p.externalLink,
+      autoAddLabel: p.autoAdd?.label,
+    });
+  }
+
+  private eventIdentityFor(pk: string): {name: string; npub: string; grad: GradientSpec | string} {
+    let npub = pk;
+    try {
+      npub = nip19.npubEncode(pk);
+    } catch {
+      // keep hex
+    }
+    const name = this.displayNames.nameFor(pk) ?? `${npub.slice(0, 12)}…${npub.slice(-4)}`;
+    return {name, npub, grad: this.gradients.gradientFor(pk) ?? ''};
+  }
+
+  // ── DM frame ingest (called from ingestDecrypted) ─────────────────────────────────────────────
+
+  private ingestEventFrame(f: EventFrame, sender: string, at: number): void {
+    const me = this.myPubkey;
+    if (!me || sender === me) return;
+    const hostPk = this.eventHostPk(f.a);
+    if (hostPk === me) {
+      // I host this event — applicant-side frames fold into the host queue.
+      switch (f.t) {
+        case 'apply': {
+          let per = this.eventApplications.get(f.a);
+          if (!per) {
+            per = new Map();
+            this.eventApplications.set(f.a, per);
+          }
+          const cur = per.get(sender);
+          if (!cur || at > cur.at) per.set(sender, {note: f.note, at, withdrawn: false});
+          break;
+        }
+        case 'withdraw': {
+          let per = this.eventApplications.get(f.a);
+          if (!per) {
+            per = new Map();
+            this.eventApplications.set(f.a, per);
+          }
+          const cur = per.get(sender);
+          if (!cur || at >= cur.at) per.set(sender, {note: cur?.note, at, withdrawn: true});
+          break;
+        }
+        case 'wl-join': {
+          let per = this.eventWaitlists.get(f.a);
+          if (!per) {
+            per = new Map();
+            this.eventWaitlists.set(f.a, per);
+          }
+          const cur = per.get(sender);
+          // Keep the EARLIEST join time (queue position is first-come), but un-leave on a re-join.
+          if (!cur) per.set(sender, {at, left: false});
+          else if (at >= cur.at && cur.left) per.set(sender, {at: cur.at, left: false});
+          break;
+        }
+        case 'wl-leave': {
+          const cur = this.eventWaitlists.get(f.a)?.get(sender);
+          if (cur && at >= cur.at) cur.left = true;
+          break;
+        }
+        default:
+          break; // host-authored frame types never arrive addressed to the host
+      }
+      return;
+    }
+    if (sender === hostPk) {
+      // A frame from the host about MY application.
+      const cur = this.myEventRsvps.get(f.a);
+      const newer = !cur || at >= cur.at;
+      switch (f.t) {
+        case 'approve':
+          if (newer) {
+            this.myEventRsvps.set(f.a, {
+              state: 'approved',
+              reveal: f.reveal,
+              autoAddLabel: f.autoAddLabel,
+              groupId: f.groupId,
+              channelId: f.channelId,
+              at,
+            });
+            if (f.groupId) void this.adoptEventGroup(f.groupId);
+            // A channel auto-add is guest-side by construction (channels are open-subscribe):
+            // the host's frame names the channel, and joining = adding it to my NIP-51 list.
+            if (f.channelId) void this.subscribeChannel(f.channelId).catch(() => {});
+            void this.saveEventState();
+          }
+          break;
+        case 'decline':
+          // Declined — back to interested (applying marked us interested; nothing is revealed).
+          if (newer) {
+            this.myEventRsvps.set(f.a, {state: 'interested', at});
+            void this.saveEventState();
+          }
+          break;
+        case 'restore':
+          // Host undid a decision — back to pending; drop any reveal we were holding.
+          if (newer) {
+            this.myEventRsvps.set(f.a, {state: 'applied', at});
+            void this.saveEventState();
+          }
+          break;
+        case 'wl-pos': {
+          if (cur?.state === 'waitlist') {
+            cur.pos = f.pos;
+            void this.saveEventState();
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  }
+
+  /** An approval added me to a private group I never sent a join request for — open its tracking
+   * (joined-set + scoped sub via the existing machinery) so the space + its key delivery arrive. */
+  private async adoptEventGroup(groupId: string): Promise<void> {
+    try {
+      await this.trackGroup(groupId);
+    } catch {
+      // re-synced on a later connect
+    }
+  }
+
+  // ── Viewer actions ────────────────────────────────────────────────────────────────────────────
+
+  /** Toggle the one-tap Interested state (only meaningful while not applied/approved/waitlisted).
+   * Optimistic locally; the 31925 publish rides the feed signer (blind path when required). */
+  async toggleEventInterested(coordinate: string): Promise<void> {
+    if (!this.identity) return;
+    const cur = this.myEventRsvps.get(coordinate);
+    if (cur && cur.state !== 'interested') return;
+    const on = !cur;
+    if (on) this.myEventRsvps.set(coordinate, {state: 'interested', at: AppRuntime.nowSec()});
+    else this.myEventRsvps.delete(coordinate);
+    void this.saveEventState();
+    this.emit();
+    const unsigned = buildRsvpTemplate(coordinate, on, AppRuntime.nowSec()) as UnsignedEvent;
+    try {
+      await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
+    } catch {
+      // token drought — the local state stands; a re-tap re-publishes
+    }
+  }
+
+  /** Apply to attend (also marks interested — STATES §1). Sends the apply frame to the host. */
+  async applyToEvent(coordinate: string, note: string): Promise<void> {
+    if (!this.identity) return;
+    const host = this.eventHostPk(coordinate);
+    if (!host) return;
+    const wasInterested = this.myEventRsvps.get(coordinate)?.state === 'interested';
+    this.myEventRsvps.set(coordinate, {state: 'applied', at: AppRuntime.nowSec()});
+    void this.saveEventState();
+    this.emit();
+    if (!wasInterested) {
+      const unsigned = buildRsvpTemplate(coordinate, true, AppRuntime.nowSec()) as UnsignedEvent;
+      void this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned)).catch(() => {});
+    }
+    const doc = this.eventDocs().get(coordinate);
+    const title = doc?.public.title || 'your event';
+    const token = this.eventEmbedTokenFor(coordinate);
+    const trimmed = note.trim();
+    const frame = encodeEventFrame({t: 'apply', a: coordinate, note: trimmed || undefined});
+    const text = `🙋 Application — ${title}${trimmed ? `\n${trimmed}` : ''}${token ? `\n${token}` : ''}`;
+    await this.sendDM(host, text, undefined, undefined, frame);
+  }
+
+  /** Withdraw a pending application → back to null (and retract the interested RSVP, per the DC). */
+  async withdrawEventApplication(coordinate: string): Promise<void> {
+    if (!this.identity) return;
+    const host = this.eventHostPk(coordinate);
+    this.myEventRsvps.delete(coordinate);
+    void this.saveEventState();
+    this.emit();
+    const unsigned = buildRsvpTemplate(coordinate, false, AppRuntime.nowSec()) as UnsignedEvent;
+    void this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned)).catch(() => {});
+    const title = this.eventDocs().get(coordinate)?.public.title || 'the event';
+    const frame = encodeEventFrame({t: 'withdraw', a: coordinate});
+    if (host) await this.sendDM(host, `↩ Application withdrawn — ${title}`, undefined, undefined, frame);
+  }
+
+  async joinEventWaitlist(coordinate: string): Promise<void> {
+    if (!this.identity) return;
+    const host = this.eventHostPk(coordinate);
+    this.myEventRsvps.set(coordinate, {state: 'waitlist', at: AppRuntime.nowSec()});
+    void this.saveEventState();
+    this.emit();
+    const title = this.eventDocs().get(coordinate)?.public.title || 'the event';
+    const frame = encodeEventFrame({t: 'wl-join', a: coordinate});
+    if (host) await this.sendDM(host, `⊕ Joined the waitlist — ${title}`, undefined, undefined, frame);
+  }
+
+  async leaveEventWaitlist(coordinate: string): Promise<void> {
+    if (!this.identity) return;
+    const host = this.eventHostPk(coordinate);
+    this.myEventRsvps.delete(coordinate);
+    void this.saveEventState();
+    this.emit();
+    const title = this.eventDocs().get(coordinate)?.public.title || 'the event';
+    const frame = encodeEventFrame({t: 'wl-leave', a: coordinate});
+    if (host) await this.sendDM(host, `↩ Left the waitlist — ${title}`, undefined, undefined, frame);
+  }
+
+  // ── Host: queue + roster getters ──────────────────────────────────────────────────────────────
+
+  private eventWaitlistActive(coordinate: string): {pk: string; at: number}[] {
+    const per = this.eventWaitlists.get(coordinate);
+    if (!per) return [];
+    const decisions = this.eventDecisions.get(coordinate);
+    const out: {pk: string; at: number}[] = [];
+    for (const [pk, rec] of per) {
+      if (rec.left) continue;
+      if (decisions?.get(pk)?.d === 'approved') continue; // promoted off the list
+      out.push({pk, at: rec.at});
+    }
+    return out.sort((a, b) => a.at - b.at);
+  }
+
+  /** Applications for an event I host (pending first, newest first inside each group). */
+  eventApplicationsFor(coordinate: string): ManagedApplication[] {
+    const per = this.eventApplications.get(coordinate);
+    if (!per) return [];
+    const decisions = this.eventDecisions.get(coordinate);
+    const out: ManagedApplication[] = [];
+    for (const [pk, rec] of per) {
+      if (rec.withdrawn) continue;
+      const iso = new Date(rec.at * 1000).toISOString();
+      out.push({
+        id: pk,
+        applicant: this.eventIdentityFor(pk),
+        note: rec.note,
+        submittedAt: iso,
+        decision: decisions?.get(pk)?.d ?? null,
+        timeLabel: eventRelTimeShort(iso),
+      });
+    }
+    return out.sort((a, b) => {
+      const ap = a.decision === null ? 0 : 1;
+      const bp = b.decision === null ? 0 : 1;
+      if (ap !== bp) return ap - bp;
+      return b.submittedAt.localeCompare(a.submittedAt);
+    });
+  }
+
+  /** Organizer-only guest list (approved), joinedAt = decision time. */
+  eventGuestsFor(coordinate: string): ManagedGuest[] {
+    const decisions = this.eventDecisions.get(coordinate);
+    if (!decisions) return [];
+    const out: ManagedGuest[] = [];
+    for (const [pk, dec] of decisions) {
+      if (dec.d !== 'approved') continue;
+      const iso = new Date(dec.at * 1000).toISOString();
+      out.push({who: this.eventIdentityFor(pk), joinedAt: iso, sinceLabel: eventRelTimeShort(iso)});
+    }
+    return out.sort((a, b) => a.joinedAt.localeCompare(b.joinedAt));
+  }
+
+  eventWaitlistFor(coordinate: string): {who: {name: string; npub: string; grad: GradientSpec | string}; position: number}[] {
+    return this.eventWaitlistActive(coordinate).map((w, i) => ({who: this.eventIdentityFor(w.pk), position: i + 1}));
+  }
+
+  eventStatsFor(coordinate: string): {interested: number; pending: number; going: number; waitlist: number} {
+    const tally = this.eventTallies().get(coordinate);
+    let pending = 0;
+    const decisions = this.eventDecisions.get(coordinate);
+    const apps = this.eventApplications.get(coordinate);
+    if (apps) {
+      for (const [pk, rec] of apps) {
+        if (!rec.withdrawn && !decisions?.get(pk)) pending++;
+      }
+    }
+    const counts = this.eventHostCounts(coordinate);
+    return {interested: tally?.count ?? 0, pending, going: counts.going, waitlist: counts.waitlist};
+  }
+
+  private eventHostCounts(coordinate: string): {going: number; waitlist: number; cancelled: boolean} {
+    let going = 0;
+    const decisions = this.eventDecisions.get(coordinate);
+    if (decisions) {
+      for (const dec of decisions.values()) {
+        if (dec.d === 'approved') going++;
+      }
+    }
+    return {
+      going,
+      waitlist: this.eventWaitlistActive(coordinate).length,
+      cancelled: this.eventDocs().get(coordinate)?.cancelled ?? false,
+    };
+  }
+
+  // ── Host: publish / edit / cancel / decide ────────────────────────────────────────────────────
+
+  /** The public (hide-flags-applied, external-stripped) doc payload for a host-side draft. */
+  private publicInputFromDraft(draft: EventDraft): PublicEventInput {
+    const hidden = draft.hidden ?? {};
+    const external = !!draft.external;
+    const type = draft.type ?? 'inperson';
+    const loc = draft.location;
+    const coverGradient =
+      typeof draft.cover?.gradient === 'string' ? decodeGradient(draft.cover.gradient) : draft.cover?.gradient;
+    const input: PublicEventInput = {
+      title: (draft.title ?? '').trim(),
+      type,
+      recurrence: draft.recurrence ?? 'none',
+      waitlistEnabled: !!draft.waitlistEnabled,
+      cover: {mode: draft.cover?.mode ?? 'gradient', gradient: coverGradient, image: draft.cover?.image},
+      external,
+    };
+    if (!hidden.desc && draft.description?.trim()) input.description = draft.description.trim();
+    if (!hidden.tag && draft.tag?.trim()) input.tag = draft.tag.trim().replace(/^#/, '');
+    if (draft.startsAt) input.startsAt = draft.startsAt;
+    if (draft.endsAt) input.endsAt = draft.endsAt;
+    if (draft.tz) input.tz = draft.tz;
+    if ((type === 'inperson' || type === 'hybrid') && !hidden.loc && loc?.area?.trim()) {
+      input.area = loc.area.trim();
+      if (loc.approxRadiusKm) input.approxRadiusKm = loc.approxRadiusKm;
+    }
+    if (type === 'ama' && loc?.channel) input.channel = loc.channel;
+    if (!external && !hidden.cap && draft.capacityMode) {
+      input.capacityMode = draft.capacityMode;
+      if (draft.capacityMode === 'limit' && draft.capacity) input.capacity = draft.capacity;
+    }
+    if (!external && draft.autoAdd) input.autoAdd = {...draft.autoAdd};
+    if (external) {
+      input.externalSource = draft.externalSource?.trim() || undefined;
+      input.externalLink = draft.externalLink?.trim() || undefined;
+    }
+    input.hostName = this.displayNames.getMyName() || undefined;
+    const myGrad = this.myPubkey ? this.gradients.gradientFor(this.myPubkey) : undefined;
+    input.hostGrad = myGrad ?? decodeGradient(this.gradients.myWire());
+    return input;
+  }
+
+  /**
+   * Publish (or republish, for an edit) an event from its draft. Creates the auto-add private
+   * group on first publish, saves the LIVE record (the host-local source of truth that keeps the
+   * private exact-location fields — those never enter the doc), and returns the coordinate.
+   */
+  /**
+   * A cover image arrives from the editor as a full inline pic token (multi-KB base64) — but the
+   * doc wire and the embed both cap `ci` at 500 chars, sized for a COMPACT blob-backed ref
+   * (`[[pic:…;w=…;STIQBLOB<id>]]`). Mint the cover its own kind-30351 blob through the same
+   * machinery post bodies use (one throwaway key per blob — see mintMediaBlobs' doc for why), and
+   * return the cover rewritten to reference it. Falls back to the original cover (image simply
+   * dropped from the published doc by the wire cap) when the community can't mint blobs.
+   */
+  private async mintEventCoverBlob(cover: NonNullable<EventDraft['cover']>): Promise<NonNullable<EventDraft['cover']>> {
+    const img = cover.image;
+    if (cover.mode !== 'image' || !img || img.length <= 500) return cover;
+    const payloads = this.blobPayloadsFor(img);
+    if (payloads.length !== 1 || !this.canMintMediaBlobs) {
+      if (payloads.length > 0) log.warn('events', 'cover image cannot mint a blob — publishing without it');
+      return cover;
+    }
+    const blob = await this.feedSigner.sign(buildMediaBlobEvent(payloads[0]!));
+    this.deps.store.save(blob);
+    const {blobs, body} = splitMediaBlobsIfEnabled(img, () => blob);
+    if (blobs.length !== 1 || body.length > 500) return cover;
+    await this.publishOptimistic(blob);
+    return {...cover, image: body};
+  }
+
+  /**
+   * Blob-split the description's inline media (pictures/voice) exactly as a post body would be —
+   * mintMediaBlobs' machinery: one throwaway key per blob, blind signer only, re-entry no-op on a
+   * republish (already-split refs mint nothing). The doc wire clamps `de` hard, so media that
+   * cannot mint (community not blind / signer fault) is DROPPED from the published description
+   * (bodyForMeasure strips the tokens, prose kept) — never sliced into an undecodable token.
+   */
+  private async mintEventDescriptionBlobs(desc: string): Promise<string> {
+    const payloads = this.blobPayloadsFor(desc);
+    if (payloads.length === 0) return desc;
+    if (!this.canMintMediaBlobs) {
+      log.warn('events', 'description media cannot mint blobs — publishing prose only');
+      return bodyForMeasure(desc).trim();
+    }
+    const signed: Event[] = [];
+    const keys = new Set<string>();
+    for (const payload of payloads) {
+      const blob = await this.feedSigner.sign(buildMediaBlobEvent(payload));
+      if (keys.has(blob.pubkey)) {
+        log.warn('events', 'description blob signer reused a key — publishing prose only');
+        for (const s of signed) this.deps.store.remove?.(s.id);
+        return bodyForMeasure(desc).trim();
+      }
+      keys.add(blob.pubkey);
+      signed.push(blob);
+      this.deps.store.save(blob);
+    }
+    let next = 0;
+    const {blobs, body} = splitMediaBlobsIfEnabled(desc, () => signed[next++]!);
+    if (blobs.length !== signed.length) {
+      for (const s of signed) this.deps.store.remove?.(s.id);
+      return bodyForMeasure(desc).trim();
+    }
+    for (const b of signed) await this.publishOptimistic(b);
+    return body;
+  }
+
+  async publishEvent(draft: EventDraft, opts?: {notifyGoing?: boolean}): Promise<string | null> {
+    if (!this.identity || !this.myPubkey) return null;
+    const d = draft.id || newEventDraftId();
+    let working: EventDraft = {...draft, id: d, isDraft: false};
+    if (working.cover) working = {...working, cover: await this.mintEventCoverBlob(working.cover)};
+    if (working.description?.trim()) {
+      working = {...working, description: await this.mintEventDescriptionBlobs(working.description)};
+    }
+    if (!working.external && working.autoAdd?.target === 'group' && !working.autoAdd.groupId) {
+      const gname = working.autoAdd.groupName?.trim() || working.autoAdd.label.replace(/^#/, '') || 'Event guests';
+      const gid = await this.createGroup({name: gname, private: true, closed: true});
+      if (gid) working = {...working, autoAdd: {...working.autoAdd, groupId: gid}};
+    }
+    const coordinate = eventCoordinate({pubkey: this.myPubkey, d});
+    const input = this.publicInputFromDraft(working);
+    const counts = this.eventHostCounts(coordinate);
+    const tmpl = buildEventDocTemplate({
+      d,
+      content: buildEventDocContent(input),
+      going: input.capacityMode ? counts.going : 0,
+      waitlistCount: counts.waitlist,
+      cancelled: counts.cancelled,
+      nowSec: AppRuntime.nowSec(),
+    });
+    const signed = await this.identity.sign(tmpl);
+    await this.publishOptimistic(signed);
+    await this.eventDrafts.save({id: d, updatedAt: Date.now(), draft: working});
+    this.emit();
+    if (opts?.notifyGoing) {
+      const title = input.title || 'Untitled event';
+      const token = this.eventEmbedTokenFor(coordinate);
+      void this.fanoutToEventGuests(coordinate, `📅 Updated — ${title}${token ? `\n${token}` : ''}`);
+    }
+    return coordinate;
+  }
+
+  /** Cancel an event I host: republish with the cancelled tag + notify everyone going/waitlisted.
+   * The auto-add group chat deliberately STAYS (STATES §4). Irreversible. */
+  async cancelEvent(coordinate: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const d = this.eventDTag(coordinate);
+    const entry = await this.eventDrafts.get(d);
+    const doc = this.eventDocs().get(coordinate);
+    const input = entry ? this.publicInputFromDraft(entry.draft) : doc?.public;
+    if (!input) return;
+    const counts = this.eventHostCounts(coordinate);
+    const tmpl = buildEventDocTemplate({
+      d,
+      content: buildEventDocContent(input),
+      going: input.capacityMode ? counts.going : 0,
+      waitlistCount: counts.waitlist,
+      cancelled: true,
+      nowSec: AppRuntime.nowSec(),
+    });
+    const signed = await this.identity.sign(tmpl);
+    await this.publishOptimistic(signed);
+    this.emit();
+    const title = input.title || 'Untitled event';
+    void this.fanoutToEventGuests(coordinate, `⚠ Cancelled — ${title}. Everyone going has been notified.`);
+  }
+
+  /** Republish the doc with current host-authoritative counts (after approve/undo/waitlist moves). */
+  private async republishEventDoc(coordinate: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const d = this.eventDTag(coordinate);
+    const entry = await this.eventDrafts.get(d);
+    const doc = this.eventDocs().get(coordinate);
+    const input = entry ? this.publicInputFromDraft(entry.draft) : doc?.public;
+    if (!input) return;
+    const counts = this.eventHostCounts(coordinate);
+    const tmpl = buildEventDocTemplate({
+      d,
+      content: buildEventDocContent(input),
+      going: input.capacityMode ? counts.going : 0,
+      waitlistCount: counts.waitlist,
+      cancelled: counts.cancelled,
+      nowSec: AppRuntime.nowSec(),
+    });
+    try {
+      const signed = await this.identity.sign(tmpl);
+      await this.publishOptimistic(signed);
+    } catch {
+      // next decision republishes with fresh counts
+    }
+    this.emit();
+  }
+
+  private async fanoutToEventGuests(coordinate: string, text: string): Promise<number> {
+    const decisions = this.eventDecisions.get(coordinate);
+    const recipients = new Set<string>();
+    if (decisions) {
+      for (const [pk, dec] of decisions) {
+        if (dec.d === 'approved') recipients.add(pk);
+      }
+    }
+    for (const w of this.eventWaitlistActive(coordinate)) recipients.add(w.pk);
+    recipients.delete(this.myPubkey ?? '');
+    for (const pk of recipients) {
+      try {
+        await this.sendDM(pk, text);
+      } catch {
+        // sendDM never rejects by contract; defensive
+      }
+    }
+    return recipients.size;
+  }
+
+  /** Approve an applicant (or offer a waitlisted person their spot — same act): record the
+   * decision, add them to the auto-add space, send the approve frame carrying the private reveal,
+   * bump the host-authoritative going count, and re-position the remaining waitlist. */
+  async approveEventApplicant(coordinate: string, pk: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    let per = this.eventDecisions.get(coordinate);
+    if (!per) {
+      per = new Map();
+      this.eventDecisions.set(coordinate, per);
+    }
+    per.set(pk, {d: 'approved', at: AppRuntime.nowSec()});
+    void this.saveEventState();
+    this.emit();
+    const d = this.eventDTag(coordinate);
+    const entry = await this.eventDrafts.get(d);
+    const draft = entry?.draft;
+    const auto = draft && !draft.external ? draft.autoAdd : undefined;
+    if (auto?.target === 'group' && auto.groupId) {
+      try {
+        await this.addGroupMember(auto.groupId, pk);
+      } catch {
+        // roster op retries on relay reconnect
+      }
+    }
+    const type = draft?.type ?? 'inperson';
+    const loc = draft?.location;
+    const reveal: EventReveal = {};
+    if ((type === 'inperson' || type === 'hybrid') && loc?.exactAddress) reveal.exactAddress = loc.exactAddress;
+    if ((type === 'inperson' || type === 'hybrid') && loc?.entryNotes) reveal.entryNotes = loc.entryNotes;
+    if ((type === 'online' || type === 'hybrid') && loc?.streamLink) reveal.streamLink = loc.streamLink;
+    const frame = encodeEventFrame({
+      t: 'approve',
+      a: coordinate,
+      reveal: reveal.exactAddress || reveal.entryNotes || reveal.streamLink ? reveal : undefined,
+      autoAddLabel: auto?.label,
+      groupId: auto?.target === 'group' ? auto.groupId : undefined,
+      channelId: auto?.target === 'channel' ? auto.channelId : undefined,
+    });
+    const title = draft?.title || this.eventDocs().get(coordinate)?.public.title || 'the event';
+    const token = this.eventEmbedTokenFor(coordinate);
+    await this.sendDM(pk, `✓ You're in — ${title}${token ? `\n${token}` : ''}`, undefined, undefined, frame);
+    await this.republishEventDoc(coordinate);
+    void this.fanoutWaitlistPositions(coordinate);
+  }
+
+  /** Decline an applicant — notified with zero event details beyond the title they already had. */
+  async declineEventApplicant(coordinate: string, pk: string): Promise<void> {
+    if (!this.identity) return;
+    let per = this.eventDecisions.get(coordinate);
+    if (!per) {
+      per = new Map();
+      this.eventDecisions.set(coordinate, per);
+    }
+    per.set(pk, {d: 'declined', at: AppRuntime.nowSec()});
+    void this.saveEventState();
+    this.emit();
+    const title = this.eventDocs().get(coordinate)?.public.title || 'the event';
+    const frame = encodeEventFrame({t: 'decline', a: coordinate});
+    await this.sendDM(pk, `Update on ${title} — your request wasn't accepted this time.`, undefined, undefined, frame);
+  }
+
+  /** Undo a decision: the applicant returns to pending. An undone APPROVAL also removes them from
+   * the auto-add group (key rotation included — kickGroupMember's existing machinery). */
+  async undoEventDecision(coordinate: string, pk: string): Promise<void> {
+    if (!this.identity) return;
+    const per = this.eventDecisions.get(coordinate);
+    const prev = per?.get(pk);
+    if (!per || !prev) return;
+    per.delete(pk);
+    void this.saveEventState();
+    this.emit();
+    if (prev.d === 'approved') {
+      const d = this.eventDTag(coordinate);
+      const entry = await this.eventDrafts.get(d);
+      const auto = entry?.draft && !entry.draft.external ? entry.draft.autoAdd : undefined;
+      if (auto?.target === 'group' && auto.groupId) {
+        try {
+          await this.kickGroupMember(auto.groupId, pk);
+        } catch {
+          // roster op retries on reconnect
+        }
+      }
+    }
+    const title = this.eventDocs().get(coordinate)?.public.title || 'the event';
+    const frame = encodeEventFrame({t: 'restore', a: coordinate});
+    await this.sendDM(pk, `↩ ${title} — your application is pending again.`, undefined, undefined, frame);
+    if (prev.d === 'approved') await this.republishEventDoc(coordinate);
+  }
+
+  /** Offer a waitlisted person their spot = approve them (they leave the waitlist by promotion). */
+  async offerEventSpot(coordinate: string, npub: string): Promise<void> {
+    let pk = npub;
+    try {
+      const dec = nip19.decode(npub);
+      if (dec.type === 'npub') pk = dec.data as string;
+    } catch {
+      // already hex
+    }
+    await this.approveEventApplicant(coordinate, pk);
+  }
+
+  /** Tell each remaining active waitlister their (possibly new) position. */
+  private async fanoutWaitlistPositions(coordinate: string): Promise<void> {
+    const title = this.eventDocs().get(coordinate)?.public.title || 'the event';
+    const active = this.eventWaitlistActive(coordinate);
+    for (let i = 0; i < active.length; i++) {
+      const w = active[i];
+      if (!w) continue;
+      const frame = encodeEventFrame({t: 'wl-pos', a: coordinate, pos: i + 1});
+      try {
+        await this.sendDM(w.pk, `⊕ Waitlist update — you're #${i + 1} for ${title}.`, undefined, undefined, frame);
+      } catch {
+        // defensive; sendDM never rejects by contract
+      }
+    }
+  }
+
+  /** Message everyone going + waitlisted. Returns the recipient count ("Sent to N"). */
+  async messageEventGuests(coordinate: string, message: string): Promise<number> {
+    const title = this.eventDocs().get(coordinate)?.public.title || 'the event';
+    return this.fanoutToEventGuests(coordinate, `📣 ${title} — ${message.trim()}`);
+  }
+
   /**
    * Scroll signal (MainScreen FeedList: true on onScrollBeginDrag, false on onScrollEndDrag /
    * onMomentumScrollEnd — both firing is fine, this is idempotent). While scrolling, relay-driven
@@ -10816,4 +11696,34 @@ export class AppRuntime {
       listener(snapshot, urgent);
     }
   }
+}
+
+// ── Events surface record shapes (module-level; used by the class fields above) ────────────────
+
+/** My RSVP for one event. `reveal` is the post-approval private payload — the only copy a guest
+ * holds; deleting the record forgets it. */
+interface MyEventRsvp {
+  state: Exclude<RsvpState, null>;
+  pos?: number;
+  reveal?: EventReveal;
+  autoAddLabel?: string;
+  groupId?: string;
+  channelId?: string;
+  at: number;
+}
+
+interface EventDecision {
+  d: 'approved' | 'declined';
+  at: number;
+}
+
+interface EventApplicationRecord {
+  note?: string;
+  at: number;
+  withdrawn?: boolean;
+}
+
+interface EventWaitlistRecord {
+  at: number;
+  left?: boolean;
 }

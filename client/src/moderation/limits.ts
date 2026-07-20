@@ -6,10 +6,13 @@
  * user's OWN recent events from the local cache.
  *
  * Categories mirror the relay (ratelimit.go): post = kind-1 feed note, comment = kind-1111 +
- * hybrid kind-1 'stiq-comment', channel = kind-42 / kind-1311.
+ * hybrid kind-1 'stiq-comment', channel = kind-42 / kind-1311 / kind-31923 (an event doc is
+ * republished on every edit/approval, management-op cadence — the relay caps it in the channel
+ * window; 31925 RSVPs mirror reactions: uncategorized, blind-token-priced instead).
  */
 import type {Event} from 'nostr-tools/pure';
 import {Kind} from '../nostr/events';
+import {KIND_EVENT} from '../contracts';
 import type {EventStore} from '../nostr/store';
 import {isStiqComment} from '../feed/comments';
 import type {Limits, WindowLimits} from './organizerConfig';
@@ -45,6 +48,7 @@ export function limitCategory(event: Event): LimitCategory | null {
       return 'comments';
     case Kind.ChannelMessage:
     case Kind.LiveChat:
+    case KIND_EVENT:
       return 'channel';
     default:
       return null;

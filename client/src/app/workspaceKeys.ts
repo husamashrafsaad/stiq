@@ -73,6 +73,11 @@ export const dmSentKey = (slotId: string): string => `stiq.dm.sent.${slotId}`;
 export const dmReactionsKey = (slotId: string): string => `stiq.dm.reactions.${slotId}`;
 /** SLOT-namespaced negative decrypt cache (undecryptable gift-wrap ids). Public ids only — no plaintext. */
 export const dmFailedWrapsKey = (slotId: string): string => `stiq.dm.failedWraps.${slotId}`;
+/** Events surface state — per ACCOUNT: my RSVPs (incl. any post-approval reveal payloads, which are
+ *  SECRETS — exact addresses live here) + my host-side application decisions. Keyed by the event's
+ *  31923 coordinate, which is globally unique, so no per-community split is needed. */
+export const eventStateKey = (slotId?: string): string =>
+  slotId ? `stiq.events.state.${slotId}` : 'stiq.events.state';
 export const dmBlocklistKey = (slotId: string): string => `stiq_dm_blocklist.${slotId}`;
 /** LOCAL, device-only feed author-mute set — per ACCOUNT (a mute is "hide this author from ME").
  *  PURELY local: nothing is ever published to the relay (no kind-10000 mute list, no event of any

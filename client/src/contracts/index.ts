@@ -89,6 +89,19 @@ export const KIND_VOICE_MESSAGE = 1222;
 export const KIND_VOICE_COMMENT = 1244;
 
 /**
+ * EVENTS (NIP-52 numbers). KIND_EVENT (31923) is the ADDRESSABLE event doc, signed by the
+ * host's real npub (attribution is the point), `d` = event id. Content = JSON of the PUBLIC
+ * StiqEvent fields ONLY — never the exact address / entry notes / stream link / roster; those
+ * ride the encrypted DM rail post-approval. Host-authoritative aggregate tags (`going`,
+ * `waitlist`, `cancelled`) update by addressable republish; clients fold latest-per-(pubkey,d).
+ * KIND_EVENT_RSVP (31925) is the viewer's "interested" RSVP — blind-path like reactions when
+ * blind_required, deduped latest-per-real-author; the count is a client-side tally. Both are
+ * 30000-range → cache-exempt, and ride the feed firehose like Article/LiveActivity.
+ */
+export const KIND_EVENT = 31923;
+export const KIND_EVENT_RSVP = 31925;
+
+/**
  * MEDIA BLOB (kind 30351) — the standalone carrier for ONE lazily-fetched inline-media payload.
  *
  * A body no longer has to carry its media inline: a `[[pic:…]]` / `[[voice:…]]` token may instead
@@ -211,6 +224,13 @@ export const FEED_KINDS: number[] = [
   KIND_VOICE_COMMENT, //  1244  — NIP-A0 voice reply
   Kind.LiveChat, //       1311  — NIP-53 channel messages (see FEED_KINDS_SCOPED_CHANNELS)
   Kind.LiveActivity, //   30311 — NIP-53 channel definitions (open/visible by design)
+  // Events surface. Both ride the firehose exactly like the channel-definition kind above: an
+  // event doc must arrive for members who merely SEE its embed in a post/DM (the card upgrades
+  // live), and RSVPs must arrive for the interested tally. NEITHER joins FEED_STORE_READ_KINDS —
+  // an event is an EMBED inside a post, never a feed item of its own (README fact #1), so
+  // buildFeed must not scan these kinds; events/eventsStore.ts reads them from the store itself.
+  KIND_EVENT, //          31923 — NIP-52 event doc (addressable, host-signed)
+  KIND_EVENT_RSVP, //     31925 — event "interested" RSVP (blind-path, tallied client-side)
 ];
 
 /**

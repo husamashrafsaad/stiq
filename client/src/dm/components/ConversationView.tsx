@@ -188,6 +188,17 @@ export function ConversationView({
           uri: savedEmbedUri(item),
         };
       }
+      // An EVENT embed row: label + title, carrying its stored stiq:event token verbatim.
+      if (item.kind === 31923) {
+        return {
+          id: item.id,
+          pubkey: item.pubkey,
+          label: 'EVENT',
+          title: item.name?.trim() || 'Saved event',
+          snippet: '',
+          uri: savedEmbedUri(item),
+        };
+      }
       const summary = lookupEvent?.(item.id);
       return {
         id: item.id,

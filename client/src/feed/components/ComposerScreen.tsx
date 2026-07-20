@@ -36,6 +36,7 @@ import {
 } from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
 import {withNostrScheme} from '../../channels/savedEmbeds';
+import {EVENT_EMBED_RE} from '../../events/eventEmbed';
 import {colors, radius} from '../../ui/theme';
 import {paragraphAlign} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -107,6 +108,13 @@ export interface ComposerScreenProps {
   savedPosts?: {id: string; title: string; snippet: string; name?: string; gradient?: GradientSpec | null}[];
   /** Remove a post from the saved list (the ✕ on an Embed-picker row). */
   onRemoveSaved?: (id: string) => void;
+  /**
+   * Saved self-contained embed TOKENS (event cards — "Add to my embeds") offered in the same 🔖
+   * picker: tapping one inserts `uri` verbatim into the body, where it renders as a live card.
+   */
+  savedEmbedTokens?: {id: string; label: string; title: string; uri: string}[];
+  /** Remove a saved embed token (the ✕ on its picker row). */
+  onRemoveSavedToken?: (id: string) => void;
   /** When set, the composer is promoting a channel post to the feed — shows this banner. */
   promoteNote?: string;
   /** When set, shows a 🎙️ Voice insert that records an inline voice clip embedded into the body. */
@@ -117,6 +125,22 @@ export interface ComposerScreenProps {
   pictureRules?: PictureRules;
   /** Picture token bytes the member has already spent this period (for the allowance gate). */
   pictureSpentBytes?: number;
+  /**
+   * Body-only mode (the Events description editor): hides the title row and byline, skips the
+   * Details step entirely, and the meter validates against the ARTICLE word ceiling only — no
+   * floor, no note/article flip, empty allowed (the field is optional). Over the ceiling BLOCKS
+   * (the event-doc wire clamps hard, unlike an article's soft advisory). The right pill reads
+   * Done: it flushes the editor, hands the markdown to `onSubmit(body, [])`, and closes. Cancel
+   * offers a discard confirm when the body changed. Pair with `initialBody`; `draftStore` is
+   * ignored in this mode.
+   */
+  bodyOnly?: boolean;
+  /** Header title override (bodyOnly mode). */
+  headerTitle?: string;
+  /** Seed body for bodyOnly mode — re-seeded on every open. */
+  initialBody?: string;
+  /** Editor placeholder override. */
+  bodyPlaceholder?: string;
 }
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
@@ -141,9 +165,13 @@ const SLIDE_MS = 260;
  */
 const PUBLISH_CEILING_MS = 2_000;
 
-/** True when the body carries an inserted reference/voice embed (so an embed-only body isn't "empty"). */
+/** True when the body carries an inserted reference/voice/event embed (so an embed-only body isn't "empty"). */
 function bodyHasEmbed(md: string): boolean {
-  return /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/i.test(md) || /\[\[voice:[^\]]+\]\]/.test(md);
+  return (
+    /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/i.test(md) ||
+    /\[\[voice:[^\]]+\]\]/.test(md) ||
+    new RegExp(EVENT_EMBED_RE.source).test(md)
+  );
 }
 
 /**
@@ -180,6 +208,7 @@ function previewText(md: string): string {
   return md
     .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice clip')
     .replace(/\[\[pic:[^\]]+\]\]/g, '🖼 picture')
+    .replace(new RegExp(EVENT_EMBED_RE.source, 'g'), '📅 event card')
     .replace(/nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/gi, '🔗 referenced post')
     // v2 blocks reduce to compact teaser lines (checked before the generic quote/bullet strips).
     .replace(/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/gm, '')
@@ -257,11 +286,17 @@ export function ComposerScreen({
   myGradient,
   savedPosts = [],
   onRemoveSaved,
+  savedEmbedTokens = [],
+  onRemoveSavedToken,
   promoteNote,
   allowVoice,
   onOpenDrafts,
   pictureRules = DEFAULT_PICTURE_RULES,
   pictureSpentBytes = 0,
+  bodyOnly = false,
+  headerTitle,
+  initialBody,
+  bodyPlaceholder,
 }: ComposerScreenProps): React.JSX.Element {
   // Inline media (picture/voice) tokens carry multi-KB base64 that must NOT cross the RichEditor
   // WebView bridge — it silently drops large payloads, so a media note fails to post (see
@@ -299,6 +334,8 @@ export function ComposerScreen({
   const [covenantOpen, setCovenantOpen] = useState(false);
 
   const edRef = useRef<RichEditorHandle>(null);
+  // bodyOnly dirty check: the content state exactly as seeded on open (placeholder form).
+  const initialContentRef = useRef('');
   const draftId = useRef(initialDraft?.id ?? newDraftId());
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ceilingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -327,7 +364,9 @@ export function ComposerScreen({
     mediaRefs.current = new MediaRefs();
     if (initialDraft) {
       setTitle(initialDraft.title);
-      setContent(mediaRefs.current.ingest(initialDraft.content));
+      const seeded = mediaRefs.current.ingest(initialDraft.content);
+      setContent(seeded);
+      initialContentRef.current = seeded;
       setTags(initialDraft.tags);
       setLabel(initialDraft.label ?? undefined);
       setCwMode(Boolean(initialDraft.contentWarning));
@@ -335,7 +374,9 @@ export function ComposerScreen({
       draftId.current = initialDraft.id;
     } else {
       setTitle('');
-      setContent('');
+      const seeded = bodyOnly && initialBody ? mediaRefs.current.ingest(initialBody) : '';
+      setContent(seeded);
+      initialContentRef.current = seeded;
       setTags([]);
       setTagDraft('');
       setLabel(undefined);
@@ -369,7 +410,8 @@ export function ComposerScreen({
   );
 
   // Note vs Article — derived from the title, never a toggle. Everything downstream keys off this.
-  const postKind = modeOf(title);
+  // bodyOnly pins 'article' so the media cap and placeholder follow the article rules (see below).
+  const postKind = bodyOnly ? 'article' : modeOf(title);
 
   // Drop a chosen label when it stops being offered for the current post type (e.g. an article-only
   // label after the title is cleared back to a note).
@@ -456,7 +498,19 @@ export function ComposerScreen({
     () => pendingPictureBytes(content, mediaRefs.current),
     [content],
   );
-  const write = useMemo(() => validateWrite(postKind, stats, limits), [postKind, stats, limits]);
+  const write = useMemo(() => {
+    if (!bodyOnly) return validateWrite(postKind, stats, limits);
+    // bodyOnly: the article word CEILING only — no floor, empty allowed (the field is optional),
+    // and over the ceiling BLOCKS (the doc wire clamps hard where an article would only warn).
+    if (stats.empty) {
+      return {ok: true, state: 'empty' as WriteState, count: 0, denom: limits.articleMax, ratio: 0, msg: `Up to ${limits.articleMax} words`};
+    }
+    const v = validateWrite('article', stats, {...limits, articleMin: 0});
+    if (v.state === 'long') {
+      return {...v, ok: false, state: 'over' as WriteState, msg: `${v.count - v.denom} over the ${v.denom}-word limit — shorten`};
+    }
+    return v.state === 'ok' ? {...v, msg: `${limits.articleMax - stats.words} words left`} : v;
+  }, [bodyOnly, postKind, stats, limits]);
   // Inline media (pictures + voice) is exempt from the length meter above, but capped by COUNT:
   // a note carries at most 1, an article the organizer's larger number. Gate Next on it and disable
   // the insert chips at the cap (below) so a body can't exceed what the relay will accept.
@@ -680,6 +734,27 @@ export function ComposerScreen({
     }
   };
 
+  /** bodyOnly: flush the editor (same latch as handlePublish), hand the markdown back, close.
+   * onSubmit here is a local setState in the caller, so there is no ceiling machinery to run. */
+  const handleDone = (): void => {
+    let settled = false;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = (raw: string): void => {
+      if (settled) return;
+      settled = true;
+      if (flushTimer) clearTimeout(flushTimer);
+      const body = mediaRefs.current.reassemble(raw.trim() ? raw : content);
+      void onSubmit(body, []);
+      onClose();
+    };
+    if (edRef.current) {
+      edRef.current.requestMarkdown(finish);
+      flushTimer = setTimeout(() => finish(content), 500);
+    } else {
+      finish(content);
+    }
+  };
+
   const saveDraftNow = (): void => {
     if (saveTimer.current) clearTimeout(saveTimer.current);
     void draftStore?.save({
@@ -694,6 +769,18 @@ export function ComposerScreen({
   };
 
   const handleCancel = (): void => {
+    if (bodyOnly) {
+      // No draft store in this mode — the caller holds the value; Done is the only way to apply.
+      if (content === initialContentRef.current) {
+        onClose();
+        return;
+      }
+      Alert.alert('Discard changes?', 'Your edits will be lost.', [
+        {text: 'Discard', style: 'destructive', onPress: onClose},
+        {text: 'Keep writing', style: 'cancel'},
+      ]);
+      return;
+    }
     const dirty = title.trim().length > 0 || content.trim().length > 0;
     if (!dirty || !draftStore) {
       if (saveTimer.current) clearTimeout(saveTimer.current);
@@ -750,21 +837,21 @@ export function ComposerScreen({
             <Text style={s.headerLeft}>{step === 1 ? 'Cancel' : '‹ Back'}</Text>
           </Pressable>
           <Text style={s.headerTitle}>
-            {step === 2 ? 'Post details' : postKind === 'article' ? 'New article' : 'New post'}
+            {bodyOnly ? headerTitle ?? 'Write' : step === 2 ? 'Post details' : postKind === 'article' ? 'New article' : 'New post'}
           </Text>
           <View style={[s.headerSide, s.headerRight]}>
             <Pressable
               style={[s.pill, !rightEnabled && s.pillDisabled]}
-              onPress={step === 1 ? handleNext : handlePublish}
+              onPress={bodyOnly ? handleDone : step === 1 ? handleNext : handlePublish}
               disabled={!rightEnabled}
               hitSlop={10}>
-              <Text style={s.pillText}>{step === 1 ? 'Next' : 'Publish'}</Text>
+              <Text style={s.pillText}>{bodyOnly ? 'Done' : step === 1 ? 'Next' : 'Publish'}</Text>
             </Pressable>
           </View>
         </View>
 
         {/* ── Byline: who & where + a Drafts entry ── */}
-        <View style={s.byline}>
+        {!bodyOnly && <View style={s.byline}>
           <GradientAvatar gradient={myGradient} seed="me" size={28} />
           <Text style={s.bylineText} numberOfLines={1}>
             Posting to <Text style={s.bylineStrong}>the community</Text> · anonymously
@@ -785,7 +872,7 @@ export function ComposerScreen({
               <Text style={s.draftsLink}>Drafts</Text>
             </Pressable>
           )}
-        </View>
+        </View>}
 
         {promoteNote && (
           <View style={s.promoteNote}>
@@ -840,7 +927,7 @@ export function ComposerScreen({
                       </View>
                     </View>
                   )}
-                  <TextInput
+                  {!bodyOnly && <TextInput
                     style={[s.titleInput, titleDir]}
                     placeholder="Title"
                     placeholderTextColor={colors.textMuted}
@@ -849,7 +936,7 @@ export function ComposerScreen({
                     onFocus={() => setTitleFocused(true)}
                     onBlur={() => setTitleFocused(false)}
                     returnKeyType="next"
-                  />
+                  />}
                   {postKind === 'note' && titleFocused && (
                     <Text style={s.titleHint}>Leave blank for a quick note — type a title to write an article.</Text>
                   )}
@@ -857,7 +944,7 @@ export function ComposerScreen({
                     ref={edRef}
                     value={content}
                     onChange={handleContentChange}
-                    placeholder={postKind === 'article' ? 'Write your article…' : 'Share an idea with the community…'}
+                    placeholder={bodyPlaceholder ?? (postKind === 'article' ? 'Write your article…' : 'Share an idea with the community…')}
                     minHeight={220}
                     maxHeight={Math.round(Dimensions.get('window').height * 0.5)}
                     onRequestLink={openLinkDialog}
@@ -877,7 +964,7 @@ export function ComposerScreen({
                     {transform: [{translateX: meterShake.interpolate({inputRange: [-1, 1], outputRange: [-6, 6]})}]},
                   ]}>
                   <View style={s.meterChip}>
-                    <Text style={s.meterChipText}>{postKind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
+                    <Text style={s.meterChipText}>{bodyOnly ? 'TEXT' : postKind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
                   </View>
                   <View style={s.meterTrack}>
                     <View
@@ -1206,12 +1293,32 @@ export function ComposerScreen({
           <Pressable style={s.savedBack} onPress={() => setSavedPickerOpen(false)}>
             <Pressable style={s.savedSheet} onPress={() => {}}>
               <View style={s.savedHead}>
-                <Text style={s.savedHeadTitle}>EMBED · TAP A SAVED POST</Text>
-                <Text style={s.savedHeadNum}>{savedPosts.length ? `${savedPosts.length} saved` : ''}</Text>
+                <Text style={s.savedHeadTitle}>EMBED · TAP TO INSERT</Text>
+                <Text style={s.savedHeadNum}>
+                  {savedPosts.length + savedEmbedTokens.length ? `${savedPosts.length + savedEmbedTokens.length} saved` : ''}
+                </Text>
               </View>
               <ScrollView style={s.savedList}>
-                {savedPosts.length === 0 ? (
-                  <Text style={s.savedEmpty}>No saved posts yet.{'\n'}Save any post or comment from its ⋯ menu to embed it later.</Text>
+                {savedEmbedTokens.map(se => (
+                  <View key={se.id} style={s.savedRow}>
+                    <Pressable
+                      style={s.savedRowMain}
+                      onPress={() => {
+                        edRef.current?.insertToken(se.uri);
+                        setSavedPickerOpen(false);
+                      }}>
+                      <Text style={s.savedKind}>{se.label}</Text>
+                      <Text style={s.savedTitle} numberOfLines={1}>{se.title}</Text>
+                    </Pressable>
+                    {onRemoveSavedToken && (
+                      <Pressable style={s.savedRemove} hitSlop={8} onPress={() => onRemoveSavedToken(se.id)} accessibilityLabel="remove-saved-embed">
+                        <Text style={s.savedRemoveText}>✕</Text>
+                      </Pressable>
+                    )}
+                  </View>
+                ))}
+                {savedPosts.length === 0 && savedEmbedTokens.length === 0 ? (
+                  <Text style={s.savedEmpty}>Nothing saved yet.{'\n'}Save any post from its ⋯ menu, or add an event card from its Share sheet.</Text>
                 ) : (
                   savedPosts.map(sp => (
                     <View key={sp.id} style={s.savedRow}>

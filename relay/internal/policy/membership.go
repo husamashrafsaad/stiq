@@ -178,6 +178,14 @@ var blindContentKinds = map[int]struct{}{
 	// in config.DefaultAllowedKinds is NOT sufficient on its own — without this entry every blob is
 	// refused here with codeKindNotPermitted, and pictures stop posting entirely.
 	30351: {}, // media blob (picture / voice payload)
+	// 31925 (event "interested" RSVP): the events surface's reaction. On the blind path for the
+	// same privacy reason as kind 7 — a bound-npub RSVP would hand the relay a per-member map of
+	// who is interested in which gathering, the exact roster-shaped metadata this community model
+	// exists to withhold. Each blind RSVP is signed by its spent token's throwaway key, so (like
+	// 30351) the addressable range's ReplaceEvent semantics can never collapse two members'
+	// RSVPs; clients fold latest-per-real-author via the attribution layer. The event DOC kind
+	// (31923) is deliberately NOT here — it stays bound-npub because host attribution is the point.
+	31925: {}, // event interested RSVP
 }
 
 func isBlindContentKind(kind int) bool {

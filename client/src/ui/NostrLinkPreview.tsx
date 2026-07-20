@@ -10,6 +10,10 @@ import * as nip19 from 'nostr-tools/nip19';
 import {RefEmbed, embedFromSummary, embedFromSpaceRef, embedFromInviteLink} from '../feed/components/RefEmbed';
 import {SPACE_EMBED_PREFIX, parseSpaceEmbed} from '../channels/spaceEmbed';
 import {parseInviteLink} from '../channels/invite';
+import {EVENT_EMBED_PREFIX, parseEventEmbed} from '../events/eventEmbed';
+import {eventCardPropsFrom} from '../events/cardProps';
+import {eventLiveFor} from '../events/eventCardState';
+import {EventCard} from '../events/components/EventCard';
 
 export interface NostrEventSummary {
   /** Resolved hex event id of the referenced event (for navigation). */
@@ -38,6 +42,9 @@ export interface NostrLinkPreviewProps {
   onOpen?: (id: string) => void;
   /** Tap a `stiq://channel/<id>` invite card → run the in-app accept-invite flow with the RAW url. */
   onOpenInvite?: (url: string) => void;
+  /** Density for a `stiq:event:` embed — 'Feed' inside feed post bodies, 'Compact' (default)
+   * everywhere else (group messages, DMs, comments). */
+  eventDensity?: 'Feed' | 'Compact';
 }
 
 export function decodeNostrUri(uri: string): string | null {
@@ -59,7 +66,18 @@ export function decodeNostrUri(uri: string): string | null {
   }
 }
 
-export function NostrLinkPreview({uri, onLookup, onOpen, onOpenInvite}: NostrLinkPreviewProps): React.JSX.Element {
+export function NostrLinkPreview({uri, onLookup, onOpen, onOpenInvite, eventDensity}: NostrLinkPreviewProps): React.JSX.Element {
+  // A `stiq:event:…` token renders as the REAL EventCard (not the generic ref chrome) — the
+  // token is self-contained (offline card), then upgrades live (counts/status/viewer RSVP) via
+  // the module-level resolver (events/eventCardState.ts). Tap hands the RAW token to onOpen so
+  // the host opens the event detail. Malformed → nothing (untrusted body content).
+  if (uri.startsWith(EVENT_EMBED_PREFIX)) {
+    const eventRef = parseEventEmbed(uri);
+    if (!eventRef) return <></>;
+    const live = eventLiveFor(eventRef.coordinate);
+    const props = eventCardPropsFrom(eventRef, live, eventDensity ?? 'Compact', onOpen ? () => onOpen(uri) : undefined);
+    return <EventCard {...props} />;
+  }
   // A `stiq://channel/<id>` invite link renders as a tappable card whose tap runs the IN-APP
   // accept-invite flow (never the external-link dialog). The bare link carries no name — resolve a
   // richer card from onLookup when the space's metadata happens to be cached, else fall back to the

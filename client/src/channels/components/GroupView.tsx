@@ -805,6 +805,17 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           uri: savedEmbedUri(it),
         };
       }
+      // An EVENT embed row: label + title, carrying its stored stiq:event token verbatim.
+      if (it.kind === 31923) {
+        return {
+          id: it.id,
+          pubkey: it.pubkey,
+          label: 'EVENT',
+          title: it.name?.trim() || 'Saved event',
+          snippet: '',
+          uri: savedEmbedUri(it),
+        };
+      }
       const summary = onLookupEvent?.(it.id);
       return {
         id: it.id,
@@ -1692,10 +1703,13 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                   // A SPACE embed renders as a channel-card row (label + name, no snippet —
                   // onLookupEvent resolves post ids, not space coordinates).
                   const isSpace = it.kind === 30311 || it.kind === 39000;
-                  const summary = isSpace ? undefined : onLookupEvent?.(it.id);
-                  const label = isSpace ? spaceEmbedLabel(it.kind!, it.private) : referencedLabel(it.kind);
-                  const title = isSpace ? (it.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
-                  const snippet = isSpace ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
+                  const isEventEmbed = it.kind === 31923;
+                  const summary = isSpace || isEventEmbed ? undefined : onLookupEvent?.(it.id);
+                  const label = isEventEmbed ? 'EVENT' : isSpace ? spaceEmbedLabel(it.kind!, it.private) : referencedLabel(it.kind);
+                  const title = isEventEmbed
+                    ? it.name?.trim() || 'Saved event'
+                    : isSpace ? (it.name?.trim() || 'Saved space') : (summary?.name?.trim() || 'Saved post');
+                  const snippet = isSpace || isEventEmbed ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                   return (
                     <View key={it.id} style={s.savedRow}>
                       <Pressable style={s.savedRowBody} onPress={() => embedSaved(it)}>
