@@ -1,5 +1,5 @@
 /**
- * BottomDock — the always-on, centred Feed/Channels/Log nav pill (no toggle, no ≡ bubble).
+ * BottomDock — the always-on, centred Current/Spaces/Updates nav pill (no toggle, no ≡ bubble).
  *
  * What these pin:
  *  - it renders the items as pressable text labels with the ACTIVE item in the centre slot (tests
@@ -30,7 +30,7 @@ function render(el: React.ReactElement): renderer.ReactTestRenderer {
 const items = (active: string, onPress: Record<string, () => void> = {}): DockItem[] =>
   (['feed', 'channels', 'log'] as const).map(key => ({
     key,
-    label: key === 'feed' ? 'Feed' : key === 'channels' ? 'Channels' : 'Log',
+    label: key === 'feed' ? 'Current' : key === 'channels' ? 'Spaces' : 'Updates',
     active: key === active,
     onPress: onPress[key] ?? (() => {}),
   }));
@@ -58,11 +58,11 @@ test('renders each item as a text label, ACTIVE centred', async () => {
   // feed active → it moves to the centre slot; the other two flank it in their given order.
   const tree = render(<BottomDock items={items('feed')} />);
   await flush();
-  expect(textLabels(tree)).toEqual(['Channels', 'Feed', 'Log']);
+  expect(textLabels(tree)).toEqual(['Spaces', 'Current', 'Updates']);
   // A different active tab takes the centre slot instead.
   const tree2 = render(<BottomDock items={items('log')} />);
   await flush();
-  expect(textLabels(tree2)).toEqual(['Feed', 'Log', 'Channels']);
+  expect(textLabels(tree2)).toEqual(['Current', 'Updates', 'Spaces']);
 });
 
 test('exactly the active item is selected', async () => {
@@ -72,7 +72,7 @@ test('exactly the active item is selected', async () => {
     .findAllByType(Pressable)
     .filter(p => p.props.accessibilityState?.selected)
     .map(p => p.props.accessibilityLabel);
-  expect(selected).toEqual(['Channels']);
+  expect(selected).toEqual(['Spaces']);
 });
 
 test('pressing an item fires its onPress and persists it as the default tab', async () => {
@@ -81,7 +81,7 @@ test('pressing an item fires its onPress and persists it as the default tab', as
   await flush();
   const logBtn = tree.root
     .findAllByType(Pressable)
-    .find(p => p.props.accessibilityLabel === 'Log')!;
+    .find(p => p.props.accessibilityLabel === 'Updates')!;
   await act(async () => logBtn.props.onPress());
   await flush();
   expect(log).toHaveBeenCalledTimes(1);
@@ -93,7 +93,7 @@ test('the pill is always visible — there is no collapse toggle or ≡ bubble',
   await flush();
   // All tab labels render immediately and stay put (nothing to expand/collapse) — feed active, so
   // it takes the centre slot flanked by the others...
-  expect(textLabels(tree)).toEqual(['Channels', 'Feed', 'Log']);
+  expect(textLabels(tree)).toEqual(['Spaces', 'Current', 'Updates']);
   // ...and there is no navigation-menu / toggle bubble to press.
   const toggle = tree.root
     .findAllByType(Pressable)
