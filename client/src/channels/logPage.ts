@@ -13,6 +13,7 @@ import type {Channel} from './channels';
 import type {GroupState} from './groups';
 import {
   type LogPageDoc,
+  type LogPageWelcome,
   type LogPageCopyOverrides,
   type FeaturedSpace,
   type GuideDoc,
@@ -96,6 +97,9 @@ export interface LogPickRow extends FeaturedRow {
   chip: string;
   /** "48 members" when the count is known (groups); absent for blind channels. */
   membersLabel?: string;
+  /** Live unread bubble (Point 2) — already floor-clamped + first-entry-nudged by the caller
+   *  (AppRuntime.getLogPage → readState.spaceBadge). Absent/0 → no bubble. */
+  unread?: number;
 }
 
 export interface LogPersonRow {
@@ -177,6 +181,11 @@ export interface ResolveLogPageOpts {
   organizer?: {pubkey?: string; name?: string; gradient?: GradientSpec | null};
   /** Live member count for a space ref, when known (groups); undefined hides the members line. */
   memberCountOf?: (ref: string, type: 'channel' | 'group') => number | undefined;
+  /** Live unread badge for a picked space (Point 2), already floor-clamped + first-entry-nudged. */
+  unreadOf?: (ref: string, type: 'channel' | 'group') => number;
+  /** The member's first-entry timestamp for THIS community (unix secs), 0 if untracked. Gates the
+   *  welcome window (Point 6): the welcome shows while `now < firstEnteredAt + welcome.durSecs`. */
+  firstEnteredAt?: number;
   nowMs: number;
 }
 
@@ -187,25 +196,41 @@ export interface ResolveLogPageOpts {
 export function resolveLogPage(doc: LogPageDoc, opts: ResolveLogPageOpts): LogHearthData {
   const copy = mergeLogPageCopy(doc.copy);
 
-  // Note — identity comes from the organizer's live profile; the organizer's copy wins per slot.
+  // The card shows the WELCOME inside its per-member window (Point 6), else the latest note. The
+  // welcome is a fallback (no note yet) ONLY for a TRACKED entrant (firstEnteredAt > 0) — an
+  // untracked/established member (a member who joined before this feature, or has no record) never
+  // sees it. Because the welcome and note carry distinct versions, the welcome→letter hand-off
+  // auto-reopens a tucked card (Point 3). Identity always comes from the organizer's live profile.
+  const enteredAt = opts.firstEnteredAt ?? 0;
+  const tracked = enteredAt > 0;
+  const nowSec = Math.floor(opts.nowMs / 1000);
+  const welcomeActive = tracked && !!doc.welcome && nowSec < enteredAt + doc.welcome.durSecs;
+  const noteSource: LogPageWelcome | LogPageDoc['note'] = welcomeActive
+    ? doc.welcome
+    : doc.note ?? (tracked ? doc.welcome : undefined);
+
   let note: LogNoteData | undefined;
-  if (doc.note) {
+  if (noteSource) {
     const orgName = opts.organizer?.name?.trim();
     const orgNpub = opts.organizer?.pubkey ? safeNpubEncode(opts.organizer.pubkey) : '';
     // The derived strings interpolate a member-controlled display name — cap them like every
     // organizer-authored slot, so a hostile/overlong kind-0 name can't blow up the card layout.
-    const derivedTitle = (orgName ? `A note from ${orgName}` : 'A note from the organizer').slice(0, MAX_LOG_TEXT);
+    const derivedTitle = (
+      welcomeActive
+        ? orgName ? `A welcome from ${orgName}` : 'A welcome from the organizer'
+        : orgName ? `A note from ${orgName}` : 'A note from the organizer'
+    ).slice(0, MAX_LOG_TEXT);
     note = {
-      version: doc.note.version,
-      title: doc.note.title ?? derivedTitle,
+      version: noteSource.version,
+      title: noteSource.title ?? derivedTitle,
       subline:
-        doc.note.subline ??
+        noteSource.subline ??
         `started this community${orgNpub ? ` · ${shortenNpub(orgNpub, {lead: 12, tail: 4})}` : ''}`,
-      body: doc.note.body,
-      signature: doc.note.signature,
+      body: noteSource.body,
+      signature: noteSource.signature,
       // The dashboard's hand-picked gradient wins; the organizer's live profile identity is the
       // fallback — so the card is never gradient-less for an organizer who skipped the picker.
-      gradient: doc.note.gradient ?? opts.organizer?.gradient ?? null,
+      gradient: noteSource.gradient ?? opts.organizer?.gradient ?? null,
       seed: opts.organizer?.pubkey ?? 'organizer',
     };
   }
@@ -239,11 +264,13 @@ export function resolveLogPage(doc: LogPageDoc, opts: ResolveLogPageOpts): LogHe
   const picks: LogPickRow[] = rows.map(row => {
     const cfg = cfgByRef.get(row.ref);
     const count = cfg ? opts.memberCountOf?.(row.ref, cfg.type) : undefined;
+    const unread = cfg ? opts.unreadOf?.(row.ref, cfg.type) : undefined;
     return {
       ...row,
       blurb: cfg?.blurb,
       chip: cfg?.chip ?? KIND_CHIP[row.kind],
       membersLabel: count != null ? `${count} member${count === 1 ? '' : 's'}` : undefined,
+      unread: unread && unread > 0 ? unread : undefined,
     };
   });
 

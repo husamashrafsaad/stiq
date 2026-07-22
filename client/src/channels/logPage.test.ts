@@ -179,6 +179,67 @@ describe('resolveLogPage — note', () => {
   });
 });
 
+describe('resolveLogPage — welcome window (Point 6)', () => {
+  // baseOpts nowMs = 1_700_000_000_000 → nowSec = 1_700_000_000.
+  const NOW_SEC = 1_700_000_000;
+  const letter = {version: 'n1', body: 'The standing letter.'};
+  const welcome = {version: 'w1', body: 'Welcome aboard!', durSecs: 3600};
+
+  it('shows the welcome inside the window for a tracked member', () => {
+    const doc = emptyDoc({note: letter, welcome});
+    const {note} = resolveLogPage(doc, baseOpts({firstEnteredAt: NOW_SEC - 100}));
+    expect(note?.body).toBe('Welcome aboard!');
+    expect(note?.version).toBe('w1');
+  });
+
+  it('hands over to the letter after the window (distinct version → auto-reopen)', () => {
+    const doc = emptyDoc({note: letter, welcome});
+    const {note} = resolveLogPage(doc, baseOpts({firstEnteredAt: NOW_SEC - 7200}));
+    expect(note?.body).toBe('The standing letter.');
+    expect(note?.version).toBe('n1');
+  });
+
+  it('never shows the welcome to an untracked member (firstEnteredAt 0)', () => {
+    const doc = emptyDoc({note: letter, welcome});
+    const {note} = resolveLogPage(doc, baseOpts({firstEnteredAt: 0}));
+    expect(note?.body).toBe('The standing letter.');
+  });
+
+  it('untracked member with only a welcome sees NO card', () => {
+    const doc = emptyDoc({welcome});
+    expect(resolveLogPage(doc, baseOpts({firstEnteredAt: 0})).note).toBeUndefined();
+  });
+
+  it('the welcome stays when there is no letter yet (tracked, in window)', () => {
+    const doc = emptyDoc({welcome});
+    const {note} = resolveLogPage(doc, baseOpts({firstEnteredAt: NOW_SEC - 100}));
+    expect(note?.body).toBe('Welcome aboard!');
+  });
+
+  it('derives a welcome-flavored title from the organizer name', () => {
+    const doc = emptyDoc({welcome});
+    const {note} = resolveLogPage(doc, baseOpts({firstEnteredAt: NOW_SEC - 100, organizer: {pubkey: OWNER, name: 'Mara'}}));
+    expect(note?.title).toBe('A welcome from Mara');
+  });
+});
+
+describe('resolveLogPage — pick unread (Point 2)', () => {
+  it('carries an unread count from unreadOf onto the pick', () => {
+    const doc = emptyDoc({picks: [{ref: COORD, type: 'channel'}]});
+    const {picks} = resolveLogPage(doc, baseOpts({
+      channels: [channel()],
+      unreadOf: ref => (ref === COORD ? 3 : 0),
+    }));
+    expect(picks[0]?.unread).toBe(3);
+  });
+
+  it('omits the bubble when unreadOf returns 0', () => {
+    const doc = emptyDoc({picks: [{ref: COORD, type: 'channel'}]});
+    const {picks} = resolveLogPage(doc, baseOpts({channels: [channel()], unreadOf: () => 0}));
+    expect(picks[0]?.unread).toBeUndefined();
+  });
+});
+
 describe('resolveLogPage — chip derivation', () => {
   it("derives 'Open' for an open-community channel pick", () => {
     const doc = emptyDoc({picks: [{ref: COORD, type: 'channel'}]});
