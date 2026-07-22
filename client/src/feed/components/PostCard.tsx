@@ -147,8 +147,9 @@ function VotePill({
   return (
     <Press style={s.votePill} onPress={() => onVote?.('up')} accessibilityLabel="upvote">
       <View style={s.voteGlyphWrap}>
+        {/* Decorative bloom — a plain Text inside the Press never intercepts the tap, so it needs no
+            pointerEvents (which reanimated's Animated.Text doesn't type anyway). */}
         <Animated.Text
-          pointerEvents="none"
           style={[s.vglyph, s.vOn, s.vSpark, sparkStyle]}
           maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           ✦
