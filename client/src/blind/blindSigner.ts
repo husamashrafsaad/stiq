@@ -98,8 +98,12 @@ export class BlindSigner {
     private readonly mediaRouter?: MediaTokenRouter,
     /** When this returns true, the community REQUIRES content sealing (relay advertises
      *  content_encryption + an epoch is announced) — a missing write key then throws
-     *  {@link SealKeyUnavailable} instead of silently posting plaintext. Absent ⇒ the pre-incident
-     *  behaviour (no key → plaintext), which stays correct for every dark/off deployment. */
+     *  {@link SealKeyUnavailable} instead of silently posting plaintext. This is the ONLY thing that
+     *  can turn sealing on: merely HOLDING a write key (`wk` below) never seals by itself — that was
+     *  the 2026-07-22 bug (relay flips content_encryption off, client still had a cached epoch key,
+     *  and kept sealing posts nobody could read). Consulted fresh on every `sign()` call (never
+     *  captured once), so a flag flip mid-session (caps re-negotiated on reconnect) takes effect on
+     *  the very next post. Absent ⇒ never seal, matching every dark/off deployment. */
     private readonly sealRequired?: () => boolean,
   ) {}
 
@@ -126,15 +130,19 @@ export class BlindSigner {
     const clean: UnsignedEvent = {...unsigned, content: text};
     const meta = {...(name ? {name} : {}), ...(gradient ? {gradient} : {})};
 
-    // Seal the BODY under the current content epoch key when the community provisions one, so the
-    // relay/host (and anyone who merely reaches the relay) sees ciphertext, not the post text. The
-    // attribution is a SEPARATE key (always member-readable), so authorship survives even when the
-    // reader hasn't unlocked this epoch. Ships dark: no content key → plaintext, unchanged.
-    const wk = getWriteContentKey();
+    // Seal the BODY under the current content epoch key ONLY when the community currently REQUIRES
+    // it (sealRequired, consulted fresh right here — never at construction — so a live flag flip is
+    // honoured on the very next post). Merely HOLDING a write key is not enough: a stale/cached epoch
+    // key surviving after the relay turns content_encryption off must never sole-handedly seal a post
+    // (the 2026-07-22 bug — 11 posts sealed with the flag already off, rendered permanently locked for
+    // most members). The attribution is a SEPARATE key (always member-readable), so authorship
+    // survives even when the reader hasn't unlocked this epoch.
+    const mustSeal = this.sealRequired?.() ?? false;
+    const wk = mustSeal ? getWriteContentKey() : null;
     // Fail CLOSED when sealing is required but no epoch key is loaded: a plaintext fallback here is
     // a silent leak of the body to the relay/host. The caller's durable pipeline keeps the write and
     // retries once the runtime provisions the key (see SealKeyUnavailable's doc).
-    if (!wk && this.sealRequired?.()) throw new SealKeyUnavailable();
+    if (mustSeal && !wk) throw new SealKeyUnavailable();
     const sealed: UnsignedEvent = wk
       ? {
           ...clean,
