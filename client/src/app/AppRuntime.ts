@@ -221,6 +221,7 @@ import type {EventDraft, EventReveal, ManagedApplication, ManagedGuest, RsvpStat
 import {EventDraftStore, newEventDraftId} from '../events/drafts';
 import {relTimeShort as eventRelTimeShort} from '../events/format';
 import {GradientStore} from '../profile/gradientIdentity';
+import {displayIdentityFor, type DisplayIdentity} from '../profile/resolveDisplayIdentity';
 import type {GradientSpec} from '../media/gradient';
 import {decodeGradient, encodeGradient, gradientSpecEqual, randomGradient} from '../media/gradient';
 import {
@@ -3325,6 +3326,12 @@ export class AppRuntime {
     if (this.activeSlotId === slot) {
       setContentEpochKey(res.epoch, res.key);
       setEpochUnlockUnavailable(res.epoch, false);
+      // F-attribution fix (item 3b): every post already sealed under this epoch just became
+      // readable — teach the phonebook from each one's now-decryptable plaintext header BEFORE
+      // emit(), mirroring decryptSpaceMessages' post-decrypt learn pattern for group chat. Without
+      // this, a member whose ONLY visible content was sealed under this epoch would never teach the
+      // phonebook anything until some unrelated re-render happened to touch their post again.
+      this.learnFromUnlockedEpoch(res.epoch);
       // The whole-feed cache's key has NO lock component (feedVer/moderators/…): without dropping it
       // here, the just-unlocked items would keep rendering LOCKED off the cached feed until some
       // unrelated store change bumped feedVer. The per-item cache (contentLockState 'L'→'u' in its
@@ -5526,11 +5533,13 @@ export class AppRuntime {
     const ev = this.deps.store.getById(id);
     if (!ev) return null;
     const {score, myVote} = this.getEventScore(id);
-    const author = resolveAuthorPubkey(ev);
-    const isMe = author === this.myPubkey;
-    const name = (isMe ? this.displayNames?.getMyName() : this.displayNames?.nameFor(author)) || undefined;
-    const gradient = (isMe ? this.gradients?.getMyGradient() : this.gradients?.gradientFor(author)) ?? undefined;
-    return toFeedItem(ev, score, undefined, myVote, undefined, name, gradient);
+    // F-attribution fix (item 2b): resolve through the shared resolver (attestation-first, then
+    // phonebook, then npub+seed) rather than a phonebook-only lookup — this event may never have
+    // passed through buildFeed's own attestation-teaching pass (e.g. an auto-hidden or evicted post),
+    // so a bare `nameFor` here used to render anonymous even when the post's own attestation named
+    // its author.
+    const identity = this.resolveIdentity(ev);
+    return toFeedItem(ev, score, undefined, myVote, undefined, identity.name, identity.gradient);
   }
 
   /**
@@ -6618,6 +6627,30 @@ export class AppRuntime {
     return identity;
   }
 
+  /**
+   * The shared attribution resolver (see resolveDisplayIdentity.ts) bound to this runtime's
+   * phonebook + gradient store + viewer identity — the ONE path every render surface (feed items,
+   * the post-detail header, comments, LogPostView) should resolve "who authored this EVENT" through.
+   * Unlike {@link getIdentity}/{@link getProfile} (pubkey-only phonebook lookups), this takes the
+   * actual event and re-teaches the phonebook from ITS carried attestation before reading it back —
+   * so it is correct even for an event no buildFeed pass has ever iterated (a deep-linked post, one
+   * evicted from the feed cache, …), which is exactly the gap that let a post render "anonymous"
+   * while a comment by the same member, resolved via `resolveAuthor` directly, rendered their name.
+   */
+  resolveIdentity(event: {id: string; pubkey: string; tags: string[][]; created_at: number}): DisplayIdentity {
+    return displayIdentityFor(event, {names: this.displayNames, grads: this.gradients, myPubkey: this.myPubkey});
+  }
+
+  /**
+   * {@link resolveIdentity}, looked up by event id straight from the store — for callers (the
+   * post-detail header) that hold only an id/FeedItem, not the raw event. Null when the event isn't
+   * cached (never synced, or evicted).
+   */
+  resolveIdentityById(id: string): DisplayIdentity | null {
+    const ev = this.deps.store.getById(id);
+    return ev ? this.resolveIdentity(ev) : null;
+  }
+
   /** The viewer's own (editable, relay-blind) display name. */
   getMyDisplayName(): string {
     return this.displayNames.getMyName();
@@ -6663,20 +6696,34 @@ export class AppRuntime {
     ) {
       return;
     }
-    // FIX 4: a private-group kind-9 carries CIPHERTEXT in `content` (its header is encrypted under the
-    // space key). Running decodeNameHeader over ciphertext would poison displayNames with garbage, so
-    // skip it here; the name is learned post-decrypt in decryptSpaceMessages → learnNameFromContent.
-    if (event.kind === GroupKind.Chat && event.tags.some(t => t[0] === 'encrypted' && t[1] === 'nip44')) {
+    // FIX 4 (generalized — F-attribution guard, item 4): ANY event carrying an explicit
+    // ['encrypted','nip44'] marker has CIPHERTEXT in `content` under a scheme `resolveContent` below
+    // does NOT understand — UNLESS it's a recognized blind content-epoch seal (`isSealedContent`,
+    // gated on also being a blind/token post), which the resolveContent+body.locked check just below
+    // already handles correctly (locked while the epoch key is missing, decrypted once it lands).
+    // A private-group kind-9's header, for instance, is encrypted under the SPACE key — a completely
+    // different mechanism `isSealedContent` doesn't recognize (no token ⇒ not a blind post), so
+    // `resolveContent` would otherwise (wrongly) treat its ciphertext as already-plaintext content.
+    // Skip those here regardless of kind — not just GroupKind.Chat, in case another carrier ever
+    // reuses the same tag convention — poisoning displayNames with garbage; the name is learned
+    // post-decrypt in decryptSpaceMessages → learnNameFromContent instead.
+    if (event.tags.some(t => t[0] === 'encrypted' && t[1] === 'nip44') && !isSealedContent(event)) {
       return;
     }
     // A post/article/comment can likewise be SEALED under a content epoch key (the blind
     // feedSigner's content-encryption meter) — same risk as FIX 4 above, a different mechanism.
     // Resolve first; a still-locked body has no plaintext header to learn yet — never poison
-    // displayNames with a header parsed out of ciphertext. Not a stuck state: the author's name is
-    // learned the next time this device sees any of their unsealed/already-unlocked content.
+    // displayNames with a header parsed out of ciphertext. Not a stuck state: the moment this
+    // epoch's key lands, learnFromUnlockedEpoch (unlockContentEpoch) sweeps every post already
+    // sealed under it, so this isn't left waiting on a re-ingest that never happens.
     const body = resolveContent(event);
     if (body.locked) return;
-    this.learnNameFromContent(event.pubkey, body.text, event.created_at);
+    // F-attribution fix (item 3): a BLIND post's plaintext SOH header (withMyName rides on every
+    // outgoing body, blind or not) is keyed on the real author, never the throwaway signer that
+    // `event.pubkey` is for a blind post — resolveAuthorPubkey decrypts the attestation the same way
+    // toFeedItem/prepareFeedItems do, so the phonebook always learns under the pubkey the community
+    // actually attributes the post to.
+    this.learnNameFromContent(resolveAuthorPubkey(event), body.text, event.created_at);
   }
 
   /**
@@ -6702,6 +6749,29 @@ export class AppRuntime {
       (wire && !gradientSpecEqual(this.gradients.gradientFor(pubkey), prevGrad))
     ) {
       this._identityVersion++;
+    }
+  }
+
+  /**
+   * F-attribution fix (item 3b): sweep every FEED_KINDS event sealed under `epoch` and teach the
+   * phonebook from its now-decryptable plaintext SOH header, the moment that epoch's key lands
+   * (called from unlockContentEpoch, right after setContentEpochKey). Mirrors decryptSpaceMessages'
+   * post-decrypt learn pattern for private-group chat: a sealed post's ciphertext was ALWAYS skipped
+   * by learnNameFrom (never poison displayNames with a header parsed out of ciphertext), so without
+   * this sweep a member whose only synced content was sealed at ingest time would never teach the
+   * phonebook anything until some unrelated re-render happened to touch their post again — no
+   * re-ingest ever re-fires (onEvent fires once per event id; the store dedupes by id).
+   *
+   * A blind + sealed post's plaintext header is keyed on the REAL author, never the throwaway
+   * signer `event.pubkey` is for a blind post — resolveAuthorPubkey decrypts the attestation the
+   * same way toFeedItem/prepareFeedItems/learnNameFrom do.
+   */
+  private learnFromUnlockedEpoch(epoch: number): void {
+    for (const ev of this.deps.store.query({kinds: FEED_KINDS, unordered: true})) {
+      if (contentEpochOf(ev) !== epoch) continue; // unsealed, or sealed under a different epoch
+      const body = resolveContent(ev);
+      if (body.locked) continue; // malformed `ke` / still-locked for some other reason — nothing to learn
+      this.learnNameFromContent(resolveAuthorPubkey(ev), body.text, ev.created_at);
     }
   }
 

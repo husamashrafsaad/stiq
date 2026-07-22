@@ -46,7 +46,7 @@ import {isOnline, phaseAwareLabel, type ConnectionState} from '../../connection'
 import type {ConnectionPhase} from '../../tor/ladder';
 import {GUIDED_AUTO_LADDER, AUTHOR_NOTE_ENABLED} from '../../config';
 import type {Feed, FeedItem} from '../../feed/feed';
-import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
+import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
@@ -115,7 +115,7 @@ import {
 } from '../../notifications/readState';
 import {decodeNameHeader} from '../../profile/displayName';
 import {labelInlineMedia, inlineMediaSummary} from '../../feed/inlineMedia';
-import {decodeGradient, type GradientSpec} from '../../media/gradient';
+import type {GradientSpec} from '../../media/gradient';
 import {LogScreen, type LogPostOpenInfo} from './LogScreen';
 import {LogPostView} from './LogPostView';
 import {ModeratorConsole} from '../../moderation/components/ModeratorConsole';
@@ -297,6 +297,11 @@ export interface MainScreenProps {
   /** Resolve any post id to a FeedItem straight from the store (incl. auto-hidden / logged posts),
    *  so a saved log post can appear in the embed picker even though it's not in the visible feed. */
   onGetPostItem?: (id: string) => FeedItem | null;
+  /** The shared attribution resolver (profile/resolveDisplayIdentity.ts), by event id — attestation
+   *  first, then the learned phonebook, then npub+seed. The ONE source every attribution surface
+   *  (post-detail header, comments, LogPostView) should read through so a post can never render
+   *  anonymous while a comment by the same member, resolved another way, shows their name. */
+  onResolveIdentity?: (id: string) => {name?: string; gradient?: GradientSpec} | null;
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Block / unblock a DM peer LOCALLY (device-only; nothing published to the relay), and query the
@@ -632,6 +637,7 @@ export function MainScreen({
   onGetModLog,
   onGetLogPost,
   onGetPostItem,
+  onResolveIdentity,
   onModeratePost,
   onBlockUser,
   onUnblockUser,
@@ -2813,15 +2819,13 @@ export function MainScreen({
             onOpenNostrPost={openEmbedTarget}
             onReply={node => setReplyTarget(node)}
             getAuthorName={ev => {
-              // Bug #7: a comment may be a blind post (throwaway-signed) — resolve its real author
-              // first, or every blind comment renders anonymous.
-              const a = resolveAuthor(ev);
-              return a.name ?? onGetProfile?.(a.pubkey)?.name ?? null;
+              // Bug #7 + F-attribution fix: a comment may be a blind post (throwaway-signed) — the
+              // shared resolver decrypts its real author first (never renders anonymous just because
+              // it's blind), then defers to the phonebook's longest-held-wins arbitration rather than
+              // trusting the attestation's claimed name outright.
+              return onResolveIdentity?.(ev.id)?.name ?? null;
             }}
-            getAuthorGradient={ev => {
-              const a = resolveAuthor(ev);
-              return (a.gradient ? decodeGradient(a.gradient) : undefined) ?? onGetProfile?.(a.pubkey)?.gradient;
-            }}
+            getAuthorGradient={ev => onResolveIdentity?.(ev.id)?.gradient}
             onAuthorPress={onGetProfile ? pubkey => setOpenProfile(onGetProfile(pubkey)) : undefined}
             isModerator={isModerator}
             onModeratorHide={ev => {
@@ -2856,8 +2860,16 @@ export function MainScreen({
               // openPost when the post has scrolled out of the cache is safe.
               const livePost = feed.items.find(p => p.id === openPost.id) ?? openPost;
               const isTweetPost = isTweetLike(livePost);
-              const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
-              const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
+              // F-attribution fix (item 2a): resolve through the OPEN POST EVENT's own carried
+              // identity — attestation first, then phonebook arbitration, then npub+seed — never a
+              // bare phonebook-by-pubkey lookup. That gap (onGetProfile alone, no attestation
+              // fallback) is exactly what let this same member's POST render "anonymous" while their
+              // COMMENT on the identical screen, resolved via resolveAuthor directly, showed their
+              // name. `livePost.authorName`/`authorGradient` (the FeedItem's own resolver-backed
+              // fields) are the fallback for the rare case the event isn't in the store to re-resolve.
+              const detailIdentity = onResolveIdentity?.(openPost.id);
+              const detailName = detailIdentity?.name?.trim() || livePost.authorName;
+              const detailGrad = detailIdentity?.gradient ?? livePost.authorGradient;
               const detailNpub = shortenNpub(openPost.author, {lead: 8, tail: 4});
               const detailWhen = relTimeShort(openPost.createdAt);
               const lblMeta = livePost.label ? labelMetaFor(livePost.label, labels) : null;
@@ -3672,8 +3684,12 @@ export function MainScreen({
             const item = shownLogPost?.item ?? null;
             const npub = item?.author ?? '';
             const shortNpub = npub ? shortenNpub(npub, {lead: 12, tail: 4}) : '';
-            const authorName =
-              (item && onGetProfile?.(item.authorPubkey)?.name?.trim()) || item?.authorName || shortNpub || 'Unknown';
+            // F-attribution fix: the shared resolver, keyed off the ORIGINAL POST's own id (not just
+            // its author pubkey) so a first-ever-seen blind post's attestation still names it even
+            // when the phonebook hasn't learned this author any other way yet. `item?.authorName`
+            // (the FeedItem's own already-resolved field) is the next fallback, then the bare npub.
+            const resolved = item ? onResolveIdentity?.(item.id) : null;
+            const authorName = resolved?.name?.trim() || item?.authorName || shortNpub || 'Unknown';
             return (
               <LogPostView
                 kindLabel={info.kindLabel}
@@ -3684,7 +3700,7 @@ export function MainScreen({
                 title={item?.title}
                 authorName={authorName}
                 authorNpub={shortNpub}
-                authorGradient={item ? onGetProfile?.(item.authorPubkey)?.gradient : undefined}
+                authorGradient={resolved?.gradient ?? item?.authorGradient}
                 authorSeed={npub || info.targetId}
                 at={item ? logRelAge(item.createdAt) : ''}
                 body={item?.content ?? ''}
@@ -3692,14 +3708,12 @@ export function MainScreen({
                 commentCount={item?.commentCount ?? shownLogPost?.thread.length ?? 0}
                 threadNodes={shownLogPost?.thread ?? []}
                 getAuthorName={ev => {
-                  // Bug #7: mirrors ThreadView's own fix above — resolve a blind comment's real author.
-                  const a = resolveAuthor(ev);
-                  return a.name ?? onGetProfile?.(a.pubkey)?.name ?? null;
+                  // Bug #7 + F-attribution fix: mirrors ThreadView's own fix above — resolve a blind
+                  // comment's real author via the shared resolver (attestation, then phonebook
+                  // arbitration, never the raw attested name outright).
+                  return onResolveIdentity?.(ev.id)?.name ?? null;
                 }}
-                getAuthorGradient={ev => {
-                  const a = resolveAuthor(ev);
-                  return (a.gradient ? decodeGradient(a.gradient) : undefined) ?? onGetProfile?.(a.pubkey)?.gradient;
-                }}
+                getAuthorGradient={ev => onResolveIdentity?.(ev.id)?.gradient}
                 onAuthorPress={onGetProfile ? pubkey => {
                   // A profile is an INLINE overlay (modals cover it) — close the whole modal
                   // stack, sheet included, before opening it. Remember it (FIX 1) so backing out

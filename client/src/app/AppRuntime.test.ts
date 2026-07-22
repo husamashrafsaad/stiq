@@ -3120,4 +3120,150 @@ describe("learnNameFrom — a sealed post's identity header is never parsed from
 
     runtime.dispose();
   });
+
+  // Beyond-the-audit finding (item 4): the original guard only fired for GroupKind.Chat — any OTHER
+  // kind forging the same ['encrypted','nip44'] marker (without a real content-epoch seal, i.e. not
+  // a blind/token post) slipped straight past it into resolveContent, which treats a non-blind event
+  // as already-plaintext (isSealedContent gates on isBlindPost) — poisoning displayNames.
+  it("generalizes the ciphertext guard beyond GroupKind.Chat: a non-blind event forging ['encrypted','nip44'] is never learned from", async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+
+    const forgerSk = generateSecretKey();
+    const forgerPk = getPublicKey(forgerSk);
+    // NOT a blind post (no stiq_token tag) — isSealedContent is therefore false — yet it carries the
+    // same ['encrypted','nip44'] marker a real seal (or a private-group message) would, with a
+    // plaintext-shaped identity header sitting right behind it (not actually encrypted).
+    const forged = finalizeEvent(
+      {kind: 1, created_at: 900, tags: [[TAG_ENC, ENC_NIP44]], content: encodeIdentityHeader('hi', 'Forged', '')},
+      forgerSk,
+    );
+    store.save(forged);
+    runtime.handleIncomingEvent(forged);
+    expect(runtime.getProfile(forgerPk).name).toBeUndefined();
+
+    runtime.dispose();
+  });
+});
+
+// F-attribution fix: a member's post used to render bare-npub ("anonymous") while their comment on
+// the SAME screen — resolved via a different chain (resolveAuthor directly) — showed their display
+// name. The shared resolver (profile/resolveDisplayIdentity.ts) is now the ONE path every
+// attribution surface reads through, so the two can never diverge again.
+describe('AppRuntime — shared attribution resolver (F-attribution)', () => {
+  const CK = Buffer.from(new Uint8Array(32).fill(9)).toString('base64');
+  const ORG_PUB = 'd'.repeat(64);
+
+  /** A v3 (blind-posting) session, mirroring the FIX B suite's blindSession() helper. */
+  async function blindSession(): Promise<Session> {
+    const {enrollment} = await Enrollment.begin(
+      {...community, communityKey: CK, organizerPubkey: ORG_PUB},
+      new MockBlindRsa(),
+      'STIQ-TEST-0001',
+    );
+    const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+    if (!result.ok) throw new Error('enrollment failed in setup');
+    return result.session;
+  }
+
+  afterEach(() => {
+    clearAuthorCache();
+    clearActiveContentKeys();
+  });
+
+  it('feedItemFor AND resolveIdentityById agree on a blind post never touched by any prior buildFeed pass — neither renders anonymous', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const communityKeyBytes = decodeCommunityKey(runtime.getActiveCommunityKey()!)!;
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    const ev = toBlindEvent(
+      {kind: 1, created_at: Math.floor(Date.now() / 1000), tags: [], content: 'hello community'},
+      [makeToken()],
+      authorSk,
+      communityKeyBytes,
+      {name: 'Bo'},
+    );
+    store.save(ev);
+    // Deliberately skip handleIncomingEvent/buildFeed — this event has NEVER been through any
+    // attestation-teaching pass. That gap (a phonebook-only lookup with no attestation fallback) is
+    // exactly what let the post-detail header render "anonymous" for a first-ever-seen member.
+
+    const viaFeedItemFor = runtime.feedItemFor(ev.id);
+    const viaDetailResolver = runtime.resolveIdentityById(ev.id);
+    expect(viaFeedItemFor?.authorPubkey).toBe(authorPk);
+    expect(viaFeedItemFor?.authorName).toBe('Bo');
+    expect(viaDetailResolver?.pubkey).toBe(authorPk);
+    expect(viaDetailResolver?.name).toBe('Bo');
+    // The two surfaces must agree — this is what used to diverge (post "anonymous", comment named).
+    expect(viaDetailResolver?.name).toBe(viaFeedItemFor?.authorName);
+
+    runtime.dispose();
+  });
+
+  it('resolveIdentityById is null for an id the store has never seen (never crashes, never fabricates an identity)', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    expect(runtime.resolveIdentityById('0'.repeat(64))).toBeNull();
+    runtime.dispose();
+  });
+
+  it('learnFromUnlockedEpoch (item 3b): the moment a sealed epoch unlocks, an already-synced blind post sealed under it teaches the phonebook — keyed on the REAL author, never the throwaway signer', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const communityKeyBytes = decodeCommunityKey(runtime.getActiveCommunityKey()!)!;
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+
+    const key = mintContentKey();
+    const withHeader = encodeIdentityHeader('sealed body', 'SealedName', '');
+    const ct = encryptForSpace(withHeader, key);
+    const sealedBlindPost = toBlindEvent(
+      {kind: 1, created_at: 900, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, '77']], content: ct},
+      [makeToken()],
+      authorSk,
+      communityKeyBytes,
+      {},
+    );
+    store.save(sealedBlindPost);
+    runtime.handleIncomingEvent(sealedBlindPost); // arrives while locked — the guard skips it
+    expect(runtime.getProfile(authorPk).name).toBeUndefined();
+    expect(runtime.getProfile(sealedBlindPost.pubkey).name).toBeUndefined(); // never the throwaway either
+
+    setContentEpochKey(77, key);
+    // The automatic sweep (called from unlockContentEpoch in production) — invoked directly here to
+    // isolate it from the Tor-backed draw/unlock round-trip.
+    (runtime as unknown as {learnFromUnlockedEpoch(epoch: number): void}).learnFromUnlockedEpoch(77);
+    expect(runtime.getProfile(authorPk).name).toBe('SealedName');
+
+    runtime.dispose();
+  });
 });
