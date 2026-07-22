@@ -242,6 +242,7 @@ const INITIAL: AppSnapshot = {
   postRules: DEFAULT_POST_RULES,
   postingGuidelines: null,
   communityName: null,
+  communityCid: null,
   reasons: DEFAULT_REASONS,
   ranking: DEFAULT_RANKING,
   allowVoice: false,
@@ -3721,6 +3722,7 @@ function App(): React.JSX.Element {
       postRules={snapshot.postRules}
       postingGuidelines={snapshot.postingGuidelines}
       communityName={snapshot.communityName}
+      communityCid={snapshot.communityCid}
       ranking={snapshot.ranking}
       allowVoice={snapshot.allowVoice}
       pictureRules={snapshot.pictureRules}

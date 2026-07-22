@@ -286,6 +286,8 @@ export interface AppShellProps {
   postingGuidelines?: PostingGuidelines | null;
   /** The active community's display name, for the composer byline ("Posting to <b>{name}</b>"). */
   communityName?: string | null;
+  /** The active community id — MainScreen re-fires the first-entry redirect when it changes. */
+  communityCid?: string | null;
   /** Organizer-tuned Rising ranking parameters. */
   ranking?: RankingConfig;
   /** Whether the organizer allows NIP-A0 voice messages. */
@@ -563,6 +565,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           postRules={props.postRules}
           postingGuidelines={props.postingGuidelines}
           communityName={props.communityName}
+          communityCid={props.communityCid}
           ranking={props.ranking}
           allowVoice={props.allowVoice}
           pictureRules={props.pictureRules}

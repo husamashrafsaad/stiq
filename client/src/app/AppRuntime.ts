@@ -534,6 +534,12 @@ import {setLogPagePrefsSlot, ensureLogPagePrefsLoaded} from './logPagePrefs';
 import {setDockPrefsSlot, ensureDockPrefsLoaded} from './dockPrefs';
 import {setFeedSortPrefsSlot, ensureFeedSortPrefsLoaded} from './feedSortPrefs';
 import {
+  setCommunityEntrySlot,
+  ensureCommunityEntryLoaded,
+  firstEnteredAt,
+  recordEntry,
+} from './communityEntry';
+import {
   ensurePrefsLoaded,
   getPrefs,
   savePrefs,
@@ -542,7 +548,7 @@ import {
   type NotifDescriptor,
   type PostType,
 } from '../notifications/prefs';
-import {isNotifRead, markNotifRead, markAllNotifsRead} from '../notifications/readState';
+import {isNotifRead, markNotifRead, markAllNotifsRead, spaceBadge, chSeenId, grpSeenId} from '../notifications/readState';
 import {bodyForMeasure, inlineMediaSummary} from '../feed/inlineMedia';
 import {resolveContent, contentEpochOf, isSealedContent} from '../blind/blindPost';
 
@@ -837,6 +843,9 @@ export interface AppSnapshot {
   postingGuidelines: PostingGuidelines | null;
   /** The active community's display name (EnrolledCommunity.name), for the composer byline; null when unset/unenrolled. */
   communityName: string | null;
+  /** The active community id (relay-derived). Lets MainScreen re-fire the first-entry redirect on a
+   *  switch to a just-joined community (the tab state persists across switches). Null when unenrolled. */
+  communityCid: string | null;
   /** Organizer-defined moderation reason buckets (removal picker + mod-log flair). */
   reasons: ReasonsConfig;
   /** Organizer-tuned "Rising" ranking parameters (half-life + score weight). */
@@ -2665,6 +2674,12 @@ export class AppRuntime {
     // flash, presenting as "the app forgot my sort" on a cold, contended start).
     setFeedSortPrefsSlot(slotId);
     await ensureFeedSortPrefsLoaded();
+    // Per-(account, community) first-entry signal — eager-loaded here so MainScreen's initial tab and
+    // getLogPage's welcome window read it synchronously on first paint (Points 1/6/7). The ENTRY
+    // itself is recorded only by enroll() (a genuine join), never by a cold start or a switch, so an
+    // already-joined member reads firstEnteredAt()=0 and every first-run behavior is a clean no-op.
+    setCommunityEntrySlot(slotId, cid);
+    await ensureCommunityEntryLoaded();
     // The remaining ~11 hydrations read disjoint keystore keys into disjoint in-memory fields, so run
     // them concurrently instead of as a serial await chain (the splash is held for this whole block via
     // init()'s first emit()). Two real ordering constraints are preserved:
@@ -5379,6 +5394,14 @@ export class AppRuntime {
         const n = groupMembersOf(this.deps.store, ref).length;
         return n > 0 ? n : undefined;
       },
+      // Live unread bubble per picked space (Point 2), floor-clamped + first-entry-nudged exactly
+      // like the Spaces list (readState.spaceBadge) so the two never disagree.
+      firstEnteredAt: firstEnteredAt(),
+      unreadOf: (ref, type) => {
+        const sourceId = type === 'group' ? grpSeenId(ref) : chSeenId(ref);
+        const msgs = type === 'group' ? this.getGroupMessages(ref) : channelMessages(this.deps.store, ref);
+        return spaceBadge(sourceId, msgs, this.myPubkey ?? undefined, firstEnteredAt());
+      },
       nowMs: Date.now(),
     });
   }
@@ -5476,6 +5499,7 @@ export class AppRuntime {
       postRules: this.postRules,
       postingGuidelines: this.postingGuidelines,
       communityName: this.activeCommunity?.name ?? null,
+      communityCid: this.activeCid ?? null,
       reasons: this.reasons,
       ranking: this.ranking,
       allowVoice: this.enrolled && this.cachedLimits()?.allowVoice === true,
@@ -5537,6 +5561,7 @@ export class AppRuntime {
       postRules: this.postRules,
       postingGuidelines: this.postingGuidelines,
       communityName: this.activeCommunity?.name ?? null,
+      communityCid: this.activeCid ?? null,
       reasons: this.reasons,
       ranking: this.ranking,
       allowVoice: false,
@@ -10386,6 +10411,11 @@ export class AppRuntime {
     // attribute blind posts while the relay stays blind, keyed to the ACTIVE community.
     await this.swapActiveStore();
     await this.loadWorkspaceState();
+    // Point 1/6/7: THIS is the member's first-ever entry into this community (first-run enrollment
+    // OR an add-mode join). Stamp it now — loadWorkspaceState above already pointed communityEntry at
+    // this (slot, cid) — so MainScreen lands on Updates, the welcome countdown starts, and pre-join
+    // history stays out of the space unread counts.
+    recordEntry(Math.floor(Date.now() / 1000));
     // The unlock PIN is device-wide, not per-community. Only set it on the FIRST enrollment;
     // joining an ADDITIONAL community (add mode) must never reset the PIN the user already has.
     //

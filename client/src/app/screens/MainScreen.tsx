@@ -59,6 +59,7 @@ import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {useTabSwipe} from '../../ui/useTabSwipe';
 import {dockDefaultTab, setDockDefaultTab} from '../dockPrefs';
 import {feedSortPref, setFeedSortPref} from '../feedSortPrefs';
+import {firstEnteredAt, wasFirstEntry} from '../communityEntry';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET, resolveReactionPalette} from '../../channels/spaceRules';
@@ -119,7 +120,7 @@ import {
   ensureReadStateLoaded,
   markSeen,
   lastSeen,
-  unreadCount,
+  spaceBadge,
   chSeenId,
   grpSeenId,
   dmSeenId,
@@ -478,6 +479,8 @@ export interface MainScreenProps {
   postingGuidelines?: PostingGuidelines | null;
   /** The active community's display name, for the composer byline ("Posting to <b>{name}</b>"). */
   communityName?: string | null;
+  /** The active community id — a change means a community switch; a fresh join lands on Updates. */
+  communityCid?: string | null;
   /** Organizer-tuned Rising ranking parameters (feed "Rising" sort). */
   ranking?: RankingConfig;
 
@@ -777,6 +780,7 @@ export function MainScreen({
   postRules = DEFAULT_POST_RULES,
   postingGuidelines = null,
   communityName = null,
+  communityCid = null,
   ranking = DEFAULT_RANKING,
   groups = [],
   relaySupportsNip29 = false,
@@ -855,7 +859,10 @@ export function MainScreen({
   // BottomDock/dockPrefs). The prefs mirror is eager-loaded during loadWorkspaceState (splash-
   // gated), so this lazy initializer reads the hydrated value on first mount; a fresh install
   // (or tests with empty storage) falls back to 'feed'.
-  const [tab, setTab] = useState<Tab>(() => dockDefaultTab());
+  // First-ever entry into a community lands on Updates — the only time Stiq overrides the member's
+  // last tab (Point 1); every later launch/switch restores whatever they left on. communityEntry is
+  // eager-loaded in loadWorkspaceState, so this synchronous read is accurate at mount.
+  const [tab, setTab] = useState<Tab>(() => (wasFirstEntry() ? 'log' : dockDefaultTab()));
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
   // FIX 2 (tab-switch scroll restore), post-Phase 4.1: the tab bodies now stay MOUNTED across dock
@@ -1142,9 +1149,12 @@ export function MainScreen({
   const [readVersion, setReadVersion] = useState(0);
   useEffect(() => { void ensureReadStateLoaded().then(() => setReadVersion(v => v + 1)); }, []);
   // Mark a source seen up to its newest message, then refresh the unread badges if it advanced.
+  // The watermark is floored at the community's first-entry timestamp (Point 7) so opening a space
+  // clears its "1" newcomer nudge even when it has no messages yet (newest = 0).
   const markSourceSeen = useCallback((sourceId: string, msgs: Event[]): void => {
     const newest = msgs.reduce((max, m) => (m.created_at > max ? m.created_at : max), 0);
-    if (newest > 0) void markSeen(sourceId, newest).then(adv => { if (adv) setReadVersion(v => v + 1); });
+    const to = Math.max(newest, firstEnteredAt());
+    if (to > 0) void markSeen(sourceId, to).then(adv => { if (adv) setReadVersion(v => v + 1); });
   }, []);
   // Groups (NIP-29): open group view; subscribes to the group's scoped events while mounted.
   const [openGroupId, setOpenGroupId] = useState<string | null>(null);
@@ -2531,6 +2541,18 @@ export function MainScreen({
   useEffect(() => {
     setDockDefaultTab(tab);
   }, [tab]);
+
+  // Point 1 on a SWITCH: MainScreen stays mounted across community switches, so the mount
+  // initializer above can't catch a fresh join reached from inside the app (add-mode). When the
+  // active community changes to one whose first entry was just recorded, jump to Updates once; a
+  // normal return-switch (wasFirstEntry() false) leaves the current tab untouched.
+  const firstEntryCidRef = useRef(communityCid);
+  useEffect(() => {
+    if (communityCid && communityCid !== firstEntryCidRef.current) {
+      firstEntryCidRef.current = communityCid;
+      if (wasFirstEntry()) setTab('log');
+    }
+  }, [communityCid]);
 
   // ── Android hardware BACK ────────────────────────────────────────────────────
   // MainScreen's own level of the app-wide back contract (ui/back.tsx): ONE action registered at
@@ -4409,7 +4431,10 @@ const ChannelList = React.memo(function ChannelList({
       name: c.name,
       preview: text || c.about || '',
       lastAt: at,
-      unread: unreadCount(chSeenId(c.id), msgs, me),
+      // Point 7: floor-clamp to firstEnteredAt() (hides pre-join history) + show a "1" nudge for a
+      // not-yet-opened space on first entry. firstEnteredAt() is 0 for an established member → the
+      // plain unread count, unchanged.
+      unread: spaceBadge(chSeenId(c.id), msgs, me, firstEnteredAt()),
       badge: section === 'run' ? 'OWNER' : undefined,
       gradient: c.gradient,
       onPress: () => onOpenChannel(c.id),
@@ -4437,7 +4462,7 @@ const ChannelList = React.memo(function ChannelList({
       // burying at lastAt 0 below every old row (on-device: an admin's new private channels were
       // invisible in All without deep scrolling).
       lastAt: at || (state?.metaAt ?? 0),
-      unread: unreadCount(grpSeenId(g.id), msgs, me),
+      unread: spaceBadge(grpSeenId(g.id), msgs, me, firstEnteredAt()),
       badge: section === 'run' ? 'ADMIN' : undefined,
       gradient: state?.gradient ?? null,
       onPress: () => onOpenGroup(g.id),
