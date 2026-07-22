@@ -128,7 +128,7 @@ describe('BlindSigner content sealing + round-trip', () => {
     setActiveCommunityKey(communityKey);
     const epochKey = mintContentKey();
     setContentEpochKey(7, epochKey);
-    const signer = new BlindSigner(deps, await walletWith(2));
+    const signer = new BlindSigner(deps, await walletWith(2), undefined, () => true);
 
     const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'members only'});
     expect(isBlindPost(ev)).toBe(true);
@@ -144,7 +144,7 @@ describe('BlindSigner content sealing + round-trip', () => {
   it('reports LOCKED (never ciphertext) when the epoch is not unlocked', async () => {
     setActiveCommunityKey(communityKey);
     setContentEpochKey(7, mintContentKey());
-    const signer = new BlindSigner(deps, await walletWith(2));
+    const signer = new BlindSigner(deps, await walletWith(2), undefined, () => true);
     const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'secret'});
 
     // Simulate another device / a member who hasn't unlocked epoch 7.
@@ -161,7 +161,7 @@ describe('BlindSigner content sealing + round-trip', () => {
   it('a wrong epoch key cannot decrypt (reported locked, not garbage)', async () => {
     setActiveCommunityKey(communityKey);
     setContentEpochKey(7, mintContentKey());
-    const signer = new BlindSigner(deps, await walletWith(2));
+    const signer = new BlindSigner(deps, await walletWith(2), undefined, () => true);
     const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'secret'});
 
     clearActiveContentKeys();
@@ -197,6 +197,12 @@ describe('BlindSigner content sealing + round-trip', () => {
 // write key silently posted PLAINTEXT — a body leak with no warning. The sealRequired hook makes
 // that fail closed; the caller's durable pipeline (which already handles BlindTokensExhausted)
 // queues the write and retries once the runtime provisions the key.
+//
+// 2026-07-22 incident: the INVERSE bug — sealing was keyed on merely HOLDING a write key, not on
+// whether the community currently REQUIRES sealing. A relay that turned content_encryption back off
+// (while a device still had a cached epoch key from when it was on) kept sealing new posts anyway,
+// rendering them permanently gray "locked" bars for members who never provisioned that epoch. The
+// tests below pin the correct gate: sealing needs BOTH sealRequired() AND a loaded write key.
 describe('BlindSigner fail-closed sealing (sealRequired)', () => {
   afterEach(() => {
     setActiveCommunityKey(null);
@@ -234,6 +240,34 @@ describe('BlindSigner fail-closed sealing (sealRequired)', () => {
     const absent = new BlindSigner(deps, await walletWith(2));
     const ev2 = await absent.sign({kind: 1, created_at: 0, tags: [], content: 'plain ok 2'});
     expect(ev2.content).toBe('plain ok 2');
+  });
+
+  it('never seals from key presence alone: flag OFF + a loaded write key still publishes plaintext', async () => {
+    // The exact 2026-07-22 shape: a device holds a perfectly good epoch key (e.g. left over from
+    // when the relay required sealing) but the relay's live flag is now OFF.
+    setActiveCommunityKey(communityKey);
+    setContentEpochKey(9, mintContentKey());
+    const signer = new BlindSigner(deps, await walletWith(2), undefined, () => false);
+    const ev = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'never sealed'});
+    expect(isSealedContent(ev)).toBe(false);
+    expect(ev.content).toBe('never sealed');
+    expect(ev.tags.some(t => t[0] === 'encrypted')).toBe(false);
+    expect(ev.tags.some(t => t[0] === 'ke')).toBe(false);
+  });
+
+  it('consults sealRequired fresh on every sign(): flipping the flag OFF mid-session stops sealing the very next post', async () => {
+    setActiveCommunityKey(communityKey);
+    setContentEpochKey(3, mintContentKey());
+    let flag = true; // simulates the live relay-caps flag, re-negotiated on reconnect
+    const signer = new BlindSigner(deps, await walletWith(3), undefined, () => flag);
+
+    const sealedEv = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'first, sealed'});
+    expect(isSealedContent(sealedEv)).toBe(true);
+
+    flag = false; // relay flips content_encryption off (or the epoch is un-announced)
+    const plainEv = await signer.sign({kind: 1, created_at: 0, tags: [], content: 'second, plaintext'});
+    expect(isSealedContent(plainEv)).toBe(false);
+    expect(plainEv.content).toBe('second, plaintext');
   });
 });
 
