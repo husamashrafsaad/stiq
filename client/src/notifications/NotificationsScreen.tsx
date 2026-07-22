@@ -30,6 +30,7 @@ import {relTimeShort} from '../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../util/npub';
 import {GradientAvatar, type AvatarShape} from '../ui/GradientAvatar';
 import {Icon} from '../ui/icons';
+import {EmptyState} from '../ui/EmptyState';
 import type {Channel} from '../channels/channels';
 import type {NavTarget, NotifItem, NotifKind} from './notifications';
 import {DEFAULT_PREFS, type NotificationPrefs, type PostType} from './prefs';
@@ -335,15 +336,11 @@ export function NotificationsScreen({
             </View>
 
             {sections.length === 0 ? (
-              <View style={s.empty}>
-                <View style={[s.emptyBadge, {backgroundColor: c.surface, borderColor: c.border}]}>
-                  <Icon name="🔔" size={22} />
-                </View>
-                <Text style={[s.emptyTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>You're all caught up</Text>
-                <Text style={[s.emptySub, {color: c.textMuted}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                  Nothing new in this filter right now.
-                </Text>
-              </View>
+              <EmptyState
+                icon="🔔"
+                title="You're all caught up"
+                subtitle="Nothing new in this filter right now."
+              />
             ) : (
               // Virtualized (the snapshot can be 100 rows of SVG avatars — mounting them all
               // synchronously inside the Modal's slide-in is what made opening the center janky).
@@ -865,19 +862,6 @@ const s = StyleSheet.create({
   meta: {alignItems: 'flex-end', gap: 7, paddingTop: 2},
   time: {fontSize: 12},
   unreadDot: {width: 8, height: 8, borderRadius: 4},
-
-  // ── Empty state ──
-  empty: {alignItems: 'center', gap: 10, paddingVertical: 80, paddingHorizontal: 40},
-  emptyBadge: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    borderWidth: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  emptyTitle: {fontSize: 15, fontWeight: weight.semibold},
-  emptySub: {fontSize: 13, lineHeight: 19, textAlign: 'center'},
 
   // ── Settings pane (unchanged) ──
   row: {

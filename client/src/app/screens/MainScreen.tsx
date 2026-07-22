@@ -57,6 +57,7 @@ import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
+import {EmptyState} from '../../ui/EmptyState';
 import {useTabSwipe} from '../../ui/useTabSwipe';
 import {dockDefaultTab, setDockDefaultTab} from '../dockPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
@@ -3702,6 +3703,8 @@ export function MainScreen({
               if (conv) void markSeen(dmSeenId(peer), conv.lastAt).then(adv => { if (adv) setReadVersion(v => v + 1); });
               setOpenPeer(peer);
             }}
+            onNewChannel={() => setShowCreateChannel(true)}
+            onNewDm={() => setShowNewMessage(true)}
             onGetProfile={onGetProfile}
             onScroll={e => { channelsScrollYRef.current = e.nativeEvent.contentOffset.y; }}
             restoreOffset={channelsScrollYRef.current}
@@ -4346,6 +4349,8 @@ const ChannelList = React.memo(function ChannelList({
   onOpenChannel,
   onOpenGroup,
   onOpenDm,
+  onNewChannel,
+  onNewDm,
   onGetProfile,
   onScroll,
   restoreOffset,
@@ -4368,6 +4373,9 @@ const ChannelList = React.memo(function ChannelList({
   onOpenChannel: (id: string) => void;
   onOpenGroup: (id: string) => void;
   onOpenDm: (peer: string) => void;
+  /** Empty-state primary actions — open the create-channel / new-message flows. */
+  onNewChannel?: () => void;
+  onNewDm?: () => void;
   onGetProfile?: (pubkey: string) => {name?: string; gradient?: GradientSpec | null} | null;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
   /** Tab-switch scroll restore (FIX 2): offset (px) to jump back to, ONCE, the first time this
@@ -4554,12 +4562,20 @@ const ChannelList = React.memo(function ChannelList({
   }, [restoreOffset]);
 
   if (items.length === 0) {
-    return (
-      <View style={styles.empty}>
-        <Text style={styles.emptyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-          {filter === 'dms' ? 'No direct messages yet.' : 'No channels yet. Tap + New to create one.'}
-        </Text>
-      </View>
+    return filter === 'dms' ? (
+      <EmptyState
+        icon="✏️"
+        title="No direct messages yet"
+        subtitle="Reach someone privately from their profile, or start a new message."
+        action={onNewDm ? {label: 'New message', onPress: onNewDm} : undefined}
+      />
+    ) : (
+      <EmptyState
+        icon="🌐"
+        title="No channels yet"
+        subtitle="Channels are spaces your community can follow. Create the first one."
+        action={onNewChannel ? {label: '+ New channel', onPress: onNewChannel} : undefined}
+      />
     );
   }
 
@@ -5003,8 +5019,6 @@ const styles = StyleSheet.create({
   channelFilterTextActive: {color: colors.onAccent},
   // Tail so the channel list's last row clears the floating bottom nav dock.
   channelListContent: {paddingBottom: BOTTOM_DOCK_CLEARANCE},
-  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
-  emptyText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
 
   // Profile overlay
   profileOverlay: {
