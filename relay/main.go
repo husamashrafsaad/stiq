@@ -72,7 +72,10 @@ func main() {
 	// SIGHUP hot-reload: re-reads config.json and atomically swaps the mutable fields.
 	//
 	// Reloaded via SIGHUP (send `kill -HUP <pid>` or `systemctl reload stiq-relay`):
-	//   - organizer_pubkeys   — updates the organizer exemption set + ConfigHolder
+	//   - organizer_pubkeys      — updates the organizer exemption set + ConfigHolder
+	//   - private_group_read_auth — flips NIP-29 private-group read enforcement on/off; ON requires
+	//     clients to speak NIP-42 AUTH (none currently do), so the relay logs a loud warning on every
+	//     reload where this is true (see relayapp.warnIfPrivateGroupReadAuthEnabled)
 	//
 	// Reloaded live (no restart/SIGHUP needed — organizer republishes kind-30078 events):
 	//   - rate limits         — per-user daily/weekly/monthly caps, global DM cap

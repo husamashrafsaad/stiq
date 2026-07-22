@@ -477,6 +477,25 @@ export const StiqDom = {
 export type StiqDomValue = (typeof StiqDom)[keyof typeof StiqDom];
 
 /**
+ * Machine-readable draw-failure codes. `StaleBlindKey` rides the organizer's 9025 error reply as an
+ * additive `code` field next to the human `error` string (issuer/mailbox.mjs — see
+ * CLIENT_C5_FINGERPRINT_CONTRACT.md "Draw error code contract"); it means the batch was blinded under
+ * a key that is NOT the organizer's current signing key for the requested purpose (the RSASP1
+ * "signature representative out of range" family — the 2026-07-21 wrong-key incident). The other two
+ * are CLIENT-detected twins of the same condition: `UnblindFailed` when the organizer's signatures
+ * don't verify under the key we blinded with (the organizer holds the right key, we don't), and
+ * `MisProvisioned` when the C5 gate refuses to draw at all because the purpose key is absent. All
+ * three share one remedy: re-fetch `stiq:token-keys`, rebuild the purpose keys, retry the draw once
+ * (AppRuntime's healed-draw path).
+ */
+export const DrawErrorCode = {
+  StaleBlindKey: 'stale-blind-key',
+  UnblindFailed: 'unblind-failed',
+  MisProvisioned: 'mis-provisioned',
+} as const;
+export type DrawErrorCodeValue = (typeof DrawErrorCode)[keyof typeof DrawErrorCode];
+
+/**
  * Kind of the member-signed reader-auth (censorable reads, #4) that rides INSIDE the NIP-44 read-draw
  * payload — NEVER published to the relay as its own event. Must equal the organizer's
  * `KIND_READ_AUTH` verbatim (issuer/organizer-server.mjs:294) or the organizer can't recover the

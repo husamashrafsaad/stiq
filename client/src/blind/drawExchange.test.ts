@@ -5,7 +5,15 @@ import {RSABSSA} from '@cloudflare/blindrsa-ts';
 import {bytesToBase64, base64ToBytes} from '../util/base64';
 import {sha256Hex} from '../util/hash';
 import {utf8ToBytes} from '@noble/hashes/utils.js';
-import {runTokenDraw, resumeTokenDraw, KIND_DRAW_REQUEST, KIND_DRAW_RESPONSE, type DrawMarker} from './drawExchange';
+import {
+  runTokenDraw,
+  resumeTokenDraw,
+  isStaleKeyDrawFailure,
+  KIND_DRAW_REQUEST,
+  KIND_DRAW_RESPONSE,
+  type DrawMarker,
+} from './drawExchange';
+import {DrawErrorCode} from '../contracts';
 import {CAPS_SCHEMA_ERROR_CODES} from '../nostr/capabilities';
 import {countLeadingZeroBits} from '../dm/nip13';
 import {MockBlindRsa} from '../onboarding/blindrsa';
@@ -65,7 +73,7 @@ function craftResponse(orgSk: Uint8Array, request: any, firstSigByte = 100) {
 }
 
 /** Craft an organizer error/cap response (an over-quota rejection) addressed to the reply key. */
-function craftErrorResponse(orgSk: Uint8Array, request: any, body: {error: string; cap?: number}) {
+function craftErrorResponse(orgSk: Uint8Array, request: any, body: {error: string; cap?: number; code?: string}) {
   const reqConvKey = nip44.utils.getConversationKey(orgSk, request.pubkey);
   const payload = JSON.parse(nip44.decrypt(request.content, reqConvKey)) as {replyPubkey: string};
   const respConvKey = nip44.utils.getConversationKey(orgSk, payload.replyPubkey);
@@ -627,7 +635,7 @@ describe('runTokenDraw — token domain separation (#3/#4/#29)', () => {
       powDifficulty: 0,
       timeoutMs: 5_000,
     });
-    expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite'});
+    expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite', code: 'mis-provisioned'});
     expect(rec.blindedUnder).toEqual([]); // nothing was blinded under the enroll/posting key
   });
 
@@ -865,7 +873,7 @@ describe('runTokenDraw — token domain separation (#3/#4/#29)', () => {
         powDifficulty: 0,
         timeoutMs: 5_000,
       });
-      expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite'});
+      expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite', code: 'mis-provisioned'});
       expect(rec.blindedUnder).toEqual([]); // nothing was blinded under the enroll/post key
     });
 
@@ -929,7 +937,7 @@ describe('runTokenDraw — token domain separation (#3/#4/#29)', () => {
         powDifficulty: 0,
         timeoutMs: 5_000,
       });
-      expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite'});
+      expect(result).toEqual({ok: false, error: 'community mis-provisioned — update your invite', code: 'mis-provisioned'});
       expect(rec.blindedUnder).toEqual([]); // nothing was blinded under the enroll key
     });
   });
@@ -1256,4 +1264,120 @@ describe('F10 durable draw staging: resumeTokenDraw', () => {
       }
     }
   }, 20000);
+});
+
+// The 2026-07-21 wrong-key incident contract: an organizer that can't sign a batch because the
+// client blinded under a stale/wrong key returns code:'stale-blind-key' next to its error string;
+// a client whose unblind fails (the SILENT half of the same condition) self-classifies
+// 'unblind-failed'; and isStaleKeyDrawFailure is the single classifier the runtime's healed-draw
+// path keys its token-keys re-sync + one retry on — including the legacy-prose fallback for an
+// organizer that predates the code field.
+describe('stale-key draw classification (2026-07-21 incident)', () => {
+  it("threads the organizer's code:'stale-blind-key' through to the DrawResult", async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 1,
+      count: 2,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {subId, request} = readSent(socket);
+    socket.emitEvent(
+      subId,
+      craftErrorResponse(org.sk, request, {
+        error: 'could not sign token batch: signature representative out of range',
+        code: 'stale-blind-key',
+      }),
+    );
+    const result = await resultP;
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe(DrawErrorCode.StaleBlindKey);
+      expect(result.timedOut).toBeFalsy(); // fatal, not a retry loop — the OLD bug spun here forever
+    }
+    expect(isStaleKeyDrawFailure(result)).toBe(true);
+  });
+
+  it('legacy organizer (no code field): the prose "signature representative out of range" still classifies', async () => {
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: community(org.pub),
+      blindRsa: new MockBlindRsa(),
+      credential,
+      epoch: 1,
+      count: 2,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {subId, request} = readSent(socket);
+    socket.emitEvent(
+      subId,
+      craftErrorResponse(org.sk, request, {error: 'signature representative out of range'}),
+    );
+    const result = await resultP;
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBeUndefined();
+    expect(isStaleKeyDrawFailure(result)).toBe(true);
+  });
+
+  it("a client-side unblind failure classifies as code:'unblind-failed' (the silent wrong-key half)", async () => {
+    // The organizer answered with well-formed signatures, but they don't verify under the key WE
+    // blinded with — exactly what a wrong-modulus blind produces about half the time. Before the
+    // incident fix this surfaced as an opaque fatal error no self-heal could key on.
+    class UnblindThrows extends MockBlindRsa {
+      override async finalize(): Promise<Uint8Array> {
+        throw new Error('PSS verification failed');
+      }
+    }
+    const org = organizer();
+    const socket = new FakeRelaySocket();
+    const resultP = runTokenDraw({
+      connect: () => socket,
+      attempts: 1,
+      community: community(org.pub),
+      blindRsa: new UnblindThrows(),
+      credential,
+      epoch: 1,
+      count: 2,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+    await tick();
+    socket.simulateOpen();
+    await tick();
+    const {subId, request} = readSent(socket);
+    socket.emitEvent(subId, craftResponse(org.sk, request).event);
+    const result = await resultP;
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe(DrawErrorCode.UnblindFailed);
+      expect(result.error).toContain('could not unblind tokens');
+    }
+    expect(isStaleKeyDrawFailure(result)).toBe(true);
+  });
+
+  it('does NOT classify unrelated fatal errors or successes as stale-key', async () => {
+    expect(isStaleKeyDrawFailure({ok: true, tokens: []})).toBe(false);
+    expect(isStaleKeyDrawFailure({ok: false, error: 'invalid membership credential'})).toBe(false);
+    expect(isStaleKeyDrawFailure({ok: false, error: 'the organizer did not respond in time', timedOut: true})).toBe(false);
+    // The C5 gates' mis-provision code IS the family (same remedy: re-sync keys, retry once).
+    expect(
+      isStaleKeyDrawFailure({ok: false, error: 'community mis-provisioned — update your invite', code: 'mis-provisioned'}),
+    ).toBe(true);
+  });
 });

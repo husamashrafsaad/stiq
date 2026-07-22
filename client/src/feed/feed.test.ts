@@ -2,6 +2,7 @@ import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {buildFeed, toFeedItem, itemsWithTag} from './feed';
 import {InMemoryEventStore} from '../nostr/store';
+import {setEpochUnlockUnavailable, clearEpochUnlockDisplay} from '../blind/unlockState';
 
 function post(id: string, createdAt: number, tags: string[][] = []): Event {
   return {id, pubkey: 'a'.repeat(64), created_at: createdAt, kind: 1, tags, content: id, sig: 's'};
@@ -102,5 +103,102 @@ describe('feed view-model', () => {
     // Wire-safety invariant: the underlying events carry no sortAt after the build.
     expect('sortAt' in a).toBe(false);
     expect('sortAt' in b).toBe(false);
+  });
+});
+
+// Members-only sealed bodies through the feed view-model (invisible auto-unlock): a sealed post's
+// body/media must be WITHHELD while locked (never ciphertext), carry the epoch the runtime's
+// background unlock needs, and resolve to plaintext once the epoch key lands.
+describe('toFeedItem sealed-content lock flow', () => {
+  // Isolated import so this block owns the epoch-key module state it mutates.
+  const {mintContentKey, setContentEpochKey, clearActiveContentKeys} = require('../blind/contentKey') as typeof import('../blind/contentKey');
+  const {encryptForSpace} = require('../channels/groupCrypto') as typeof import('../channels/groupCrypto');
+
+  afterEach(() => clearActiveContentKeys());
+
+  function sealedPost(key: Uint8Array, epoch: number, body: string): Event {
+    return {
+      id: 'sealed-1',
+      pubkey: 'b'.repeat(64),
+      created_at: 50,
+      kind: 1,
+      // A real sealed post is a BLIND post (token) + the nip44 marker + its `ke` epoch tag.
+      tags: [['stiq_token', 'AA'], ['stiq_sig', 'BB'], ['encrypted', 'nip44'], ['ke', String(epoch)]],
+      content: encryptForSpace(body, key),
+      sig: 's',
+    };
+  }
+
+  it('locked: withholds body + media, sets locked/lockedEpoch, never leaks ciphertext', () => {
+    const key = mintContentKey();
+    const ev = sealedPost(key, 3, 'secret body https://example.com/x.png');
+    // Epoch 3 NOT unlocked on this device.
+    const item = toFeedItem(ev);
+    expect(item.locked).toBe(true);
+    expect(item.lockedEpoch).toBe(3);
+    expect(item.content).toBe('');
+    expect(item.imageUrl).toBeUndefined();
+    expect(item.voice).toBeUndefined();
+  });
+
+  it('unlocked: the same event resolves to plaintext with no lock flags', () => {
+    const key = mintContentKey();
+    const ev = sealedPost(key, 3, 'secret body');
+    setContentEpochKey(3, key);
+    const item = toFeedItem(ev);
+    expect(item.locked).toBeUndefined();
+    expect(item.lockedEpoch).toBeUndefined();
+    expect(item.content).toBe('secret body');
+  });
+
+  it('a sealed post with a stripped/malformed ke tag is locked with NO lockedEpoch (nothing to unlock)', () => {
+    const key = mintContentKey();
+    const ev = sealedPost(key, 3, 'secret');
+    ev.tags = ev.tags.filter(t => t[0] !== 'ke');
+    const item = toFeedItem(ev);
+    expect(item.locked).toBe(true);
+    expect(item.lockedEpoch).toBeUndefined();
+    expect(item.content).toBe('');
+  });
+});
+
+// PostCard is React.memo'd on the CACHED FeedItem's identity (buildFeed → scoreFeedItem → _itemCache),
+// so the pending→terminal (unlockUnavailable) flip driven by AppRuntime.noteLockedEpochs/markEpochTerminal
+// must change the cache key (2026-07-22 fix: the terminal state added there is the SAME 'Lx' bit this
+// key already carried for a plain organizer refusal) — otherwise the card would never repaint off a
+// stable item reference even though isEpochUnlockUnavailable flipped underneath it.
+describe('buildFeed item-cache key vs auto-unlock terminal state ("L" vs "Lx")', () => {
+  afterEach(() => clearEpochUnlockDisplay());
+
+  it('a still-locked item gets a NEW object identity when its epoch flips pending -> unavailable', () => {
+    const store = new InMemoryEventStore();
+    const ev: Event = {
+      id: 'sealed-locked-1',
+      pubkey: 'c'.repeat(64),
+      created_at: 10,
+      kind: 1,
+      tags: [['stiq_token', 'AA'], ['stiq_sig', 'BB'], ['encrypted', 'nip44'], ['ke', '7']],
+      content: 'ciphertext-not-decryptable-in-this-test',
+      sig: 's',
+    };
+    store.save(ev);
+
+    const before = buildFeed(store).items.find(i => i.id === ev.id)!;
+    expect(before.locked).toBe(true);
+    expect(before.lockedEpoch).toBe(7);
+
+    // Same underlying event, same store, same build inputs — a cache HIT would return the identical
+    // object were it not for the lock-state bit in the key.
+    const stillPending = buildFeed(store).items.find(i => i.id === ev.id)!;
+    expect(stillPending).toBe(before); // nothing changed yet -> cache hit, same reference
+
+    setEpochUnlockUnavailable(7, true); // AppRuntime.markEpochTerminal's render-facing flip
+    const afterTerminal = buildFeed(store).items.find(i => i.id === ev.id)!;
+    expect(afterTerminal).not.toBe(before); // key bumped 'L' -> 'Lx' -> new object -> PostCard repaints
+
+    // And it flips back to a fresh identity again on revival (reviveStuckEpochUnlocks/retryEpochUnlock).
+    setEpochUnlockUnavailable(7, false);
+    const afterRevive = buildFeed(store).items.find(i => i.id === ev.id)!;
+    expect(afterRevive).not.toBe(afterTerminal);
   });
 });

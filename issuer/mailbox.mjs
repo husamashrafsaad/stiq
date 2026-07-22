@@ -162,6 +162,27 @@ export function clampHighWater(createdAt, nowSec) {
   return createdAt > nowSec + HIGHWATER_SKEW_SECONDS ? nowSec : createdAt;
 }
 
+// ── Unanswered-request log lines (2026-07-22 incident) ────────────────────────────────
+// Prod showed 4 answered content-epoch unlocks against 11 sealed posts, with nothing in the log
+// explaining the gap: a dropped (policy: dropInvalid) or shed (concurrency cap) request left zero
+// trace of WHY it never got a reply. Both lines are pure + exported (mirrors isOnionRelayUrl below)
+// so the reason string is unit-tested directly, without standing up a real relay/socket.
+
+/**
+ * Log line for an unlock request the mailbox answers with silence (drop-eligible per the
+ * dropInvalid policy — see contentEpochKeys.mjs's unlockEpoch, which always pairs `drop:true` with a
+ * `body.error` explaining the refusal: bad/unknown epoch, missing/malformed/invalid read-token, etc).
+ */
+export function describeDroppedUnlock(body) {
+  return 'dropped unlock request (no response sent): ' + (body?.error || 'unknown reason');
+}
+
+/** Log line for ANY mailbox request (enroll/draw/unlock) shed under the concurrency cap — names the
+ * request kind so an unlock-specific shed burst is distinguishable from an enroll/draw one. */
+export function describeShedRequest(kind, maxConc) {
+  return 'shed mailbox request kind=' + kind + ' (at concurrency cap ' + maxConc + ')';
+}
+
 // Route .onion through Tor's SOCKS proxy; reach a direct ws (e.g. an SSH tunnel to the relay's
 // localhost port) without it, so a Tor-less dashboard host can still service the mailbox. The
 // transport is chosen purely from the URL — pure + exported so the branch (previously inline and
@@ -203,6 +224,7 @@ function leadingZeroBits(idHex) {
  *   excess requests are shed (unanswered) so a burst can't pile up unbounded work on the event loop
  * @param {string} [o.socks]            socks proxy URL (default socks5h://127.0.0.1:9050)
  * @param {(msg:string)=>void} [o.log]
+ * @param {()=>void} [o.onOpen]         called on every successful (re)connect, including the first
  * @returns {Promise<{stop:()=>void}>}
  */
 export async function startMailbox(o) {
@@ -325,10 +347,10 @@ export async function startMailbox(o) {
   // credential + a batch of blinded tokens; o.drawTokens verifies the credential, enforces the
   // per-credential/per-epoch quota, and blind-signs the batch — all without learning the npub.
   async function handleDraw(ws, ev) {
-    let replyPubkey;
+    let replyPubkey, payload;
     try {
       const convKey = ntNip44.utils.getConversationKey(o.organizerSk, ev.pubkey);
-      const payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
+      payload = JSON.parse(ntNip44.decrypt(ev.content, convKey));
       replyPubkey = payload.replyPubkey;
       // {sigs?} | {error?, cap?} | {drop?}. `drop` marks an unauthenticated/malformed request the
       // policy says to answer with silence — strip it and send NOTHING, so a credential-less flood
@@ -339,6 +361,11 @@ export async function startMailbox(o) {
       if (body.sigs) log('drew ' + body.sigs.length + ' tokens for epoch ' + payload.epoch);
     } catch (e) {
       if (e?.mailboxDelivery) throw e;
+      // o.drawTokens (organizer-server.mjs's drawTokensForMember) classifies + logs its own [draw-fail]
+      // line with purpose+fingerprint for every rejection it RETURNS. This catch only fires for a
+      // failure that escaped that classification entirely (a thrown exception, not a returned {error}
+      // shape) — still worth a grep-able line, even without a fingerprint at this layer.
+      console.error(`[draw-fail] purpose=${payload?.purpose ?? 'unknown'} fp=n/a err=${e?.message || e}`);
       if (replyPubkey) await sendResponse(ws, replyPubkey, {error: e?.message || 'draw failed'}, KIND_DRAW_RESPONSE);
       log('draw error: ' + (e?.message || e));
     }
@@ -358,7 +385,7 @@ export async function startMailbox(o) {
       // to answer with silence — strip it and send NOTHING, so a junk-9026 flood can't force a mined +
       // signed reply per request (mirrors handleDraw). `body` is the client-facing payload.
       const {drop, ...body} = (await o.unlockEpoch(payload)) || {};
-      if (drop) { log('dropped invalid unlock request (no response sent)'); return; }
+      if (drop) { log(describeDroppedUnlock(body)); return; }
       await sendResponse(ws, replyPubkey, body, KIND_UNLOCK_RESPONSE);
       if (body.key) log('unlocked content epoch ' + payload.epoch);
     } catch (e) {
@@ -413,6 +440,13 @@ export async function startMailbox(o) {
       const filter = {kinds, '#p': [o.organizerPub]};
       if (highWater > 0) filter.since = Math.max(0, highWater - SINCE_OVERLAP_SECONDS);
       socket.send(JSON.stringify(['REQ', subId, filter]));
+      // Fires on EVERY open, including the first — a caller (organizer-server.mjs) uses this to
+      // re-broadcast its own fleet-sync config docs on reconnect, not just at startup, so a Tor
+      // hiccup can't leave the fleet stuck on stale keys/epoch until the next periodic timer tick.
+      // Guarded: a hook error must never take the mailbox connection down.
+      if (typeof o.onOpen === 'function') {
+        try { o.onOpen(); } catch (e) { log('onOpen hook error: ' + (e?.message || e)); }
+      }
     });
     socket.on('message', data => {
       let msg;
@@ -430,7 +464,7 @@ export async function startMailbox(o) {
       // processed once capacity frees (marking it seen here would dedupe the retry away forever).
       const maxConc = o.maxConcurrent ? o.maxConcurrent() : 0;
       if (maxConc > 0 && inFlight >= maxConc) {
-        log('shed mailbox request (at concurrency cap ' + maxConc + ')');
+        log(describeShedRequest(ev.kind, maxConc));
         return;
       }
       // Dedupe BEFORE decrypt/PoW: stale replays (from the overlap window or a since-less relay)

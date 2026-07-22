@@ -11,8 +11,10 @@ import {
 } from './modlog';
 import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
 import {newTokenKeypair} from '../blind/holderProof';
-import {mintGroupKey} from '../channels/groupCrypto';
+import {mintGroupKey, encryptForSpace} from '../channels/groupCrypto';
 import {setActiveCommunityKey} from '../blind/communityKey';
+import {mintContentKey, setContentEpochKey, clearActiveContentKeys} from '../blind/contentKey';
+import {TAG_ENC, ENC_NIP44, TAG_KE} from '../blind/protocol';
 import type {Token} from '../blind/wallet';
 
 const modPub = getPublicKey(generateSecretKey());
@@ -452,5 +454,66 @@ describe('buildModLog — unattributable blind posts (anonymization enforcement)
     });
     store.save(ev);
     expect(buildModLog(store, mods).find(e => e.target === ev.id)).toBeUndefined();
+  });
+});
+
+// 2026-07-21 members-only invisible-unlock incident: a hidden post/comment can itself be SEALED
+// under a content epoch key (the blind feedSigner's content-encryption meter). targetContent must
+// never surface that ciphertext — a still-locked target logs '' and self-corrects once its epoch
+// unlocks, and (report.ts's own fix) a report published while locked never carried a snapshot to
+// fall back to in the first place.
+describe('buildModLog — sealed (locked) target content is never surfaced as ciphertext', () => {
+  // A community key is needed only for the unattributable-post test below (isUnattributedBlindPost
+  // defers without one) — harmless to have active for the plain moderator-hide test too.
+  const communityKey2 = mintGroupKey();
+  const {q: sealedSecret, Q: sealedPub} = newTokenKeypair();
+  const sealedToken: Token = {token: sealedPub, sig: Uint8Array.of(4), secret: sealedSecret};
+
+  beforeEach(() => setActiveCommunityKey(communityKey2));
+  afterEach(() => {
+    clearActiveContentKeys();
+    setActiveCommunityKey(null);
+  });
+
+  function sealedBlind(plaintext: string, epoch: number, key: Uint8Array): Event {
+    const ct = encryptForSpace(plaintext, key);
+    return assembleBlindEvent(
+      {kind: 1, created_at: 100, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, String(epoch)]], content: ct},
+      [sealedToken],
+      'attr',
+    );
+  }
+
+  it('a moderator hide on a still-locked sealed post logs \'\' — never the ciphertext — and the plaintext once unlocked', () => {
+    const key = mintContentKey();
+    const ev = sealedBlind('members-only removed body', 6, key);
+    const store = new InMemoryEventStore();
+    store.save(ev);
+    store.save(report(ev.id, 200, 'spam'));
+
+    const lockedEntry = buildModLog(store, mods).find(e => e.target === ev.id);
+    expect(lockedEntry).toBeDefined();
+    expect(lockedEntry?.targetContent).toBe('');
+    expect(lockedEntry?.targetContent).not.toContain(ev.content);
+
+    setContentEpochKey(6, key);
+    const unlockedEntry = buildModLog(store, mods).find(e => e.target === ev.id);
+    expect(unlockedEntry?.targetContent).toBe('members-only removed body');
+  });
+
+  it('an unattributable sealed blind post logs \'\' while locked, never the ciphertext', () => {
+    const key = mintContentKey();
+    const ev = sealedBlind('anonymous sealed spoof', 9, key);
+    const store = new InMemoryEventStore();
+    store.save(ev); // no valid attestation ('garbage' attr) → routed via the unattributable path
+
+    const lockedEntry = buildModLog(store, mods).find(e => e.target === ev.id);
+    expect(lockedEntry).toBeDefined();
+    expect(lockedEntry?.targetContent).toBe('');
+    expect(lockedEntry?.targetContent).not.toContain(ev.content);
+
+    setContentEpochKey(9, key);
+    const unlockedEntry = buildModLog(store, mods).find(e => e.target === ev.id);
+    expect(unlockedEntry?.targetContent).toBe('anonymous sealed spoof');
   });
 });

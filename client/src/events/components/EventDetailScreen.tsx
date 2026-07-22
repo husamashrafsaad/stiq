@@ -16,7 +16,7 @@
  * Internal state is confined to what the contract permits: the reminder editor's working value + its
  * shown/editing flip, the cover-image "loaded" flag, and the transient .ics "pending" flag.
  */
-import React, {useCallback, useId, useState} from 'react';
+import React, {useCallback, useState} from 'react';
 import {
   Image,
   SafeAreaView,
@@ -26,12 +26,12 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import Svg, {Defs, LinearGradient, RadialGradient, Rect, Stop} from 'react-native-svg';
 import {Press} from '../../ui/Press';
 import {colors, radius} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {GradientDot} from '../../ui/GradientDot';
-import {decodeGradient, normalizeHex, radialFocus, type GradientSpec} from '../../media/gradient';
+import {GradientRect} from '../../ui/GradientRect';
+import {decodeGradient, type GradientSpec} from '../../media/gradient';
 import {shortenNpub} from '../../util/npub';
 import {recurLabel, reminderLabel} from '../format';
 import {RichText} from '../../feed/components/RichText';
@@ -100,40 +100,28 @@ function recurDates(base: Date, recurrence: 'weekly' | 'monthly'): string {
   return out.join(' · ');
 }
 
-/** A rectangular gradient cover, drawn with the same react-native-svg idiom GradientAvatar uses. */
+/** A rectangular gradient cover. Delegates to the shared `ui/GradientRect` (onLayout-measured pixel
+ * `<Svg>`) rather than a `width="100%"` root Svg, which is flaky on Android react-native-svg 15 and
+ * only partially fills the cover. */
 function CoverGradient({spec}: {spec: GradientSpec}): React.JSX.Element {
-  const uid = useId().replace(/[^a-zA-Z0-9_]/g, '');
-  const gid = `evcover${uid}`;
-  const list = (spec.stops.length ? spec.stops : FALLBACK_COVER.stops).map(normalizeHex);
-  const stops = list.map((color, i) => (
-    <Stop key={`${color}-${i}`} offset={list.length <= 1 ? 0 : i / (list.length - 1)} stopColor={color} />
-  ));
-  // Linear axis from the CSS-style angle (0° = up, clockwise), in objectBoundingBox units.
-  const rad = ((spec.angle ?? 135) * Math.PI) / 180;
-  const dx = Math.sin(rad);
-  const dy = -Math.cos(rad);
-  const focus = radialFocus(spec.angle);
   return (
-    <Svg style={StyleSheet.absoluteFill} width="100%" height="100%">
-      <Defs>
-        {spec.type === 'radial' ? (
-          <RadialGradient id={gid} cx={focus.x} cy={focus.y} r="1.0" fx={focus.x} fy={focus.y}>
-            {stops}
-          </RadialGradient>
-        ) : (
-          <LinearGradient id={gid} x1={0.5 - dx * 0.5} y1={0.5 - dy * 0.5} x2={0.5 + dx * 0.5} y2={0.5 + dy * 0.5}>
-            {stops}
-          </LinearGradient>
-        )}
-      </Defs>
-      <Rect x={0} y={0} width="100%" height="100%" fill={`url(#${gid})`} />
-    </Svg>
+    <GradientRect gradient={spec} style={StyleSheet.absoluteFill} fallbackStops={FALLBACK_COVER.stops} />
   );
 }
 
 // ── screen ───────────────────────────────────────────────────────────────────────
 
-export function EventDetailScreen({vm, cb}: {vm: EventDetailVM; cb: EventDetailCallbacks}): React.JSX.Element {
+export function EventDetailScreen({
+  vm,
+  cb,
+  banner,
+}: {
+  vm: EventDetailVM;
+  cb: EventDetailCallbacks;
+  /** Optional degraded-state notice (EventDetailHost: opened from a token, full doc not landed
+   * yet) — "Fetching full details…". Absent once the real doc resolves. */
+  banner?: string;
+}): React.JSX.Element {
   const {event, rsvp, reveal, reminder} = vm;
   const {host, location, cover, autoAdd} = event;
 
@@ -418,6 +406,14 @@ export function EventDetailScreen({vm, cb}: {vm: EventDetailVM; cb: EventDetailC
       </View>
 
       <ScrollView style={s.flex1} contentContainerStyle={s.scroll} showsVerticalScrollIndicator={false}>
+        {/* degraded-state notice — opened from a token before the full doc landed */}
+        {banner && (
+          <View style={s.bannerFetching}>
+            <Text style={s.bannerGlyph}>⏳</Text>
+            <Text style={s.bannerFetchingText}>{banner}</Text>
+          </View>
+        )}
+
         {/* cover */}
         {hasCover ? (
           <View style={s.cover}>
@@ -775,6 +771,20 @@ const s = StyleSheet.create({
   },
   bannerGlyph: {fontSize: 15},
   bannerTextCancel: {flex: 1, fontSize: 13, color: colors.textPrimary, lineHeight: 20},
+  bannerFetching: {
+    flexDirection: 'row',
+    gap: 9,
+    alignItems: 'center',
+    marginTop: 14,
+    marginHorizontal: 16,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 13,
+  },
+  bannerFetchingText: {flex: 1, fontSize: 12.5, color: colors.textSecondary, lineHeight: 18},
 
   // title + host
   titleWrap: {paddingTop: 16, paddingHorizontal: 16, paddingBottom: 4},

@@ -63,6 +63,24 @@ export class BlindTokensExhausted extends Error {
   }
 }
 
+/**
+ * Thrown when the community runs content encryption (relay flag on + an announced epoch) but this
+ * device holds NO write key for it — sealing is REQUIRED and unavailable, and posting plaintext
+ * would silently leak the body to the relay/host (the exact 2026-07-21 failure: ensureWriteEpoch's
+ * best-effort provision failed and members posted plaintext with no warning). Subclasses
+ * {@link BlindTokensExhausted} deliberately: every durable-write catch (signPendingWrite's queue +
+ * 'failed'+Retry placeholder, feedSigner's retry-once) already treats that class as "transient
+ * infrastructure, keep the write and self-heal", which is exactly right here — the runtime provisions
+ * the epoch key in the background and the queued write sends automatically once it lands. Same calm
+ * user-facing message, same no-raw-prose rule.
+ */
+export class SealKeyUnavailable extends BlindTokensExhausted {
+  constructor() {
+    super();
+    this.name = 'SealKeyUnavailable';
+  }
+}
+
 /** What the BlindSigner needs from the identity: a fallback signer + guarded key access. */
 export interface BlindSignerDeps {
   /** Normal npub signing, used when the community is not (yet) blind. */
@@ -78,6 +96,15 @@ export class BlindSigner {
     /** Optional media-token router (Phase 4d, dark). Absent ⇒ every event pays from the post wallet
      *  with no `stiq_dom`, byte-identical to before this seam existed. */
     private readonly mediaRouter?: MediaTokenRouter,
+    /** When this returns true, the community REQUIRES content sealing (relay advertises
+     *  content_encryption + an epoch is announced) — a missing write key then throws
+     *  {@link SealKeyUnavailable} instead of silently posting plaintext. This is the ONLY thing that
+     *  can turn sealing on: merely HOLDING a write key (`wk` below) never seals by itself — that was
+     *  the 2026-07-22 bug (relay flips content_encryption off, client still had a cached epoch key,
+     *  and kept sealing posts nobody could read). Consulted fresh on every `sign()` call (never
+     *  captured once), so a flag flip mid-session (caps re-negotiated on reconnect) takes effect on
+     *  the very next post. Absent ⇒ never seal, matching every dark/off deployment. */
+    private readonly sealRequired?: () => boolean,
   ) {}
 
   /**
@@ -103,11 +130,19 @@ export class BlindSigner {
     const clean: UnsignedEvent = {...unsigned, content: text};
     const meta = {...(name ? {name} : {}), ...(gradient ? {gradient} : {})};
 
-    // Seal the BODY under the current content epoch key when the community provisions one, so the
-    // relay/host (and anyone who merely reaches the relay) sees ciphertext, not the post text. The
-    // attribution is a SEPARATE key (always member-readable), so authorship survives even when the
-    // reader hasn't unlocked this epoch. Ships dark: no content key → plaintext, unchanged.
-    const wk = getWriteContentKey();
+    // Seal the BODY under the current content epoch key ONLY when the community currently REQUIRES
+    // it (sealRequired, consulted fresh right here — never at construction — so a live flag flip is
+    // honoured on the very next post). Merely HOLDING a write key is not enough: a stale/cached epoch
+    // key surviving after the relay turns content_encryption off must never sole-handedly seal a post
+    // (the 2026-07-22 bug — 11 posts sealed with the flag already off, rendered permanently locked for
+    // most members). The attribution is a SEPARATE key (always member-readable), so authorship
+    // survives even when the reader hasn't unlocked this epoch.
+    const mustSeal = this.sealRequired?.() ?? false;
+    const wk = mustSeal ? getWriteContentKey() : null;
+    // Fail CLOSED when sealing is required but no epoch key is loaded: a plaintext fallback here is
+    // a silent leak of the body to the relay/host. The caller's durable pipeline keeps the write and
+    // retries once the runtime provisions the key (see SealKeyUnavailable's doc).
+    if (mustSeal && !wk) throw new SealKeyUnavailable();
     const sealed: UnsignedEvent = wk
       ? {
           ...clean,

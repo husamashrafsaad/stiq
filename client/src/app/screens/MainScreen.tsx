@@ -53,14 +53,15 @@ import {isOnline, phaseAwareLabel, type ConnectionState} from '../../connection'
 import type {ConnectionPhase} from '../../tor/ladder';
 import {GUIDED_AUTO_LADDER, AUTHOR_NOTE_ENABLED, SCOPED_CHANNEL_SYNC} from '../../config';
 import type {Feed, FeedItem} from '../../feed/feed';
-import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
+import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {dockDefaultTab} from '../dockPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
-import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
+import {DEFAULT_SPACE_RULE_SET, resolveReactionPalette} from '../../channels/spaceRules';
+import {promotedFeedId} from '../../channels/promote';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {DraftsScreen} from '../../feed/components/DraftsScreen';
 import {limitsFromRules} from '../../feed/editorRules';
@@ -98,7 +99,7 @@ import {
   saveSpaceEmbed,
 } from '../../channels/savedEmbeds';
 import {EmbedReader, type EmbedReaderTarget} from '../../feed/components/EmbedReader';
-import {parseEventEmbed} from '../../events/eventEmbed';
+import {parseEventEmbed, type EventRef} from '../../events/eventEmbed';
 import {EventDetailHost} from '../../events/components/EventDetailHost';
 import {EventsOrganizerHost} from '../../events/components/EventsOrganizerHost';
 import type {EventsApi} from '../../events/api';
@@ -122,7 +123,7 @@ import {
 } from '../../notifications/readState';
 import {decodeNameHeader} from '../../profile/displayName';
 import {labelInlineMedia, inlineMediaSummary} from '../../feed/inlineMedia';
-import {decodeGradient, type GradientSpec} from '../../media/gradient';
+import type {GradientSpec} from '../../media/gradient';
 import {LogScreen, type LogPostOpenInfo} from './LogScreen';
 import {LogPostView} from './LogPostView';
 import {ModeratorConsole} from '../../moderation/components/ModeratorConsole';
@@ -318,6 +319,11 @@ export interface MainScreenProps {
   /** Resolve any post id to a FeedItem straight from the store (incl. auto-hidden / logged posts),
    *  so a saved log post can appear in the embed picker even though it's not in the visible feed. */
   onGetPostItem?: (id: string) => FeedItem | null;
+  /** The shared attribution resolver (profile/resolveDisplayIdentity.ts), by event id — attestation
+   *  first, then the learned phonebook, then npub+seed. The ONE source every attribution surface
+   *  (post-detail header, comments, LogPostView) should read through so a post can never render
+   *  anonymous while a comment by the same member, resolved another way, shows their name. */
+  onResolveIdentity?: (id: string) => {name?: string; gradient?: GradientSpec} | null;
   /** Moderator action on a feed post (hide it, or hide its author globally). */
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Block / unblock a DM peer LOCALLY (device-only; nothing published to the relay), and query the
@@ -655,6 +661,7 @@ export function MainScreen({
   onGetModLog,
   onGetLogPost,
   onGetPostItem,
+  onResolveIdentity,
   onModeratePost,
   onBlockUser,
   onUnblockUser,
@@ -892,6 +899,11 @@ export function MainScreen({
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
   /** The open event detail's 31923 coordinate (embed tap / reminder tap / organizer preview). */
   const [openEventCoord, setOpenEventCoord] = useState<string | null>(null);
+  /** The decoded `stiq:event:` token behind the open coordinate, when this open came from one — lets
+   * EventDetailHost render a degraded VM (title/date/cover/host + `de` snippet) immediately instead
+   * of a bare skeleton while the real doc's lazy fetch is still in flight. Null for opens that never
+   * had a token (reminder tap, organizer preview, nav-origin restore). */
+  const [openEventRef, setOpenEventRef] = useState<EventRef | null>(null);
   // The open read-only embed (a draft or a private-space post shared as an embed). Opened by
   // openEmbedTarget when its card is tapped; `readerSavedToken` reflects a just-saved onward-copy so
   // the reader's action can flip to "Saved ✓" without a store re-read.
@@ -1257,6 +1269,7 @@ export function MainScreen({
         setOpenPeer(origin.peer);
         break;
       case 'event':
+        setOpenEventRef(null);
         setOpenEventCoord(origin.coordinate);
         break;
     }
@@ -1329,11 +1342,13 @@ export function MainScreen({
     const eventRef = parseEventEmbed(id);
     if (eventRef) {
       pushIfOrigin({kind: 'event', coordinate: eventRef.coordinate});
+      setOpenEventRef(eventRef);
       setOpenEventCoord(eventRef.coordinate);
       return;
     }
     if (/^31923:[0-9a-f]{64}:.+$/.test(id)) {
       pushIfOrigin({kind: 'event', coordinate: id});
+      setOpenEventRef(null);
       setOpenEventCoord(id);
       return;
     }
@@ -1447,6 +1462,7 @@ export function MainScreen({
   const closeOpenEventView = (): void => {
     const origin = openEventCoord !== null ? popNavOriginIfMatches({kind: 'event', coordinate: openEventCoord}) : null;
     setOpenEventCoord(null);
+    setOpenEventRef(null);
     if (origin) restoreNavOrigin(origin);
   };
   // Closing a channel/group that was opened FROM a Log-tab hearth pick or a profile drill-in
@@ -2371,6 +2387,7 @@ export function MainScreen({
       }
     } else if (t.kind === 'event') {
       // An event reminder fired — open the detail straight over whatever is showing.
+      setOpenEventRef(null);
       setOpenEventCoord(t.coordinate);
     } else if (t.kind === 'group_requests') {
       // A pending-join-request row: open the group straight on its Manage page (the review queue).
@@ -2498,7 +2515,13 @@ export function MainScreen({
           }
         }}
         onOpenDrafts={() => { void openDrafts(); }}
-        onOpenYourEvents={events ? () => setEventsOrgOpen(true) : undefined}
+        onOpenYourEvents={events ? () => {
+          setEventsOrgOpen(true);
+          // Republish sweep (2026-07-21 incident fix): the host opening their events management
+          // surface is one of the two triggers (the other is a relay reconnect) that self-heals a
+          // doc that silently never landed on the relay.
+          events.republishMine();
+        } : undefined}
         pinEnabled={pinEnabled}
         onSetPinEnabled={onSetPinEnabled}
         onVerifyPin={onVerifyPin}
@@ -2650,6 +2673,7 @@ export function MainScreen({
         <EventDetailHost
           api={events}
           coordinate={openEventCoord}
+          eventRef={openEventRef}
           onClose={closeOpenEventView}
           onOpenPeer={pk => {
             setTab('feed');
@@ -2668,7 +2692,10 @@ export function MainScreen({
           savedPosts={savedPosts}
           savedEmbedTokens={savedEmbedTokens}
           onClose={() => setEventsOrgOpen(false)}
-          onPreview={coordinate => setOpenEventCoord(coordinate)}
+          onPreview={coordinate => {
+            setOpenEventRef(null);
+            setOpenEventCoord(coordinate);
+          }}
         />
       )}
 
@@ -2831,15 +2858,13 @@ export function MainScreen({
             onOpenNostrPost={openEmbedTarget}
             onReply={node => setReplyTarget(node)}
             getAuthorName={ev => {
-              // Bug #7: a comment may be a blind post (throwaway-signed) — resolve its real author
-              // first, or every blind comment renders anonymous.
-              const a = resolveAuthor(ev);
-              return a.name ?? onGetProfile?.(a.pubkey)?.name ?? null;
+              // Bug #7 + F-attribution fix: a comment may be a blind post (throwaway-signed) — the
+              // shared resolver decrypts its real author first (never renders anonymous just because
+              // it's blind), then defers to the phonebook's longest-held-wins arbitration rather than
+              // trusting the attestation's claimed name outright.
+              return onResolveIdentity?.(ev.id)?.name ?? null;
             }}
-            getAuthorGradient={ev => {
-              const a = resolveAuthor(ev);
-              return (a.gradient ? decodeGradient(a.gradient) : undefined) ?? onGetProfile?.(a.pubkey)?.gradient;
-            }}
+            getAuthorGradient={ev => onResolveIdentity?.(ev.id)?.gradient}
             onAuthorPress={onGetProfile ? pubkey => setOpenProfile(onGetProfile(pubkey)) : undefined}
             isModerator={isModerator}
             onModeratorHide={ev => {
@@ -2874,8 +2899,16 @@ export function MainScreen({
               // openPost when the post has scrolled out of the cache is safe.
               const livePost = feed.items.find(p => p.id === openPost.id) ?? openPost;
               const isTweetPost = isTweetLike(livePost);
-              const detailName = onGetProfile?.(openPost.authorPubkey)?.name?.trim();
-              const detailGrad = onGetProfile?.(openPost.authorPubkey)?.gradient;
+              // F-attribution fix (item 2a): resolve through the OPEN POST EVENT's own carried
+              // identity — attestation first, then phonebook arbitration, then npub+seed — never a
+              // bare phonebook-by-pubkey lookup. That gap (onGetProfile alone, no attestation
+              // fallback) is exactly what let this same member's POST render "anonymous" while their
+              // COMMENT on the identical screen, resolved via resolveAuthor directly, showed their
+              // name. `livePost.authorName`/`authorGradient` (the FeedItem's own resolver-backed
+              // fields) are the fallback for the rare case the event isn't in the store to re-resolve.
+              const detailIdentity = onResolveIdentity?.(openPost.id);
+              const detailName = detailIdentity?.name?.trim() || livePost.authorName;
+              const detailGrad = detailIdentity?.gradient ?? livePost.authorGradient;
               const detailNpub = shortenNpub(openPost.author, {lead: 8, tail: 4});
               const detailWhen = relTimeShort(openPost.createdAt);
               const lblMeta = livePost.label ? labelMetaFor(livePost.label, labels) : null;
@@ -3559,7 +3592,7 @@ export function MainScreen({
             } : undefined}
             getMessageInteractions={mid => getChannelMessageInteractions?.(openChannel.id, mid) ?? {comments: false, reactions: false}}
             onSetMessageInteractions={onSetChannelInteractions}
-            reactionEmojis={openChannel.reactions ?? []}
+            reactionEmojis={resolveReactionPalette(openChannel.reactions)}
             onGetReactionsByTarget={onGetReactionsByTarget}
             onReactToMessage={onReactToChannelMessage}
             pinnedMessageId={openChannel.pinnedMessageId}
@@ -3591,9 +3624,15 @@ export function MainScreen({
               message={post}
               isOwner={isChOwner}
               repliesEnabled={interactions.comments || isChOwner}
+              // Surface audit (T4.4): the single-post overlay was the one surface missing "Enable
+              // replies" — startEnableReplies/openPromotedFeed are the SAME handlers ChannelView and
+              // GroupView already wire for their own cards.
+              onEnableReplies={startEnableReplies}
+              onOpenPromoted={openPromotedFeed}
+              promotedReplyCount={(() => { const fid = promotedFeedId(post); return fid ? getFeedReplyCount(fid) : undefined; })()}
               showAuthor={new Set(channelMsgs.map(m => m.pubkey)).size > 1}
               onBack={closeOpenChannelPostView}
-              reactionEmojis={openChannel.reactions ?? []}
+              reactionEmojis={resolveReactionPalette(openChannel.reactions)}
               reactionEvents={onGetReactionsByTarget?.().get(post.id) ?? []}
               currentUserPubkey={currentUserPubkey ?? undefined}
               onReact={onReactToChannelMessage ? emoji => onReactToChannelMessage(post.id, post.pubkey, emoji) : undefined}
@@ -3698,8 +3737,12 @@ export function MainScreen({
             const item = shownLogPost?.item ?? null;
             const npub = item?.author ?? '';
             const shortNpub = npub ? shortenNpub(npub, {lead: 12, tail: 4}) : '';
-            const authorName =
-              (item && onGetProfile?.(item.authorPubkey)?.name?.trim()) || item?.authorName || shortNpub || 'Unknown';
+            // F-attribution fix: the shared resolver, keyed off the ORIGINAL POST's own id (not just
+            // its author pubkey) so a first-ever-seen blind post's attestation still names it even
+            // when the phonebook hasn't learned this author any other way yet. `item?.authorName`
+            // (the FeedItem's own already-resolved field) is the next fallback, then the bare npub.
+            const resolved = item ? onResolveIdentity?.(item.id) : null;
+            const authorName = resolved?.name?.trim() || item?.authorName || shortNpub || 'Unknown';
             return (
               <LogPostView
                 kindLabel={info.kindLabel}
@@ -3710,7 +3753,7 @@ export function MainScreen({
                 title={item?.title}
                 authorName={authorName}
                 authorNpub={shortNpub}
-                authorGradient={item ? onGetProfile?.(item.authorPubkey)?.gradient : undefined}
+                authorGradient={resolved?.gradient ?? item?.authorGradient}
                 authorSeed={npub || info.targetId}
                 at={item ? logRelAge(item.createdAt) : ''}
                 body={item?.content ?? ''}
@@ -3718,14 +3761,12 @@ export function MainScreen({
                 commentCount={item?.commentCount ?? shownLogPost?.thread.length ?? 0}
                 threadNodes={shownLogPost?.thread ?? []}
                 getAuthorName={ev => {
-                  // Bug #7: mirrors ThreadView's own fix above — resolve a blind comment's real author.
-                  const a = resolveAuthor(ev);
-                  return a.name ?? onGetProfile?.(a.pubkey)?.name ?? null;
+                  // Bug #7 + F-attribution fix: mirrors ThreadView's own fix above — resolve a blind
+                  // comment's real author via the shared resolver (attestation, then phonebook
+                  // arbitration, never the raw attested name outright).
+                  return onResolveIdentity?.(ev.id)?.name ?? null;
                 }}
-                getAuthorGradient={ev => {
-                  const a = resolveAuthor(ev);
-                  return (a.gradient ? decodeGradient(a.gradient) : undefined) ?? onGetProfile?.(a.pubkey)?.gradient;
-                }}
+                getAuthorGradient={ev => onResolveIdentity?.(ev.id)?.gradient}
                 onAuthorPress={onGetProfile ? pubkey => {
                   // A profile is an INLINE overlay (modals cover it) — close the whole modal
                   // stack, sheet included, before opening it. Remember it (FIX 1) so backing out

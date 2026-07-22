@@ -5,6 +5,76 @@ var communityTagScopes = {}; // tag -> 'article' | 'note' (absent ⇒ 'all')
 var mirrors = [];
 var TABS = ['join', 'invites', 'community', 'sign', 'mods', 'tags', 'limits', 'tokens', 'activation', 'labels', 'postrules', 'pictures', 'audio', 'readaccess', 'reasons', 'perms', 'modlimits', 'gov', 'community-cfg', 'logpage', 'ranking', 'storage', 'safebrowsing', 'relays', 'guidelines', 'maintenance'];
 
+// ── Tab-load error guard (2026-07-21 incident) ────────────────────────────────────
+// A transient GET failure (relay hiccup, dashboard restart mid-request, or just a slow box) must
+// never leave a tab showing stale/blank fields that a click of that tab's Publish/Save would then
+// write over the REAL config — that's exactly the shape of risk a lost /api/activation read once
+// posed. Every tab loader below is registered here and invoked through reloadTab() instead of being
+// called directly, so a load failure always shows a retry banner and disables that tab's save/publish
+// controls until a load actually succeeds again.
+var TAB_LOADERS = {}; // tab name -> {run: fn, controls: [elementId, ...]}
+
+/** Register a tab's loader + the control ids to disable while its data is unknown ([] = read-only tab). */
+function registerTabLoad(name, controls, run) {
+  TAB_LOADERS[name] = {run: run, controls: controls};
+}
+
+function setTabControlsDisabled(controls, disabled) {
+  for (var i = 0; i < controls.length; i++) {
+    var el = document.getElementById(controls[i]);
+    if (el) el.disabled = disabled;
+  }
+}
+
+// Lazily creates (and thereafter reuses) one error banner per tab, placed right under its <h2>.
+function tabLoadBanner(name) {
+  var id = 'tabload-err-' + name;
+  var el = document.getElementById(id);
+  if (el) return el;
+  var section = document.getElementById('tab-' + name);
+  if (!section) return null;
+  el = document.createElement('div');
+  el.id = id;
+  el.className = 'err';
+  el.style.display = 'none';
+  el.style.marginBottom = '12px';
+  var h2 = section.querySelector('h2');
+  if (h2 && h2.nextSibling) section.insertBefore(el, h2.nextSibling);
+  else section.insertBefore(el, section.firstChild);
+  return el;
+}
+
+/**
+ * Run a registered tab's loader with the retry-banner + control-disable guard. Controls are
+ * re-enabled BEFORE the loader runs (a loader that enforces its own business-rule disabling — e.g.
+ * loadActivation's key-present gates — simply re-applies that itself once it runs); on failure they
+ * are forced back to disabled, since a failed load means we no longer know their true state.
+ */
+function reloadTab(name) {
+  var entry = TAB_LOADERS[name];
+  if (!entry) return;
+  var banner = tabLoadBanner(name);
+  setTabControlsDisabled(entry.controls, false);
+  return Promise.resolve().then(entry.run).then(function () {
+    if (banner) banner.style.display = 'none';
+  }).catch(function (e) {
+    setTabControlsDisabled(entry.controls, true);
+    if (banner) {
+      banner.innerHTML = '';
+      var msg = document.createElement('span');
+      msg.textContent = "Couldn't load current settings (" + (e && e.message ? e.message : e) + ") — ";
+      banner.appendChild(msg);
+      var retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'btn sm';
+      retry.textContent = 'Retry';
+      retry.onclick = function () { reloadTab(name); };
+      banner.appendChild(retry);
+      banner.style.display = 'block';
+    }
+  });
+}
+
 function switchTab(name) {
   var btns = document.querySelectorAll('#nav button');
   var secs = document.querySelectorAll('section');
@@ -12,28 +82,55 @@ function switchTab(name) {
   for (var i = 0; i < secs.length; i++) secs[i].classList.remove('on');
   btns[TABS.indexOf(name)].classList.add('on');
   document.getElementById('tab-' + name).classList.add('on');
-  if (name === 'invites') loadInvites();
-  if (name === 'tags') loadTagPolicy();
-  if (name === 'limits') loadLimits();
-  if (name === 'tokens') loadTokens();
-  if (name === 'activation') loadActivation();
-  if (name === 'labels') loadLabels();
-  if (name === 'postrules') loadPostRules();
-  if (name === 'pictures') loadPictureRules();
-  if (name === 'audio') loadAudioRules();
-  if (name === 'readaccess') loadReadAccess();
-  if (name === 'reasons') loadReasons();
-  if (name === 'perms') loadPermissions();
-  if (name === 'modlimits') loadModLimits();
-  if (name === 'gov') loadGov();
-  if (name === 'community-cfg') loadCommunity();
-  if (name === 'logpage') loadLogPage();
-  if (name === 'ranking') loadRanking();
-  if (name === 'storage') loadStorage();
-  if (name === 'safebrowsing') loadSafeBrowsing();
-  if (name === 'relays') loadMirrors();
-  if (name === 'guidelines') loadGuidelines();
+  if (name === 'invites') reloadTab('invites');
+  if (name === 'tags') reloadTab('tags');
+  if (name === 'limits') reloadTab('limits');
+  if (name === 'tokens') reloadTab('tokens');
+  if (name === 'activation') reloadTab('activation');
+  if (name === 'labels') reloadTab('labels');
+  if (name === 'postrules') reloadTab('postrules');
+  if (name === 'pictures') reloadTab('pictures');
+  if (name === 'audio') reloadTab('audio');
+  if (name === 'readaccess') reloadTab('readaccess');
+  if (name === 'reasons') reloadTab('reasons');
+  if (name === 'perms') reloadTab('perms');
+  if (name === 'modlimits') reloadTab('modlimits');
+  if (name === 'gov') reloadTab('gov');
+  if (name === 'community-cfg') reloadTab('community-cfg');
+  if (name === 'logpage') reloadTab('logpage');
+  if (name === 'ranking') reloadTab('ranking');
+  if (name === 'storage') reloadTab('storage');
+  if (name === 'safebrowsing') reloadTab('safebrowsing');
+  if (name === 'relays') reloadTab('relays');
+  if (name === 'guidelines') reloadTab('guidelines');
 }
+
+// Tab -> {controls, loader} registrations. Kept in one place for a single point of review; the
+// load*() functions themselves are defined further down, in their own sections (function
+// declarations are hoisted, so referencing them here — before their textual definition — is safe).
+registerTabLoad('community', [], loadCommunityCode);
+registerTabLoad('invites', [], loadInvites);
+registerTabLoad('mods', ['pub-roster-btn'], loadMods);
+registerTabLoad('tags', ['pub-tags-btn'], loadTagPolicy);
+registerTabLoad('limits', ['pub-limits-btn'], loadLimits);
+registerTabLoad('tokens', ['save-tokens-btn', 'save-mbx-btn'], loadTokensTab);
+registerTabLoad('activation', ['act-space', 'act-media', 'act-ce'], loadActivation);
+registerTabLoad('labels', ['pub-labels-btn'], loadLabels);
+registerTabLoad('postrules', ['pub-postrules-btn'], loadPostRules);
+registerTabLoad('pictures', ['pub-pictures-btn'], loadPictureRules);
+registerTabLoad('audio', ['pub-audio-btn'], loadAudioRules);
+registerTabLoad('readaccess', [], loadReadAccess);
+registerTabLoad('reasons', ['pub-reasons-btn'], loadReasons);
+registerTabLoad('perms', ['pub-perms-btn'], loadPermissions);
+registerTabLoad('modlimits', ['pub-modlimits-btn'], loadModLimits);
+registerTabLoad('gov', ['pub-gov-btn'], loadGov);
+registerTabLoad('community-cfg', ['pub-community-btn'], loadCommunity);
+registerTabLoad('logpage', ['pub-lp-btn'], loadLogPage);
+registerTabLoad('ranking', ['pub-ranking-btn'], loadRanking);
+registerTabLoad('storage', ['pub-storage-btn'], loadStorage);
+registerTabLoad('safebrowsing', ['sb-save-btn', 'sb-clear-btn'], loadSafeBrowsing);
+registerTabLoad('relays', ['pub-mirrors-btn'], loadMirrors);
+registerTabLoad('guidelines', ['pub-guidelines-btn'], loadGuidelines);
 
 // ── QR ────────────────────────────────────────────────────────────────────────
 
@@ -521,21 +618,14 @@ function renderMods() {
 // ── Tag Policy ────────────────────────────────────────────────────────────────
 
 async function loadTagPolicy() {
-  try {
-    var r = await fetch('/api/tag-policy');
-    var d = await r.json();
-    communityTags = d.communityTags || [];
-    communityTagScopes = d.tagScopes || {};
-    document.getElementById('tag-pin').checked = d.pinCommunityTags !== false;
-    document.getElementById('tag-mem').checked = d.allowMemberTags !== false;
-    document.getElementById('tag-max').value = (d.maxTags && d.maxTags > 0) ? d.maxTags : 0;
-    renderTagChips();
-  } catch (e) {
-    // First load; use defaults silently.
-    communityTags = [];
-    communityTagScopes = {};
-    renderTagChips();
-  }
+  var r = await fetch('/api/tag-policy');
+  var d = await r.json();
+  communityTags = d.communityTags || [];
+  communityTagScopes = d.tagScopes || {};
+  document.getElementById('tag-pin').checked = d.pinCommunityTags !== false;
+  document.getElementById('tag-mem').checked = d.allowMemberTags !== false;
+  document.getElementById('tag-max').value = (d.maxTags && d.maxTags > 0) ? d.maxTags : 0;
+  renderTagChips();
 }
 
 function renderTagChips() {
@@ -1484,7 +1574,7 @@ async function toggleActivation(field, checked) {
   if (checked && (field === 'spaceTokens' || field === 'contentEncryption')) {
     var what = field === 'spaceTokens' ? 'require space tokens on channels/groups/DMs' : 'seal post bodies';
     if (!confirm('Enable this now? Members whose app has NOT updated will break (they can’t ' + (field === 'spaceTokens' ? 'attach the token' : 'decrypt sealed bodies') + '). Only proceed if your members have updated.\n\nThis will ' + what + ' community-wide.')) {
-      loadActivation(); // revert the checkbox to the true state
+      reloadTab('activation'); // revert the checkbox to the true state
       return;
     }
   }
@@ -1498,17 +1588,17 @@ async function toggleActivation(field, checked) {
     if (!r.ok || d.error) throw new Error(d.error || 'request failed');
     okEl.textContent = 'Saved — relay ' + (d.reloaded ? 'reloaded live.' : 'will apply on its next restart.');
     okEl.style.display = 'block';
-    loadActivation();
+    reloadTab('activation');
     // The token-keys re-broadcast this flip triggers (T1.6) retries with backoff in the background
     // and hadn't necessarily landed by the time the response above returned — re-poll a couple of
     // times so the "Fleet key-sync" status line updates without the operator leaving and reopening
     // this tab.
-    setTimeout(loadActivation, 3000);
-    setTimeout(loadActivation, 9000);
+    setTimeout(function () { reloadTab('activation'); }, 3000);
+    setTimeout(function () { reloadTab('activation'); }, 9000);
   } catch (e) {
     errEl.textContent = String(e.message || e);
     errEl.style.display = 'block';
-    loadActivation(); // revert the checkbox to the true state
+    reloadTab('activation'); // revert the checkbox to the true state
   }
 }
 
@@ -1892,28 +1982,30 @@ function publishStorage() {
 // ── Posting tokens (blind-posting quota) ─────────────────────────────────────────
 
 async function loadTokens() {
-  try {
-    var r = await fetch('/api/token-policy');
-    var d = await r.json();
-    document.getElementById('tok-per-epoch').value = d.tokensPerEpoch != null ? d.tokensPerEpoch : 1000;
-    document.getElementById('tok-stats').textContent =
-      'This epoch (day ' + d.epoch + '): ' + (d.drawnThisEpoch || 0) + ' token' +
-      (d.drawnThisEpoch === 1 ? '' : 's') + ' drawn by ' + (d.activeMembers || 0) +
-      ' member' + (d.activeMembers === 1 ? '' : 's') + '.';
-  } catch (e) {
-    document.getElementById('tok-stats').textContent = 'Error: ' + e.message;
-  }
-  loadMailboxPolicy();
+  var r = await fetch('/api/token-policy');
+  var d = await r.json();
+  document.getElementById('tok-per-epoch').value = d.tokensPerEpoch != null ? d.tokensPerEpoch : 1000;
+  document.getElementById('tok-stats').textContent =
+    'This epoch (day ' + d.epoch + '): ' + (d.drawnThisEpoch || 0) + ' token' +
+    (d.drawnThisEpoch === 1 ? '' : 's') + ' drawn by ' + (d.activeMembers || 0) +
+    ' member' + (d.activeMembers === 1 ? '' : 's') + '.';
 }
 
 async function loadMailboxPolicy() {
-  try {
-    var r = await fetch('/api/mailbox-policy');
-    var d = await r.json();
-    document.getElementById('mbx-maxdraws').value = d.maxDrawsPerEpoch != null ? d.maxDrawsPerEpoch : 16;
-    document.getElementById('mbx-maxconc').value = d.maxConcurrent != null ? d.maxConcurrent : 4;
-    document.getElementById('mbx-dropinvalid').checked = d.dropInvalid !== false;
-  } catch (e) { /* leave fields as-is on error */ }
+  var r = await fetch('/api/mailbox-policy');
+  var d = await r.json();
+  document.getElementById('mbx-maxdraws').value = d.maxDrawsPerEpoch != null ? d.maxDrawsPerEpoch : 16;
+  document.getElementById('mbx-maxconc').value = d.maxConcurrent != null ? d.maxConcurrent : 4;
+  document.getElementById('mbx-dropinvalid').checked = d.dropInvalid !== false;
+}
+
+// The Tokens tab holds TWO independent forms (token quota + draw protection) sharing one banner/
+// control-disable guard — reloadTab('tokens') calls this single combined loader (registered below)
+// instead of either half directly, so a failure in EITHER fetch disables BOTH save buttons: a stale
+// draw-protection read is just as capable of getting overwritten by a Save click as a stale quota read.
+async function loadTokensTab() {
+  await loadTokens();
+  await loadMailboxPolicy();
 }
 
 async function saveMailboxPolicy() {
@@ -1954,7 +2046,7 @@ async function saveTokens() {
     if (!r.ok || d.error) throw new Error(d.error || 'save failed');
     okEl.textContent = 'Saved — members may now draw ' + d.tokensPerEpoch + ' tokens/day. Takes effect immediately.';
     okEl.style.display = 'block';
-    loadTokens();
+    reloadTab('tokens');
   } catch (e) {
     errEl.textContent = e.message; errEl.style.display = 'block';
   }
@@ -1980,24 +2072,24 @@ function copyText(t) { navigator.clipboard.writeText(t); }
 // run the two slow probes a beat later. The health pill still auto-refreshes every 30 s, so nothing
 // is lost by not blocking first paint on it.
 function hydrateDashboard() {
-  loadCommunityCode();
-  loadInvites();
-  loadLimits();
-  loadMods();
-  loadTagPolicy();
-  loadLabels();
-  loadPostRules();
-  loadPictureRules();
-  loadAudioRules();
-  loadReadAccess();
-  loadReasons();
-  loadModLimits();
-  loadGov();
-  loadCommunity();
-  loadRanking();
+  reloadTab('community');
+  reloadTab('invites');
+  reloadTab('limits');
+  reloadTab('mods');
+  reloadTab('tags');
+  reloadTab('labels');
+  reloadTab('postrules');
+  reloadTab('pictures');
+  reloadTab('audio');
+  reloadTab('readaccess');
+  reloadTab('reasons');
+  reloadTab('modlimits');
+  reloadTab('gov');
+  reloadTab('community-cfg');
+  reloadTab('ranking');
   wireRankPreview();
-  loadStorage();
-  setTimeout(function () { loadHealth(); loadSafeBrowsing(); }, 400);
+  reloadTab('storage');
+  setTimeout(function () { loadHealth(); reloadTab('safebrowsing'); }, 400);
 }
 setInterval(loadHealth, 30000); // periodic refresh so a relay that drops mid-session is noticed
 // Yield once so the already-parsed HTML paints before the fetch fan-out begins.
@@ -2043,41 +2135,36 @@ async function bustAssetCache() {
 // ── Safe Browsing (relay secret; writes the relay config, NOT a Nostr event) ──────
 async function loadSafeBrowsing() {
   var statusEl = document.getElementById('sb-status');
-  try {
-    var r = await fetch('/api/safe-browsing');
-    var d = await r.json();
-    document.getElementById('sb-key').value = '';
-    var msg;
-    if (!d.readable) {
-      msg = '⚠ Relay config not found at ' + d.relayConfig + ' — set STIQ_RELAY_CONFIG.';
-    } else if (d.configured) {
-      msg = '✓ Active — key ' + d.hint + (d.writable ? '' : ' (⚠ config read-only here — can’t change it)');
-      // F5: the toggle looks live the instant the key is saved (the relay hot-reloads config.json
-      // within ~10s), but under single-onion mode (the default) the relay's outbound Tor SOCKS use
-      // is only satisfied by a SEPARATE tor@stiq-client instance that deploy/stiq-up.sh provisions —
-      // and only when re-run over SSH. With no SSH habit an organizer would otherwise never learn
-      // lookups are 503ing closed. Only shown when the probe actually found the port unreachable —
-      // never fires when everything is fine.
-      if (d.socksReachable === false) {
-        msg += ' ⚠ Tor SOCKS proxy unreachable at ' + d.socksAddr + ' — link checks are failing closed ' +
-          '(single-onion mode disables the relay’s outbound Tor use unless a second tor instance is ' +
-          'provisioned). Fix: run `sudo bash deploy/stiq-up.sh` over SSH (provisions tor@stiq-client), ' +
-          'or set `SAFE_BROWSING_TOR=1` if this box can’t see the key in config.json.';
-      }
-    } else {
-      msg = 'Off — no key set.' + (d.writable ? '' : ' ⚠ Config read-only here — can’t set it.');
+  var r = await fetch('/api/safe-browsing');
+  var d = await r.json();
+  document.getElementById('sb-key').value = '';
+  var msg;
+  if (!d.readable) {
+    msg = '⚠ Relay config not found at ' + d.relayConfig + ' — set STIQ_RELAY_CONFIG.';
+  } else if (d.configured) {
+    msg = '✓ Active — key ' + d.hint + (d.writable ? '' : ' (⚠ config read-only here — can’t change it)');
+    // F5: the toggle looks live the instant the key is saved (the relay hot-reloads config.json
+    // within ~10s), but under single-onion mode (the default) the relay's outbound Tor SOCKS use
+    // is only satisfied by a SEPARATE tor@stiq-client instance that deploy/stiq-up.sh provisions —
+    // and only when re-run over SSH. With no SSH habit an organizer would otherwise never learn
+    // lookups are 503ing closed. Only shown when the probe actually found the port unreachable —
+    // never fires when everything is fine.
+    if (d.socksReachable === false) {
+      msg += ' ⚠ Tor SOCKS proxy unreachable at ' + d.socksAddr + ' — link checks are failing closed ' +
+        '(single-onion mode disables the relay’s outbound Tor use unless a second tor instance is ' +
+        'provisioned). Fix: run `sudo bash deploy/stiq-up.sh` over SSH (provisions tor@stiq-client), ' +
+        'or set `SAFE_BROWSING_TOR=1` if this box can’t see the key in config.json.';
     }
-    statusEl.textContent = msg;
-    // Reuse the .live/.expired text-color classes the health pill already uses for the same
-    // ok/problem distinction (F5) — not new CSS: green when active and (as far as this probe can
-    // tell) working, red when active but the SOCKS dependency is confirmed missing, muted default
-    // otherwise (off, or config unreadable).
-    statusEl.className = 'sub' + (d.configured ? (d.socksReachable === false ? ' expired' : ' live') : '');
-    document.getElementById('sb-clear-btn').style.display = d.configured ? '' : 'none';
-  } catch (e) {
-    statusEl.textContent = 'Error: ' + e.message;
-    statusEl.className = 'sub expired';
+  } else {
+    msg = 'Off — no key set.' + (d.writable ? '' : ' ⚠ Config read-only here — can’t set it.');
   }
+  statusEl.textContent = msg;
+  // Reuse the .live/.expired text-color classes the health pill already uses for the same
+  // ok/problem distinction (F5) — not new CSS: green when active and (as far as this probe can
+  // tell) working, red when active but the SOCKS dependency is confirmed missing, muted default
+  // otherwise (off, or config unreadable).
+  statusEl.className = 'sub' + (d.configured ? (d.socksReachable === false ? ' expired' : ' live') : '');
+  document.getElementById('sb-clear-btn').style.display = d.configured ? '' : 'none';
 }
 
 async function postSafeBrowsing(key) {
@@ -2096,7 +2183,7 @@ async function postSafeBrowsing(key) {
       ? 'Saved. The relay picks it up within ~10 seconds.'
       : 'Turned off. The relay stops checking within ~10 seconds.';
     okEl.style.display = 'block';
-    loadSafeBrowsing();
+    reloadTab('safebrowsing');
   } catch (e) {
     errEl.textContent = e.message;
     errEl.style.display = 'block';

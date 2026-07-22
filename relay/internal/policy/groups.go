@@ -46,6 +46,18 @@ type GroupGuard struct {
 	deleteEvent func(context.Context, *nostr.Event) error
 	now         func() nostr.Timestamp
 
+	// flagMu guards privateGroupReadAuth below. A separate, tiny mutex from emitMu: this flag is read
+	// on every REQ/COUNT touching group content (hot path), while emitMu is only ever taken on
+	// accepted management events (rare) — sharing one lock would serialize the hot read path behind
+	// management writes for no reason.
+	flagMu sync.RWMutex
+	// privateGroupReadAuth mirrors config.PrivateGroupReadAuth, read fresh on every
+	// RequirePrivateGroupReadAuth call so the operator can flip it via SIGHUP without a relay
+	// restart (finding: private_group_read_auth was boot-only, so an operator who enabled it against
+	// a client fleet with zero NIP-42 support — blanking every private group — could not undo that
+	// without a full restart). See SetPrivateGroupReadAuth.
+	privateGroupReadAuth bool
+
 	// emitMu guards the per-group emit bookkeeping below. emitState is only reached on accepted
 	// management events (infrequent), so a single mutex is ample and keeps concurrent management
 	// events from racing on the caches.
@@ -83,6 +95,22 @@ func NewGroupGuard(store *groups.Store, relaySK, relayPK string, saveEvent func(
 		lastEmit:    map[string]nostr.Timestamp{},
 	}
 }
+
+// SetPrivateGroupReadAuth toggles NIP-29 private-group read enforcement (RequirePrivateGroupReadAuth
+// below). false (the default) leaves `private` metadata-only, exactly as if the hook were never
+// registered. Safe at construction and on hot-reload — the caller (relayapp.Reloader.Apply) is
+// responsible for logging the loud client-compatibility warning whenever this turns true; this
+// method only flips the enforced value.
+func (gg *GroupGuard) SetPrivateGroupReadAuth(v bool) {
+	gg.flagMu.Lock()
+	gg.privateGroupReadAuth = v
+	gg.flagMu.Unlock()
+}
+
+// UpdatePrivateGroupReadAuth is an alias used on SIGHUP hot-reload, mirroring the
+// Set*/Update* naming convention used throughout Membership (SetBlindRequired/UpdateBlindRequired
+// etc.).
+func (gg *GroupGuard) UpdatePrivateGroupReadAuth(v bool) { gg.SetPrivateGroupReadAuth(v) }
 
 // RejectEvent is a khatru RejectEvent hook implementing the rules above. Non-group kinds pass
 // through untouched, so the feed and NIP-53 channels are unaffected.
@@ -318,11 +346,21 @@ var groupContentKinds = map[int]struct{}{
 // RequirePrivateGroupReadAuth is a khatru RejectFilter hook that enforces the `private` group read
 // restriction (finding #38). For a query touching group content scoped to a group (`#h`), if that
 // group is private the connection must be an AUTHENTICATED (NIP-42) member; otherwise the relay
-// requests auth and rejects. Public groups and non-group queries pass untouched. It is registered
-// only when the operator sets PrivateGroupReadAuth (ships dark) because it REQUIRES clients to speak
-// NIP-42 AUTH — without that, private-group reads would break. Bound as a method so it can read the
-// group store + membership.
+// requests auth and rejects. Public groups and non-group queries pass untouched.
+//
+// UNCONDITIONALLY REGISTERED (relay.go) so the operator can flip enforcement via SIGHUP without a
+// restart; the actual gate is the privateGroupReadAuth flag (SetPrivateGroupReadAuth), checked FIRST
+// so this is a no-op — byte-identical to never being registered — whenever it is false (ships dark).
+// It REQUIRES clients to speak NIP-42 AUTH once true; without that, private-group reads break for
+// every member (relayapp.Reloader.Apply logs a loud warning whenever it turns on). Bound as a method
+// so it can read the group store + membership.
 func (gg *GroupGuard) RequirePrivateGroupReadAuth(ctx context.Context, filter nostr.Filter) (reject bool, msg string) {
+	gg.flagMu.RLock()
+	enabled := gg.privateGroupReadAuth
+	gg.flagMu.RUnlock()
+	if !enabled {
+		return false, ""
+	}
 	touches := false
 	for _, k := range filter.Kinds {
 		if _, ok := groupContentKinds[k]; ok {

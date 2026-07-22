@@ -32,6 +32,7 @@ import {GroupView, type GroupViewProps} from './GroupView';
 import * as displayName from '../../profile/displayName';
 import {saveSpaceEmbed, removeEmbed} from '../savedEmbeds';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
 import type {Event} from 'nostr-tools/pure';
 
 const ME = 'a'.repeat(64);
@@ -384,6 +385,57 @@ it('copies a nostr:-prefixed link from a plain group-chat bubble\'s ⋯ menu (B1
   expect(Clipboard.setString).toHaveBeenCalledWith(expect.stringMatching(/^nostr:/));
 });
 
+// Surface audit (T4.4): a PLAIN (non-broadcast) group-chat bubble never offered "Enable replies" at
+// all — promoteChannelPost accepts any GroupKind.Chat message just as readily as a broadcast card, so
+// the affordance was simply missing on this surface. Author-only; hidden once already promoted.
+describe('plain group-chat bubble — "Enable replies" surface (T4.4 surface audit)', () => {
+  const myMessage: Event = {id: 'mine1', pubkey: ME, created_at: 2, kind: 9, tags: [['h', 'g1']], content: 'my own words', sig: 's'};
+
+  it('offers "Turn on replies" via the ⋯ menu for MY OWN plain chat message', () => {
+    const onEnableReplies = jest.fn();
+    const tree = render({...base(), messages: [myMessage], onEnableReplies});
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'message actions')[0]!.props.onPress();
+    });
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === `enable-replies-${myMessage.id}`)[0]!.props.onPress();
+    });
+    expect(onEnableReplies).toHaveBeenCalledWith(myMessage);
+  });
+
+  it('hides "Turn on replies" for someone ELSE\'s plain chat message (author-only)', () => {
+    const onEnableReplies = jest.fn();
+    // `messages` (module fixture) is authored by BOB, not ME.
+    const tree = render({...base(), onEnableReplies});
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'message actions')[0]!.props.onPress();
+    });
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'enable-replies-m1')).toHaveLength(0);
+  });
+
+  it('hides "Turn on replies" once the message is already promoted', () => {
+    const onEnableReplies = jest.fn();
+    const promoted: Event = {...myMessage, tags: [...myMessage.tags, ['promoted', 'f'.repeat(64)]]};
+    const tree = render({...base(), messages: [promoted], onEnableReplies});
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'message actions')[0]!.props.onPress();
+    });
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === `enable-replies-${promoted.id}`)).toHaveLength(0);
+  });
+
+  it('a PROMOTED plain chat message renders a tap-through "view discussion" row wired to onOpenPromoted', () => {
+    const feedId = 'f'.repeat(64);
+    const onOpenPromoted = jest.fn();
+    const promoted: Event = {...myMessage, tags: [...myMessage.tags, ['promoted', feedId]]};
+    const tree = render({...base(), messages: [promoted], onOpenPromoted, getFeedReplyCount: () => 5});
+    expect(allText(tree)).toContain('view discussion');
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === `open-promoted-${promoted.id}`)[0]!.props.onPress();
+    });
+    expect(onOpenPromoted).toHaveBeenCalledWith(feedId);
+  });
+});
+
 it('the quick sheet Share row copies the stiq:space share token', () => {
   const props = {...base(), isPrivate: true, shareToken: 'stiq:space:AbCd123'};
   const tree = render(props);
@@ -616,10 +668,12 @@ describe('group-chat bubble failed/Retry (T0.4)', () => {
   });
 });
 
-// Root-cause regression test: a fresh space with no configured reaction set must render NO reaction
-// chips (the old code fell back to a hardcoded 7-emoji default palette, showing 7 zero-count chips
-// on every message). A space that DOES configure reactions still renders exactly that set.
-describe('reaction chips (unconfigured space shows none — no default-palette fallback)', () => {
+// 2026-07-22 (T-reactions space-defaults audit): a fresh space with no configured reaction set now
+// renders the STANDARD default palette (spaceRules.ts DEFAULT_SPACE_REACTIONS via
+// resolveReactionPalette) instead of zero chips — "react to a broadcast" used to be a two-tap action
+// (open the emoji picker → pick) for every space that never got specifically configured, i.e. almost
+// all of them. A space that DOES configure its own set still renders exactly that set, unchanged.
+describe('reaction chips (unconfigured space falls back to the standard default palette)', () => {
   function broadcastChatProps(extra: Partial<GroupViewProps> = {}) {
     return {
       ...base(),
@@ -639,12 +693,12 @@ describe('reaction chips (unconfigured space shows none — no default-palette f
     return [...new Set(labels)];
   }
 
-  it('a broadcast/private-channel message in a space with no configured reactions renders zero chips', () => {
+  it('a broadcast/private-channel message in a space with no configured reactions renders the standard default set', () => {
     const tree = render(broadcastChatProps());
-    expect(reactionChipLabels(tree)).toHaveLength(0);
+    expect(reactionChipLabels(tree)).toEqual(DEFAULT_SPACE_REACTIONS.map(e => `react ${e}`));
   });
 
-  it('reactions={["👍"]} renders exactly the one 👍 chip', () => {
+  it('reactions={["👍"]} renders exactly the one configured 👍 chip — an owner set still wins outright', () => {
     const tree = render(broadcastChatProps({reactions: ['👍']}));
     expect(reactionChipLabels(tree)).toEqual(['react 👍']);
   });

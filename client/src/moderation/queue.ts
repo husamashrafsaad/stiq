@@ -23,6 +23,7 @@ import {bucketMetaFor, type ReasonsConfig} from './reasons';
 import {isStiqComment} from '../feed/comments';
 import {decodeNameHeader} from '../profile/displayName';
 import {resolveAuthorPubkey} from '../blind/identity';
+import {resolveContent} from '../blind/blindPost';
 
 /** One item awaiting moderator review, aggregated across every member who reported it. */
 export interface PendingReport {
@@ -45,10 +46,11 @@ export interface PendingReport {
   thresholdReached: boolean;
 }
 
-/** Header-stripped, whitespace-collapsed excerpt of an event (title preferred for articles). */
+/** Header-stripped, whitespace-collapsed excerpt of an event (title preferred for articles). A
+ *  still-locked sealed body resolves to '' (never ciphertext) — the title still shows when present. */
 function snippetOf(ev: Event): string {
   const title = ev.tags.find(t => t[0] === 'title')?.[1]?.trim();
-  const base = title || decodeNameHeader(ev.content).text;
+  const base = title || decodeNameHeader(resolveContent(ev).text).text;
   return base.replace(/\s+/g, ' ').trim().slice(0, 160);
 }
 

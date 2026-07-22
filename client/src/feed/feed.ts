@@ -23,6 +23,7 @@ import type {GradientSpec} from '../media/gradient';
 import {parseVoiceMessage, type VoiceMessage} from './voice';
 import {resolveAuthor, resolveAuthorPubkey} from '../blind/identity';
 import {resolveContent, isSealedContent, contentLockState, contentEpochOf} from '../blind/blindPost';
+import {isEpochUnlockUnavailable} from '../blind/unlockState';
 
 export interface FeedItem {
   id: string;
@@ -376,10 +377,17 @@ function scoreFeedItem(
   const cTs = commentTimestamps;
   const commentKey = cTs ? `${cTs.length}:${cTs.reduce((m, t) => (t > m ? t : m), 0)}` : '';
   // Lock state is part of the key so unlocking a sealed post's epoch (L→u) rebuilds its card.
+  // A still-locked epoch additionally keys on the auto-unlock REFUSAL bit ('L' vs 'Lx'): PostCard is
+  // React.memo'd on the cached item's identity, so without a key change the pending→unavailable flip
+  // (organizer refused the background unlock) would never repaint the card off the same item object.
   // The `skipScores` marker guarantees the scored follow-up pass rebuilds every item — even the
   // equal-up/down edge where `score` stays 0 but `voteTimestamps` must fill in for Rising sort.
   // `ownMs` is in the key so an own placeholder's key transfers cleanly onto the real event.
-  const key = `${scored.score}|${commentCount ?? ''}|${commentKey}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${contentLockState(post)}${skipScores ? '|ns' : ''}|${ownMs ?? ''}`;
+  const lockState = contentLockState(post);
+  const lockEpoch = lockState === 'L' ? contentEpochOf(post) : null;
+  const lockKey =
+    lockState === 'L' && lockEpoch !== null && isEpochUnlockUnavailable(lockEpoch) ? 'Lx' : lockState;
+  const key = `${scored.score}|${commentCount ?? ''}|${commentKey}|${myVote ?? ''}|${name ?? ''}|${gradKey}|${modLabel ?? ''}|${lockKey}${skipScores ? '|ns' : ''}|${ownMs ?? ''}`;
   const cached = _itemCache.get(post.id);
   if (cached && cached.key === key) {
     return cached.item;

@@ -5,7 +5,7 @@
  * "Read more"), any reference embeds, then a meta row: ✦ like, Reply, the replies toggle, and ⋯.
  * Replies are indented by depth and ride a left rail. The ⋯ opens a bottom action sheet.
  */
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {Modal, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {CommentNode} from '../thread';
@@ -24,6 +24,8 @@ import {relTime} from '../../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {nostrLinkForNote} from '../../channels/savedEmbeds';
 import {resolveAuthor} from '../../blind/identity';
+import {resolveContent, contentEpochOf, contentLockState} from '../../blind/blindPost';
+import {isEpochUnlockUnavailable, requestEpochUnlock} from '../../blind/unlockState';
 
 function relativeTime(ts: number): string {
   return relTime(ts, 'short-days');
@@ -109,7 +111,23 @@ export const CommentItem = React.memo(function CommentItem({
   const author = resolveAuthor(node.event);
   const npubFull = safeNpubEncode(author.pubkey);
   const name = authorName?.trim() || shortenNpub(npubFull, {lead: 10, tail: 4});
-  const long = node.event.content.length > READ_MORE_CHARS;
+  // Resolve once per node: passthrough for a plain comment; '' + locked for a still-sealed one
+  // (members-only invisible redesign, 2026-07-21) — every measurement/render below reads `body`,
+  // never node.event.content directly, so ciphertext can never reach the screen or the "Read more"
+  // length check.
+  const body = resolveContent(node.event);
+  const epoch = contentEpochOf(node.event);
+  const long = body.text.length > READ_MORE_CHARS;
+  // Unresolvable epoch (no `ke` tag survived) reads the same as an organizer refusal — there is no
+  // epoch left to background-unlock, so the quiet members-only card is the only honest state.
+  const unavailable = epoch === null || isEpochUnlockUnavailable(epoch);
+
+  // Invisible auto-unlock kick: the feed/thread build already sweeps locked epochs it knows about,
+  // but a thread can render off an older cached page before any sweep ran (cold start) — this is
+  // belt-and-braces, deduped by the runtime. No tap, no visible affordance.
+  useEffect(() => {
+    if (body.locked && epoch !== null) requestEpochUnlock(epoch);
+  }, [body.locked, epoch]);
 
   const copyLink = (): void => {
     Clipboard.setString(nostrLinkForNote(node.event.id));
@@ -132,19 +150,39 @@ export const CommentItem = React.memo(function CommentItem({
 
         {/* Body (rich text + reference embeds + link bubbles). RichText applies per-paragraph
             direction internally; we also align the body container on the comment's first-strong
-            direction (decoded past the identity header) so a single-line comment aligns right. */}
-        <RichText
-          style={[styles.text, paragraphAlign(decodeNameHeader(node.event.content).text)]}
-          numberOfLines={long && !expanded ? 4 : undefined}
-          content={node.event.content}
-          onLookupEvent={onLookupEvent}
-          onOpenNostrPost={onOpenNostrPost}
-        />
-        {long ? (
-          <Press onPress={() => setExpanded(e => !e)}>
-            <Text style={styles.showMore}>{expanded ? 'Read less' : 'Read more'}</Text>
-          </Press>
-        ) : null}
+            direction (decoded past the identity header) so a single-line comment aligns right.
+            A still-sealed body renders a neutral pending placeholder (no lock iconography — the
+            member is not meant to notice the meter) unless the organizer refused this epoch's
+            unlock, in which case a quiet members-only line replaces it. Ciphertext never reaches
+            RichText, decodeNameHeader, or the "Read more" measurement — all read `body.text`. */}
+        {body.locked ? (
+          unavailable ? (
+            <View style={styles.lockedBanner}>
+              <Icon name="🔒" size={12} />
+              <Text style={styles.lockedLabel}>Members-only content</Text>
+            </View>
+          ) : (
+            <View style={styles.lockedPending} accessibilityLabel="loading">
+              <View style={styles.lockedPendingBar} />
+              <View style={[styles.lockedPendingBar, styles.lockedPendingBarShort]} />
+            </View>
+          )
+        ) : (
+          <>
+            <RichText
+              style={[styles.text, paragraphAlign(decodeNameHeader(body.text).text)]}
+              numberOfLines={long && !expanded ? 4 : undefined}
+              content={body.text}
+              onLookupEvent={onLookupEvent}
+              onOpenNostrPost={onOpenNostrPost}
+            />
+            {long ? (
+              <Press onPress={() => setExpanded(e => !e)}>
+                <Text style={styles.showMore}>{expanded ? 'Read less' : 'Read more'}</Text>
+              </Press>
+            ) : null}
+          </>
+        )}
 
         {/* Meta row: ✦ like · Reply · replies toggle · ⋯ */}
         <View style={styles.meta}>
@@ -245,6 +283,11 @@ export const CommentItem = React.memo(function CommentItem({
   const gradSame = gradientSpecEqual(prev.authorGradient, next.authorGradient);
   return (
     prev.node.event.id === next.node.event.id &&
+    // A sealed comment's lock state ('' | 'u' | 'L') can flip L→u purely from the background
+    // auto-unlock landing a content key — no prop above would otherwise change, so the memo would
+    // never re-render past the pending placeholder (mirrors feed.ts baking this into FeedItem's
+    // cache key for PostCard's reference-equality check).
+    contentLockState(prev.node.event) === contentLockState(next.node.event) &&
     prev.node.children.length === next.node.children.length &&
     prev.node.depth === next.node.depth &&
     prev.collapsed === next.collapsed &&
@@ -295,6 +338,27 @@ const styles = StyleSheet.create({
   when: {fontSize: 12, fontWeight: '400', color: colors.textMuted},
   text: {fontSize: 15, lineHeight: 23, fontWeight: '400', color: colors.textPrimary, marginTop: 5},
   showMore: {color: colors.accent, fontSize: 13, fontWeight: '600', paddingTop: 7, paddingBottom: 2},
+
+  // ── Members-only sealed body (invisible auto-unlock) — comment scale mirror of PostCard's s.* ──
+  lockedPending: {paddingVertical: 4, gap: 5, marginTop: 5},
+  lockedPendingBar: {height: 9, borderRadius: 4, backgroundColor: colors.surfaceAlt, alignSelf: 'stretch'},
+  lockedPendingBarShort: {width: '58%', alignSelf: 'flex-start'},
+  lockedBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    alignSelf: 'flex-start',
+    marginTop: 5,
+    paddingVertical: 5,
+    paddingHorizontal: 8,
+    borderRadius: 6,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderLeftWidth: 3,
+    borderLeftColor: colors.accent,
+  },
+  lockedLabel: {fontSize: 12.5, fontWeight: '600', color: colors.textSecondary},
   meta: {flexDirection: 'row', alignItems: 'center', gap: 16, marginTop: 10},
   spacer: {flex: 1},
   act: {flexDirection: 'row', alignItems: 'center', gap: 5},

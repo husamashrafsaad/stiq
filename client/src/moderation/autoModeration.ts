@@ -22,6 +22,7 @@ import {isStiqComment} from '../feed/comments';
 import {evaluatePost, type PostRules} from '../feed/postRules';
 import {bodyForMeasure} from '../feed/inlineMedia';
 import {LABEL_NAMESPACE} from '../feed/labels';
+import {resolveContent} from '../blind/blindPost';
 
 export interface AutoModConfig {
   postRules: PostRules;
@@ -88,12 +89,19 @@ export function autoHiddenPosts(
     if (ev.created_at < cfg.postRulesAt) continue; // no retroactive hiding
     if (restored.has(ev.id)) continue;
     if (ev.kind === Kind.Post && isStiqComment(ev)) continue; // comments aren't feed posts
+    // A sealed post's ciphertext must never be measured as if it were prose — its true length is
+    // unknown until this device unlocks its content epoch, so it is exempted from THIS pass rather
+    // than judged on ciphertext bytes (a false "too-long"/"label-required" verdict). Not a stuck
+    // state: autoHiddenPosts is re-derived on every mod-log build, so the verdict lands the moment
+    // the key does.
+    const body = resolveContent(ev);
+    if (body.locked) continue;
     const postKind = ev.kind === Kind.Article ? 'article' : 'note';
     // Measure PROSE only — strip inline picture/voice tokens so a base64 blob's thousands of chars
     // don't count against the note limit (matches the composer's bodyForMeasure gate). Otherwise a
     // perfectly normal picture post trips "too-long" and is auto-hidden to the log.
     const violations = evaluatePost(
-      {kind: postKind, body: bodyForMeasure(ev.content), label: labelOf(ev)},
+      {kind: postKind, body: bodyForMeasure(body.text), label: labelOf(ev)},
       cfg.postRules,
     );
     // Min-length is a compose-time guardrail only; over-max + missing-required-label auto-hide.

@@ -16,14 +16,15 @@
  * a cover is already a fixed 152px band with its own hidden/shown button per the DC, so that part
  * is built to spec here instead of embedding PictureChip's chip-expansion UI inside it.
  */
-import React, {useEffect, useId, useMemo, useRef} from 'react';
+import React, {useEffect, useId, useMemo, useRef, useState} from 'react';
 import {Animated, StyleSheet, Text, View} from 'react-native';
-import Svg, {Defs, LinearGradient, RadialGradient, Rect, Stop} from 'react-native-svg';
+import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {Press} from '../../ui/Press';
 import {colors, radius, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {GradientDot} from '../../ui/GradientDot';
-import {decodeGradient, normalizeHex, radialFocus, type GradientSpec} from '../../media/gradient';
+import {GradientRect} from '../../ui/GradientRect';
+import {decodeGradient, type GradientSpec} from '../../media/gradient';
 import {useMediaBlob} from '../../media/useMediaBlob';
 import {indexedPngDataUri} from '../../media/png';
 import {extractInlinePictures, decodePicturePayload} from '../../feed/picture';
@@ -80,55 +81,39 @@ function scaleForCover(res: number, target: number, max = 8): number {
 
 /** Rectangular gradient fill for the cover band. GradientAvatar/GradientDot are locked to a square
  * `size`, so a full-width×152 fill duplicates their linear/radial axis math against an SVG sized to
- * the cover instead — the same react-native-svg idiom, just not square. */
+ * the cover instead — the same react-native-svg idiom, just not square. Delegates to the shared
+ * `ui/GradientRect` (onLayout-measured pixel `<Svg>` — a `width="100%"` root Svg is flaky on Android
+ * react-native-svg 15 and only partially fills the cover). */
 function CoverGradientFill({spec}: {spec: GradientSpec}): React.JSX.Element {
-  const uid = useId().replace(/[^a-zA-Z0-9_]/g, '');
-  const gid = `evcov${uid}`;
-  const stopList = spec.stops.length ? spec.stops : ['#3a4150', '#222834'];
-  const stops = stopList.map((hex, i) => (
-    <Stop key={`${hex}-${i}`} offset={stopList.length <= 1 ? 0 : i / (stopList.length - 1)} stopColor={normalizeHex(hex)} />
-  ));
-  const rad = ((spec.angle ?? 135) * Math.PI) / 180;
-  const dx = Math.sin(rad);
-  const dy = -Math.cos(rad);
-  const x1 = 0.5 - dx * 0.5;
-  const y1 = 0.5 - dy * 0.5;
-  const x2 = 0.5 + dx * 0.5;
-  const y2 = 0.5 + dy * 0.5;
-  const focus = radialFocus(spec.angle);
   return (
-    <Svg width="100%" height="100%" style={StyleSheet.absoluteFillObject}>
-      <Defs>
-        {spec.type === 'radial' ? (
-          <RadialGradient id={gid} cx={focus.x} cy={focus.y} r="1.0" fx={focus.x} fy={focus.y}>
-            {stops}
-          </RadialGradient>
-        ) : (
-          <LinearGradient id={gid} x1={x1} y1={y1} x2={x2} y2={y2}>
-            {stops}
-          </LinearGradient>
-        )}
-      </Defs>
-      <Rect x={0} y={0} width="100%" height="100%" fill={`url(#${gid})`} />
-    </Svg>
+    <GradientRect gradient={spec} style={StyleSheet.absoluteFill} fallbackStops={['#3a4150', '#222834']} />
   );
 }
 
 /** The vertical black wash behind the "Load image" button — DC's
- * `linear-gradient(180deg, rgba(0,0,0,.12), rgba(0,0,0,.48))`. */
+ * `linear-gradient(180deg, rgba(0,0,0,.12), rgba(0,0,0,.48))`. Not a plain hex-stop GradientSpec (its
+ * stops carry alpha, not colour), so it can't go through `GradientRect`'s API — but it keeps the same
+ * onLayout-measured pixel `<Svg>` fix (a `%`-sized root Svg is flaky on Android react-native-svg 15). */
 function LoadScrim(): React.JSX.Element {
   const uid = useId().replace(/[^a-zA-Z0-9_]/g, '');
   const gid = `evscrim${uid}`;
+  const [size, setSize] = useState({w: 0, h: 0});
   return (
-    <Svg width="100%" height="100%" style={StyleSheet.absoluteFillObject}>
-      <Defs>
-        <LinearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
-          <Stop offset={0} stopColor="#000000" stopOpacity={0.12} />
-          <Stop offset={1} stopColor="#000000" stopOpacity={0.48} />
-        </LinearGradient>
-      </Defs>
-      <Rect x={0} y={0} width="100%" height="100%" fill={`url(#${gid})`} />
-    </Svg>
+    <View
+      style={StyleSheet.absoluteFillObject}
+      onLayout={e => setSize({w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height})}>
+      {size.w > 0 && size.h > 0 && (
+        <Svg width={size.w} height={size.h}>
+          <Defs>
+            <LinearGradient id={gid} x1="0" y1="0" x2="0" y2="1">
+              <Stop offset={0} stopColor="#000000" stopOpacity={0.12} />
+              <Stop offset={1} stopColor="#000000" stopOpacity={0.48} />
+            </LinearGradient>
+          </Defs>
+          <Rect x={0} y={0} width={size.w} height={size.h} fill={`url(#${gid})`} />
+        </Svg>
+      )}
+    </View>
   );
 }
 

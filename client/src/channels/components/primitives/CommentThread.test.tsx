@@ -5,12 +5,14 @@ import renderer, {act} from 'react-test-renderer';
 import {generateSecretKey, getPublicKey} from 'nostr-tools/pure';
 import {CommentThread} from './CommentThread';
 import type {CommentNode} from '../../../feed/thread';
-import {toBlindEvent} from '../../../blind/blindPost';
+import {toBlindEvent, assembleBlindEvent} from '../../../blind/blindPost';
 import {setActiveCommunityKey} from '../../../blind/communityKey';
 import {clearAuthorCache} from '../../../blind/identity';
 import {newTokenKeypair} from '../../../blind/holderProof';
-import {mintGroupKey} from '../../groupCrypto';
+import {mintGroupKey, encryptForSpace} from '../../groupCrypto';
 import type {Token} from '../../../blind/wallet';
+import {TAG_ENC, ENC_NIP44, TAG_KE} from '../../../blind/protocol';
+import {mintContentKey, clearActiveContentKeys} from '../../../blind/contentKey';
 
 const communityKey = mintGroupKey();
 // P3 holder-bound: `token` must be the real BIP-340 pubkey of `secret` (see holderProof.ts) — a
@@ -99,5 +101,30 @@ describe('CommentThread — blind-post author resolution (bug #7)', () => {
     });
     expect(onModerate).toHaveBeenCalledWith(ev.id, authorPk, 'hide');
     alertSpy.mockRestore();
+  });
+});
+
+// 2026-07-21 members-only invisible-unlock incident: channel comments cannot be sealed TODAY (they
+// never ride the blind feedSigner) — this only by an out-of-band fact this render can't itself
+// verify. Routed through resolveContent as cheap, permanent insurance: a body that somehow arrived
+// carrying the seal markers must render '' rather than raw ciphertext.
+describe('CommentThread — hardened against a (never-should-happen) sealed body', () => {
+  afterEach(() => clearActiveContentKeys());
+
+  it('renders \'\' instead of ciphertext for a body carrying the content-seal markers', () => {
+    const {q: sealedQ, Q: sealedPub} = newTokenKeypair();
+    const sealedToken: Token = {token: sealedPub, sig: Uint8Array.of(9), secret: sealedQ};
+    const key = mintContentKey();
+    const ct = encryptForSpace('should never be seen in a channel', key);
+    // No setContentEpochKey — this device never unlocks it, so resolveContent reports locked/''.
+    const sealed = assembleBlindEvent(
+      {kind: 1111, created_at: 100, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, '1']], content: ct},
+      [sealedToken],
+      'attr',
+    );
+    const tree = renderTree([nodeFor(sealed)]);
+    const json = JSON.stringify(tree.toJSON());
+    expect(json).not.toContain(sealed.content);
+    expect(json).not.toContain('should never be seen in a channel');
   });
 });

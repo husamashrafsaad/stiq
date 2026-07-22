@@ -5,8 +5,10 @@
  *
  * The editor speaks the app's shared Markdown dialect (see RichText.tsx): it SERIALIZES the
  * contenteditable DOM down to that markdown (`domToMarkdown`) and PARSES markdown back into a
- * safe element set (`markdownToHtml`) when RN pushes a value in. nostr: embeds and inline-voice
- * tokens are shown as atomic, non-editable "chips" that round-trip to their exact data-token.
+ * safe element set (`markdownToHtml`) when RN pushes a value in. nostr: embeds, inline-voice tokens,
+ * and the four self-contained `stiq:event:`/`stiq:space:`/`stiq:msg:`/`stiq:draft:` embed tokens
+ * (events/eventEmbed.ts, channels/spaceEmbed.ts, channels/msgEmbed.ts, feed/draftEmbed.ts) are all
+ * shown as atomic, non-editable "chips" that round-trip to their exact data-token.
  *
  * SECURITY: markdown → HTML always HTML-escapes text before insertion, so a malicious body can
  * never inject markup or script into the editor's DOM. The editor only ever emits the supported
@@ -252,10 +254,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   }
   /* Inline media chips echo their PUBLISHED (feed) form so the composer preview matches what ships:
      a picture chip = accent-soft tile + 🖼️ + label (like PictureChip); a voice chip = an accent disc
-     with a play triangle + a mini waveform + duration (like VoicePlayer); a referenced post = a quiet
-     tile + label. Each is ONE atomic contenteditable=false unit that still serializes back to its
-     exact data-token (nodeInline reads data-token, not the inner DOM). Its internal order is pinned
-     LTR so an RTL paragraph never reverses the icon/label. */
+     with a play triangle + a mini waveform + duration (like VoicePlayer); a referenced post AND each
+     self-contained stiq: embed (event/space/private-post/draft) = a quiet tile + label, distinguished
+     only by chipGlyph's icon. Each is ONE atomic contenteditable=false unit that still serializes back
+     to its exact data-token (nodeInline reads data-token, not the inner DOM). Its internal order is
+     pinned LTR so an RTL paragraph never reverses the icon/label. */
   #ed .chip {
     display: inline-flex; align-items: center; vertical-align: middle; direction: ltr;
     gap: 6px; margin: 1px 2px; padding: 3px 10px 3px 3px;
@@ -269,7 +272,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     flex: 0 0 auto; width: 22px; height: 22px; font-size: 12px; line-height: 1;
   }
   #ed .chip.pic .ci { border-radius: 6px; background: ${t.accentSoft}; color: ${t.link}; }
-  #ed .chip.ref .ci { border-radius: 6px; background: ${t.surface}; color: ${t.textSecondary}; }
+  /* Referenced post + the four self-contained stiq: embeds (event/space/private-post/draft) all share
+     the same quiet tile — only the glyph (chipGlyph) tells them apart. */
+  #ed .chip.ref .ci, #ed .chip.event .ci, #ed .chip.space .ci, #ed .chip.msg .ci, #ed .chip.draft .ci {
+    border-radius: 6px; background: ${t.surface}; color: ${t.textSecondary};
+  }
   #ed .chip.voice .ci { border-radius: 999px; background: ${t.accent}; }
   #ed .chip .cl { font-weight: 600; color: ${t.text}; }
   #ed .chip .cd { color: ${t.muted}; font-weight: 500; }
@@ -373,19 +380,34 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       .replace(/"/g, '&quot;');
   }
 
-  // ── chips (nostr embeds + inline voice) ────────────────────────────────────
+  // ── chips (nostr embeds + inline voice + self-contained stiq: embeds) ──────
   // Unanchored forms — used for scanning tokens WITHIN a line (chipLabel / the TOKEN splitter).
   var EMBED_RE = /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/;
   var VOICE_RE = /\\[\\[voice:[^\\]]+\\]\\]/;
   var PIC_RE = /\\[\\[pic:[^\\]]+\\]\\]/;
+  // The four self-contained \`stiq:\` embed tokens (events/eventEmbed.ts, channels/spaceEmbed.ts,
+  // channels/msgEmbed.ts, feed/draftEmbed.ts) — same base64url charset each module's own RE uses
+  // (bug #12 lesson: every detector must recognize the token, sourced from one definition so they
+  // never drift; here that means matching the charset exactly since the token can't be imported
+  // into this self-contained WebView document).
+  var STIQ_EVENT_RE = /stiq:event:[A-Za-z0-9_-]+/;
+  var STIQ_SPACE_RE = /stiq:space:[A-Za-z0-9_-]+/;
+  var STIQ_MSG_RE = /stiq:msg:[A-Za-z0-9_-]+/;
+  var STIQ_DRAFT_RE = /stiq:draft:[A-Za-z0-9_-]+/;
   // Anchored forms — used to VALIDATE a host-supplied token: it must be exactly one clean token
   // with no surrounding markup, whitespace, or trailing junk. Rejects e.g.
   // "x<script>[[voice:audio/mp4;1;AAAA]]" or " nostr:note1abc " or "nostr:note1abc<b>".
   var EMBED_ANCHOR = /^nostr:(?:nevent1|note1|naddr1)[a-z0-9]+$/;
   var VOICE_ANCHOR = /^\\[\\[voice:[^\\]]+\\]\\]$/;
   var PIC_ANCHOR = /^\\[\\[pic:[^\\]]+\\]\\]$/;
+  var STIQ_EVENT_ANCHOR = /^stiq:event:[A-Za-z0-9_-]+$/;
+  var STIQ_SPACE_ANCHOR = /^stiq:space:[A-Za-z0-9_-]+$/;
+  var STIQ_MSG_ANCHOR = /^stiq:msg:[A-Za-z0-9_-]+$/;
+  var STIQ_DRAFT_ANCHOR = /^stiq:draft:[A-Za-z0-9_-]+$/;
   function isChipToken(tok) {
-    return EMBED_ANCHOR.test(tok) || VOICE_ANCHOR.test(tok) || PIC_ANCHOR.test(tok);
+    return EMBED_ANCHOR.test(tok) || VOICE_ANCHOR.test(tok) || PIC_ANCHOR.test(tok) ||
+      STIQ_EVENT_ANCHOR.test(tok) || STIQ_SPACE_ANCHOR.test(tok) || STIQ_MSG_ANCHOR.test(tok) ||
+      STIQ_DRAFT_ANCHOR.test(tok);
   }
   // Static waveform bar heights (px) for the compact voice chip — a fixed pattern that reads as an
   // audio clip without decoding the payload (the feed's VoicePlayer draws the live one).
@@ -394,7 +416,9 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     var s = sec > 0 ? (sec | 0) : 0;
     return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
   }
-  // Classify a token + pull the bits a chip shows: a picture's label, a voice clip's duration.
+  // Classify a token + pull the bits a chip shows: a picture's label, a voice clip's duration, or —
+  // for a self-contained \`stiq:\` embed — its own type + a short label (matches the wording
+  // savedEmbedRowLabel uses for the same kinds in the composer's saved-embeds picker).
   function chipParts(tok) {
     if (VOICE_RE.test(tok)) {
       var dm = /\\[\\[voice:[^;]+;(\\d+)/.exec(tok);
@@ -406,7 +430,21 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       if (lm && lm[1]) { try { label = decodeURIComponent(lm[1]); } catch (e) { label = lm[1]; } }
       return { type: 'pic', label: label };
     }
+    if (STIQ_EVENT_RE.test(tok)) return { type: 'event', label: 'Event' };
+    if (STIQ_SPACE_RE.test(tok)) return { type: 'space', label: 'Space' };
+    if (STIQ_MSG_RE.test(tok)) return { type: 'msg', label: 'Private post' };
+    if (STIQ_DRAFT_RE.test(tok)) return { type: 'draft', label: 'Draft' };
     return { type: 'ref', label: 'Referenced post' };
+  }
+  // The icon glyph per chip type — shared by chipEl (DOM) and chipHtml (string) so the two rendering
+  // paths (live insert vs. markdown→HTML on load) can never show a different icon for the same token.
+  function chipGlyph(type) {
+    if (type === 'pic') return '\\uD83D\\uDDBC\\uFE0F';       // 🖼️ framed picture
+    if (type === 'event') return '\\uD83D\\uDCC5';            // 📅 event card
+    if (type === 'space') return '#';                        // channel/private-space card
+    if (type === 'msg') return '\\uD83D\\uDD12';              // 🔒 private post carried out of a space
+    if (type === 'draft') return '\\u270D\\uFE0F';            // ✍️ unpublished draft
+    return '\\uD83D\\uDD17';                                  // 🔗 referenced post (nostr:)
   }
   // Build a chip element WITHOUT innerHTML — the token lives in data-token; the visible structure is
   // assembled from createElement + textContent (user text never becomes markup). Mirrors chipHtml().
@@ -429,7 +467,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       var d = document.createElement('span'); d.className = 'cd'; d.textContent = fmtDur(p.dur);
       span.appendChild(d);
     } else {
-      ci.textContent = p.type === 'pic' ? '\\uD83D\\uDDBC\\uFE0F' : '\\uD83D\\uDD17';
+      ci.textContent = chipGlyph(p.type);
       span.appendChild(ci);
       var l = document.createElement('span'); l.className = 'cl'; l.textContent = p.label;
       span.appendChild(l);
@@ -656,7 +694,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
   }
   // Split a single line into escaped-text + chip placeholders, then style the text segments.
   function lineToHtml(line) {
-    var TOKEN = /(nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|\\[\\[voice:[^\\]]+\\]\\]|\\[\\[pic:[^\\]]+\\]\\])/g;
+    var TOKEN = /(nostr:(?:nevent1|note1|naddr1)[a-z0-9]+|\\[\\[voice:[^\\]]+\\]\\]|\\[\\[pic:[^\\]]+\\]\\]|stiq:event:[A-Za-z0-9_-]+|stiq:space:[A-Za-z0-9_-]+|stiq:msg:[A-Za-z0-9_-]+|stiq:draft:[A-Za-z0-9_-]+)/g;
     var out = '';
     var last = 0; var m;
     TOKEN.lastIndex = 0;
@@ -680,7 +718,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
               '<span class="wf">' + bars + '</span>' +
               '<span class="cd">' + esc(fmtDur(p.dur)) + '</span>';
     } else {
-      var glyph = p.type === 'pic' ? '\\uD83D\\uDDBC\\uFE0F' : '\\uD83D\\uDD17';
+      var glyph = chipGlyph(p.type);
       inner = '<span class="ci">' + glyph + '</span><span class="cl">' + esc(p.label) + '</span>';
     }
     return '<span class="chip ' + p.type + '" contenteditable="false" data-token="' + esc(tok) + '">' +

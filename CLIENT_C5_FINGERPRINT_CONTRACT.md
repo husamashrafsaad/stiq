@@ -139,3 +139,79 @@ field that advertised `posting` fingerprints prefix-match members' invites; (2) 
 to `3` in the same coordinated release, keeping the threshold above the relay. Bumping the relay to the
 client's current threshold **before** the format is confirmed would block every member's posts with
 "community mis-provisioned — update your invite".
+
+## Draw error code contract (2026-07-21)
+
+The 2026-07-21 members-only/post-fail incident investigation found that a member drawing a token
+under a **stale purpose key** (holding an out-of-date `pk`/`rk`/`pwk`/`prk`/`awk`/`ark`/`swk` after a
+key rotation the client never picked up via `stiq:token-keys`) surfaced on the organizer as an opaque
+crypto error — `blindrsa-ts`'s own range check throws **"signature representative out of range"** when
+the blinded input was blinded under a public key that doesn't match the private key resolved for the
+requested purpose. The organizer-side draw path (`drawTokensForMember` in
+`issuer/organizer-server.mjs`) now classifies this specific failure and the mailbox draw reply
+(`issuer/mailbox.mjs` → kind 9025) carries machine-readable fields alongside the existing plain-string
+`error`, so an updated client can recover automatically instead of surfacing a dead-end error to the
+member.
+
+### Wire shape
+
+The existing `error` string field is **always present and unchanged** on any draw failure (old clients
+that only read `error` keep working exactly as before). On a classified stale-key failure, THREE
+additional fields are present:
+
+```json
+{
+  "error": "signature representative out of range",
+  "code": "stale-blind-key",
+  "purpose": "post",
+  "expectedFingerprint": "<sha256 hex of the base64 SPKI DER of the key the organizer resolved for this purpose>"
+}
+```
+
+- `code` — present and equal to the literal string `"stale-blind-key"` **only** when the failure was
+  classified as a stale/wrong purpose key. Absent on every other failure (malformed request, unknown
+  purpose, invalid credential, read-access/revocation refusals, request-count/epoch-quota limits). A
+  future distinct failure class may introduce a different `code` value — a client should treat any
+  `code` it doesn't recognize the same as `code` being absent (fail as before), and only special-case
+  `code === "stale-blind-key"`.
+- `purpose` — the wire purpose string from `PURPOSE_ORDER` (`post`, `read`, `picture-write`,
+  `picture-read`, `audio-write`, `audio-read`, `space-write`) the draw request was for. Present
+  whenever `code` is present.
+- `expectedFingerprint` — the fingerprint of the key the organizer actually resolved and attempted to
+  sign under for that purpose, in the **exact hash contract pinned above**:
+  `sha256_hex(utf8(base64_standard_DER_SPKI_string))`, **full 64-char hex, no `sha256:` prefix, not
+  truncated** (unlike the NIP-11 `issuer_key_fingerprints` block, which truncates to 16 chars — this
+  field does not). Present whenever `code` is present.
+
+`code`/`purpose`/`expectedFingerprint` are additive fields on the same kind-9025 draw-response body an
+old client already parses only `error`/`sigs`/`cap` from, so this ships with no wire-format bump and no
+coordinated client/relay rollout — an unaware client simply never reads the new fields and behaves
+exactly as it does today (surfaces `error` as a generic draw failure).
+
+### When `code:"stale-blind-key"` is set
+
+Only when the blind-signing step itself throws an RSA verify/range error consistent with the client
+having blinded its request under a DIFFERENT public key than the one the organizer resolved for the
+requested `purpose` — currently matched by `/representative out of range|invalid signature
+representative/i` against the underlying library error message. Every other draw rejection (malformed
+request, unknown purpose, invalid membership credential, read-access requirements/revocation, request-
+count or epoch-token quota limits) never sets `code`.
+
+### Expected client behavior
+
+On receiving `code === "stale-blind-key"` for a purpose it just tried to draw:
+
+1. Re-fetch the current `stiq:token-keys` kind-30078 doc (or otherwise re-resolve the organizer's
+   current purpose keys).
+2. Rebuild the purpose key(s) — in particular the one named by `purpose` — from that fresh doc.
+3. Retry the draw **once** against the rebuilt key. If it fails again with the same code, treat it as a
+   genuine failure (surface to the member / log) rather than retrying indefinitely — a repeat failure
+   after a successful key refresh means something else is wrong (e.g. the organizer itself is
+   mis-configured), and an unbounded auto-retry loop would just repeat the same silent-failure pattern
+   this fix exists to close.
+
+Organizer-side, every draw rejection (classified or not) is also logged with a single grep-able line —
+`[draw-fail] purpose=<purpose> fp=<fingerprint> err=<message>` — in `issuer/organizer-server.mjs`
+(`logDrawFail`) and, as a fallback for a failure that escapes that classification entirely, in
+`issuer/mailbox.mjs`'s draw-request catch — so a fleet-wide stale-key storm is diagnosable from the
+organizer's own logs even before any client-side auto-recovery lands.

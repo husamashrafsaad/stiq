@@ -12,6 +12,7 @@
 import type {Event} from 'nostr-tools/pure';
 import type {GradientSpec} from '../media/gradient';
 import {decodeGradient, encodeGradient} from '../media/gradient';
+import {resolveContent} from '../blind/blindPost';
 import {KIND_EVENT, KIND_EVENT_RSVP} from '../contracts';
 import {sanitizeSpaceName} from '../channels/spaceEmbed';
 import {eventCoordinate} from './eventEmbed';
@@ -304,6 +305,12 @@ export interface InterestedTally {
  * Fold 31925 RSVPs → per-coordinate interested tally, deduped latest-per-REAL-author (blind RSVPs
  * are signed by throwaway keys; `resolveAuthor` maps an event to its attributed author — the same
  * dedupe bar reactions clear). Content '+' = interested, anything else = retraction.
+ *
+ * An RSVP rides the same blind feedSigner as any other content, so its body can be sealed under a
+ * content epoch key like a post/comment. A still-locked RSVP's ciphertext never equals '+' — it is
+ * simply left uncounted rather than resolved to '' (this module is pure/shared, with no runtime
+ * access to kick a background unlock); the tally self-corrects on the next fold once the epoch
+ * unlocks and the real '+'/retraction becomes readable.
  */
 export function interestedTallies(
   rsvps: Event[],
@@ -332,7 +339,8 @@ export function interestedTallies(
     let count = 0;
     let mine = false;
     for (const [author, ev] of authors) {
-      if (ev.content === '+') {
+      const body = resolveContent(ev);
+      if (!body.locked && body.text === '+') {
         count++;
         if (myPubkey && author === myPubkey) mine = true;
       }

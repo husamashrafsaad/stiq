@@ -311,6 +311,64 @@ func TestSIGHUPReloadsOrganizerPubkeys(t *testing.T) {
 	}
 }
 
+// TestSIGHUPReloadsPrivateGroupReadAuth (finding #38 follow-up, 2026-07-21 landmine fix):
+// private_group_read_auth used to be wired ONLY at construction (relay.go's old boot-only
+// `if cfg.PrivateGroupReadAuth { ... }` branch appending the hook), so an operator who enabled it
+// against a client fleet with zero NIP-42 support — blanking every private group with no error —
+// could only turn it back OFF with a full relay restart. This proves the fix reloads BOTH
+// directions: ON at boot (an unauthenticated read of private group content is rejected, requesting
+// auth), a SIGHUP reload flips it OFF and the SAME read now passes with no restart, and a further
+// reload flips it back ON and the read is rejected again.
+func TestSIGHUPReloadsPrivateGroupReadAuth(t *testing.T) {
+	issuerSK, issuerPEM := issuerKeyPEM(t)
+	cfg := config.Config{
+		Listen:               "127.0.0.1:0",
+		IssuerPublicKeys:     []string{issuerPEM},
+		AllowedKinds:         config.DefaultAllowedKinds,
+		PrivateGroupReadAuth: true,
+	}
+	relay, closeStore, reloader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("build relay: %v", err)
+	}
+	t.Cleanup(closeStore)
+	srv := httptest.NewServer(relay)
+	t.Cleanup(srv.Close)
+	ws := "ws" + strings.TrimPrefix(srv.URL, "http")
+
+	ownerSK, _ := bindMember(t, ws, issuerSK)
+	gid := "reload-private-group-1"
+	if ok, msg := publish(t, ws, signedTags(t, ownerSK, 9007, nostr.Tags{
+		{"h", gid}, {"name", "Reload Club"}, {"closed"}, {"private"},
+	})); !ok {
+		t.Fatalf("create private group should succeed: %q", msg)
+	}
+
+	groupFilter := map[string]any{"kinds": []int{9}, "#h": []string{gid}}
+
+	// Phase 1: BEFORE reload — enforcement ON at boot, so an unauthenticated read of this private
+	// group's chat kind is rejected and the relay requests NIP-42 auth.
+	if rejected, msg := reqResult(t, ws, groupFilter); !rejected {
+		t.Fatal("expected private-group read to be rejected while private_group_read_auth is on")
+	} else if !strings.Contains(msg, "auth-required") {
+		t.Fatalf("expected an auth-required rejection, got %q", msg)
+	}
+
+	// Phase 2: hot-reload — flips private_group_read_auth OFF (simulates `systemctl reload`).
+	reloader.Apply(config.Config{PrivateGroupReadAuth: false})
+
+	// Phase 3: AFTER reload — the SAME unauthenticated read now passes, with no relay restart.
+	if rejected, msg := reqResult(t, ws, groupFilter); rejected {
+		t.Fatalf("expected private-group read to pass after hot-reload disables enforcement: %q", msg)
+	}
+
+	// Phase 4: reload back ON — the flag re-enables live too (both directions), not just off→on.
+	reloader.Apply(config.Config{PrivateGroupReadAuth: true})
+	if rejected, _ := reqResult(t, ws, groupFilter); !rejected {
+		t.Fatal("expected private-group read to be rejected again after re-enabling via reload")
+	}
+}
+
 func TestBroadcastChannelEndToEnd(t *testing.T) {
 	issuerSK, issuerPEM := issuerKeyPEM(t)
 	ws := newTestRelay(t, issuerPEM)
