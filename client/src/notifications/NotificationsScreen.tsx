@@ -23,7 +23,8 @@
  * (truncated) label — never the full identity string.
  */
 import React, {useCallback, useEffect, useState} from 'react';
-import {Modal, Pressable, SafeAreaView, ScrollView, SectionList, StyleSheet, Switch, Text, View} from 'react-native';
+import {Modal, SafeAreaView, ScrollView, SectionList, StyleSheet, Switch, Text, View} from 'react-native';
+import {Press} from '../ui/Press';
 import {colors, radius, space, type as typeScale, weight, type Palette, DENSE_MAX_FONT_SCALE} from '../ui/theme';
 import {relTimeShort} from '../ui/relTime';
 import {safeNpubEncode, shortenNpub} from '../util/npub';
@@ -99,7 +100,7 @@ const NotifRow = React.memo(function NotifRow({
   const c: Palette = colors;
   const glyph = GLYPH[item.kind];
   return (
-    <Pressable onPress={() => onPress(item)} android_ripple={{color: '#ffffff10'}}>
+    <Press variant="row" onPress={() => onPress(item)}>
       <View style={[s.notifRowInner, {borderBottomColor: c.border}]}>
         <View style={s.avatarWrap}>
           <GradientAvatar
@@ -142,7 +143,7 @@ const NotifRow = React.memo(function NotifRow({
           {unread && <View style={[s.unreadDot, {backgroundColor: c.accent}]} />}
         </View>
       </View>
-    </Pressable>
+    </Press>
   );
 });
 
@@ -253,14 +254,13 @@ export function NotificationsScreen({
           sits up in the status-bar row, flanking the Dynamic Island instead of below it. */}
       <SafeAreaView style={[s.page, {backgroundColor: c.bg}]}>
         <View style={[s.header, {borderBottomColor: c.border}]}>
-          <Pressable
-            accessibilityRole="button"
+          <Press
             accessibilityLabel="Back"
             onPress={goBack}
             hitSlop={12}
             style={s.backBtn}>
             <Text style={[s.backText, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>‹</Text>
-          </Pressable>
+          </Press>
           <Text
             style={[s.title, {color: c.textPrimary}]}
             numberOfLines={1}
@@ -269,12 +269,10 @@ export function NotificationsScreen({
           </Text>
           {pane === 'list' ? (
             <>
-              <Pressable
-                accessibilityRole="button"
+              <Press
                 accessibilityLabel="Mark all read"
                 onPress={markAll}
                 disabled={!hasUnread}
-                hitSlop={6}
                 style={s.headerBtn}>
                 {/* Nested double checkmark — negative tracking pulls the checks together. */}
                 <Text
@@ -282,17 +280,15 @@ export function NotificationsScreen({
                   maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   ✓✓
                 </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
+              </Press>
+              <Press
                 accessibilityLabel="Notification settings"
                 onPress={() => setPane('settings')}
-                hitSlop={6}
                 style={s.headerBtn}>
                 <Text style={[s.gearText, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   ⚙
                 </Text>
-              </Pressable>
+              </Press>
             </>
           ) : (
             <View style={s.headerBtn} />
@@ -307,9 +303,8 @@ export function NotificationsScreen({
                   const active = chip.id === filter;
                   const count = unreadCountFor(chip.id);
                   return (
-                    <Pressable
+                    <Press
                       key={chip.id}
-                      accessibilityRole="button"
                       accessibilityLabel={`Filter ${chip.label}`}
                       onPress={() => setFilter(chip.id)}
                       style={[s.chip, {backgroundColor: active ? c.accent : c.surface}]}>
@@ -331,7 +326,7 @@ export function NotificationsScreen({
                           </Text>
                         </View>
                       )}
-                    </Pressable>
+                    </Press>
                   );
                 })}
               </ScrollView>
@@ -378,8 +373,7 @@ export function NotificationsScreen({
                 the list pane's filter chips, so it stays reachable while the pane scrolls. */}
             <View style={[s.segWrap, {borderBottomColor: c.border}]}>
               <View style={[s.segRow, {backgroundColor: c.surface}]}>
-                <Pressable
-                  accessibilityRole="button"
+                <Press
                   accessibilityLabel="Settings tab In-app"
                   onPress={() => setSettingsTab('inapp')}
                   style={[s.segBtn, settingsTab === 'inapp' && {backgroundColor: c.accent}]}>
@@ -391,9 +385,8 @@ export function NotificationsScreen({
                     maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     In-app
                   </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
+                </Press>
+                <Press
                   accessibilityLabel="Settings tab Push"
                   onPress={() => setSettingsTab('push')}
                   style={[s.segBtn, settingsTab === 'push' && {backgroundColor: c.accent}]}>
@@ -405,7 +398,7 @@ export function NotificationsScreen({
                     maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Push
                   </Text>
-                </Pressable>
+                </Press>
               </View>
             </View>
 
@@ -477,11 +470,11 @@ function InAppSettingsTab({
       {(inboxPeers ?? []).map(peer => {
         const override = dmOverrideFor(draft, peer);
         return (
-          <Pressable
+          <Press
             key={peer}
+            variant="row"
             style={[s.row, {borderBottomColor: c.border}]}
-            onPress={() => cycleDmOverride(draft, commit, peer)}
-            android_ripple={{color: '#ffffff10'}}>
+            onPress={() => cycleDmOverride(draft, commit, peer)}>
             <View style={s.rowBody}>
               <Text style={[s.rowLabel, {color: c.textPrimary}]} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 {nameFor(peer)}
@@ -492,7 +485,7 @@ function InAppSettingsTab({
                 {override === 'always' ? 'Always' : override === 'never' ? 'Never' : 'Default'}
               </Text>
             </View>
-          </Pressable>
+          </Press>
         );
       })}
 

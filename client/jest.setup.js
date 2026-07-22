@@ -2,6 +2,12 @@
 // Jest environment shims for React Native native modules that have no native
 // backing under Jest and would otherwise throw at import time.
 
+// reanimated (Phase 4.4): run the REAL module under jest via its official test support — no
+// /mock mapping (see jest.config.js). setUpTests() installs the js-based fake worklet runtime +
+// the toHaveAnimatedStyle matcher; animations advance on the jest fake-timer clock (see
+// PictureChip.transition.test.tsx for the withReanimatedTimer/advanceAnimationByTime idiom).
+require('react-native-reanimated').setUpTests();
+
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
 );

@@ -266,3 +266,45 @@ describe('open-community card parity (no open banner; footer author circle is th
     expect(tree!.root.findAll(n => n.props.accessibilityLabel === 'Author')).toHaveLength(0);
   });
 });
+
+describe('stale-first empty state (Phase 5)', () => {
+  it('suppresses "No broadcasts yet." while the scoped history fetch is still pending', () => {
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={[]} historyPending isOwner={false} onBroadcast={() => undefined} />,
+      );
+    });
+    expect(allText(tree!)).not.toContain('No broadcasts yet.');
+  });
+
+  it('shows the genuine empty state once history has settled (and by default, prop omitted)', () => {
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={[]} historyPending={false} isOwner={false} onBroadcast={() => undefined} />,
+      );
+    });
+    expect(allText(tree!)).toContain('No broadcasts yet.');
+
+    let tree2: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree2 = renderer.create(
+        <ChannelView channel={channel} messages={[]} isOwner={false} onBroadcast={() => undefined} />,
+      );
+    });
+    expect(allText(tree2!)).toContain('No broadcasts yet.');
+  });
+
+  it('historyPending never hides REAL messages — the stale-first rule only gates the empty claim', () => {
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={messages} historyPending isOwner={false} onBroadcast={() => undefined} />,
+      );
+    });
+    const text = allText(tree!);
+    expect(text).toContain('first broadcast');
+    expect(text).not.toContain('No broadcasts yet.');
+  });
+});

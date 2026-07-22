@@ -18,7 +18,8 @@
  * the EventCard TBD-tile glyph per REDLINES §1.3) and the extra segments are omitted.
  */
 import React from 'react';
-import {Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius, space, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import type {DraftRowVM, PastRowVM, UpcomingRowVM, YourEventsProps} from '../types';
 
@@ -28,8 +29,7 @@ export function YourEventsScreen(props: YourEventsProps): React.JSX.Element {
   return (
     <SafeAreaView style={s.page}>
       <View style={s.header}>
-        <Pressable
-          accessibilityRole="button"
+        <Press
           accessibilityLabel="Back"
           onPress={onBack}
           hitSlop={10}
@@ -37,7 +37,7 @@ export function YourEventsScreen(props: YourEventsProps): React.JSX.Element {
           <Text style={s.backGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             ‹
           </Text>
-        </Pressable>
+        </Press>
         <Text style={s.title} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           Your events
         </Text>
@@ -48,18 +48,18 @@ export function YourEventsScreen(props: YourEventsProps): React.JSX.Element {
         style={s.scroll}
         contentContainerStyle={s.scrollContent}
         showsVerticalScrollIndicator={false}>
-        <Pressable
-          accessibilityRole="button"
+        <Press
           accessibilityLabel="New event"
           onPress={onNew}
-          style={({pressed}) => [s.newBtn, pressed && s.pressed]}>
+          style={s.newBtn}
+          pressedStyle={s.pressed}>
           <Text style={s.newBtnGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             ＋
           </Text>
           <Text style={s.newBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
             New event
           </Text>
-        </Pressable>
+        </Press>
 
         {upcoming.length > 0 ? (
           <View style={s.section}>
@@ -134,10 +134,11 @@ function RowDateTile({month, day, past}: {month?: string; day?: string; past?: b
 function UpcomingRowItem({row, onPress}: {row: UpcomingRowVM; onPress: () => void}): React.JSX.Element {
   const title = row.title || 'Untitled event';
   return (
-    <Pressable
-      accessibilityRole="button"
+    <Press
+      variant="row"
       onPress={onPress}
-      style={({pressed}) => [s.upcomingRow, pressed && s.pressed]}>
+      style={s.upcomingRow}
+      pressedStyle={s.pressed}>
       <RowDateTile month={row.month} day={row.day} />
       <View style={s.rowContent}>
         <Text
@@ -174,18 +175,19 @@ function UpcomingRowItem({row, onPress}: {row: UpcomingRowVM; onPress: () => voi
           ›
         </Text>
       </View>
-    </Pressable>
+    </Press>
   );
 }
 
 function DraftRowItem({row, onPress}: {row: DraftRowVM; onPress: () => void}): React.JSX.Element {
   const title = row.title || 'Untitled event';
   return (
-    <Pressable
-      accessibilityRole="button"
+    <Press
+      variant="row"
       accessibilityLabel={`Edit draft: ${title}`}
       onPress={onPress}
-      style={({pressed}) => [s.draftRow, pressed && s.pressed]}>
+      style={s.draftRow}
+      pressedStyle={s.pressed}>
       <View style={s.draftTile}>
         <Text style={s.draftTileGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
           ✎
@@ -204,7 +206,7 @@ function DraftRowItem({row, onPress}: {row: DraftRowVM; onPress: () => void}): R
           Edit
         </Text>
       </View>
-    </Pressable>
+    </Press>
   );
 }
 

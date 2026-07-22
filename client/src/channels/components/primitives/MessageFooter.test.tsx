@@ -1,5 +1,6 @@
 import 'react-native';
 import React from 'react';
+import {Pressable} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import {MessageFooter} from './MessageFooter';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
@@ -52,12 +53,14 @@ describe('MessageFooter — private-channel author circle', () => {
     expect(tree.root.findAll(n => n.props.accessibilityLabel === 'Author')).toHaveLength(0);
   });
 
-  it('wraps the avatar in a Pressable (hitSlop 8, role button, label "Author") and fires onPress when set', () => {
+  it('wraps the avatar in a Press (button variant: hitSlop 8, role button, label "Author") and fires onPress when set', () => {
     const onPress = jest.fn();
     const tree = render({time: '2m', author: {seed: 'npub1author', gradient, onPress}});
-    // Pressable is a composite wrapping a host node; both carry the same props, so findAll can
-    // return more than one match for the same logical element — assert on the first.
-    const pressables = tree.root.findAll(
+    // Press (the shared primitive) wraps a resolved Pressable/AnimatedPressable host node that
+    // carries the button-variant defaults (accessibilityRole/hitSlop) — assert on that resolved
+    // node rather than the outer <Press> element, whose own props are only what the call site
+    // passed (Press applies its defaults internally, not visible on its own JSX props).
+    const pressables = tree.root.findAllByType(Pressable).filter(
       n => n.props.accessibilityLabel === 'Author' && typeof n.props.onPress === 'function',
     );
     expect(pressables.length).toBeGreaterThan(0);

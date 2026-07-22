@@ -10,7 +10,8 @@
  * sheet owns its own draft-text + "sent" swap internally and resets both when it (re)opens.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors} from '../../ui/theme';
 
 // ── Cancel confirm sheet (org-10) ──────────────────────────────────────────────────────────────
@@ -31,23 +32,22 @@ export function CancelSheet({visible, groupLabel, onClose, onConfirm}: CancelShe
     : 'Everyone who’s interested, applied, or going will be notified. This can’t be undone.';
   return (
     <Modal visible={visible} transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
-      <Pressable style={s.scrim} onPress={onClose} accessibilityLabel="Close">
-        <Pressable style={s.sheet} onPress={() => {}}>
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close">
+        <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <View style={s.grab} />
           <Text style={s.title}>Cancel this event?</Text>
           <Text style={s.cancelBody}>{body}</Text>
-          <Pressable
+          <Press
             style={s.dangerBtn}
             onPress={onConfirm}
-            accessibilityRole="button"
             accessibilityLabel="Cancel event and notify everyone">
             <Text style={s.dangerBtnText}>Cancel event &amp; notify everyone</Text>
-          </Pressable>
-          <Pressable style={s.ghostBtn} onPress={onClose} accessibilityRole="button">
+          </Press>
+          <Press style={s.ghostBtn} onPress={onClose}>
             <Text style={s.ghostBtnText}>Keep it</Text>
-          </Pressable>
-        </Pressable>
-      </Pressable>
+          </Press>
+        </Press>
+      </Press>
     </Modal>
   );
 }
@@ -82,8 +82,8 @@ export function MessageSheet({visible, recipients, onClose, onSend}: MessageShee
 
   return (
     <Modal visible={visible} transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
-      <Pressable style={s.scrim} onPress={onClose} accessibilityLabel="Close">
-        <Pressable style={s.sheet} onPress={() => {}}>
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close">
+        <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <View style={s.grab} />
           <Text style={s.title}>Message everyone going</Text>
           <Text style={s.msgBody}>Sent as a notification to all {recipients} approved guests.</Text>
@@ -104,16 +104,16 @@ export function MessageSheet({visible, recipients, onClose, onSend}: MessageShee
                 textAlignVertical="top"
                 accessibilityLabel="Message to everyone going"
               />
-              <Pressable style={s.accentBtn} onPress={send} accessibilityRole="button">
+              <Press style={s.accentBtn} onPress={send}>
                 <Text style={s.accentBtnText}>Send update</Text>
-              </Pressable>
+              </Press>
             </>
           )}
-          <Pressable style={s.ghostBtn} onPress={onClose} accessibilityRole="button">
+          <Press style={s.ghostBtn} onPress={onClose}>
             <Text style={s.ghostBtnText}>Close</Text>
-          </Pressable>
-        </Pressable>
-      </Pressable>
+          </Press>
+        </Press>
+      </Press>
     </Modal>
   );
 }

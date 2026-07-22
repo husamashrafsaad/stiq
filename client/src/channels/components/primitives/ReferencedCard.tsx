@@ -4,7 +4,8 @@
  * accent left bar. Decodes any nostr: ref and resolves the event via `onLookup`.
  */
 import React from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../../ui/Press';
 import * as nip19 from 'nostr-tools/nip19';
 import type {NostrEventSummary} from '../../../ui/NostrLinkPreview';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
@@ -66,7 +67,8 @@ export function ReferencedCard({
     const view = embedFromInviteLink(parsed, summary);
     const tappable = !!onOpenInvite;
     return (
-      <Pressable
+      <Press
+        variant="row"
         style={s.card}
         disabled={!tappable}
         onPress={tappable ? () => onOpenInvite!(uri) : undefined}
@@ -84,7 +86,7 @@ export function ReferencedCard({
             <Text style={s.author} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{view.name}</Text>
           </View>
         ) : null}
-      </Pressable>
+      </Press>
     );
   }
   // A `stiq:event:…` token renders as the REAL EventCard, Compact density (channel messages +
@@ -111,7 +113,8 @@ export function ReferencedCard({
     // opens the locked preview via onOpenRef.
     const cta = spaceCtaFor(spaceRef.identifier, spaceRef.private || spaceRef.kind === 39000);
     return (
-      <Pressable
+      <Press
+        variant="row"
         style={s.card}
         disabled={!tappable}
         onPress={tappable ? () => onOpenRef!(uri) : undefined}
@@ -131,7 +134,7 @@ export function ReferencedCard({
           <Text style={s.author} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{view.name}</Text>
         </View>
         {cta ? <Text style={s.cta}>{cta}</Text> : null}
-      </Pressable>
+      </Press>
     );
   }
   // A `stiq:draft:…` (unpublished writing) or `stiq:msg:…` (decrypted snapshot of a PRIVATE post)
@@ -172,7 +175,8 @@ export function ReferencedCard({
   const openId = summary?.id ?? ref.id;
   const tappable = !!(onOpenRef && openId);
   return (
-    <Pressable
+    <Press
+      variant="row"
       style={s.card}
       disabled={!tappable}
       onPress={tappable ? () => onOpenRef!(openId!) : undefined}
@@ -187,7 +191,7 @@ export function ReferencedCard({
           <Text style={s.author} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{authorName}</Text>
         </View>
       ) : null}
-    </Pressable>
+    </Press>
   );
 }
 

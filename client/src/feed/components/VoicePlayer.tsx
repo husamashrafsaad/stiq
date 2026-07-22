@@ -25,7 +25,8 @@
  * tap that can never succeed.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {ActivityIndicator, Pressable, StyleSheet, Text, View} from 'react-native';
+import {ActivityIndicator, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {voiceDecoderFor, type VoiceMessage} from '../voice';
 import {playVoice, stopPlayback} from '../../media/voiceRecorder';
 import {useMediaBlob, type MediaLoadError} from '../../media/useMediaBlob';
@@ -180,11 +181,10 @@ export function VoicePlayer({voice}: VoicePlayerProps): React.JSX.Element {
 
   return (
     <View style={s.row}>
-      <Pressable
+      <Press
         style={[s.playBtn, dead && s.playBtnDead]}
         onPress={onPress}
         disabled={dead}
-        hitSlop={8}
         accessibilityLabel="voice-play">
         {busy || loading ? (
           <ActivityIndicator size="small" color={colors.bg} />
@@ -198,7 +198,7 @@ export function VoicePlayer({voice}: VoicePlayerProps): React.JSX.Element {
         ) : (
           <View style={s.playTri} />
         )}
-      </Pressable>
+      </Press>
       {/* The status line replaces the waveform rather than sitting beside it: the bar is one row in a
           feed card, and a clip that can't play should say why in the space it already occupies. */}
       {status ? (

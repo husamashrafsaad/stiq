@@ -6,8 +6,9 @@
  * Rendered as its own element (not inline text) so it reads as a clear, tappable object.
  */
 import React, {useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Modal, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
+import {Press} from './Press';
 import {colors, radius, space, type as typeScale, DENSE_MAX_FONT_SCALE} from './theme';
 import {fonts} from './typography';
 import {openSafeLink} from './safeLink';
@@ -48,8 +49,10 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
 
   return (
     <>
-      <Pressable
-        style={({pressed}) => [s.bubble, pressed && s.bubblePressed]}
+      <Press
+        variant="row"
+        style={s.bubble}
+        pressedStyle={s.bubblePressed}
         onPress={() => { setCopied(false); setDialog(true); }}
         accessibilityLabel={`link ${text}`}>
         <View style={s.icTile}><Icon name="🔗" size={15}/></View>
@@ -58,11 +61,11 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
           <Text style={s.bubbleHost} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{prettyDomain(cleaned)}</Text>
         </View>
         <Text style={s.chevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
-      </Pressable>
+      </Press>
 
       <Modal visible={dialog} transparent animationType="fade" onRequestClose={() => setDialog(false)}>
-        <Pressable style={s.backdrop} onPress={() => setDialog(false)}>
-          <Pressable style={s.dialog} onPress={() => {}}>
+        <Press variant="bare" style={s.backdrop} onPress={() => setDialog(false)} accessibilityRole="none">
+          <Press variant="bare" style={s.dialog} onPress={() => {}} accessibilityRole="none">
             <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
               <Icon name="🔗" size={typeScale.body}/>
               <Text style={s.dialogDomain} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{prettyDomain(cleaned)}</Text>
@@ -82,20 +85,20 @@ export function LinkChip({url, label}: LinkChipProps): React.JSX.Element {
             <Text style={s.dialogUrl} selectable numberOfLines={4}>{cleaned}</Text>
             {trackersRemoved && <Text style={s.note} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Tracking parameters removed.</Text>}
             <View style={s.actions}>
-              <Pressable
+              <Press
                 style={[s.actionBtn, s.actionSecondary]}
                 onPress={() => { Clipboard.setString(cleaned); setCopied(true); }}>
                 <Text style={s.actionSecondaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{copied ? 'Copied ✓' : trackersRemoved ? 'Copy clean' : 'Copy'}</Text>
-              </Pressable>
-              <Pressable
-                style={[s.actionBtn, s.actionPrimary, info.kind === 'invalid' && s.actionDisabled]}
+              </Press>
+              <Press
+                style={[s.actionBtn, s.actionPrimary]}
                 disabled={info.kind === 'invalid'}
                 onPress={openWeb}>
                 <Text style={s.actionPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Open</Text>
-              </Pressable>
+              </Press>
             </View>
-          </Pressable>
-        </Pressable>
+          </Press>
+        </Press>
       </Modal>
     </>
   );
@@ -150,5 +153,4 @@ const s = StyleSheet.create({
   actionSecondaryText: {color: colors.textPrimary, fontSize: typeScale.caption, fontWeight: '600'},
   actionPrimary: {backgroundColor: colors.accent},
   actionPrimaryText: {color: colors.onAccent, fontSize: typeScale.caption, fontWeight: '600'},
-  actionDisabled: {opacity: 0.4},
 });

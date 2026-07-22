@@ -937,3 +937,21 @@ describe('Offer to community log (Manage page)', () => {
     expect(props.onRevokeLogOffer).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('stale-first empty state (Phase 5)', () => {
+  it('suppresses "No messages yet." while the scoped history fetch is still pending', () => {
+    const tree = render({...base(), messages: [], historyPending: true});
+    expect(allText(tree)).not.toContain('No messages yet.');
+  });
+
+  it('shows the genuine empty state once history has settled (and by default, prop omitted)', () => {
+    expect(allText(render({...base(), messages: [], historyPending: false}))).toContain('No messages yet.');
+    expect(allText(render({...base(), messages: []}))).toContain('No messages yet.');
+  });
+
+  it('historyPending never hides REAL messages — it only gates the empty claim', () => {
+    const tree = render({...base(), historyPending: true});
+    expect(allText(tree)).toContain('hi group');
+    expect(allText(tree)).not.toContain('No messages yet.');
+  });
+});

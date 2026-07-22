@@ -10,7 +10,8 @@
  * (draftEmbed.ts / msgEmbed.ts), so this component only lays them out.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Modal, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {RichText} from './RichText';
@@ -65,19 +66,19 @@ export function EmbedReader({target, onClose, onSaveEmbed, saved}: EmbedReaderPr
     <Modal visible={!!target} animationType="slide" onRequestClose={onClose}>
       <SafeAreaView style={s.page}>
         <View style={s.header}>
-          <Pressable onPress={onClose} hitSlop={10} style={s.headerSide}>
+          <Press onPress={onClose} hitSlop={10} style={s.headerSide}>
             <Text style={s.headerLeft}>‹ Back</Text>
-          </Pressable>
+          </Press>
           <Text style={s.headerEyebrow}>{eyebrow}</Text>
           {onSaveEmbed && target ? (
-            <Pressable
+            <Press
               onPress={() => { if (!saved) onSaveEmbed(target); }}
               hitSlop={10}
               disabled={saved}
               style={[s.headerSide, s.headerRight]}
               accessibilityLabel="save this embed">
               <Text style={[s.headerSave, saved && s.headerSaved]}>{saved ? 'Saved ✓' : 'Save to embed'}</Text>
-            </Pressable>
+            </Press>
           ) : (
             <View style={[s.headerSide, s.headerRight]} />
           )}
@@ -104,9 +105,9 @@ export function EmbedReader({target, onClose, onSaveEmbed, saved}: EmbedReaderPr
               <Text style={s.cwLabel}>CONTENT WARNING</Text>
               <Text style={s.cwReason}>{cw}</Text>
               {!revealed && (
-                <Pressable style={s.cwReveal} onPress={() => setRevealed(true)}>
+                <Press style={s.cwReveal} onPress={() => setRevealed(true)}>
                   <Text style={s.cwRevealText}>Show content</Text>
-                </Pressable>
+                </Press>
               )}
             </View>
           ) : null}

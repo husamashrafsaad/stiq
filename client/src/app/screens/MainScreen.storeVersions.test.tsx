@@ -196,8 +196,12 @@ describe('bug #12 — openEmbedTarget resolves a channel-message embed and navig
       (feedList.props.onOpenNostrPost as (id: string) => void)('embedded-id');
     });
 
-    // The feed tab (and its FeedList) is gone — navigation left the feed for the channel.
-    expect(tree.root.findAllByType(FeedList)).toHaveLength(0);
+    // Navigation left the feed for the channel. Post-Phase 4.1 the FeedList STAYS mounted inside
+    // its (now hidden + untouchable) tab layer — assert the layer is hidden rather than unmounted.
+    const feedLayer = tree.root.findAll(
+      n => n.props?.testID === 'tab-layer-feed' && typeof n.props?.pointerEvents === 'string',
+    )[0]!;
+    expect(feedLayer.props.pointerEvents).toBe('none');
     expect(safeStringify(tree)).toContain('the-embedded-broadcast');
   });
 });
@@ -290,9 +294,11 @@ describe('finding #1 — GroupView/ChannelView embed-reference taps route throug
 });
 
 describe('bug #3 — scroll-back pagination wrappers wired with the right ids/timestamps', () => {
-  /** The first FlatList-shaped node exposing onEndReached over an array `data` prop. */
-  function findEndReachable(tree: renderer.ReactTestRenderer): renderer.ReactTestInstance {
-    return tree.root.findAll(
+  /** The first FlatList-shaped node exposing onEndReached over an array `data` prop, scoped to the
+   * open sub-screen — post-Phase 4.1 the (hidden) feed layer keeps its own FlatList mounted, so an
+   * unscoped tree-wide search would grab the feed's list instead of the channel/group one. */
+  function findEndReachable(within: renderer.ReactTestInstance): renderer.ReactTestInstance {
+    return within.findAll(
       n => typeof n.props.onEndReached === 'function' && Array.isArray(n.props.data),
     )[0]!;
   }
@@ -322,7 +328,7 @@ describe('bug #3 — scroll-back pagination wrappers wired with the right ids/ti
     pressByText(tree, 'General');
 
     act(() => {
-      (findEndReachable(tree).props.onEndReached as () => void)();
+      (findEndReachable(tree.root.findByType(ChannelView)).props.onEndReached as () => void)();
     });
     expect(onLoadOlderChannelPage).toHaveBeenCalledWith('ch1', 100);
   });
@@ -355,7 +361,7 @@ describe('bug #3 — scroll-back pagination wrappers wired with the right ids/ti
     pressByText(tree, 'Builders');
 
     act(() => {
-      (findEndReachable(tree).props.onEndReached as () => void)();
+      (findEndReachable(tree.root.findByType(GroupView)).props.onEndReached as () => void)();
     });
     expect(onLoadOlderGroupPage).toHaveBeenCalledWith('g1', 50);
   });

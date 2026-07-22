@@ -14,7 +14,8 @@
  * after a failure. No SVG dependency — the bar is a clipped track with a sliding segment.
  */
 import React, {useEffect, useRef} from 'react';
-import {Animated, Easing, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Animated, Easing, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, type as typeScale, weight} from '../../ui/theme';
 import type {SendStatus} from '../../nostr/outbox';
 import {calmRejection} from '../rejectionMessages';
@@ -94,14 +95,14 @@ export function SendProgress({status, reason, onRetry, onCancel, size = 16, queu
         <View style={s.failedRow}>
           <Text style={s.failedText}>failed</Text>
           {canRetry && onRetry && (
-            <Pressable onPress={onRetry} hitSlop={8}>
+            <Press onPress={onRetry}>
               <Text style={s.retry}>Retry</Text>
-            </Pressable>
+            </Press>
           )}
           {onCancel && (
-            <Pressable onPress={onCancel} hitSlop={8}>
+            <Press onPress={onCancel}>
               <Text style={s.cancel}>Cancel</Text>
-            </Pressable>
+            </Press>
           )}
         </View>
         {calm ? (

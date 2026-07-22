@@ -22,7 +22,6 @@ import {
   Easing,
   KeyboardAvoidingView,
   Platform,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -31,6 +30,7 @@ import {
   View,
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
+import {Press} from '../../ui/Press';
 import {parseJoinCode} from '../../onboarding/join';
 import type {ExchangeResult, CircuitHooks} from '../../onboarding/exchange';
 import type {Session} from '../../onboarding/enrollment';
@@ -330,7 +330,7 @@ export function OnboardingScreen({
         <View style={s.chrome}>
           <View style={s.chromeSide}>
             {step.kind === 'code' && (
-              <Pressable
+              <Press
                 hitSlop={10}
                 onPress={() => {
                   setError('');
@@ -339,7 +339,7 @@ export function OnboardingScreen({
                   else setStep({kind: 'welcome'});
                 }}>
                 <Text style={s.back}>‹</Text>
-              </Pressable>
+              </Press>
             )}
           </View>
           <View style={s.dots}>
@@ -609,9 +609,9 @@ function CodeStep({
           </View>
         )}
 
-        <Pressable style={s.pasteBtn} onPress={onPaste}>
+        <Press style={s.pasteBtn} onPress={onPaste}>
           <Text style={s.pasteBtnText}>📋  Paste from clipboard</Text>
-        </Pressable>
+        </Press>
 
         <Text style={s.reassure}>Single-use — it stops working once you're connected.</Text>
         {error ? <Text style={s.errorCenter}>{error}</Text> : null}
@@ -857,13 +857,13 @@ export function ConnectingStep({
         <View style={s.connectActions}>
           <PrimaryButton label="Try again" onPress={() => setAttempt(a => a + 1)} />
           {!hideTransportRetry && onApplyConnectionPrefs && (
-            <Pressable style={s.textBtn} onPress={() => setOptionsOpen(true)}>
+            <Press style={s.textBtn} onPress={() => setOptionsOpen(true)}>
               <Text style={s.textBtnLink}>Change how you connect</Text>
-            </Pressable>
+            </Press>
           )}
-          <Pressable style={s.textBtn} onPress={onBackToCode}>
+          <Press style={s.textBtn} onPress={onBackToCode}>
             <Text style={s.textBtnLink}>Use a different code</Text>
-          </Pressable>
+          </Press>
         </View>
         {optionsSheet}
       </View>
@@ -957,14 +957,14 @@ export function ConnectingStep({
       {!success && (
         <View style={s.connectFooterLinks}>
           {onApplyConnectionPrefs && (
-            <Pressable style={s.optionsLink} onPress={() => setOptionsOpen(true)} hitSlop={8}>
+            <Press style={s.optionsLink} onPress={() => setOptionsOpen(true)}>
               <Text style={s.optionsLinkText}>⚙  Connection options</Text>
-            </Pressable>
+            </Press>
           )}
           {phase === 'tor' && onRetryTor && showSlow && (
-            <Pressable style={s.optionsLink} onPress={restartTor} hitSlop={8}>
+            <Press style={s.optionsLink} onPress={restartTor}>
               <Text style={s.optionsLinkText}>↻  Restart Tor</Text>
-            </Pressable>
+            </Press>
           )}
         </View>
       )}
@@ -1018,25 +1018,25 @@ export function IdentityStep({
             autoCorrect={false}
             textAlign="center"
           />
-          <Pressable onPress={onSuggest}>
+          <Press onPress={onSuggest}>
             <Text style={s.suggest}>🎲  Suggest a handle</Text>
-          </Pressable>
+          </Press>
         </View>
 
         <View style={s.gradientHeader}>
           <Text style={s.eyebrow}>YOUR GRADIENT</Text>
-          <Pressable onPress={onShuffle}>
+          <Press onPress={onShuffle}>
             <Text style={s.shuffle}>↻ Shuffle</Text>
-          </Pressable>
+          </Press>
         </View>
         <View style={s.swatchGrid}>
           {gradOptions.map((g, i) => {
             const selected = g === gradient;
             return (
-              <Pressable key={i} style={s.swatchCell} onPress={() => onPickGradient(g)}>
+              <Press key={i} style={s.swatchCell} onPress={() => onPickGradient(g)}>
                 {selected && <View style={s.swatchRing} />}
                 <GradientAvatar gradient={g} shape="circle" size={48} />
-              </Pressable>
+              </Press>
             );
           })}
         </View>
@@ -1155,11 +1155,13 @@ function PrimaryButton({
   disabled?: boolean;
 }): React.JSX.Element {
   return (
-    <Pressable
-      style={({pressed}) => [s.primary, disabled && s.primaryDisabled, pressed && !disabled && s.primaryPressed]}
+    <Press
+      style={[s.primary, disabled && s.primaryDisabled]}
+      pressedStyle={s.primaryPressed}
+      disabled={disabled}
       onPress={disabled ? undefined : onPress}>
       <Text style={[s.primaryText, disabled && s.primaryTextDisabled]}>{label}</Text>
-    </Pressable>
+    </Press>
   );
 }
 

@@ -4,7 +4,8 @@
  * is reversible (a later unban lifts it).
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius, space, type as typeScale} from '../../ui/theme';
 
 const DURATIONS: {label: string; days: number | null}[] = [
@@ -38,8 +39,8 @@ export function BanSheet({visible, onConfirm, onCancel}: BanSheetProps): React.J
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
-      <Pressable style={s.backdrop} onPress={onCancel}>
-        <Pressable style={s.sheet} onPress={() => {}}>
+      <Press variant="bare" style={s.backdrop} onPress={onCancel} accessibilityRole="none">
+        <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <Text style={s.title}>Ban user</Text>
           <Text style={s.hint}>Their posts are hidden and logged with your message while the ban is active.</Text>
           <TextInput
@@ -55,22 +56,22 @@ export function BanSheet({visible, onConfirm, onCancel}: BanSheetProps): React.J
             {DURATIONS.map(d => {
               const active = days === d.days;
               return (
-                <Pressable key={d.label} onPress={() => setDays(d.days)} style={[s.chip, active && s.chipActive]}>
+                <Press key={d.label} onPress={() => setDays(d.days)} style={[s.chip, active && s.chipActive]}>
                   <Text style={[s.chipText, active && s.chipTextActive]}>{d.label}</Text>
-                </Pressable>
+                </Press>
               );
             })}
           </View>
           <View style={s.actions}>
-            <Pressable style={s.cancelBtn} onPress={onCancel} hitSlop={6}>
+            <Press style={s.cancelBtn} onPress={onCancel}>
               <Text style={s.cancelText}>Cancel</Text>
-            </Pressable>
-            <Pressable style={s.banBtn} onPress={confirm} hitSlop={6}>
+            </Press>
+            <Press style={s.banBtn} onPress={confirm}>
               <Text style={s.banText}>Ban</Text>
-            </Pressable>
+            </Press>
           </View>
-        </Pressable>
-      </Pressable>
+        </Press>
+      </Press>
     </Modal>
   );
 }

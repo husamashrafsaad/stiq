@@ -11,7 +11,8 @@
  * tappable targets (nested Pressables don't bubble, so they never also open the thread).
  */
 import React, {useCallback, useRef, useState, useEffect} from 'react';
-import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Modal, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
@@ -176,30 +177,30 @@ export const PostCard = React.memo(function PostCard({
       // resets that epoch's attempt counter/backoff and kicks one fresh attempt, so a member doesn't
       // have to wait for the next reconnect/foreground revival or reinstall the app.
       return (
-        <Pressable
+        <Press
+          variant="row"
           style={s.lockedBanner}
           onPress={() => {
             if (item.lockedEpoch !== undefined) requestEpochUnlockRetry(item.lockedEpoch);
           }}
-          accessibilityRole="button"
           accessibilityLabel="Members-only content — tap to retry">
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
             <Icon name="🔒" size={14} />
             <Text style={s.lockedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Members-only content</Text>
           </View>
           <Text style={s.cwTap} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Tap to retry</Text>
-        </Pressable>
+        </Press>
       );
     }
     if (item.contentWarning && !cwRevealed) {
       return (
-        <Pressable style={s.cwBanner} onPress={() => setCwRevealed(true)}>
+        <Press variant="row" style={s.cwBanner} onPress={() => setCwRevealed(true)}>
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
             <Icon name="⚠️" size={14} />
             <Text style={s.cwLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Content warning{item.contentWarning ? `: ${item.contentWarning}` : ''}</Text>
           </View>
           <Text style={s.cwTap} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Tap to reveal</Text>
-        </Pressable>
+        </Press>
       );
     }
     if (item.voice) return <VoicePlayer voice={item.voice} />;
@@ -219,20 +220,18 @@ export const PostCard = React.memo(function PostCard({
 
   // ── Shared footer pieces ──
   const votePill = (
-    <Pressable
+    <Press
       style={s.votePill}
       onPress={() => onVote?.('up')}
-      hitSlop={6}
-      accessibilityRole="button"
       accessibilityLabel="upvote">
       <Text style={[s.vglyph, voted && s.vOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✦</Text>
       <Text style={[s.vsc, voted && s.vOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{scoreText}</Text>
-    </Pressable>
+    </Press>
   );
   const moreBtn = (
-    <Pressable style={s.more} onPress={() => setMenuOpen(true)} hitSlop={8} accessibilityRole="button" accessibilityLabel="more">
+    <Press style={s.more} onPress={() => setMenuOpen(true)} accessibilityLabel="more">
       <Text style={s.moreDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{copied ? '✓' : '⋯'}</Text>
-    </Pressable>
+    </Press>
   );
   const labelChip = labelMeta ? (
     <View style={[s.label, {backgroundColor: labelMeta.bg}]}>
@@ -256,10 +255,10 @@ export const PostCard = React.memo(function PostCard({
   if (isTweet) {
     return (
       <>
-        <Pressable style={({pressed}) => [s.post, s.tweet, pressed && s.postPressed]} onPress={onPress}>
-          <Pressable onPress={onAuthorPress} hitSlop={6}>
+        <Press variant="row" style={[s.post, s.tweet]} pressedStyle={s.postPressed} onPress={onPress}>
+          <Press onPress={onAuthorPress}>
             <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} style={s.twAv} />
-          </Pressable>
+          </Press>
           <View style={s.twBody}>
             {renderBody(undefined, [s.twText, paragraphAlign(bodyText)])}
             <View style={s.twFoot}>
@@ -275,7 +274,7 @@ export const PostCard = React.memo(function PostCard({
               {moreBtn}
             </View>
           </View>
-        </Pressable>
+        </Press>
         {renderSheet()}
       </>
     );
@@ -284,14 +283,14 @@ export const PostCard = React.memo(function PostCard({
   // ── Article-like layout ──
   return (
     <>
-      <Pressable style={({pressed}) => [s.post, pressed && s.postPressed]} onPress={onPress}>
+      <Press variant="row" style={s.post} pressedStyle={s.postPressed} onPress={onPress}>
         {/* Identity row + topic tags (top-right) */}
         <View style={s.ptop}>
-          <Pressable onPress={onAuthorPress} hitSlop={6} style={s.who}>
+          <Press onPress={onAuthorPress} style={s.who}>
             <GradientAvatar gradient={item.authorGradient} seed={item.author} size={22} />
             {item.authorName ? <Text style={s.whoName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.authorName}</Text> : null}
             <Text style={s.whoNpub} numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(item.author)}</Text>
-          </Pressable>
+          </Press>
           <View style={s.spacer} />
           {tagsTopics}
         </View>
@@ -315,7 +314,7 @@ export const PostCard = React.memo(function PostCard({
           <Text style={s.when} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relTimeShort(item.createdAt)}</Text>
           {moreBtn}
         </View>
-      </Pressable>
+      </Press>
       {renderSheet()}
     </>
   );
@@ -325,91 +324,91 @@ export const PostCard = React.memo(function PostCard({
     return (
       <>
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={s.sheetBack} onPress={() => setMenuOpen(false)}>
-          <Pressable style={s.sheet} onPress={() => {}}>
+        <Press variant="bare" style={s.sheetBack} onPress={() => setMenuOpen(false)} accessibilityRole="none">
+          <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
             <View style={s.sheetCard}>
-              <Pressable style={s.sheetItem} onPress={copyLink}>
+              <Press variant="row" style={s.sheetItem} onPress={copyLink}>
                 <View style={s.sheetIcon}><Icon name="🔗" size={16} /></View>
                 <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{copied ? 'Copied ✓' : 'Copy link'}</Text>
-              </Pressable>
+              </Press>
               {onToggleBookmark && (
-                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onToggleBookmark(); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { setMenuOpen(false); onToggleBookmark(); }}>
                   <View style={s.sheetIcon}><Icon name={isBookmarked ? '✅' : '🔖'} size={16} /></View>
                   <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{isBookmarked ? 'Saved · tap to remove' : 'Save'}</Text>
-                </Pressable>
+                </Press>
               )}
-              <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onMuteAuthor?.(); }}>
+              <Press variant="row" style={s.sheetItem} onPress={() => { setMenuOpen(false); onMuteAuthor?.(); }}>
                 <View style={s.sheetIcon}><Icon name="🔕" size={16} /></View>
                 <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Mute this author</Text>
-              </Pressable>
+              </Press>
               {onReportPost && (
-                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); onReportPost(); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { setMenuOpen(false); onReportPost(); }}>
                   <View style={s.sheetIcon}><Icon name="🚩" size={16} /></View>
                   <Text style={[s.sheetText, s.sheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Report</Text>
-                </Pressable>
+                </Press>
               )}
               {moderator && (moderator.hidden ? (
-                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onRestore?.(); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onRestore?.(); }}>
                   <View style={s.sheetIcon}><Icon name="♻️" size={16} /></View>
                   <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Restore post</Text>
-                </Pressable>
+                </Press>
               ) : (
-                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onHide?.(); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onHide?.(); }}>
                   <View style={s.sheetIcon}><Icon name="🙈" size={16} /></View>
                   <Text style={[s.sheetText, s.sheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Hide post</Text>
-                </Pressable>
+                </Press>
               ))}
               {moderator?.onHideUser && (
-                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onHideUser?.(); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onHideUser?.(); }}>
                   <View style={s.sheetIcon}><Icon name="🚫" size={16} /></View>
                   <Text style={[s.sheetText, s.sheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Hide this user</Text>
-                </Pressable>
+                </Press>
               )}
               {moderator?.onLockThread && (
-                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onLockThread?.(); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { setMenuOpen(false); moderator.onLockThread?.(); }}>
                   <View style={s.sheetIcon}><Icon name="🔒" size={16} /></View>
                   <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{moderator.locked ? 'Unlock thread' : 'Lock thread'}</Text>
-                </Pressable>
+                </Press>
               )}
               {moderator?.onRetag && (
-                <Pressable style={s.sheetItem} onPress={() => { setMenuOpen(false); setRetagOpen(true); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { setMenuOpen(false); setRetagOpen(true); }}>
                   <View style={s.sheetIcon}><Text style={s.sheetEmoji} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🏷️</Text></View>
                   <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Re-tag…</Text>
-                </Pressable>
+                </Press>
               )}
               {moderator?.onPin && (
-                <Pressable style={[s.sheetItem, s.sheetItemLast]} onPress={() => { setMenuOpen(false); moderator.onPin?.(); }}>
+                <Press variant="row" style={[s.sheetItem, s.sheetItemLast]} onPress={() => { setMenuOpen(false); moderator.onPin?.(); }}>
                   <View style={s.sheetIcon}><Icon name="📌" size={16} /></View>
                   <Text style={s.sheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{moderator.pinned ? 'Unpin from top' : 'Pin to top'}</Text>
-                </Pressable>
+                </Press>
               )}
             </View>
-            <Pressable style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
+            <Press style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
               <Text style={s.sheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-            </Pressable>
-          </Pressable>
-        </Pressable>
+            </Press>
+          </Press>
+        </Press>
       </Modal>
       {/* Re-tag sheet — a moderator re-labels the post (kind-1984 stiq-action overlay). */}
       <Modal visible={retagOpen} transparent animationType="fade" onRequestClose={() => setRetagOpen(false)}>
-        <Pressable style={s.sheetBack} onPress={() => setRetagOpen(false)}>
-          <Pressable style={s.retagSheet} onPress={() => {}}>
+        <Press variant="bare" style={s.sheetBack} onPress={() => setRetagOpen(false)} accessibilityRole="none">
+          <Press variant="bare" style={s.retagSheet} onPress={() => {}} accessibilityRole="none">
             <Text style={s.retagTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Re-tag this post</Text>
             <View style={s.retagChips}>
               {labels.map(l => {
                 const meta = labelMetaFor(l.id, labels);
                 return (
-                  <Pressable
+                  <Press
                     key={l.id}
                     style={[s.retagChip, {backgroundColor: meta.bg}]}
                     onPress={() => { setRetagOpen(false); moderator?.onRetag?.(l.id); }}>
                     <Text style={[s.retagChipText, {color: meta.color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{meta.text}</Text>
-                  </Pressable>
+                  </Press>
                 );
               })}
             </View>
-          </Pressable>
-        </Pressable>
+          </Press>
+        </Press>
       </Modal>
       </>
     );

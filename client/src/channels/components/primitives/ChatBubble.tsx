@@ -5,7 +5,8 @@
  * surface bubble (radius 16/16/16/4), with a ⋯ to its RIGHT. 15.5px / line-height 1.4.
  */
 import React from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../../ui/Press';
 import type {GradientSpec} from '../../../media/gradient';
 import {RichText} from '../../../feed/components/RichText';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
@@ -63,25 +64,24 @@ export function ChatBubble({
   onOpenInviteLink?: (url: string) => void;
 }): React.JSX.Element {
   const more = onMenu ? (
-    <Pressable style={s.more} hitSlop={6} onPress={onMenu} accessibilityLabel="message actions">
+    <Press style={s.more} onPress={onMenu} accessibilityLabel="message actions">
       <Text style={s.moreDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-    </Pressable>
+    </Press>
   ) : null;
 
   const chips = reactions && reactions.length > 0 ? (
     <View style={[s.reactRow, mine && s.reactRowMine]}>
       {reactions.map(r => (
-        <Pressable
+        <Press
           key={r.emoji}
           style={[s.reactChip, r.mine && s.reactChipMine]}
-          hitSlop={4}
           disabled={!onReactEmoji && !onShowReactors}
           onPress={onReactEmoji ? () => onReactEmoji(r.emoji) : undefined}
           onLongPress={onShowReactors}
           accessibilityLabel={`reaction-${r.emoji}-${r.count}`}>
           <Text style={s.reactEmoji} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{r.emoji}</Text>
           {r.count > 1 ? <Text style={s.reactCount} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{r.count}</Text> : null}
-        </Pressable>
+        </Press>
       ))}
     </View>
   ) : null;
@@ -120,9 +120,9 @@ export function ChatBubble({
       )}
       <View style={s.theirsBody}>
         {senderName ? (
-          <Pressable disabled={!onPressSender} onPress={onPressSender}>
+          <Press disabled={!onPressSender} onPress={onPressSender}>
             <Text style={s.senderName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{senderName}</Text>
-          </Pressable>
+          </Press>
         ) : null}
         <View style={[s.bubble, s.theirs]}>
           {quote ? <View style={s.quote}>{quote}</View> : null}
