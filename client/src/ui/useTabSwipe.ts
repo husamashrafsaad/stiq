@@ -13,14 +13,26 @@
  * resolved on RELEASE and the switch is carried by the stage's existing transition, which slides in
  * from the side the finger swept away.
  *
- * RESPONDER NEGOTIATION (why this coexists with everything already on screen):
- *  - It claims in the BUBBLING phase only (never `…Capture`), so any child that wants the gesture
- *    wins first. The horizontal chip rails — the feed's tag rail, the Spaces filter track, the Log's
- *    filter row — are native horizontal ScrollViews that intercept their own drags, so scrubbing a
- *    rail scrolls the rail and never flips a tab.
- *  - Vertical scrolling is untouched: a vertical drag fails the dominance test here, and the feed's
- *    FlatList intercepts it natively long before this responder would be consulted.
- *  - A single finger only, so a two-finger gesture over an image is never read as navigation.
+ * RESPONDER NEGOTIATION (why this coexists with everything already on screen). Verified on-device
+ * 2026-07-23; two non-obvious things had to be true before a swipe over the feed body worked at all:
+ *  - The stage must NOT be `pointerEvents:"box-none"`. A box-none view can never become the touch
+ *    responder, so its should-set handlers never even fire — the flick was silently dead. The stage
+ *    is now default ("auto") and its TabLayer children still take every tap/scroll (see MainScreen).
+ *  - The RELEASE check must not re-require a single active touch — at release the finger is already
+ *    up (numberActiveTouches === 0), so gating the commit on `=== 1` claimed every swipe and then
+ *    committed to nothing. `readTabSwipe` keeps that gate on `claims` (mid-drag) only, not `commits`.
+ *  - It claims in the BUBBLING phase (`onMoveShouldSetPanResponder`), not capture. The tab's FlatList
+ *    is a VERTICAL list, so it ignores a horizontal drag natively and the move bubbles up to the
+ *    stage uncontested; bubbling also means any DEEPER JS responder (e.g. a SwipeToReply row) still
+ *    wins first, which capture would have steamrolled.
+ *  - Vertical scrolling is untouched: a vertical drag fails the dominance test, the stage declines,
+ *    and the move stays with the FlatList. A single finger only, so a pinch is never navigation.
+ *  - THE TRADEOFF: a horizontal chip rail (the feed sort/tag rail, a wide table) scrolls NATIVELY,
+ *    which does not participate in JS responder negotiation — so a JS grant steals the drag from it
+ *    in either phase, and dragging such a rail changes tab instead of scrubbing. Its chips stay
+ *    tappable, and inside an opened post/channel the stage swipe is disabled (covered) so tables
+ *    there scrub normally. This is the accepted price of "swipe almost anywhere" (user ask,
+ *    2026-07-23); carving the rails back out needs each to claim its own horizontal JS responder.
  */
 import {useRef} from 'react';
 import {PanResponder, type GestureResponderHandlers, type PanResponderGestureState} from 'react-native';
@@ -48,12 +60,20 @@ export type SwipeDirection = 1 | -1;
  *              flick thrown fast enough). Null means "let go without moving anywhere".
  */
 export function readTabSwipe(g: PanResponderGestureState): {claims: boolean; commits: SwipeDirection | null} {
-  const claims =
-    g.numberActiveTouches === 1 &&
-    Math.abs(g.dx) >= CLAIM_DX &&
-    Math.abs(g.dx) > Math.abs(g.dy) * DOMINANCE;
+  const horizontal = Math.abs(g.dx) > Math.abs(g.dy) * DOMINANCE;
+  const farEnough = Math.abs(g.dx) >= CLAIM_DX;
+  // CLAIMS — asked mid-drag while the finger is DOWN: take the gesture off the surface underneath
+  // once it is a clearly-horizontal, single-finger sweep.
+  const claims = g.numberActiveTouches === 1 && farEnough && horizontal;
+  // COMMITS — asked at RELEASE, when the finger is already up so numberActiveTouches is 0. This must
+  // NOT re-check the touch count: the release always fires with zero active touches, so gating it on
+  // `=== 1` (as `claims` does) rejected every real swipe — the drag claimed the gesture and then
+  // committed to nothing. The single-finger requirement was already enforced when the drag claimed;
+  // here we only re-confirm it stayed horizontal and ask whether it was decisive (far, or flicked
+  // fast) enough to actually change tab.
   const decisive = Math.abs(g.dx) >= COMMIT_DX || Math.abs(g.vx) >= COMMIT_VX;
-  return {claims, commits: claims && decisive ? (g.dx < 0 ? 1 : -1) : null};
+  const commits = horizontal && farEnough && decisive ? (g.dx < 0 ? 1 : -1) : null;
+  return {claims, commits};
 }
 
 export function useTabSwipe({
@@ -75,6 +95,8 @@ export function useTabSwipe({
 
   const responder = useRef(
     PanResponder.create({
+      // Bubbling claim: the tab's vertical FlatList ignores a horizontal drag, so the move bubbles up
+      // to the stage. Gated on the dominance test, so a vertical scroll is never taken from the list.
       onMoveShouldSetPanResponder: (_e, g) => enabledRef.current && readTabSwipe(g).claims,
       // Nothing above the stage wants this gesture, and letting an ancestor reclaim it mid-drag
       // would silently drop the swipe — but yielding is the safe default if one ever does.

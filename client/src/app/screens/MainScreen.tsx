@@ -3050,13 +3050,19 @@ export function MainScreen({
           sub-screens render as opaque absolute overlays ABOVE their tab's layer (SubScreen /
           threadOverlay / dmOverlay / profileOverlay), so the list beneath stays laid out — the
           feed already worked this way for the thread overlay; now every surface does. */}
-      {/* The stage carries the tab-swipe responder. It claims only clearly-horizontal drags, and
-          only in the bubbling phase, so the lists beneath keep scrolling and the horizontal chip
-          rails inside each tab keep scrubbing (see ui/useTabSwipe.ts). */}
+      {/* The stage carries the tab-swipe responder (bubbling): a clearly-horizontal drag over a tab's
+          vertical list bubbles up here and switches tab, while vertical scrolls fail the dominance
+          test and stay with the list. This ONLY works because the stage is not box-none (a box-none
+          view can't be a responder — see below) and the release commit doesn't re-require a live
+          touch. See ui/useTabSwipe.ts for the full negotiation + the chip-rail tradeoff. */}
+      {/* pointerEvents is DELIBERATELY not "box-none" here: a box-none view can never become the
+          touch responder, so its should-set handlers never fire — which is exactly why the swipe was
+          dead. Default ("auto") lets the stage claim the horizontal drag while its TabLayer children,
+          which fill it and manage their own pointer events, still receive every tap and vertical
+          scroll. */}
       <Reanimated.View
         testID="tab-stage"
         style={[styles.flex, stageAnim]}
-        pointerEvents="box-none"
         {...tabSwipeHandlers}>
       {/* ── Feed tab ── */}
       <TabLayer active={tab === 'feed'} covered={tabsCovered} testID="tab-layer-feed">

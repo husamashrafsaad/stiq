@@ -62,4 +62,12 @@ describe('readTabSwipe — committing on release', () => {
   it('a drag that curved into a vertical sweep no longer commits, however far sideways it went', () => {
     expect(readTabSwipe(at({dx: -120, dy: -300})).commits).toBeNull();
   });
+
+  it('still commits at release, when the finger is already up (numberActiveTouches 0)', () => {
+    // The on-device bug (2026-07-23): the release fires with ZERO active touches, so gating the
+    // commit on `numberActiveTouches === 1` (as `claims` does) made every real swipe claim the
+    // gesture and then commit to nothing. The commit must ignore the live touch count.
+    expect(readTabSwipe(at({dx: -248, dy: 0, numberActiveTouches: 0})).commits).toBe(1);
+    expect(readTabSwipe(at({dx: 248, dy: 0, numberActiveTouches: 0})).commits).toBe(-1);
+  });
 });
