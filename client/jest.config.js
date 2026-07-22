@@ -11,10 +11,10 @@ module.exports = {
     // time whenever the setupFiles jest.mock loses the registry race under parallel
     // workers (RichEditor imports it at module scope, so App/MainScreen chains hit it).
     '^@react-native-clipboard/clipboard$': '<rootDir>/__mocks__/react-native-clipboard.js',
-    // reanimated: resolve to its official jest mock deterministically (same race
-    // rationale as above). The mock keeps shared-value/hook semantics but renders
-    // plain RN views, so component tests assert structure without a worklet runtime.
-    '^react-native-reanimated$': 'react-native-reanimated/mock',
+    // reanimated deliberately has NO mapping here (Phase 4.4): tests run the REAL module with
+    // its official jest support (`setUpTests()` in jest.setup.js), so animation-contract tests
+    // (PictureChip.transition) can step real frames via withReanimatedTimer/advanceAnimationByTime
+    // and read live values via getAnimatedStyle.
   },
   // nostr-tools and its @noble/@scure crypto deps ship ESM that Jest must transform.
   // (Verified: although nostr-tools/pure itself resolves to a prebuilt CJS bundle, it `require`s
