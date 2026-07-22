@@ -53,7 +53,7 @@ import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {dockDefaultTab} from '../dockPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
-import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
+import {DEFAULT_SPACE_RULE_SET, resolveReactionPalette} from '../../channels/spaceRules';
 import {promotedFeedId} from '../../channels/promote';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {DraftsScreen} from '../../feed/components/DraftsScreen';
@@ -3548,7 +3548,7 @@ export function MainScreen({
             } : undefined}
             getMessageInteractions={mid => getChannelMessageInteractions?.(openChannel.id, mid) ?? {comments: false, reactions: false}}
             onSetMessageInteractions={onSetChannelInteractions}
-            reactionEmojis={openChannel.reactions ?? []}
+            reactionEmojis={resolveReactionPalette(openChannel.reactions)}
             onGetReactionsByTarget={onGetReactionsByTarget}
             onReactToMessage={onReactToChannelMessage}
             pinnedMessageId={openChannel.pinnedMessageId}
@@ -3588,7 +3588,7 @@ export function MainScreen({
               promotedReplyCount={(() => { const fid = promotedFeedId(post); return fid ? getFeedReplyCount(fid) : undefined; })()}
               showAuthor={new Set(channelMsgs.map(m => m.pubkey)).size > 1}
               onBack={closeOpenChannelPostView}
-              reactionEmojis={openChannel.reactions ?? []}
+              reactionEmojis={resolveReactionPalette(openChannel.reactions)}
               reactionEvents={onGetReactionsByTarget?.().get(post.id) ?? []}
               currentUserPubkey={currentUserPubkey ?? undefined}
               onReact={onReactToChannelMessage ? emoji => onReactToChannelMessage(post.id, post.pubkey, emoji) : undefined}

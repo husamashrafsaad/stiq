@@ -96,6 +96,30 @@ describe('groupPostInteractions', () => {
     expect(groupPostInteractions(store, POST_ID)).toEqual({comments: false, reactions: false});
   });
 
+  it('falls back to the caller-supplied default (the space rule) when no override exists', () => {
+    const store = new InMemoryEventStore();
+    // No per-message doc published — resolves to whatever the caller passes, not hardcoded CLOSED
+    // (AppRuntime.getGroupPostInteractions passes the space's spaceRules `defaultReactions` here).
+    expect(groupPostInteractions(store, POST_ID, {comments: false, reactions: true})).toEqual({
+      comments: false,
+      reactions: true,
+    });
+  });
+
+  it('an explicit per-message override still wins over the caller-supplied default', () => {
+    const store = new InMemoryEventStore();
+    store.save(fakeEvent(PostState, [
+      ['e', POST_ID],
+      ['comments', '0'],
+      ['reactions', '0'],
+    ]));
+    // The space default says reactions:true, but this message's own override says false — override wins.
+    expect(groupPostInteractions(store, POST_ID, {comments: false, reactions: true})).toEqual({
+      comments: false,
+      reactions: false,
+    });
+  });
+
   it('reads comments:true from a kind-39005 (PostState) event whose e tag matches', () => {
     const store = new InMemoryEventStore();
     store.save(fakeEvent(PostState, [
@@ -180,6 +204,27 @@ describe('channelPostInteractions', () => {
   it('defaults to CLOSED when no events in store', () => {
     const store = new InMemoryEventStore();
     expect(channelPostInteractions(store, OWNER, POST_ID)).toEqual(CLOSED);
+  });
+
+  it('falls back to the caller-supplied default (the space rule) when no override exists', () => {
+    const store = new InMemoryEventStore();
+    expect(channelPostInteractions(store, OWNER, POST_ID, {comments: false, reactions: true})).toEqual({
+      comments: false,
+      reactions: true,
+    });
+  });
+
+  it('an explicit per-message override still wins over the caller-supplied default', () => {
+    const store = new InMemoryEventStore();
+    store.save(fakeEvent(Kind.AppData, [
+      ['d', `stiq:interactions:${POST_ID}`],
+      ['comments', '0'],
+      ['reactions', '0'],
+    ], 1000, OWNER));
+    expect(channelPostInteractions(store, OWNER, POST_ID, {comments: false, reactions: true})).toEqual({
+      comments: false,
+      reactions: false,
+    });
   });
 
   it('reads the latest kind-30078 authored by ownerPubkey with matching d', () => {

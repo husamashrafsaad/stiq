@@ -32,6 +32,7 @@ import {GroupView, type GroupViewProps} from './GroupView';
 import * as displayName from '../../profile/displayName';
 import {saveSpaceEmbed, removeEmbed} from '../savedEmbeds';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
 import type {Event} from 'nostr-tools/pure';
 
 const ME = 'a'.repeat(64);
@@ -667,10 +668,12 @@ describe('group-chat bubble failed/Retry (T0.4)', () => {
   });
 });
 
-// Root-cause regression test: a fresh space with no configured reaction set must render NO reaction
-// chips (the old code fell back to a hardcoded 7-emoji default palette, showing 7 zero-count chips
-// on every message). A space that DOES configure reactions still renders exactly that set.
-describe('reaction chips (unconfigured space shows none — no default-palette fallback)', () => {
+// 2026-07-22 (T-reactions space-defaults audit): a fresh space with no configured reaction set now
+// renders the STANDARD default palette (spaceRules.ts DEFAULT_SPACE_REACTIONS via
+// resolveReactionPalette) instead of zero chips — "react to a broadcast" used to be a two-tap action
+// (open the emoji picker → pick) for every space that never got specifically configured, i.e. almost
+// all of them. A space that DOES configure its own set still renders exactly that set, unchanged.
+describe('reaction chips (unconfigured space falls back to the standard default palette)', () => {
   function broadcastChatProps(extra: Partial<GroupViewProps> = {}) {
     return {
       ...base(),
@@ -690,12 +693,12 @@ describe('reaction chips (unconfigured space shows none — no default-palette f
     return [...new Set(labels)];
   }
 
-  it('a broadcast/private-channel message in a space with no configured reactions renders zero chips', () => {
+  it('a broadcast/private-channel message in a space with no configured reactions renders the standard default set', () => {
     const tree = render(broadcastChatProps());
-    expect(reactionChipLabels(tree)).toHaveLength(0);
+    expect(reactionChipLabels(tree)).toEqual(DEFAULT_SPACE_REACTIONS.map(e => `react ${e}`));
   });
 
-  it('reactions={["👍"]} renders exactly the one 👍 chip', () => {
+  it('reactions={["👍"]} renders exactly the one configured 👍 chip — an owner set still wins outright', () => {
     const tree = render(broadcastChatProps({reactions: ['👍']}));
     expect(reactionChipLabels(tree)).toEqual(['react 👍']);
   });

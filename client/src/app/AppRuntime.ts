@@ -1032,24 +1032,62 @@ interface PendingGroupReplyWrite extends PendingWriteBase {
 }
 
 /**
+ * A durably-recoverable REACTION (kind-7) — a feed vote/retraction, a channel-message emoji tap, or a
+ * group-message emoji tap (see vote/reactToChannelMessage/reactToGroupMessage). Kind 7 is a BLIND
+ * content kind on this relay (blindContentKinds / blind_required), so a reaction can need a blind
+ * posting token exactly like a post or comment — but it used to ride {@link AppRuntime.signOptimisticWrite}
+ * instead, whose catch DISCARDS the placeholder on exhaustion. A dry wallet + a slow/failed Tor draw
+ * therefore made a tapped ✦ (or emoji, or retraction) show instantly and then silently vanish seconds
+ * later. Queuing here instead keeps it 'failed' (Retry) + persisted, exactly like a comment, and it
+ * drains on reconnect/draw/pull-refresh via drainPendingPosts the same way.
+ *
+ * `scope` picks how {@link AppRuntime.signPendingEvent}/{@link AppRuntime.unsignedForPending} rebuild
+ * and sign the real event — the three call sites are wire-DIFFERENT only in one way (the `h` tag /
+ * signer), so `scope` is the single discriminant for that:
+ *  - 'feed'    : a plain vote/retraction (feed/voting.ts buildReaction/buildRetraction) — no `h` tag,
+ *                blind-signed via feedSigner, same shape `content` maps to `+`/`-`/RETRACT_MARKER.
+ *  - 'channel' : a channel-message emoji (channels/reactions.ts buildEmojiReaction) — wire-IDENTICAL to
+ *                'feed' (no tag distinguishes a channel target from a feed post target), also blind.
+ *  - 'group'   : an `['h', groupId]`-tagged reaction (feed/voting.ts buildGroupReaction) — npub-signed
+ *                (GroupGuard requires the real member) with a BEARER posting token attached when the
+ *                relay demands one and space tokens haven't taken over (bearerReactionTokenTags).
+ *
+ * `targetId`/`targetPubkey` are the `e`/`p` tags every scope carries; `groupId` is the `h` tag, set
+ * only for 'group'. DEDUPE (latest-intent-wins): {@link AppRuntime.sendReaction} REPLACES any reaction
+ * already queued for the same (scope, targetId, cid, slotId) — discarding its superseded placeholder
+ * and queuing a fresh one — rather than queuing a second write, so a like→retract→like re-tap
+ * collapses to ONE queued event instead of three, mirroring how scoreReactions/tallyEmojiReactions
+ * only ever count the latest reaction per resolved voter.
+ */
+interface PendingReactionWrite extends PendingWriteBase {
+  type: 'reaction';
+  scope: 'feed' | 'channel' | 'group';
+  targetId: string;
+  targetPubkey: string;
+  groupId?: string;
+}
+
+/**
  * A write held for durable recovery: rendered as an optimistic placeholder, then signed; on a token
  * drought it stays 'failed' (Retry) + persisted per-account and is re-signed by drainPendingPosts on
  * reconnect / draw / pull-refresh — so it survives an app restart and is never lost.
  *
- * The BLIND writes (post / comment / pinned) queue here because their own signature spends a POST
- * token. The bound-npub SPACE writes — channel broadcast/edit, group post/edit/reply (T0.2/T0.3) —
- * queue here too, for reasons that look different per write but land on the same pipeline: once the
+ * The BLIND writes (post / comment / pinned / reaction) queue here because their own signature spends
+ * a POST token. The bound-npub SPACE writes — channel broadcast/edit, group post/edit/reply (T0.2/T0.3)
+ * — queue here too, for reasons that look different per write but land on the same pipeline: once the
  * relay requires space-write tokens, EVERY one of these writes' own bound-npub signature spends one via
  * the `identity` pre-sign hook (spaceTokenTagsFor); a channel broadcast's MEDIA additionally mints
  * blind blobs off the post wallet, independent of its own signature. So "bound-npub, therefore can't
  * exhaust tokens" is not a valid inference for any write in this union (see PendingChannelWrite's doc —
- * assuming it was is exactly what F2 got wrong).
+ * assuming it was is exactly what F2 got wrong). A GROUP reaction is bound-npub too (GroupGuard) but
+ * spends a BEARER posting token rather than a space-write one — see PendingReactionWrite's doc.
  *
  * DMs are the one write-shape that stays OFF this queue, by design rather than by omission: a DM has no
  * feed placeholder to hold — the thread's own optimistic echo (sentByPeer) already plays that role —
  * and its retry story is already durable end to end via sendDM's catch-all + retryDm (same-event outbox
  * retry for a relay reject, full re-seal for a pre-relay/exhaustion failure). Folding it into this queue
- * would duplicate that, not improve it.
+ * would duplicate that, not improve it. A DM emoji reaction (reactToDM) is the same story and stays on
+ * signOptimisticWrite for the identical reason.
  */
 type PendingWrite =
   | PendingPostWrite
@@ -1059,7 +1097,8 @@ type PendingWrite =
   | PendingChannelEditWrite
   | PendingGroupWrite
   | PendingGroupEditWrite
-  | PendingGroupReplyWrite;
+  | PendingGroupReplyWrite
+  | PendingReactionWrite;
 
 /** Back-compat alias — existing references read `PendingCompose`; the type is now the PendingWrite union. */
 type PendingCompose = PendingWrite;
@@ -7193,26 +7232,36 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
-  /** React (kind-7) to a channel message. */
+  /**
+   * React (kind-7) to a channel message. DURABLE (T-reactions): kind 7 is a BLIND content kind
+   * relay-side (blindContentKinds) — a blind community rejects a tokenless npub-signed reaction with
+   * [token_required]. A channel reaction carries no `h` tag, so it rides the same blind path as a feed
+   * vote — throwaway signer + posting token + encrypted attribution (members still resolve who
+   * reacted; the relay can't). sendReaction keeps the tap instant while the token spend happens
+   * behind the placeholder, and — unlike the signOptimisticWrite path this used to ride — keeps the
+   * placeholder 'failed'+Retry (never discards it) on a drought, draining once tokens arrive.
+   */
   async reactToChannelMessage(
     messageId: string,
     messagePubkey: string,
     content = '+',
   ): Promise<void> {
     if (!this.identity) return;
-    // Kind 7 is a BLIND content kind relay-side (blindContentKinds): a blind community rejects a
-    // tokenless npub-signed reaction with [token_required]. A channel reaction carries no `h` tag,
-    // so it rides the same blind path as a feed vote — throwaway signer + posting token + encrypted
-    // attribution (members still resolve who reacted; the relay can't). signOptimisticWrite keeps
-    // the tap instant while the token spend happens behind the placeholder — mirrors vote().
     const unsigned = buildEmojiReaction(messageId, messagePubkey, content);
-    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
+    await this.sendReaction('channel', messageId, messagePubkey, unsigned);
   }
 
-  /** The interaction state an owner has set for a channel message (default closed). */
+  /**
+   * The interaction state an owner has set for a channel message. Comments still default CLOSED
+   * (unchanged); REACTIONS now default to the space rule's `defaultReactions` (spaceRules.ts —
+   * previously ignored entirely, so an admin-configured "reactions on by default" setting never
+   * actually took effect and every message needed its OWN per-message open) — an explicit per-message
+   * owner override (buildChannelInteractionControl) still wins either way.
+   */
   getChannelMessageInteractions(channelId: string, messageId: string): PostInteractions {
     const owner = channelId.split(':')[1] ?? '';
-    return channelPostInteractions(this.deps.store, owner, messageId);
+    const fallback = {comments: false, reactions: this.spaceAutoCfg(channelId, 'channel').rules.defaultReactions};
+    return channelPostInteractions(this.deps.store, owner, messageId, fallback);
   }
 
   // ── NIP-29 managed groups ─────────────────────────────────────────────────────────────────
@@ -7656,7 +7705,15 @@ export class AppRuntime {
     await this.publishOptimistic(event);
   }
 
-  /** React (group-scoped kind-7 with `['h',groupId]`) to a group message. */
+  /**
+   * React (group-scoped kind-7 with `['h',groupId]`) to a group message. DURABLE (T-reactions): an
+   * h-tagged kind-7 can't ride the throwaway blind path (GroupGuard requires the REAL member npub),
+   * yet the relay's blind gate covers kind 7 regardless of tags — so under blind_required it stays
+   * npub-signed and carries a BEARER posting token (see bearerReactionTokenTags, applied inside
+   * signPendingEvent's 'group'-scope branch). The placeholder keeps the tap instant even when the
+   * wallet needs a Tor top-up first, and — unlike the signOptimisticWrite path this used to ride —
+   * stays 'failed'+Retry (never discarded) on a drought, draining once tokens arrive.
+   */
   async reactToGroupMessage(
     groupId: string,
     messageId: string,
@@ -7664,22 +7721,18 @@ export class AppRuntime {
     content = '+',
   ): Promise<void> {
     if (!this.identity) return;
-    // An h-tagged kind-7 can't ride the throwaway blind path (GroupGuard requires the REAL member
-    // npub), yet the relay's blind gate covers kind 7 regardless of tags — so under blind_required
-    // it stays npub-signed and carries a BEARER posting token (see bearerReactionTokenTags). The
-    // placeholder keeps the tap instant even when the wallet needs a Tor top-up first.
     const unsigned = buildGroupReaction(groupId, messageId, messagePubkey, content);
-    await this.signOptimisticWrite(unsigned, async () => {
-      const bearer = await this.bearerReactionTokenTags(unsigned);
-      return this.identity!.sign(
-        bearer ? {...unsigned, tags: [...unsigned.tags, ...bearer]} : unsigned,
-      );
-    });
+    await this.sendReaction('group', messageId, messagePubkey, unsigned, groupId);
   }
 
-  /** The authoritative interaction state for a group post (default closed). */
+  /**
+   * The authoritative interaction state for a group post. Comments still default CLOSED; REACTIONS
+   * default to the space rule's `defaultReactions` — see getChannelMessageInteractions's doc (same
+   * fix, same reasoning). An explicit per-message admin override still wins.
+   */
   getGroupPostInteractions(groupId: string, messageId: string): PostInteractions {
-    return groupPostInteractions(this.deps.store, messageId);
+    const fallback = {comments: false, reactions: this.spaceAutoCfg(groupId, 'group').rules.defaultReactions};
+    return groupPostInteractions(this.deps.store, messageId, fallback);
   }
 
   /** Admin action: approve a pending join request (adds the user as a plain member). */
@@ -10624,6 +10677,21 @@ export class AppRuntime {
         ? {...base, type: 'groupReply', groupId: it.groupId, parentId: it.parentId}
         : null;
     }
+    if (it.type === 'reaction') {
+      // Malformed ⇒ reject rather than fall through to the post branch below, which would publish a
+      // reaction's bare content as a public feed NOTE (same rationale as channel/group above).
+      const scope = it.scope === 'feed' || it.scope === 'channel' || it.scope === 'group' ? it.scope : null;
+      return scope && typeof it.targetId === 'string' && it.targetId && typeof it.targetPubkey === 'string' && it.targetPubkey
+        ? {
+            ...base,
+            type: 'reaction',
+            scope,
+            targetId: it.targetId,
+            targetPubkey: it.targetPubkey,
+            groupId: typeof it.groupId === 'string' ? it.groupId : undefined,
+          }
+        : null;
+    }
     // promoteSource must survive rehydration too, or a promoted feed post queued during a drought
     // that outlives the app process would come back after restart as a PLAIN post — signPendingWrite
     // would have no recipe left to chain the source channel/group edit off of once this post signs,
@@ -10939,6 +11007,16 @@ export class AppRuntime {
     if (intent.type === 'pinned') {
       return this.feedSigner.sign(buildPinnedComment(intent.content, intent.postRef));
     }
+    if (intent.type === 'reaction') {
+      const unsigned = this.unsignedForPending(intent);
+      // 'feed'/'channel' ride the SAME blind path a vote always has (feedSigner). 'group' is npub-
+      // signed (GroupGuard) with a bearer posting token attached when the relay demands one and space
+      // tokens haven't taken over — exactly what reactToGroupMessage did inline before this pipeline.
+      if (intent.scope !== 'group') return this.feedSigner.sign(unsigned);
+      return this.bearerReactionTokenTags(unsigned).then(bearer =>
+        this.identity!.sign(bearer ? {...unsigned, tags: [...unsigned.tags, ...bearer]} : unsigned),
+      );
+    }
     if (
       intent.type === 'channel' ||
       intent.type === 'channelEdit' ||
@@ -11175,6 +11253,14 @@ export class AppRuntime {
       const body = enc ? this.withMyName(intent.content) : intent.content;
       return buildGroupReply(intent.groupId, intent.parentId, body, enc);
     }
+    if (intent.type === 'reaction') {
+      // 'feed' and 'channel' are wire-IDENTICAL (kind-7, e+p tags, no h tag) — buildEmojiReaction's
+      // shape covers both (it is byte-identical to buildReaction/buildRetraction for the same inputs).
+      // Only 'group' differs (adds the h tag) — buildGroupReaction.
+      return intent.scope === 'group'
+        ? buildGroupReaction(intent.groupId!, intent.targetId, intent.targetPubkey, intent.content)
+        : buildEmojiReaction(intent.targetId, intent.targetPubkey, intent.content);
+    }
     return intent.title
       ? buildArticle(intent.title, this.withMyName(intent.content), intent.tags ?? [], undefined, intent.label)
       : buildPost(this.withMyName(intent.content), intent.tags ?? [], this.mediaForContent(intent.content), intent.contentWarning, intent.label);
@@ -11220,19 +11306,22 @@ export class AppRuntime {
   }
 
   /**
-   * Optimistically render an unsigned feed write (vote / reaction) INSTANTLY, then draw+sign AFTER and
-   * swap the placeholder for the real signed event — or, on failure, drop the placeholder and propagate.
+   * Optimistically render an unsigned feed write INSTANTLY, then draw+sign AFTER and swap the
+   * placeholder for the real signed event — or, on failure, drop the placeholder and propagate.
    * Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a switch mid-draw DROPS the
-   * write (never delivered into the other account) rather than leaking it. Unlike post/comment/pinned
-   * (see signPendingWrite), these writes are NOT queued for durable recovery — a vote is a cheap
-   * idempotent re-tap, so the win here is just the instant render + the silo guard. `sign` is invoked
-   * once to produce the real signed event. Returns the delivered event, or null when the silo guard
-   * dropped it.
+   * write (never delivered into the other account) rather than leaking it. These writes are NOT queued
+   * for durable recovery — an RSVP re-tap is a cheap idempotent no-op — so the win here is just the
+   * instant render + the silo guard. `sign` is invoked once to produce the real signed event. Returns
+   * the delivered event, or null when the silo guard dropped it.
    *
-   * promoteChannelPost's feed post used to ride this (T4.3) — deliberately wrong, since it made the
-   * whole promotion un-recoverable on a drought (T4.4 moved it onto the durable 'post' PendingWrite
-   * pipeline instead, via the intent's `promoteSource` field — see PendingPostWrite's doc and
-   * signPendingWrite's promoteSource branch). Nothing here needs to know about that any more.
+   * Only the event RSVP toggles still ride this. Two flows used to and deliberately no longer do:
+   * - Reactions (vote / channel / group emoji taps): kind-7 is a blind content kind here, so a tapped ✦
+   *   could need a blind token same as any post, and this method's catch DISCARDS the placeholder — a
+   *   dry wallet made the like show, then vanish. They now queue on the durable PendingWrite pipeline
+   *   (see sendReaction / PendingReactionWrite).
+   * - promoteChannelPost's feed post (T4.3→T4.4): riding this made the whole promotion un-recoverable
+   *   on a drought; it moved onto the durable 'post' PendingWrite pipeline via the intent's
+   *   `promoteSource` field (see PendingPostWrite's doc and signPendingWrite's promoteSource branch).
    */
   private async signOptimisticWrite(unsigned: UnsignedEvent, sign: () => Promise<Event>): Promise<Event | null> {
     const cid = this.activeCid;
@@ -11254,6 +11343,58 @@ export class AppRuntime {
       this.emit();
       throw e;
     }
+  }
+
+  /**
+   * Shared durable-reaction sender for vote()/reactToChannelMessage()/reactToGroupMessage()
+   * (T-reactions — see PendingReactionWrite's doc): builds a PendingReactionWrite and hands it to
+   * {@link queuePendingWrite}, the SAME durable pipeline post/comment/channel/group writes ride. A
+   * token-drought no longer DISCARDS the optimistic tap (signOptimisticWrite's catch used to, which is
+   * the vanishing-like bug this exists to fix) — it stays rendered 'failed' (Retry) and is re-signed by
+   * drainPendingPosts on reconnect / draw / pull-refresh, exactly like a queued comment. The returned
+   * promise still REJECTS on exhaustion (signPendingWrite rethrows), so callers/tests that expect a
+   * failed vote/reaction to reject keep seeing that.
+   *
+   * DEDUPE (latest-intent-wins): if a reaction for this exact (scope, target, viewer) is STILL
+   * queued — a prior tap failed and hasn't drained yet — this DISCARDS that stale placeholder (store +
+   * awaitingSign + its pendingPosts entry) and queues a FRESH intent in its place, rather than leaving
+   * a second write queued alongside it. It discards rather than reusing the old placeholder's id
+   * because the event store's `save` is add-only (a repeat `save` under an id already present is a
+   * silent no-op) — reusing the id would leave the SUPERSEDED content ('+') rendered even though the
+   * NEW intent ('✖', say) is what actually gets signed and sent. A like→retract→like re-tap collapses
+   * to the single latest intent this way, mirroring how scoreReactions/tallyEmojiReactions count only
+   * the latest reaction per resolved voter — so the optimistic tally stays consistent with what will
+   * actually reach the relay.
+   */
+  private async sendReaction(
+    scope: 'feed' | 'channel' | 'group',
+    targetId: string,
+    targetPubkey: string,
+    unsigned: UnsignedEvent,
+    groupId?: string,
+  ): Promise<void> {
+    const cid = this.activeCid;
+    const slotId = this.activeSlotId;
+    const existing = this.pendingPosts.find(
+      (p): p is PendingReactionWrite =>
+        p.type === 'reaction' && p.scope === scope && p.targetId === targetId && p.cid === cid && p.slotId === slotId,
+    );
+    if (existing) {
+      this.discardPlaceholder(existing.id); // drop the superseded placeholder (store + awaitingSign)
+      this.removeRecoveryIntent(existing.id);
+    }
+    const intent: PendingReactionWrite = {
+      type: 'reaction',
+      id: this.localComposeId(),
+      content: unsigned.content,
+      cid,
+      slotId,
+      scope,
+      targetId,
+      targetPubkey,
+      groupId,
+    };
+    await this.queuePendingWrite(intent, unsigned);
   }
 
   /**
@@ -11337,6 +11478,12 @@ export class AppRuntime {
     await this.queuePendingWrite(intent, unsigned);
   }
 
+  /**
+   * DURABLE (T-reactions — see PendingReactionWrite's doc): a token drought no longer discards the
+   * optimistic ✦/arrow — it stays 'failed'+Retry and drains on reconnect/draw/pull-refresh via
+   * sendReaction, exactly like a queued comment. Kind 7 is blind here, so this vote's own signature
+   * can need a posting token same as any post.
+   */
   async vote(postId: string, authorPubkey: string, direction: VoteDirection): Promise<void> {
     if (!this.identity) {
       return;
@@ -11359,7 +11506,7 @@ export class AppRuntime {
       current === direction
         ? buildRetraction(postId, authorPubkey)
         : buildReaction(postId, authorPubkey, direction);
-    await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
+    await this.sendReaction('feed', postId, authorPubkey, unsigned);
   }
 
   /** Publish or update the pinned/accompanying comment on one of the author's own posts. Rendered
