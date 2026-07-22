@@ -30,15 +30,22 @@ export function ProgressBar({
   trackColor = 'rgba(255,255,255,0.12)',
   style,
 }: ProgressBarProps): React.JSX.Element | null {
+  const visible = typeof percent === 'number' && percent > 0;
   const pct = typeof percent === 'number' ? Math.max(0, Math.min(100, percent)) : 0;
   // Hook order stays constant (the early return is BELOW): the animated value always exists, it just
   // isn't painted while the bar is hidden.
   const w = useRef(new Animated.Value(pct)).current;
   useEffect(() => {
-    Animated.timing(w, {toValue: pct, duration: 300, useNativeDriver: false}).start();
-  }, [pct, w]);
+    // Only animate while the bar is actually shown. A hidden bar starting a timer is pure churn —
+    // and in tests it becomes an async task that can outlive the test — so skip it, and stop any
+    // in-flight animation on unmount so no callback fires after the component is gone.
+    if (!visible) return;
+    const anim = Animated.timing(w, {toValue: pct, duration: 300, useNativeDriver: false});
+    anim.start();
+    return () => anim.stop();
+  }, [pct, visible, w]);
 
-  if (!(typeof percent === 'number' && percent > 0)) return null;
+  if (!visible) return null;
   return (
     <View style={[s.track, {height, backgroundColor: trackColor}, style]} pointerEvents="none">
       <Animated.View
