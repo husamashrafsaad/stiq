@@ -8,10 +8,11 @@
  * preview → Start/End rows → Direction → Presets → Done, measured to REDLINES §4.
  *
  * Pure VM: operates on a {@link GradientSpec} via `value`/`onChange`; no runtime/store imports.
- * Also exports {@link GradientRect} (a rectangular SVG gradient fill) + gradient seed helpers reused
- * by the editor's cover swatch.
+ * Re-exports {@link GradientRect} (a rectangular SVG gradient fill, now shared at ui/GradientRect —
+ * EventCard/EventDetailScreen's covers use the same measured implementation) + gradient seed helpers
+ * reused by the editor's cover swatch.
  */
-import React, {useCallback, useId, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useMemo, useRef, useState} from 'react';
 import {
   Modal,
   PanResponder,
@@ -21,41 +22,22 @@ import {
   Text,
   TextInput,
   View,
-  type StyleProp,
-  type ViewStyle,
 } from 'react-native';
-import Svg, {Defs, LinearGradient, RadialGradient, Rect, Stop} from 'react-native-svg';
+import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {
   DEFAULT_LINEAR_ANGLE,
-  decodeGradient,
   gradientSpecEqual,
   hexToHsv,
   hsvToHex,
   isCompleteHex,
   normalizeHex,
-  radialFocus,
   type GradientSpec,
   type HSV,
 } from '../../media/gradient';
 import {colors, radius as rad, space, type as typeScale, weight} from '../../ui/theme';
+import {DEFAULT_COVER_GRADIENT, GradientRect, toGradientSpec} from '../../ui/GradientRect';
 
-// ── Cover gradient defaults + coercion ─────────────────────────────────────────────
-// The DC's create default is `linear-gradient(135deg,#7cb2ff,#b89aff)`.
-export const DEFAULT_COVER_GRADIENT: GradientSpec = {
-  type: 'linear',
-  angle: 135,
-  stops: ['#7cb2ff', '#b89aff'],
-};
-
-/** Coerce a spec-or-wire-string cover gradient (or nothing) into a concrete {@link GradientSpec}. */
-export function toGradientSpec(
-  g: GradientSpec | string | undefined | null,
-  fallback: GradientSpec = DEFAULT_COVER_GRADIENT,
-): GradientSpec {
-  if (!g) {return fallback;}
-  if (typeof g === 'string') {return decodeGradient(g) ?? fallback;}
-  return g;
-}
+export {DEFAULT_COVER_GRADIENT, GradientRect, toGradientSpec};
 
 /** The DC's six cover presets (org-04 `gradients` list), as specs. */
 const PRESET_GRADIENTS: GradientSpec[] = [
@@ -68,59 +50,6 @@ const PRESET_GRADIENTS: GradientSpec[] = [
 ];
 
 const clamp01 = (n: number): number => (n < 0 ? 0 : n > 1 ? 1 : n);
-const sanitizeId = (s: string): string => s.replace(/[^a-zA-Z0-9_]/g, '');
-
-// ── GradientRect — a rectangular linear/radial gradient fill (covers, swatches, presets) ──────────
-export function GradientRect({
-  gradient,
-  radius = 0,
-  style,
-}: {
-  gradient: GradientSpec | string | undefined | null;
-  radius?: number;
-  style?: StyleProp<ViewStyle>;
-}): React.JSX.Element {
-  const spec = toGradientSpec(gradient);
-  const [size, setSize] = useState({w: 0, h: 0});
-  const gid = `gr${sanitizeId(useId())}`;
-
-  const r = ((spec.angle ?? DEFAULT_LINEAR_ANGLE) * Math.PI) / 180;
-  const dx = Math.sin(r);
-  const dy = -Math.cos(r);
-  const x1 = 0.5 - dx * 0.5;
-  const y1 = 0.5 - dy * 0.5;
-  const x2 = 0.5 + dx * 0.5;
-  const y2 = 0.5 + dy * 0.5;
-  const focus = radialFocus(spec.angle);
-  const stops = (spec.stops.length ? spec.stops : DEFAULT_COVER_GRADIENT.stops).map(normalizeHex);
-
-  return (
-    <View
-      style={[style, {borderRadius: radius, overflow: 'hidden'}]}
-      onLayout={e => setSize({w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height})}>
-      {size.w > 0 && size.h > 0 && (
-        <Svg width={size.w} height={size.h}>
-          <Defs>
-            {spec.type === 'radial' ? (
-              <RadialGradient id={gid} cx={focus.x} cy={focus.y} r="1.0" fx={focus.x} fy={focus.y}>
-                {stops.map((c, i) => (
-                  <Stop key={`${c}-${i}`} offset={stops.length <= 1 ? 0 : i / (stops.length - 1)} stopColor={c} />
-                ))}
-              </RadialGradient>
-            ) : (
-              <LinearGradient id={gid} x1={x1} y1={y1} x2={x2} y2={y2}>
-                {stops.map((c, i) => (
-                  <Stop key={`${c}-${i}`} offset={stops.length <= 1 ? 0 : i / (stops.length - 1)} stopColor={c} />
-                ))}
-              </LinearGradient>
-            )}
-          </Defs>
-          <Rect x={0} y={0} width={size.w} height={size.h} fill={`url(#${gid})`} />
-        </Svg>
-      )}
-    </View>
-  );
-}
 
 // ── Scroll-proof drag surface (ported from ui/GradientMaker) ────────────────────────────────────
 function useDragSurface(onMove: (nx: number, ny: number) => void): {
