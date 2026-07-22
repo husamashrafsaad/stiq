@@ -19,7 +19,8 @@ const TOKENS = {
   event: encodeEventEmbed({addr: {pubkey: HEX64, d: 'party'}, type: 'inperson'}),
   space: encodeSpaceEmbed({kind: 30311, owner: HEX64, identifier: 'general', private: false}),
   msg: encodeMsgEmbed({author: HEX64, body: 'hello from a private space'}),
-  draft: encodeDraftEmbed({body: 'an unpublished piece of writing'}),
+  // v2 draft tokens are pointers, not content: an id + a short excerpt, never the body.
+  draft: encodeDraftEmbed({id: 'b'.repeat(64), excerpt: 'an unpublished piece of writing'}),
 };
 
 describe('bodyHasEmbed — an embed-only body is never "empty" (Publish must not be blocked)', () => {
