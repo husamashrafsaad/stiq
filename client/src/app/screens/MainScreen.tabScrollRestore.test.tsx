@@ -9,14 +9,13 @@ import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock} from '../../ui/BottomDock';
 
 /**
- * FIX 2 (tab-switch scroll restore) + FIX 3 (stale jump bubble).
- *
- * The Feed tab body unmounts on tab switch (`{tab === 'feed' && …}` in MainScreen), so a fresh
- * FeedList always mounts at offset 0. `feedScrollYRef` remembers the last live offset;
- * FeedList's `restoreOffset` prop replays it ONCE via the one-shot `onContentSizeChange` idiom.
- * `useScrollChrome`'s `syncOffset` (wired via a pre-paint `useLayoutEffect`) re-derives the
- * jump-to-top bubble from that SAME ref the instant the feed tab becomes current, so the bubble is
- * never left describing the pre-switch (offset-0) render.
+ * Tab-switch scroll survival — Phase 4.1 (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md) upgraded the
+ * old FIX 2 save/restore into the STRONGER property this suite now asserts: the tab bodies never
+ * unmount on a dock press at all (TabLayer keeps them mounted, hidden via opacity — never
+ * display:none, which resets Android FlatList offsets), so the native scroll position survives by
+ * construction and NO programmatic re-scroll happens on tab-return. FIX 3 is unchanged: the
+ * jump-to-top bubble is re-derived pre-paint from the same offset ref the moment the feed tab
+ * becomes current.
  */
 
 const noop = (): void => undefined;
@@ -49,6 +48,14 @@ function scrollFeedTo(tree: renderer.ReactTestRenderer, y: number): void {
   });
 }
 
+function tabLayer(tree: renderer.ReactTestRenderer, id: string): renderer.ReactTestInstance {
+  const host = tree.root.findAll(
+    n => n.props?.testID === id && typeof n.props?.pointerEvents === 'string',
+  )[0];
+  if (!host) throw new Error(`tab layer ${id} not mounted`);
+  return host;
+}
+
 afterEach(async () => {
   await act(async () => {
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -56,8 +63,8 @@ afterEach(async () => {
   jest.restoreAllMocks();
 });
 
-describe('MainScreen tab-switch scroll restore (FIX 2 + FIX 3)', () => {
-  it('restores the saved offset exactly once on remount, and never again after a later onContentSizeChange', async () => {
+describe('MainScreen tab-switch scroll survival (Phase 4.1) + stale jump bubble (FIX 3)', () => {
+  it('keeps the FeedList mounted (hidden, untouchable) across a dock round-trip and never re-scrolls programmatically', async () => {
     const scrollToOffset = jest.spyOn(FlatList.prototype, 'scrollToOffset').mockImplementation(noop);
 
     let tree!: renderer.ReactTestRenderer;
@@ -67,33 +74,43 @@ describe('MainScreen tab-switch scroll restore (FIX 2 + FIX 3)', () => {
       );
     });
 
-    // Scroll the feed well past the restore/jump threshold.
+    // The list's first content measurement after its ONE real mount consumes the one-shot restore
+    // (a no-op at offset 0) — on device this fires right after mount; the test renderer never
+    // fires layout events on its own, so replay it here to match reality.
+    act(() => {
+      tree.root.findByType(FlatList).props.onContentSizeChange();
+    });
+    expect(scrollToOffset).not.toHaveBeenCalled();
+
+    // Scroll the feed well past the old restore/jump threshold.
     scrollFeedTo(tree, 300);
     expect(scrollToOffset).not.toHaveBeenCalled(); // a LIVE scroll never programmatically re-scrolls
 
-    // Leave the feed tab (unmounts FeedList) and come back (remounts it fresh, at offset 0 until
-    // restored).
+    // Leave the feed tab: the list must STAY mounted — hidden by opacity, never display:none
+    // (Android resets a FlatList's offset when display'd away), and untouchable.
     dockPress(tree, 'channels');
-    expect(tree.root.findAllByType(FeedList)).toHaveLength(0);
+    expect(tree.root.findAllByType(FeedList)).toHaveLength(1);
+    const hiddenFeed = tabLayer(tree, 'tab-layer-feed');
+    expect(hiddenFeed.props.pointerEvents).toBe('none');
+    const flat = Object.assign(
+      {},
+      ...[hiddenFeed.props.style].flat(Infinity).filter(Boolean),
+    ) as Record<string, unknown>;
+    expect(flat.opacity).toBe(0);
+    expect(flat.display).toBeUndefined();
+
+    // Return: same mounted list, native offset intact — so NO programmatic restore may fire, not
+    // even via a later content measurement (the one-shot restore only ever ran on a real mount).
     dockPress(tree, 'feed');
     expect(tree.root.findAllByType(FeedList)).toHaveLength(1);
-
-    // The freshly-mounted list's first content measurement triggers the one-shot restore.
+    expect(tabLayer(tree, 'tab-layer-feed').props.pointerEvents).toBe('box-none');
     act(() => {
       tree.root.findByType(FlatList).props.onContentSizeChange();
     });
-    expect(scrollToOffset).toHaveBeenCalledTimes(1);
-    expect(scrollToOffset).toHaveBeenCalledWith({offset: 300, animated: false});
-
-    // A LATER content-size change (e.g. loadMore, a live prepend, pull-to-refresh landing) must
-    // NOT re-fire the restore — the one-shot flag is per-mount, not per-measurement.
-    act(() => {
-      tree.root.findByType(FlatList).props.onContentSizeChange();
-    });
-    expect(scrollToOffset).toHaveBeenCalledTimes(1);
+    expect(scrollToOffset).not.toHaveBeenCalled();
   });
 
-  it('shows the jump-to-top bubble immediately on tab-return when the saved offset is past the threshold', async () => {
+  it('shows the jump-to-top bubble immediately on tab-return when the live offset is past the threshold', async () => {
     jest.spyOn(FlatList.prototype, 'scrollToOffset').mockImplementation(noop);
 
     let tree!: renderer.ReactTestRenderer;
@@ -111,12 +128,12 @@ describe('MainScreen tab-switch scroll restore (FIX 2 + FIX 3)', () => {
     dockPress(tree, 'channels');
     dockPress(tree, 'feed');
 
-    // Re-derived synchronously (pre-paint) from the SAME ref that drives the FlatList restore —
-    // correct even before the freshly-mounted FlatList has fired its own onContentSizeChange.
+    // Re-derived synchronously (pre-paint) from the same offset ref (FIX 3) — the bubble is never
+    // left describing a position the list isn't at.
     expect(tree.root.findByType(BottomDock).props.jump?.visible).toBe(true);
   });
 
-  it('hides the jump-to-top bubble on tab-return when the saved offset was at the top', async () => {
+  it('hides the jump-to-top bubble on tab-return when the feed sits at the top', async () => {
     let tree!: renderer.ReactTestRenderer;
     await act(async () => {
       tree = renderer.create(

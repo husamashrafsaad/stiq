@@ -37,25 +37,22 @@ export const subScreenEntering: EntryExitAnimationFunction = () => {
 };
 
 export interface SubScreenProps {
-  /** Measured top inset (the root SafeAreaView's padding is bypassed by absolute children — same
-   * contract as threadOverlay/dmOverlay). Defaults to 0 for Android where the root pads nothing. */
-  topInset?: number;
   style?: StyleProp<ViewStyle>;
   children: React.ReactNode;
 }
 
-export function SubScreen({topInset = 0, style, children}: SubScreenProps): React.JSX.Element {
+export function SubScreen({style, children}: SubScreenProps): React.JSX.Element {
   return (
-    <Animated.View
-      entering={subScreenEntering}
-      style={[styles.overlay, topInset > 0 && {paddingTop: topInset}, style]}>
+    <Animated.View entering={subScreenEntering} style={[styles.overlay, style]}>
       {children}
     </Animated.View>
   );
 }
 
 const styles = StyleSheet.create({
-  // Mirrors MainScreen's threadOverlay: cover the root (header included — sub-screens carry their
-  // own back control), opaque so the stage underneath never shows through, above the stage's z=0.
+  // Mirrors MainScreen's threadOverlay: cover the whole stage (whose origin already clears the iOS
+  // notch — the header unmounts while any sub-screen is open, so the stage spans the root), opaque
+  // so the tab body underneath never shows through, above the tab layers' z=0. The DM overlay
+  // (z=15) and profile overlay (z=20) deliberately stack higher.
   overlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 10},
 });

@@ -20,9 +20,7 @@ import {
   InteractionManager,
   Modal,
   type NativeScrollEvent,
-  NativeModules,
   type NativeSyntheticEvent,
-  Platform,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -31,8 +29,16 @@ import {
   View,
 } from 'react-native';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import Reanimated, {
+  Easing as ReEasing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import {useScrollChrome} from '../../ui/useScrollChrome';
 import {useLazyModalMount} from '../../ui/useLazyModalMount';
+import {TabLayer} from '../../ui/TabLayer';
+import {SubScreen, subScreenEntering} from '../../ui/SubScreen';
 import {Press} from '../../ui/Press';
 import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
@@ -762,23 +768,9 @@ export function MainScreen({
   onMarkAllNotificationsRead,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // Top safe-area inset (Dynamic Island / notch). The full-screen overlays below are
-  // position:absolute and each nests a SafeAreaView inside the root SafeAreaView, which iOS collapses
-  // to a 0 top inset (the ancestor already consumed it) — so their back headers flanked the island.
-  // Measure the inset once and pad each overlay by it. StatusBarManager.getHeight reports the
-  // status-bar frame height, which equals the top safe-area inset on notch/island iOS. Avoids adding
-  // a react-native-safe-area-context dependency (which would need a native rebuild).
-  const [topInset, setTopInset] = useState(0);
-  useEffect(() => {
-    const sbm = NativeModules.StatusBarManager as
-      | {getHeight?: (cb: (r: {height: number}) => void) => void}
-      | undefined;
-    if (Platform.OS === 'ios' && sbm?.getHeight) {
-      sbm.getHeight(r => {
-        if (typeof r?.height === 'number' && r.height > 0) setTopInset(r.height);
-      });
-    }
-  }, []);
+  // (The old measured-topInset hook is gone: full-screen overlays are now absolute children of the
+  // tab stage, a flow child of the root SafeAreaView whose origin already sits below the iOS
+  // notch/Dynamic Island — so no manual status-bar padding is needed on any overlay.)
   // The app opens on the user's persisted default tab (the last dock item they chose — see
   // BottomDock/dockPrefs). The prefs mirror is eager-loaded during loadWorkspaceState (splash-
   // gated), so this lazy initializer reads the hydrated value on first mount; a fresh install
@@ -786,12 +778,12 @@ export function MainScreen({
   const [tab, setTab] = useState<Tab>(() => dockDefaultTab());
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
-  // FIX 2 (tab-switch scroll restore): each top-level tab body unmounts on tab switch
-  // (`{tab === 'feed' && …}` / `{tab === 'channels' && …}` / `{tab === 'log' && …}` below), which
-  // would otherwise reset its list to offset 0 on return. These refs remember the last scroll
-  // offset per surface (updated from each list's onScroll) so the freshly-remounted list can jump
-  // straight back — see FeedList's restoreOffset, ChannelList's restoreOffset, and LogScreen's
-  // restoreHearthOffset.
+  // FIX 2 (tab-switch scroll restore), post-Phase 4.1: the tab bodies now stay MOUNTED across dock
+  // presses (TabLayer stage below), so native scroll positions survive on their own and the
+  // restoreOffset plumbing is ordinarily a mount-time no-op (offset 0). These refs still matter:
+  // feedScrollYRef drives FIX 3 (the pre-paint jump-bubble re-derivation on tab return), and the
+  // one-shot restores (FeedList/ChannelList/LogScreen restoreHearthOffset) remain the safety net
+  // for the rare REAL remounts — an ErrorBoundary reset re-mounting a surface mid-session.
   const feedScrollYRef = useRef(0);
   const channelsScrollYRef = useRef(0);
   const logHearthScrollYRef = useRef(0);
@@ -2172,11 +2164,10 @@ export function MainScreen({
   const profileContent = useMemo(() => {
     if (!openProfile) return null;
     return (
-      // position:absolute top:0 overlay covering the root SafeAreaView. A SafeAreaView nested inside
-      // the root gets a 0 top inset on iOS (the ancestor consumed it), so instead we pad by the
-      // measured topInset (see the topInset hook). ProfileScreen's own root is a plain View, so this
-      // is the SINGLE top inset for the surface.
-      <View style={[styles.flex, styles.profileOverlay, {paddingTop: topInset}]}>
+      // Absolute overlay covering the tab stage (whose origin already clears the iOS notch — see
+      // the stage note; the header unmounts while a profile is open, so the stage spans the root).
+      // ProfileScreen's own root is a plain View, so no extra inset is needed here.
+      <Reanimated.View entering={subScreenEntering} style={[styles.flex, styles.profileOverlay]}>
         <BackButton label="Back" onPress={closeProfileView} style={styles.backBtn} />
         <ProfileScreen
           profile={openProfile}
@@ -2207,10 +2198,10 @@ export function MainScreen({
             setTab('feed');
           }}
         />
-      </View>
+      </Reanimated.View>
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openProfile, currentUserPubkey, topInset]);
+  }, [openProfile, currentUserPubkey]);
 
   // Memoised wrappers for ChannelList props — stable identity per render, and undefined when the
   // underlying prop is absent (so ChannelList's own "is this provided?" checks stay correct).
@@ -2237,35 +2228,29 @@ export function MainScreen({
     (tab === 'channels' &&
       (openChannelId !== null || openGroupId !== null || showCreateChannel || showNewMessage));
 
-  // Cross-tab transition: when the top-level tab CHANGES, the incoming Channels/Log body fades in from
-  // transparent — a soft, clearly-visible ease-in on the dark theme (a bg-coloured scrim is invisible
-  // here, and content opacity reads on any background). The Feed body is deliberately NOT wrapped: it
-  // drives an Animated scroll event (useScrollChrome) that conflicts with an Animated.View ancestor and
-  // hangs when search opens over it, so switching to Feed is an instant show. Channels/Log have no
-  // Animated scroll, so wrapping them is safe. First mount is skipped (no fade on the opening screen);
-  // a no-op under jest so a real timer can't outlive a synchronous unit test and fire post-teardown.
-  const tabContentFade = useRef(new Animated.Value(1)).current;
+  // Cross-tab transition (Phase 4.2): when the top-level tab CHANGES, the whole tab stage fades in
+  // from transparent — a soft, clearly-visible ease-in on the dark theme (a bg-coloured scrim is
+  // invisible here, and content opacity reads on any background). This replaces the classic-Animated
+  // tabContentFade, whose native-driver graph conflicted with the feed's Animated scroll chrome and
+  // forced the Feed body to be carved out (the old "never Animated-wrap the feed" landmine).
+  // Reanimated's worklet runtime is independent of classic Animated's native node graph, so the fade
+  // now wraps ALL THREE tabs uniformly — device checklist item: search-over-feed + tab switching must
+  // not hang (fallback if it ever does: drop stageAnim from the stage and fades die, nothing else).
+  // The fade fires ONLY on a tab change — sub-screen opens/closes inside a tab never re-fade the
+  // stage (they animate themselves via SubScreen). First mount is skipped (no fade on the opening
+  // screen). Under jest the reanimated mock applies withTiming's final value synchronously, so no
+  // timer can outlive a unit test.
+  const stageOpacity = useSharedValue(1);
   const tabFadedOnce = useRef(false);
   useLayoutEffect(() => {
     if (!tabFadedOnce.current) {
       tabFadedOnce.current = true;
       return;
     }
-    if (process.env.NODE_ENV === 'test') {
-      tabContentFade.setValue(1);
-      return;
-    }
-    tabContentFade.setValue(0);
-    const a = Animated.timing(tabContentFade, {
-      toValue: 1,
-      duration: 260,
-      easing: Easing.out(Easing.quad),
-      useNativeDriver: true,
-    });
-    a.start();
-    return () => a.stop();
-  }, [tab, tabContentFade]);
-  const tabContentStyle = useMemo(() => ({opacity: tabContentFade}), [tabContentFade]);
+    stageOpacity.value = 0;
+    stageOpacity.value = withTiming(1, {duration: 260, easing: ReEasing.out(ReEasing.quad)});
+  }, [tab, stageOpacity]);
+  const stageAnim = useAnimatedStyle(() => ({opacity: stageOpacity.value}));
 
   // ── Android hardware BACK ────────────────────────────────────────────────────
   // One app-level listener closes the INNERMOST open overlay (deepest first) and returns true to
@@ -2691,9 +2676,18 @@ export function MainScreen({
         onRemoveSavedToken={removeSavedEmbedToken}
       />}
 
+      {/* ── Tab stage (Phase 4.1) ─────────────────────────────────────────────
+          ALL THREE top-level tab bodies live here as TabLayers: lazy until first visit, mounted
+          forever after, hidden via opacity + frozen re-renders (never display:none — Android resets
+          a FlatList's scroll offset when display'd away). Dock presses therefore stop unmounting
+          whole surfaces: native scroll positions survive with no restore machinery, and switching
+          back to a visited tab costs one unfreeze render instead of a full remount. Drill-in
+          sub-screens render as opaque absolute overlays ABOVE their tab's layer (SubScreen /
+          threadOverlay / dmOverlay / profileOverlay), so the list beneath stays laid out — the
+          feed already worked this way for the thread overlay; now every surface does. */}
+      <Reanimated.View style={[styles.flex, stageAnim]} pointerEvents="box-none">
       {/* ── Feed tab ── */}
-      {tab === 'feed' && (
-      <>
+      <TabLayer active={tab === 'feed'} testID="tab-layer-feed">
         {/* Feed list stays fully mounted AND laid out while a thread is open (the thread renders as
             an absolute overlay below). On Android `display:none` resets a FlatList's scroll offset,
             so we must NOT hide it — keeping it laid out is what preserves the native scroll position,
@@ -2753,12 +2747,13 @@ export function MainScreen({
             onUnlockContent={onUnlockContent}
           />
         </View>
-        {openPost && (
+      </TabLayer>
+        {tab === 'feed' && openPost && (
         <ErrorBoundary scope="thread-detail" onReset={() => setOpenPost(null)}>
-        {/* position:absolute top:0 overlay covering the root SafeAreaView. A nested SafeAreaView gets
-            a 0 top inset on iOS, so we pad by the measured topInset (see the topInset hook) — the
-            appbar below then sits under the Dynamic Island. ThreadView has no inset of its own. */}
-        <View style={[styles.flex, styles.threadOverlay, {paddingTop: topInset}]}>
+        {/* Absolute overlay covering the tab stage (which spans the root while a sub-screen is open —
+            the header unmounts — and whose origin already clears the iOS notch, so no manual inset
+            is needed). Enters with the shared sub-screen fade+slide. */}
+        <Reanimated.View entering={subScreenEntering} style={[styles.flex, styles.threadOverlay]}>
           <View style={styles.appbar}>
             <BackButton label="Back" onPress={closeOpenPostView} />
             <View style={styles.appbarRight}>
@@ -3173,15 +3168,17 @@ export function MainScreen({
             </Press>
           </Modal>
           )}
-        </View>
+        </Reanimated.View>
         </ErrorBoundary>
         )}
-      </>
-      )}
 
-      {/* ── Channels tab ── */}
-      {tab === 'channels' && !openChannelId && !openGroupId && !showCreateChannel && !showNewMessage && (
-        <Animated.View style={[styles.flex, tabContentStyle]}>
+      {/* ── Channels tab ──
+          The list layer stays active (visible + live) for the WHOLE channels tab, sub-screens
+          included: a channel/group/create/new-message opens as an opaque overlay ABOVE it, so the
+          entrance animates over real content and Back reveals the untouched list with zero remount
+          (exactly how the feed treats its thread overlay). */}
+      <TabLayer active={tab === 'channels'} testID="tab-layer-channels">
+        <View style={styles.flex}>
           {/* One toolbar: the All/DMs/Public/Private/Group filter (scrolls) on the left, the new-DM
               (✏️) and "+ New" actions pinned on the right. The old "Channels" title row is gone — the
               bottom dock already names the tab — and folding it into the filter row collapses two
@@ -3318,11 +3315,11 @@ export function MainScreen({
             onScroll={e => { channelsScrollYRef.current = e.nativeEvent.contentOffset.y; }}
             restoreOffset={channelsScrollYRef.current}
           />
-        </Animated.View>
-      )}
+        </View>
+      </TabLayer>
       {tab === 'channels' && openGroupId && (
         <ErrorBoundary scope="group-view" onReset={() => setOpenGroupId(null)}>
-        <View style={styles.flex}>
+        <SubScreen>
           {searchActive && renderSearchBar('Search messages…')}
           <GroupView
           key={openGroupId}
@@ -3426,10 +3423,11 @@ export function MainScreen({
           } : undefined}
           onBack={closeOpenGroupView}
           />
-        </View>
+        </SubScreen>
         </ErrorBoundary>
       )}
       {tab === 'channels' && showNewMessage && (
+        <SubScreen>
         <NewMessageScreen
           contacts={newMessageContacts}
           channels={newMessageChannels}
@@ -3443,9 +3441,10 @@ export function MainScreen({
           }}
           onBack={() => setShowNewMessage(false)}
         />
+        </SubScreen>
       )}
       {tab === 'channels' && showCreateChannel && (
-        <View style={styles.flex}>
+        <SubScreen>
           <CreateChannel
             managedAvailable={relaySupportsNip29 && !!onCreateGroup}
             onBack={() => setShowCreateChannel(false)}
@@ -3465,7 +3464,7 @@ export function MainScreen({
               }
             }}
           />
-        </View>
+        </SubScreen>
       )}
       {/* A tapped public-channel card (finding 1) can point at a coordinate NOT yet in the local
           `channels` store — openChannelId is set optimistically while the 30311 metadata is
@@ -3475,18 +3474,18 @@ export function MainScreen({
           the metadata event lands, `channels` picks it up on the next snapshot and this gives way
           to the real ChannelView below. */}
       {tab === 'channels' && openChannelId && !openChannel && !showCreateChannel && !showNewMessage && (
-        <View style={styles.flex}>
+        <SubScreen>
           <View style={styles.channelHeader}>
             <BackButton label="Back" onPress={closeOpenChannelView} size="sm" />
           </View>
           <View style={styles.channelLoadingWrap}>
             <Text style={styles.channelLoadingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Opening channel…</Text>
           </View>
-        </View>
+        </SubScreen>
       )}
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
         <ErrorBoundary scope="channel-view" onReset={() => setOpenChannelId(null)}>
-        <View style={styles.flex}>
+        <SubScreen>
           {searchActive && renderSearchBar('Search messages…')}
           <ChannelView
             key={openChannel.id}
@@ -3549,7 +3548,7 @@ export function MainScreen({
             }}
             onReportMessage={onReportPost}
           />
-        </View>
+        </SubScreen>
         </ErrorBoundary>
       )}
       {tab === 'channels' && openChannelId && openChannel && openChannelPostId && (() => {
@@ -3558,7 +3557,7 @@ export function MainScreen({
         const isChOwner = openChannel.owner === currentUserPubkey;
         const interactions = getChannelMessageInteractions?.(openChannel.id, post.id) ?? {comments: false, reactions: false};
         return (
-          <View style={[styles.threadOverlay, {paddingTop: topInset}]}>
+          <Reanimated.View entering={subScreenEntering} style={styles.threadOverlay}>
             <ChannelPostView
               channelName={openChannel.name}
               message={post}
@@ -3594,7 +3593,7 @@ export function MainScreen({
                 else openEmbedTarget(mid);
               }}
             />
-          </View>
+          </Reanimated.View>
         );
       })()}
       {tab === 'channels' && openChannelId && openChannel && (
@@ -3639,9 +3638,9 @@ export function MainScreen({
       {/* ── DM overlay (accessed via Profile → Message, not a dedicated tab) ── */}
       {messagesContent && (
         <ErrorBoundary scope="dm-conversation" onReset={() => setOpenPeer(null)}>
-        <View style={[styles.dmOverlay, {paddingTop: topInset}]}>
+        <Reanimated.View entering={subScreenEntering} style={styles.dmOverlay}>
           {messagesContent}
-        </View>
+        </Reanimated.View>
         </ErrorBoundary>
       )}
 
@@ -3649,11 +3648,13 @@ export function MainScreen({
       {profileContent}
 
       {/* ── Moderation / guide log tab ── */}
-      {tab === 'log' && (
-        <Animated.View style={[styles.flex, tabContentStyle]}>
+      <TabLayer active={tab === 'log'} testID="tab-layer-log">
+        <View style={styles.flex}>
           {logContent}
-        </Animated.View>
-      )}
+        </View>
+      </TabLayer>
+      </Reanimated.View>
+      {/* ── end of tab stage ── */}
 
       {/* ── Log full-post view (Overlay B): the original post behind a mod-log entry.
           A Modal (always-mounted, visible-toggled per the Android rule) so it stacks ABOVE the
