@@ -65,7 +65,11 @@ export type NavTarget =
   | {kind: 'draft_reader'; draftId: string; ownerPubkey: string};
 
 /** The four notification-center sources (design filter chips: DMs / Channels / Comments / Posts). */
-export type NotifKind = 'dm' | 'channel' | 'reply' | 'post';
+/** 'draft' = shared-draft access (Phase 5§G): someone asking to read a draft of mine, or an owner
+ *  approving my request. Its own source rather than borrowing 'channel'/'dm' — those were stand-ins
+ *  chosen before the category existed, and left a draft request filed under Channels with a
+ *  megaphone glyph. See NotificationPrefs.drafts, which gates it. */
+export type NotifKind = 'dm' | 'channel' | 'reply' | 'post' | 'draft';
 
 /**
  * The 42×42 leading avatar of a center row. Person rows are identity-gradient circles; channel

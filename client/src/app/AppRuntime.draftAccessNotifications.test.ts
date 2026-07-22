@@ -126,7 +126,7 @@ describe('draft-access-request notifications (owner side)', () => {
     expect(rows).toHaveLength(1); // ONE actionable row per draft, not one per pending request
     const row = rows[0]!;
     expect(row.target).toEqual({kind: 'draft_requests', draftId: shareId});
-    expect(row.kind).toBe('channel'); // same notif-center bucket as the join-request row
+    expect(row.kind).toBe('draft'); // its own notif-center source, not the join-request row's bucket
     expect(row.id).toBe(r2Req.id); // keyed on the MOST RECENT request (mirrors the DM "latest" idiom)
     expect(row.ts).toBe(r2Req.created_at);
     expect(row.actor).toBe('Bea'); // the most-recently-asking requester
@@ -174,7 +174,7 @@ describe('draft-access-request notifications (owner side)', () => {
     expect(row!.action).toBe('requested access to your draft'); // just r2 — r1 doesn't count
   });
 
-  it('is suppressed by the SAME notification-prefs toggle the join-request row uses (channels.byType.group)', async () => {
+  it('is suppressed by its OWN prefs category, and is independent of the group toggle it used to borrow', async () => {
     const owner = await enrolledRuntime();
     const requester = await enrolledRuntime();
     const ownerPk = owner.runtime.getSnapshot().currentUserPubkey!;
@@ -186,11 +186,16 @@ describe('draft-access-request notifications (owner side)', () => {
     expect(owner.runtime.deriveNotifications().some(i => i.target.kind === 'draft_requests')).toBe(true);
 
     const prefs = owner.runtime.getNotificationPrefs();
+    // Turning OFF group channels must no longer take draft requests with it — that coupling was an
+    // artifact of borrowing the group descriptor before `drafts` existed.
     await owner.runtime.setNotificationPrefs({
       ...prefs,
       channels: {...prefs.channels, byType: {...prefs.channels.byType, group: false}},
     });
+    expect(owner.runtime.deriveNotifications().some(i => i.target.kind === 'draft_requests')).toBe(true);
 
+    // Its own switch is what silences it.
+    await owner.runtime.setNotificationPrefs({...owner.runtime.getNotificationPrefs(), drafts: false});
     expect(owner.runtime.deriveNotifications().some(i => i.target.kind === 'draft_requests')).toBe(false);
   });
 
@@ -302,7 +307,7 @@ describe('draft-access-granted notifications (requester side)', () => {
     const row = requester.runtime.deriveNotifications().find(i => i.target.kind === 'draft_reader');
     expect(row).toBeDefined();
     expect(row!.target).toEqual({kind: 'draft_reader', draftId: shareId, ownerPubkey: ownerPk});
-    expect(row!.kind).toBe('dm'); // reuses the DM bucket/toggle (a private #p==me seal, like a DM)
+    expect(row!.kind).toBe('draft'); // its own source — no longer filed under DMs
     expect(row!.id).toBe(delivery.id);
     expect(row!.ts).toBe(delivery.created_at);
     expect(row!.action).toBe('approved your request to read');
@@ -328,13 +333,20 @@ describe('draft-access-granted notifications (requester side)', () => {
     expect(requester.runtime.deriveNotifications().some(i => i.target.kind === 'draft_reader')).toBe(false);
   });
 
-  it('is suppressed by the dms notification-prefs toggle (a delivery is gated like a DM from the owner)', async () => {
+  it('is suppressed by its OWN prefs category, and is independent of the dms toggle it used to borrow', async () => {
     const {requester} = await grantFlowSettled();
     expect(requester.runtime.deriveNotifications().some(i => i.target.kind === 'draft_reader')).toBe(true);
 
+    // Turning OFF DMs must no longer take draft approvals with it. A delivery is DM-SHAPED (a
+    // private seal riding `#p == me`), which is why it borrowed the DM descriptor originally — but
+    // shape is not category, and "no DMs" never meant "no draft approvals".
     const prefs = requester.runtime.getNotificationPrefs();
     await requester.runtime.setNotificationPrefs({...prefs, dms: {...prefs.dms, enabled: false}});
+    expect(requester.runtime.deriveNotifications().some(i => i.target.kind === 'draft_reader')).toBe(true);
 
+    // Its own switch is what silences it. (Muting the OWNER as a person still does too — that is a
+    // separate axis, pinned by the dmMuteId test below.)
+    await requester.runtime.setNotificationPrefs({...requester.runtime.getNotificationPrefs(), drafts: false});
     expect(requester.runtime.deriveNotifications().some(i => i.target.kind === 'draft_reader')).toBe(false);
   });
 

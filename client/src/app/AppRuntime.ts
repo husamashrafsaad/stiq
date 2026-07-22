@@ -6240,7 +6240,7 @@ export class AppRuntime {
         items.push({
           id: latest.reqId,
           ts: latest.at,
-          kind: 'channel',
+          kind: 'draft',
           target: {kind: 'draft_requests', draftId},
           read: isNotifRead(latest.reqId, latest.at),
           actor: latest.name || 'Someone',
@@ -6294,7 +6294,7 @@ export class AppRuntime {
         items.push({
           id: ev.id,
           ts: ev.created_at,
-          kind: 'dm',
+          kind: 'draft',
           target: {kind: 'draft_reader', draftId, ownerPubkey: ev.pubkey},
           read: isNotifRead(ev.id, ev.created_at),
           actor: this.displayNames.nameFor(ev.pubkey) || 'Someone',

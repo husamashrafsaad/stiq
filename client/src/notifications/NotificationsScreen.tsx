@@ -74,6 +74,7 @@ const CHIPS: ReadonlyArray<{id: Filter; label: string}> = [
   {id: 'channel', label: 'Channels'},
   {id: 'reply', label: 'Comments'},
   {id: 'post', label: 'Posts'},
+  {id: 'draft', label: 'Drafts'},
 ];
 
 /**
@@ -85,6 +86,7 @@ const GLYPH: Partial<Record<NotifKind, string>> = {
   dm: '✉️',
   reply: '💬',
   channel: '📣',
+  draft: '✍️',
 };
 
 /** One list row. Memoized so a chip tap / read-state change only re-renders the rows it affects. */
