@@ -82,6 +82,38 @@ describe('calmRejection — content / size limits (real number filled in)', () =
     expect(c.text).not.toContain('undefined');
     assertClean(c);
   });
+
+  // RejectCodesVersion 5: the community's long-body word cap reaching a body that is NOT a long-form
+  // article — a channel broadcast, a group message, a comment. Same rule as article_too_long; the
+  // separate code exists so the copy can say "message" instead of "article" on those surfaces.
+  it('body_too_long reads as a message and carries the word cap', () => {
+    const c = calmRejection(
+      '[body_too_long] blocked: message is 900 words; this community allows at most 500',
+    );
+    // "words", not "characters" — the long-body cap is a word count, and calling it characters
+    // would tell the writer to cut roughly five times more than they actually need to.
+    expect(c.text).toBe('This message is too long (max 500 words).');
+    expect(c.text).not.toContain('article');
+    expect(c.nextStep).toBe('Shorten it and resend.');
+    expect(c.retryable).toBe(false);
+    assertClean(c);
+  });
+
+  it('article_too_long still reads as an article', () => {
+    const c = calmRejection(
+      '[article_too_long] blocked: article is 900 words; this community allows at most 500',
+    );
+    expect(c.text).toBe('This article is too long (max 500 words).');
+    assertClean(c);
+  });
+
+  it('a character-capped note still reads as characters', () => {
+    const c = calmRejection(
+      '[content_too_long] blocked: post is 500 characters; this community allows at most 280',
+    );
+    expect(c.text).toBe('This post is too long (max 280 characters).');
+    assertClean(c);
+  });
 });
 
 describe('calmRejection — tag scope', () => {

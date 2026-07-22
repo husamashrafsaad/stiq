@@ -230,13 +230,13 @@ func TestStiqCapabilitiesAdvertisesHolderProofRequired(t *testing.T) {
 	}
 }
 
-// TestRejectCodesVersionPinnedAtFour pins policy.RejectCodesVersion at 4 (v4 added
-// codeSpaceTokenRequired for the tokens-everywhere space-write token gate, on top of v3's
-// organizer/group codes). A client switches on this exact number to know the reject-code
+// TestRejectCodesVersionPinnedAtFive pins policy.RejectCodesVersion at 5 (v5 added codeBodyTooLong
+// for the universal long-body cap on non-article bodies, on top of v4's space-write token gate and
+// v3's organizer/group codes). A client switches on this exact number to know the reject-code
 // vocabulary it can rely on, so an accidental revert/bump here must fail loudly.
-func TestRejectCodesVersionPinnedAtFour(t *testing.T) {
-	if policy.RejectCodesVersion != 4 {
-		t.Fatalf("policy.RejectCodesVersion = %d, want 4 (v4 space-token code)", policy.RejectCodesVersion)
+func TestRejectCodesVersionPinnedAtFive(t *testing.T) {
+	if policy.RejectCodesVersion != 5 {
+		t.Fatalf("policy.RejectCodesVersion = %d, want 5 (v5 body_too_long)", policy.RejectCodesVersion)
 	}
 }
 

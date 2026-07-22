@@ -69,8 +69,14 @@ export function calmRejection(message: string): CalmRejection {
       return {text: lenText('This post is too long', max), nextStep: shortenAndResend, retryable: false};
     case 'author_note_too_long':
       return {text: lenText('Your note is too long', max), nextStep: shortenAndResend, retryable: false};
+    // Both of these carry the organizer's long-body cap, which is measured in WORDS (see lenText).
     case 'article_too_long':
-      return {text: lenText('This article is too long', max), nextStep: shortenAndResend, retryable: false};
+      return {text: lenText('This article is too long', max, 'words'), nextStep: shortenAndResend, retryable: false};
+    // (RejectCodesVersion 5, rich-bodies-everywhere) The same word cap reaching a body that is not a
+    // long-form article — a channel broadcast, a group message, a comment. A separate code purely so
+    // the copy can say "message" on those surfaces.
+    case 'body_too_long':
+      return {text: lenText('This message is too long', max, 'words'), nextStep: shortenAndResend, retryable: false};
     case 'event_too_large':
       return {
         text: typeof max === 'number' ? `This post is too large (max ${Math.floor(max / 1024)} KB).` : 'This post is too large.',
@@ -151,9 +157,16 @@ export function calmRejection(message: string): CalmRejection {
   }
 }
 
-/** "<lead> (max N characters)." when N is known, else "<lead>." */
-function lenText(lead: string, max: number | undefined): string {
-  return typeof max === 'number' ? `${lead} (max ${max} characters).` : `${lead}.`;
+/**
+ * "<lead> (max N <unit>)." when N is known, else "<lead>."
+ *
+ * The unit is explicit because the relay's length caps are NOT all the same measure: a note and an
+ * author-note are capped in CHARACTERS, while an article — and the universal long-body cap that
+ * covers channel broadcasts, group messages and comments — is capped in WORDS. Saying "max 500
+ * characters" for a 500-WORD cap tells the writer to cut roughly five times more than they need to.
+ */
+function lenText(lead: string, max: number | undefined, unit: 'characters' | 'words' = 'characters'): string {
+  return typeof max === 'number' ? `${lead} (max ${max} ${unit}).` : `${lead}.`;
 }
 
 /** "<lead> (max N)." when N is known, else "<lead>." — for countable caps (tags, media). */

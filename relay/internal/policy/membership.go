@@ -112,7 +112,10 @@ const spendDomain = "stiq-spend-v1"
 // v3: organizer content/permission codes (organizer.go) + group codes (groups.go).
 // v4 (tokens-everywhere): added codeSpaceTokenRequired for the space-write token gate
 // (spaceTokensRequired).
-const RejectCodesVersion = 4
+// v5 (rich bodies everywhere): added codeBodyTooLong — the organizer's long-body word cap applied to
+// a body that is not itself a long-form article (channel broadcast, group message, comment), so the
+// client can word it as a message rather than an article.
+const RejectCodesVersion = 5
 
 // reason formats a reject reason with a stable machine-readable code prefix: "[code] prose". A new
 // client switches on the code; the existing client (and any generic Nostr client) still shows the

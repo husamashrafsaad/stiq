@@ -243,6 +243,22 @@ func article(pubkey, content string) *nostr.Event {
 	return &nostr.Event{Kind: kindLongform, PubKey: pubkey, Tags: nostr.Tags{}, Content: content}
 }
 
+// noteComment builds the HYBRID kind-1 comment: a comment on a plain note, which NIP-22 forbids from
+// being a kind-1111, so it borrows kind-1 and marks itself (client feed/comments.ts buildNoteComment).
+func noteComment(pubkey, content string) *nostr.Event {
+	return &nostr.Event{
+		Kind:    kindNote,
+		PubKey:  pubkey,
+		Tags:    nostr.Tags{nostr.Tag{"e", "root", "", "root"}, nostr.Tag{"t", stiqCommentMarker}},
+		Content: content,
+	}
+}
+
+// bodyOf builds any other member-authored body kind (channel broadcast, group message, 1111 comment).
+func bodyOf(kind int, pubkey, content string) *nostr.Event {
+	return &nostr.Event{Kind: kind, PubKey: pubkey, Tags: nostr.Tags{}, Content: content}
+}
+
 // ── stiq:post-rules ──────────────────────────────────────────────────────────────────────────
 
 func TestPostRulesParsedAndEnforced(t *testing.T) {
@@ -658,14 +674,128 @@ func TestModLimitsWeeklyCapAcrossDays(t *testing.T) {
 	}
 }
 
-// TestRejectCodesVersionIsFour pins the machine-readable reject-code vocabulary version at 4 from
-// inside the policy package (the NIP-11 advertisement in relayapp is pinned separately). v4 added
+// ── rich bodies everywhere: the note cap is the note's alone, the article cap is universal ──────
+
+// TestCommentIsNotANote is the load-bearing one. Every surface writes RICH bodies now, and a comment
+// on a plain note has to ride kind-1 (NIP-22 reserves 1111 for non-kind-1 roots). Sharing the kind
+// meant it collected the note's own character cap, so a 280-char community hard-rejected any comment
+// carrying a table or a collapsible block — content the app's own editor offers on that very screen.
+func TestCommentIsNotANote(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// Notes: 20 chars. Articles (= the universal long-body cap): 50 words.
+	body := `{"note":{"mn":0,"mx":20,"mm":1,"lr":false},"article":{"mn":0,"mx":50,"mm":4,"lr":false}}`
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, body)); reject {
+		t.Fatalf("post-rules event rejected: %s", msg)
+	}
+
+	// A real note still answers to the note cap.
+	if reject, _ := h.RejectEvent(context.Background(), note("member", strings.Repeat("x", 21))); !reject {
+		t.Fatal("a real feed note must still be held to the note character cap")
+	}
+	// The same body as a COMMENT is admitted — it is measured in words against the universal cap.
+	long := strings.Repeat("x", 400)
+	if reject, msg := h.RejectEvent(context.Background(), noteComment("member", long)); reject {
+		t.Fatalf("a hybrid kind-1 comment must not inherit the note character cap: %s", msg)
+	}
+	// A markdown table is the concrete case: far past 20 characters, well under 50 words.
+	table := "here you go\n\n| site | url |\n|---|---|\n| Example | somewhere |"
+	if reject, msg := h.RejectEvent(context.Background(), noteComment("member", table)); reject {
+		t.Fatalf("a comment carrying a table must be accepted: %s", msg)
+	}
+	// It is not unbounded, though — the universal word cap still applies.
+	if reject, msg := h.RejectEvent(context.Background(), noteComment("member", strings.Repeat("word ", 51))); !reject {
+		t.Fatal("a comment over the universal word cap must still be rejected")
+	} else if !strings.Contains(msg, "["+codeBodyTooLong+"]") {
+		t.Fatalf("comment rejection should carry %s, got: %s", codeBodyTooLong, msg)
+	}
+	// And the note's own media cap is likewise not the comment's — the article one is.
+	if reject, msg := h.RejectEvent(context.Background(), noteComment("member", picTok(50)+" "+picTok(50)+" "+picTok(50))); reject {
+		t.Fatalf("a comment gets the article media cap (4), not the note's (1): %s", msg)
+	}
+}
+
+// TestUniversalBodyCapCoversEverySurface: channel broadcasts, group messages and 1111 comments had
+// NO length policy at all. They carry rich prose now, so the organizer's long-body number is the one
+// ceiling for all of them.
+func TestUniversalBodyCapCoversEverySurface(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	body := `{"note":{"mn":0,"mx":20,"mm":1,"lr":false},"article":{"mn":0,"mx":5,"mm":2,"lr":false}}`
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, body)); reject {
+		t.Fatalf("post-rules event rejected: %s", msg)
+	}
+
+	for _, kind := range []int{kindLiveChat, kindGroupChat, kindGroupThread, kindGroupReply, kindComment} {
+		if reject, msg := h.RejectEvent(context.Background(), bodyOf(kind, "member", "one two three four five")); reject {
+			t.Fatalf("kind %d at the word cap should pass: %s", kind, msg)
+		}
+		reject, msg := h.RejectEvent(context.Background(), bodyOf(kind, "member", "one two three four five six"))
+		if !reject {
+			t.Fatalf("kind %d over the universal word cap must be rejected", kind)
+		}
+		if !strings.Contains(msg, "["+codeBodyTooLong+"]") {
+			t.Fatalf("kind %d rejection should carry %s, got: %s", kind, codeBodyTooLong, msg)
+		}
+		// Worded as a message, never as an article — the client renders this prose verbatim when it
+		// doesn't know the code.
+		if !strings.Contains(msg, "message is") {
+			t.Fatalf("kind %d rejection should read as a message, got: %s", kind, msg)
+		}
+		// The media cap reaches these surfaces too.
+		if reject, _ := h.RejectEvent(context.Background(), bodyOf(kind, "member", picTok(50)+" "+picTok(50)+" "+picTok(50))); !reject {
+			t.Fatalf("kind %d over the media cap must be rejected", kind)
+		}
+	}
+
+	// The long-form article keeps its OWN code + noun, so its copy stays article-specific.
+	_, msg := h.RejectEvent(context.Background(), article("member", "one two three four five six"))
+	if !strings.Contains(msg, "["+codeArticleTooLong+"]") || !strings.Contains(msg, "article is") {
+		t.Fatalf("an article must still reject as an article, got: %s", msg)
+	}
+	// Organizers stay exempt everywhere.
+	if reject, _ := h.RejectEvent(context.Background(), bodyOf(kindLiveChat, orgPK, "one two three four five six seven")); reject {
+		t.Fatal("organizer must be exempt from the universal body cap")
+	}
+	// mx=0 ⇒ unlimited still holds for these kinds.
+	h2 := NewConfigHolder([]string{orgPK})
+	if reject, _ := h2.RejectEvent(context.Background(), appData(orgPK, dPostRules, `{"note":{"mn":0,"mx":20},"article":{"mn":0,"mx":0}}`)); reject {
+		t.Fatal("post-rules event rejected")
+	}
+	if reject, _ := h2.RejectEvent(context.Background(), bodyOf(kindGroupChat, "member", strings.Repeat("word ", 500))); reject {
+		t.Fatal("mx=0 must mean unlimited for the universal cap too")
+	}
+}
+
+// TestAuthorNoteStillWinsOnComments: the pinned author-note has its own, tighter rule. Routing 1111
+// through the universal cap must not have displaced it.
+func TestAuthorNoteStillWinsOnComments(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, `{"note":{"mn":0,"mx":0},"article":{"mn":0,"mx":0},"anmx":10}`)); reject {
+		t.Fatalf("post-rules event rejected: %s", msg)
+	}
+	pinned := &nostr.Event{
+		Kind:    kindComment,
+		PubKey:  "member",
+		Tags:    nostr.Tags{nostr.Tag{pinMarkerTag, "1"}},
+		Content: strings.Repeat("x", 11),
+	}
+	reject, msg := h.RejectEvent(context.Background(), pinned)
+	if !reject {
+		t.Fatal("an over-length pinned author-note must still be rejected")
+	}
+	if !strings.Contains(msg, "["+codeAuthorNoteTooLong+"]") {
+		t.Fatalf("author-note rule must win on a pinned comment, got: %s", msg)
+	}
+}
+
+// TestRejectCodesVersionIsFive pins the machine-readable reject-code vocabulary version at 5 from
+// inside the policy package (the NIP-11 advertisement in relayapp is pinned separately). v5 added
+// codeBodyTooLong (the universal long-body cap applied to a non-article body); v4 added
 // codeSpaceTokenRequired (tokens-everywhere). A client switches on this exact number to decide
 // whether it can trust the code-table retryable decision, so an accidental revert/bump must fail
 // loudly here.
-func TestRejectCodesVersionIsFour(t *testing.T) {
-	if RejectCodesVersion != 4 {
-		t.Fatalf("RejectCodesVersion = %d, want 4 (v4: space-token code)", RejectCodesVersion)
+func TestRejectCodesVersionIsFive(t *testing.T) {
+	if RejectCodesVersion != 5 {
+		t.Fatalf("RejectCodesVersion = %d, want 5 (v5: body_too_long)", RejectCodesVersion)
 	}
 }
 

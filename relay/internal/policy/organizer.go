@@ -52,9 +52,41 @@ const (
 	kindComment = 1111
 )
 
+// The other member-authored body kinds. Every surface writes RICH bodies now (the feed's full editor
+// is the editor everywhere), so these carry real prose and are subject to the organizer's universal
+// length policy — see checkPostRules. Previously they had no length rule at all.
+//
+// NOT listed, and unenforceable by design: NIP-17 DMs. They arrive gift-wrapped (KindGiftWrap), so
+// the relay never sees a body to measure — the client-side cap is the only one there.
+const (
+	kindLiveChat    = 1311 // NIP-53 channel broadcast
+	kindGroupChat   = 9    // NIP-29 group message
+	kindGroupThread = 11   // NIP-29 group thread root
+	kindGroupReply  = 12   // NIP-29 group thread reply
+)
+
 // pinMarkerTag flags a kind-1111 comment as the post author's pinned author-note (see client
 // feed/pinned.ts). Only these comments are length-checked against the author-note rule.
 const pinMarkerTag = "stiq-pin"
+
+// stiqCommentMarker is the `t` tag that marks a kind-1 event as a COMMENT rather than a feed note.
+//
+// NIP-22 reserves kind-1111 for comments on non-kind-1 roots, so a comment on a plain note cannot be
+// a 1111 and is published as a hybrid kind-1 carrying this marker (client feed/comments.ts
+// buildNoteComment). Sharing the kind is what made it collect the note's own character cap, and a
+// 280-character cap hard-rejects any comment with a table or a collapsible block. Mirrors the
+// client's STIQ_COMMENT_MARKER.
+const stiqCommentMarker = "stiq-comment"
+
+// isStiqComment reports whether a kind-1 event is really a comment (see stiqCommentMarker).
+func isStiqComment(event *nostr.Event) bool {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "t" && tag[1] == stiqCommentMarker {
+			return true
+		}
+	}
+	return false
+}
 
 // kindModAction is a NIP-56 report (1984); a moderator's report is a moderation action whose
 // rate the organizer can cap. kindCreateGroup is the NIP-29 group/channel-create event (9007).
@@ -100,6 +132,13 @@ const (
 	codeTooMuchMedia               = "too_much_media"
 	codeArticleTooLong             = "article_too_long"
 	codeArticleTooMuchMedia        = "article_too_much_media"
+	// codeBodyTooLong is the UNIVERSAL length rejection: it carries the article word cap applied to
+	// a body that is not itself a long-form article (a channel broadcast, a group message, a
+	// comment). Distinct from codeArticleTooLong purely so the client can word it correctly —
+	// "This message is too long" rather than "This article is too long". Added in
+	// RejectCodesVersion 5. An older client simply doesn't know the code and falls back to the raw
+	// human sentence, which already says the right thing.
+	codeBodyTooLong                = "body_too_long"
 	codeNewcomerLinks              = "newcomer_links"
 	codeChannelCreateOrganizerOnly = "channel_organizer_only"
 	codeChannelCreateModsOnly      = "channel_mods_only"
@@ -411,10 +450,20 @@ func (h *ConfigHolder) RejectEvent(_ context.Context, event *nostr.Event) (rejec
 		}
 		return false, ""
 	}
-	// A kind-1111 comment carrying the pin marker is the post author's author-note; enforce its
-	// max length. Ordinary comments are unaffected.
+	// A kind-1111 comment carrying the pin marker is the post author's author-note; enforce its own
+	// max length FIRST (it is the tighter, more specific rule), then the universal body cap that now
+	// covers ordinary comments too.
 	if event.Kind == kindComment {
-		return h.checkAuthorNote(event)
+		if reject, msg := h.checkAuthorNote(event); reject {
+			return true, msg
+		}
+		return h.checkPostRules(event)
+	}
+	// The remaining member-authored bodies — channel broadcasts and group messages. They carry rich
+	// prose now, so they answer to the same universal length cap as everything else (see
+	// checkPostRules). No tag policy or newcomer-link rule here: those are feed-post concerns.
+	if event.Kind == kindLiveChat || event.Kind == kindGroupChat || event.Kind == kindGroupThread || event.Kind == kindGroupReply {
+		return h.checkPostRules(event)
 	}
 	// Every channel-creation path the app supports is subject to the gov channel-create rule: NIP-29
 	// group create (9007), NIP-28 channel create (40), and NIP-53 live-activity create (30311). Gating
@@ -517,10 +566,32 @@ func (h *ConfigHolder) checkAuthorNote(event *nostr.Event) (reject bool, msg str
 	return false, ""
 }
 
-// checkPostRules hard-rejects an over-max-length post. Notes (kind-1) are measured in characters
-// (runes), articles (kind-30023) in whitespace-delimited words — matching the client's
-// evaluatePost so the two agree. mx == 0 ⇒ unlimited. Organizers are exempt; min length and
-// label-required are enforced client-side only.
+// checkPostRules hard-rejects an over-max-length body. mx == 0 ⇒ unlimited. Organizers are exempt;
+// min length and label-required are enforced client-side only.
+//
+// There are two rules here, and which one applies is NOT simply "one per kind":
+//
+//   - The NOTE rule (characters + media) is the feed note's own cap, and applies to a real feed note
+//     ONLY. In particular it does NOT apply to a hybrid kind-1 COMMENT (see stiqCommentMarker): a
+//     comment merely borrows the kind because NIP-22 forbids 1111 on a kind-1 root. Leaving it under
+//     the note rule meant a 280-character cap hard-rejected any comment carrying a table or a
+//     collapsible block — which every surface can now write, since the feed's full editor is the
+//     editor everywhere.
+//
+//   - The ARTICLE rule (words + media) is UNIVERSAL. It applies to the long-form article and to every
+//     other body the relay can read: channel broadcasts, group chat/threads/replies, and comments in
+//     both wire shapes. Those surfaces previously had NO length policy at all, so the organizer's
+//     single "how big may a long body be" number is now the one ceiling for all of them.
+//
+// Measured on PROSE only: inline media (pictures + voice) and embed cards (event/space/private-post/
+// draft + nostr refs) are EXEMPT, matching the client's bodyForMeasure. Without that a single
+// picture, voice note, or embedded card (base64 is thousands of runes) would always exceed the cap
+// and be rejected, even though the composer accepts it.
+//
+// A caveat worth stating rather than discovering: when content_encryption is on, a note/article body
+// arrives SEALED, so `prose` measures ciphertext rather than words. The length rule degrades to a
+// rough byte proxy there; the real ceiling on a sealed body is its weight-priced token cost (see
+// weight.go). This function is not the place to fix that.
 func (h *ConfigHolder) checkPostRules(event *nostr.Event) (reject bool, msg string) {
 	if h.IsOrganizer(event.PubKey) {
 		return false, ""
@@ -531,14 +602,11 @@ func (h *ConfigHolder) checkPostRules(event *nostr.Event) (reject bool, msg stri
 	if rules == nil {
 		return false, ""
 	}
-	// Inline media (pictures + voice) and embed cards (event/space/private-post/draft + nostr refs)
-	// are EXEMPT from the length limit — measure PROSE only, matching the client's bodyForMeasure.
-	// Without this a single picture, voice note, or embedded card (base64 is thousands of runes)
-	// would always exceed noteMax and be rejected, even though the composer accepts it.
 	prose := bodyForMeasure(event.Content)
 	media := countInlineMedia(event.Content)
-	switch event.Kind {
-	case kindNote:
+
+	// A real feed note: kind-1 that is not a comment riding the same kind.
+	if event.Kind == kindNote && !isStiqComment(event) {
 		if rules.noteMax > 0 {
 			if n := len([]rune(prose)); n > rules.noteMax {
 				return true, reason(codeContentTooLong, fmt.Sprintf("blocked: post is %d characters; this community allows at most %d", n, rules.noteMax))
@@ -547,15 +615,24 @@ func (h *ConfigHolder) checkPostRules(event *nostr.Event) (reject bool, msg stri
 		if rules.noteMediaMax > 0 && media > rules.noteMediaMax {
 			return true, reason(codeTooMuchMedia, fmt.Sprintf("blocked: post has %d media items; this community allows at most %d per post", media, rules.noteMediaMax))
 		}
-	case kindLongform:
-		if rules.articleMax > 0 {
-			if n := len(strings.Fields(prose)); n > rules.articleMax {
-				return true, reason(codeArticleTooLong, fmt.Sprintf("blocked: article is %d words; this community allows at most %d", n, rules.articleMax))
-			}
+		return false, ""
+	}
+
+	// Everything else measurable — the article itself, plus every other rich body. Only the reject
+	// CODE and the noun differ between the two, so the client can say "article" or "message" without
+	// the cap itself ever forking.
+	isArticle := event.Kind == kindLongform
+	lenCode, mediaCode, noun := codeBodyTooLong, codeTooMuchMedia, "message"
+	if isArticle {
+		lenCode, mediaCode, noun = codeArticleTooLong, codeArticleTooMuchMedia, "article"
+	}
+	if rules.articleMax > 0 {
+		if n := len(strings.Fields(prose)); n > rules.articleMax {
+			return true, reason(lenCode, fmt.Sprintf("blocked: %s is %d words; this community allows at most %d", noun, n, rules.articleMax))
 		}
-		if rules.articleMediaMax > 0 && media > rules.articleMediaMax {
-			return true, reason(codeArticleTooMuchMedia, fmt.Sprintf("blocked: article has %d media items; this community allows at most %d", media, rules.articleMediaMax))
-		}
+	}
+	if rules.articleMediaMax > 0 && media > rules.articleMediaMax {
+		return true, reason(mediaCode, fmt.Sprintf("blocked: %s has %d media items; this community allows at most %d", noun, media, rules.articleMediaMax))
 	}
 	return false, ""
 }
