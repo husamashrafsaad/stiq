@@ -54,6 +54,7 @@ import {dockDefaultTab} from '../dockPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET} from '../../channels/spaceRules';
+import {promotedFeedId} from '../../channels/promote';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {DraftsScreen} from '../../feed/components/DraftsScreen';
 import {limitsFromRules} from '../../feed/editorRules';
@@ -3579,6 +3580,12 @@ export function MainScreen({
               message={post}
               isOwner={isChOwner}
               repliesEnabled={interactions.comments || isChOwner}
+              // Surface audit (T4.4): the single-post overlay was the one surface missing "Enable
+              // replies" — startEnableReplies/openPromotedFeed are the SAME handlers ChannelView and
+              // GroupView already wire for their own cards.
+              onEnableReplies={startEnableReplies}
+              onOpenPromoted={openPromotedFeed}
+              promotedReplyCount={(() => { const fid = promotedFeedId(post); return fid ? getFeedReplyCount(fid) : undefined; })()}
               showAuthor={new Set(channelMsgs.map(m => m.pubkey)).size > 1}
               onBack={closeOpenChannelPostView}
               reactionEmojis={openChannel.reactions ?? []}

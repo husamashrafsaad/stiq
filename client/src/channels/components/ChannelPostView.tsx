@@ -12,7 +12,7 @@
  * the spec'd layout lives here rather than mutating shared code.
  */
 import React, {useState} from 'react';
-import {Alert, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Alert, Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../../feed/thread';
 import {countComments} from '../../feed/thread';
@@ -42,6 +42,14 @@ export interface ChannelPostViewProps {
   isOwner: boolean;
   /** Whether replies are open on this post (owner's per-post gate, or the viewer owns the channel). */
   repliesEnabled: boolean;
+  /** Author (No.5): promote this post into a feed thread ("enable replies"). Author-only (isOwner);
+   *  hidden once the post is already promoted. Surface audit (T4.4) — this single-post overlay was
+   *  the one place BroadcastCard/GroupView's "Turn on replies" action was missing. */
+  onEnableReplies?: (message: Event) => void;
+  /** Open the feed thread this post was promoted to — set when the post carries a `promoted` tag. */
+  onOpenPromoted?: (feedId: string) => void;
+  /** No.3: reply count of the feed thread a promoted post points to — mirrored under the post. */
+  promotedReplyCount?: number;
   /** Show the post author header (multi-author / non-public channels only). */
   showAuthor?: boolean;
   onBack: () => void;
@@ -228,8 +236,11 @@ function Comment({
 export function ChannelPostView({
   channelName,
   message,
-  isOwner: _isOwner,
+  isOwner,
   repliesEnabled,
+  onEnableReplies,
+  onOpenPromoted,
+  promotedReplyCount = 0,
   showAuthor,
   onBack,
   reactionEmojis,
@@ -258,9 +269,11 @@ export function ChannelPostView({
   const gradient = getAuthorGradient?.(message.pubkey);
   const tallies: EmojiTally[] = tallyEmojiReactions(reactionEvents, reactionEmojis, currentUserPubkey);
   // Once a post is ON THE FEED, engagement moves to the feed post — drop the in-channel reaction UI.
-  const promoted = promotedFeedId(message) !== undefined;
+  const feedId = promotedFeedId(message);
+  const promoted = feedId !== undefined;
   const isPinned = message.tags.some(t => t[0] === 'pinned' || (t[0] === 't' && t[1] === 'pinned'));
   const commentCount = countComments(thread);
+  const [menuOpen, setMenuOpen] = useState(false);
 
   return (
     // SafeAreaView (not View): ChannelPostView renders inside MainScreen's post-detail overlay,
@@ -269,7 +282,30 @@ export function ChannelPostView({
     <SafeAreaView style={s.root}>
       <View style={s.backRow}>
         <BackButton label={channelName} onPress={onBack} size="sm" style={s.backNav} />
+        {isOwner && onEnableReplies && !promoted && (
+          <Pressable style={s.backMenuBtn} onPress={() => setMenuOpen(true)} hitSlop={8} accessibilityLabel="post-more">
+            <Text style={s.backMenuDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
+          </Pressable>
+        )}
       </View>
+
+      <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
+        <Pressable style={s.sheetBackdrop} onPress={() => setMenuOpen(false)} />
+        <View style={s.sheetWrap}>
+          <View style={s.sheetCard}>
+            <Pressable
+              style={[s.menuRow, s.menuRowLast]}
+              onPress={() => { setMenuOpen(false); onEnableReplies?.(message); }}
+              accessibilityLabel="enable-replies">
+              <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>💬</Text>
+              <Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Turn on replies</Text>
+            </Pressable>
+          </View>
+          <Pressable style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
+            <Text style={s.sheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
+          </Pressable>
+        </View>
+      </Modal>
 
       <ScrollView style={s.flex} contentContainerStyle={s.content}>
         {/* ── The post ── */}
@@ -287,6 +323,15 @@ export function ChannelPostView({
           )}
 
           <MessageBody content={message.content} onLookupEvent={onGetEvent} onOpenRef={onOpenRef} />
+          {promoted && feedId && onOpenPromoted && (
+            /* Mirrors BroadcastCard's "✦ On the feed" eyebrow — this full-screen overlay has no card
+               frame to accent, so a tappable row carries the same signal + tap-through (clickability). */
+            <Pressable onPress={() => onOpenPromoted(feedId)} accessibilityLabel="open-promoted">
+              <Text style={s.promotedEyebrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                ✦ On the feed · 💬 {promotedReplyCount} · view discussion ›
+              </Text>
+            </Pressable>
+          )}
           {!promoted && <ReactionChips reactions={tallies} onReact={onReact} />}
           <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relativeTime(message.created_at)}</Text>
         </View>
@@ -353,12 +398,27 @@ const s = StyleSheet.create({
   content: {paddingBottom: 24},
 
   // Back link
-  backRow: {borderBottomWidth: 1, borderBottomColor: colors.border},
+  backRow: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', borderBottomWidth: 1, borderBottomColor: colors.border},
   backNav: {paddingHorizontal: 12, paddingVertical: 8},
+  backMenuBtn: {paddingHorizontal: 14, paddingVertical: 8},
+  backMenuDots: {fontSize: 18, lineHeight: 18, color: colors.textMuted},
 
   // The post
   post: {paddingHorizontal: 16, paddingVertical: 15, borderBottomWidth: 1, borderBottomColor: colors.border},
   pinned: {fontSize: 11, fontWeight: '700', letterSpacing: 0.55, textTransform: 'uppercase', color: colors.accent, marginBottom: 10},
+  // Mirrors BroadcastCard's "✦ On the feed" eyebrow (T4.4 surface audit) — this full-screen overlay
+  // has no card frame to accent, so the tappable text row carries the same signal.
+  promotedEyebrow: {marginBottom: 8, fontSize: 11, fontWeight: '700', letterSpacing: 0.6, textTransform: 'uppercase', color: colors.accent},
+  // ── ⋯ action sheet (mirrors BroadcastCard's, for the one action this overlay offers: enable replies) ──
+  sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.55)'},
+  sheetWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},
+  sheetCard: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden', marginBottom: 8},
+  sheetCancel: {backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, paddingVertical: 15, alignItems: 'center'},
+  sheetCancelText: {fontSize: 16, color: colors.accent, fontWeight: '600'},
+  menuRow: {flexDirection: 'row', alignItems: 'center', gap: 13, paddingHorizontal: 18, paddingVertical: 15, borderBottomWidth: 1, borderBottomColor: colors.border},
+  menuRowLast: {borderBottomWidth: 0},
+  menuIcon: {fontSize: 16, width: 22, textAlign: 'center'},
+  menuLabel: {fontSize: 16, color: colors.textPrimary},
   postHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 11},
   avatar: {flexShrink: 0},
   authorText: {flexShrink: 1, minWidth: 0},
