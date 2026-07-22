@@ -1,7 +1,7 @@
 import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
-import {Pressable} from 'react-native';
+import {Pressable, StyleSheet} from 'react-native';
 import {RichText, groupBlocks, parseRichText, previewCompactLines} from './RichText';
 import * as displayName from '../../profile/displayName';
 import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
@@ -411,5 +411,98 @@ describe('reader-copy text selection (selectable)', () => {
 
   it('selection can be forced ON for a teaser via the prop', () => {
     expect(renderBody('a teaser body', {flow: true, numberOfLines: 3, selectable: true})).toContain('"selectable":true');
+  });
+});
+
+/**
+ * `tone="onAccent"` — a body painted on the ACCENT fill (your own chat bubble).
+ *
+ * The bug this exists for: `style` recolours only the PROSE. Every block construct — heading, quote
+ * bar, pullquote rule, footer, checkbox, details card, table border/header — carries its own
+ * hardcoded feed colour, so a rich message you SENT rendered dark-grey ink on the accent fill.
+ * Now that every surface has the full editor, that stopped being a corner case.
+ */
+describe('tone="onAccent" repaints the block chrome for an accent surface', () => {
+  // One body carrying every construct whose chrome is colour-bearing.
+  const EVERY_BLOCK = [
+    '## A heading',
+    '',
+    '> a quoted line',
+    '',
+    '>> a pullquote',
+    '',
+    '- [x] done',
+    '- [ ] todo',
+    '',
+    ':::Spoiler',
+    'hidden prose',
+    ':::',
+    '',
+    '| A | B |',
+    '|---|---|',
+    '| 1 | 2 |',
+    '',
+    '---',
+    '',
+    '-# small print',
+  ].join('\n');
+
+  // The feed inks that must never SURVIVE onto an accent fill: textPrimary, textSecondary,
+  // textMuted, and the surface/border greys used for card fills and rules.
+  const FEED_INKS = ['#f5f5f7', '#98989e', '#6c6c70', '#3a3a3c', '#2c2c2e', '#161618'];
+
+  /**
+   * Every colour this body actually PAINTS with. A tone override is applied as `[base, override]`,
+   * so the base object is still in the tree and a plain substring search on the serialized JSON
+   * would find it and prove nothing — only `StyleSheet.flatten` reports what the user sees.
+   */
+  function paintedColors(content: string, props: Partial<React.ComponentProps<typeof RichText>> = {}): Set<string> {
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => { tree = renderer.create(<RichText content={content} {...props} />); });
+    const COLOR_KEYS = [
+      'color', 'backgroundColor', 'borderColor',
+      'borderTopColor', 'borderRightColor', 'borderBottomColor', 'borderLeftColor',
+    ] as const;
+    const out = new Set<string>();
+    for (const node of tree!.root.findAll(() => true, {deep: true})) {
+      const flat = StyleSheet.flatten(node.props?.style) as Record<string, unknown> | undefined;
+      if (!flat) continue;
+      for (const k of COLOR_KEYS) {
+        const v = flat[k];
+        if (typeof v === 'string') out.add(v);
+      }
+    }
+    return out;
+  }
+
+  it('paints the default tone with the feed palette', () => {
+    const painted = paintedColors(EVERY_BLOCK);
+    expect(painted.has('#4f8eec')).toBe(true); // quote bar / checked box = accent
+    expect(FEED_INKS.some(c => painted.has(c))).toBe(true);
+  });
+
+  it('paints no feed ink at all under onAccent', () => {
+    const painted = paintedColors(EVERY_BLOCK, {tone: 'onAccent'});
+    // This is the whole bug in one assertion: not one dark-on-accent colour survives.
+    expect([...painted].filter(c => FEED_INKS.includes(c))).toEqual([]);
+  });
+
+  it('uses onAccent ink and translucent-white rules instead', () => {
+    const painted = paintedColors(EVERY_BLOCK, {tone: 'onAccent'});
+    expect(painted.has('#ffffff')).toBe(true); // headings / pullquote / table body / details
+    expect(painted.has('rgba(255,255,255,0.28)')).toBe(true); // quote bar, rules, borders
+    expect(painted.has('rgba(255,255,255,0.12)')).toBe(true); // details card + table header fill
+  });
+
+  it('inverts the checked task box (solid onAccent box, accent tick)', () => {
+    const painted = paintedColors('- [x] done', {tone: 'onAccent'});
+    // Default tone is the reverse — accent fill, white tick. On an accent surface that would be an
+    // accent box on an accent background: a checkbox you cannot see.
+    expect(painted.has('#4f8eec')).toBe(true); // the TICK is now the accent
+    expect(painted.has('#ffffff')).toBe(true); // the BOX is now solid onAccent
+  });
+
+  it('does not disturb the default tone when the prop is absent or explicit', () => {
+    expect(renderBody(EVERY_BLOCK)).toBe(renderBody(EVERY_BLOCK, {tone: 'default'}));
   });
 });

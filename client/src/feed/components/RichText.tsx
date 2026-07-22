@@ -77,7 +77,81 @@ export interface RichTextProps {
    * Pass explicitly to override either default.
    */
   selectable?: boolean;
+  /**
+   * Which surface this body is painted on. Defaults to the app background; `'onAccent'` repaints the
+   * BLOCK CHROME for an accent-filled surface — today, your own chat bubble (see ChatBubble's `mine`
+   * branch). Without it a heading, blockquote, pullquote, footer, checkbox or table you sent renders
+   * in the feed's dark `textPrimary` on the accent fill, i.e. very nearly illegible: the `style` prop
+   * recolours the PROSE, but every block construct carries its own hardcoded colour.
+   */
+  tone?: RichTextTone;
 }
+
+/** The surface a body is painted on — see {@link RichTextProps.tone}. */
+export type RichTextTone = 'default' | 'onAccent';
+
+/**
+ * The block-chrome keys that carry a hardcoded colour and therefore have to follow the surface.
+ * Everything else in `s` is a metric (size, padding, border WIDTH) and is tone-neutral.
+ */
+type ToneKey =
+  | 'h1' | 'h2' | 'h3'
+  | 'bulletGlyph' | 'olIndex'
+  | 'quoteBar' | 'quoteText'
+  | 'hr'
+  | 'pullRule' | 'pullText'
+  | 'footer' | 'footerText'
+  | 'taskBox' | 'taskBoxChecked' | 'taskCheck' | 'taskTextChecked'
+  | 'details' | 'detailsChevron' | 'detailsSummary' | 'detailsBody' | 'detailsBodyText'
+  | 'tableWrap' | 'tableCellHead' | 'tableCellBorder' | 'tableHeadText' | 'tableBodyText'
+  | 'code' | 'mention' | 'linkChip';
+
+/** Applied as `[s.x, tone.x]`, so an ABSENT key means "this one is already right". */
+type ToneOverrides = Partial<Record<ToneKey, TextStyle>>;
+
+const TONE_DEFAULT: ToneOverrides = {};
+
+// On an accent fill there is no second ink to reach for — the palette's `onAccent` is the only
+// guaranteed-legible one — so every rule, border and fill becomes a translucent white rather than a
+// named grey, and the "muted" tier becomes the same ink at reduced opacity.
+const ACCENT_RULE = 'rgba(255,255,255,0.28)';
+const ACCENT_FILL = 'rgba(255,255,255,0.12)';
+const TONE_ON_ACCENT: ToneOverrides = {
+  h1: {color: colors.onAccent},
+  h2: {color: colors.onAccent},
+  h3: {color: colors.onAccent},
+  bulletGlyph: {color: colors.onAccent, opacity: 0.75},
+  olIndex: {color: colors.onAccent, opacity: 0.75},
+  quoteBar: {backgroundColor: ACCENT_RULE},
+  quoteText: {color: colors.onAccent, opacity: 0.86},
+  hr: {backgroundColor: ACCENT_RULE},
+  pullRule: {backgroundColor: ACCENT_RULE},
+  pullText: {color: colors.onAccent},
+  footer: {borderTopColor: ACCENT_RULE},
+  footerText: {color: colors.onAccent, opacity: 0.72},
+  taskBox: {borderColor: ACCENT_RULE, backgroundColor: ACCENT_FILL},
+  // Checked flips to a SOLID onAccent box with the accent showing through the tick — the inverse of
+  // the default tone, where the accent is the fill and onAccent is the tick.
+  taskBoxChecked: {backgroundColor: colors.onAccent, borderColor: colors.onAccent},
+  taskCheck: {color: colors.accent},
+  taskTextChecked: {color: colors.onAccent, opacity: 0.6},
+  details: {borderColor: ACCENT_RULE, backgroundColor: ACCENT_FILL},
+  detailsChevron: {color: colors.onAccent, opacity: 0.72},
+  detailsSummary: {color: colors.onAccent},
+  detailsBody: {borderTopColor: ACCENT_RULE},
+  detailsBodyText: {color: colors.onAccent},
+  tableWrap: {borderColor: ACCENT_RULE},
+  tableCellHead: {backgroundColor: ACCENT_FILL},
+  tableCellBorder: {borderRightColor: ACCENT_RULE, borderBottomColor: ACCENT_RULE},
+  tableHeadText: {color: colors.onAccent, opacity: 0.8},
+  tableBodyText: {color: colors.onAccent},
+  code: {color: colors.onAccent},
+  mention: {color: colors.onAccent},
+  linkChip: {color: colors.onAccent, textDecorationColor: ACCENT_RULE},
+};
+
+const toneStyles = (tone: RichTextTone | undefined): ToneOverrides =>
+  tone === 'onAccent' ? TONE_ON_ACCENT : TONE_DEFAULT;
 
 // Inline style tokens (links handled separately).
 const INLINE =
@@ -97,20 +171,20 @@ const EMBED_RE = new RegExp(
 );
 
 /** Apply bold/italic/underline/code/mention styling to a plain run of text. */
-function renderStyled(text: string, keyBase: string): React.ReactNode[] {
+function renderStyled(text: string, keyBase: string, t: ToneOverrides): React.ReactNode[] {
   const out: React.ReactNode[] = [];
   let i = 0;
   for (const part of text.split(INLINE)) {
     if (!part) continue;
     const key = `${keyBase}-${i++}`;
     if (MENTION.test(part)) {
-      out.push(<Text key={key} style={s.mention}>{mentionHandle(part)}</Text>);
+      out.push(<Text key={key} style={[s.mention, t.mention]}>{mentionHandle(part)}</Text>);
     } else if (part.startsWith('**') && part.endsWith('**')) {
       out.push(<Text key={key} style={s.bold}>{part.slice(2, -2)}</Text>);
     } else if (part.startsWith('__') && part.endsWith('__')) {
       out.push(<Text key={key} style={s.underline}>{part.slice(2, -2)}</Text>);
     } else if (part.startsWith('`') && part.endsWith('`')) {
-      out.push(<Text key={key} style={s.code}>{part.slice(1, -1)}</Text>);
+      out.push(<Text key={key} style={[s.code, t.code]}>{part.slice(1, -1)}</Text>);
     } else if ((part.startsWith('*') && part.endsWith('*')) || (part.startsWith('_') && part.endsWith('_'))) {
       out.push(<Text key={key} style={s.italic}>{part.slice(1, -1)}</Text>);
     } else {
@@ -125,6 +199,7 @@ function renderInline(
   text: string,
   keyBase: string,
   onLinkPress: (url: string, title: string) => void,
+  t: ToneOverrides,
 ): React.ReactNode[] {
   const out: React.ReactNode[] = [];
   let last = 0;
@@ -132,31 +207,36 @@ function renderInline(
   for (const m of text.matchAll(LINK_RE)) {
     const [full, mdLabel, mdUrl, bareUrl] = m;
     const offset = m.index;
-    if (offset > last) out.push(...renderStyled(text.slice(last, offset), `${keyBase}-${i++}`));
+    if (offset > last) out.push(...renderStyled(text.slice(last, offset), `${keyBase}-${i++}`, t));
     const url = (mdUrl ?? bareUrl) as string;
     const label = mdLabel ?? prettyDomain(url);
     out.push(
-      <Text key={`${keyBase}-lk${i++}`} style={s.linkChip} onPress={() => onLinkPress(url, label)}>
+      <Text key={`${keyBase}-lk${i++}`} style={[s.linkChip, t.linkChip]} onPress={() => onLinkPress(url, label)}>
         <Text style={s.lcIc}>🔗</Text>{' '}{label}
       </Text>,
     );
     last = offset + full.length;
   }
-  if (last < text.length) out.push(...renderStyled(text.slice(last), `${keyBase}-${i++}`));
+  if (last < text.length) out.push(...renderStyled(text.slice(last), `${keyBase}-${i++}`, t));
   return out;
 }
 
 const HEADING = /^(#{1,3})\s+(.*)$/;
-function renderLine(line: string, key: string, onLinkPress: (url: string, title: string) => void): React.ReactNode {
+function renderLine(
+  line: string,
+  key: string,
+  onLinkPress: (url: string, title: string) => void,
+  t: ToneOverrides,
+): React.ReactNode {
   const h = HEADING.exec(line);
   if (h) {
     const level = (h[1] ?? '#').length;
-    const hStyle = level === 1 ? s.h1 : level === 2 ? s.h2 : s.h3;
+    const hStyle = level === 1 ? [s.h1, t.h1] : level === 2 ? [s.h2, t.h2] : [s.h3, t.h3];
     // A heading is its own <Text>, so it carries its own first-strong direction (Arabic heading
     // right-aligns RTL, English heading stays LTR) independent of the surrounding paragraphs.
-    return <Text style={[hStyle, dirAlign(firstStrongDir(h[2] ?? ''))]}>{renderInline(h[2] ?? '', key, onLinkPress)}</Text>;
+    return <Text style={[hStyle, dirAlign(firstStrongDir(h[2] ?? ''))]}>{renderInline(h[2] ?? '', key, onLinkPress, t)}</Text>;
   }
-  return renderInline(line, key, onLinkPress);
+  return renderInline(line, key, onLinkPress, t);
 }
 
 // ── Block grouping ───────────────────────────────────────────────────────────────────────────────
@@ -314,17 +394,18 @@ function renderBlock(
   style: StyleProp<TextStyle>,
   onLinkPress: (url: string, title: string) => void,
   selectable: boolean,
+  t: ToneOverrides,
 ): React.ReactNode {
   switch (block.kind) {
     case 'hr':
-      return <View key={key} style={s.hr} />;
+      return <View key={key} style={[s.hr, t.hr]} />;
     case 'ul':
       return (
         <View key={key} style={s.list}>
           {block.items.map((item, i) => (
             <View key={i} style={s.bulletRow}>
-              <Text style={s.bulletGlyph}>{'• '}</Text>
-              <Text style={[style, s.listText]} selectable={selectable}>{renderInline(item, `${key}i${i}`, onLinkPress)}</Text>
+              <Text style={[s.bulletGlyph, t.bulletGlyph]}>{'• '}</Text>
+              <Text style={[style, s.listText]} selectable={selectable}>{renderInline(item, `${key}i${i}`, onLinkPress, t)}</Text>
             </View>
           ))}
         </View>
@@ -334,8 +415,8 @@ function renderBlock(
         <View key={key} style={s.list}>
           {block.items.map((item, i) => (
             <View key={i} style={s.bulletRow}>
-              <Text style={s.olIndex}>{`${i + 1}. `}</Text>
-              <Text style={[style, s.listText]} selectable={selectable}>{renderInline(item, `${key}i${i}`, onLinkPress)}</Text>
+              <Text style={[s.olIndex, t.olIndex]}>{`${i + 1}. `}</Text>
+              <Text style={[style, s.listText]} selectable={selectable}>{renderInline(item, `${key}i${i}`, onLinkPress, t)}</Text>
             </View>
           ))}
         </View>
@@ -343,10 +424,10 @@ function renderBlock(
     case 'quote':
       return (
         <View key={key} style={s.quoteBlock}>
-          <View style={s.quoteBar} />
-          <Text style={[style, s.quoteText]} selectable={selectable}>
+          <View style={[s.quoteBar, t.quoteBar]} />
+          <Text style={[style, s.quoteText, t.quoteText]} selectable={selectable}>
             {block.lines.map((line, li) => (
-              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
+              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress, t)}</Text>
             ))}
           </Text>
         </View>
@@ -356,22 +437,22 @@ function renderBlock(
       // hairline above and below rather than the quote block's left accent bar.
       return (
         <View key={key} style={s.pull}>
-          <View style={[s.pullRule, s.pullRuleTop]} />
-          <Text style={s.pullText} selectable={selectable}>
+          <View style={[s.pullRule, t.pullRule, s.pullRuleTop]} />
+          <Text style={[s.pullText, t.pullText]} selectable={selectable}>
             {block.lines.map((line, li) => (
-              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
+              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress, t)}</Text>
             ))}
           </Text>
-          <View style={[s.pullRule, s.pullRuleBottom]} />
+          <View style={[s.pullRule, t.pullRule, s.pullRuleBottom]} />
         </View>
       );
     case 'footer':
       // Footer / small print (design .footer): a hairline-topped strip of muted caption text.
       return (
-        <View key={key} style={s.footer}>
-          <Text style={s.footerText} selectable={selectable}>
+        <View key={key} style={[s.footer, t.footer]}>
+          <Text style={[s.footerText, t.footerText]} selectable={selectable}>
             {block.lines.map((line, li) => (
-              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress)}</Text>
+              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `${key}l${li}`, onLinkPress, t)}</Text>
             ))}
           </Text>
         </View>
@@ -383,11 +464,13 @@ function renderBlock(
         <View key={key} style={s.task}>
           {block.items.map((item, i) => (
             <View key={i} style={s.taskRow}>
-              <View style={[s.taskBox, item.checked && s.taskBoxChecked]}>
-                {item.checked && <Text style={s.taskCheck}>{'✓'}</Text>}
+              <View style={[s.taskBox, t.taskBox, item.checked && [s.taskBoxChecked, t.taskBoxChecked]]}>
+                {item.checked && <Text style={[s.taskCheck, t.taskCheck]}>{'✓'}</Text>}
               </View>
-              <Text style={[style, s.taskText, item.checked && s.taskTextChecked]} selectable={selectable}>
-                {renderInline(item.text, `${key}i${i}`, onLinkPress)}
+              <Text
+                style={[style, s.taskText, item.checked && [s.taskTextChecked, t.taskTextChecked]]}
+                selectable={selectable}>
+                {renderInline(item.text, `${key}i${i}`, onLinkPress, t)}
               </Text>
             </View>
           ))}
@@ -396,17 +479,17 @@ function renderBlock(
     case 'details':
       // Collapsible details needs its own open/closed state, so it's a real component rather than a
       // static element (see DetailsBlock below).
-      return <DetailsBlock key={key} summary={block.summary} body={block.body} onLinkPress={onLinkPress} selectable={selectable} />;
+      return <DetailsBlock key={key} summary={block.summary} body={block.body} onLinkPress={onLinkPress} selectable={selectable} t={t} />;
     case 'table':
       // Table (design .table-wrap): a bordered grid inside a horizontal ScrollView so a wide table
       // scrolls in place rather than clipping or squeezing every column unreadably thin.
       return (
-        <View key={key} style={s.tableWrap}>
+        <View key={key} style={[s.tableWrap, t.tableWrap]}>
           <ScrollView horizontal showsHorizontalScrollIndicator={false}>
             <View>
-              {renderTableRow(block.header, `${key}h`, true, block.rows.length === 0, onLinkPress, selectable)}
+              {renderTableRow(block.header, `${key}h`, true, block.rows.length === 0, onLinkPress, selectable, t)}
               {block.rows.map((row, ri) =>
-                renderTableRow(row, `${key}r${ri}`, false, ri === block.rows.length - 1, onLinkPress, selectable),
+                renderTableRow(row, `${key}r${ri}`, false, ri === block.rows.length - 1, onLinkPress, selectable, t),
               )}
             </View>
           </ScrollView>
@@ -416,7 +499,7 @@ function renderBlock(
       return (
         <Text key={key} style={style} selectable={selectable}>
           {block.lines.map((line, li) => (
-            <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `${key}l${li}`, onLinkPress)}</Text>
+            <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `${key}l${li}`, onLinkPress, t)}</Text>
           ))}
         </Text>
       );
@@ -431,6 +514,7 @@ function renderTableRow(
   isLastRow: boolean,
   onLinkPress: (url: string, title: string) => void,
   selectable: boolean,
+  t: ToneOverrides,
 ): React.ReactNode {
   return (
     <View key={key} style={s.tableRow}>
@@ -439,12 +523,14 @@ function renderTableRow(
           key={ci}
           style={[
             s.tableCell,
-            isHeader && s.tableCellHead,
-            ci < cells.length - 1 && s.tableCellBorderRight,
-            !isLastRow && s.tableCellBorderBottom,
+            isHeader && [s.tableCellHead, t.tableCellHead],
+            ci < cells.length - 1 && [s.tableCellBorderRight, t.tableCellBorder],
+            !isLastRow && [s.tableCellBorderBottom, t.tableCellBorder],
           ]}>
-          <Text style={isHeader ? s.tableHeadText : s.tableBodyText} selectable={selectable}>
-            {renderInline(cell, `${key}c${ci}`, onLinkPress)}
+          <Text
+            style={isHeader ? [s.tableHeadText, t.tableHeadText] : [s.tableBodyText, t.tableBodyText]}
+            selectable={selectable}>
+            {renderInline(cell, `${key}c${ci}`, onLinkPress, t)}
           </Text>
         </View>
       ))}
@@ -458,6 +544,8 @@ interface DetailsBlockProps {
   onLinkPress: (url: string, title: string) => void;
   /** Make the expanded body's prose selectable (long-press → Copy / Select-all). */
   selectable: boolean;
+  /** Surface-dependent block-chrome overrides — see {@link RichTextProps.tone}. */
+  t: ToneOverrides;
 }
 
 /**
@@ -465,19 +553,19 @@ interface DetailsBlockProps {
  * contract, not a default that happens to start false — so a reader always chooses to expand it
  * rather than being handed the spoiler up front.
  */
-function DetailsBlock({summary, body, onLinkPress, selectable}: DetailsBlockProps): React.JSX.Element {
+function DetailsBlock({summary, body, onLinkPress, selectable, t}: DetailsBlockProps): React.JSX.Element {
   const [open, setOpen] = useState(false);
   return (
-    <View style={s.details}>
+    <View style={[s.details, t.details]}>
       <Press variant="row" style={s.detailsHead} onPress={() => setOpen(o => !o)}>
-        <Text style={[s.detailsChevron, open && s.detailsChevronOpen]}>{'▸'}</Text>
-        <Text style={s.detailsSummary}>{summary || 'Details'}</Text>
+        <Text style={[s.detailsChevron, t.detailsChevron, open && s.detailsChevronOpen]}>{'▸'}</Text>
+        <Text style={[s.detailsSummary, t.detailsSummary]}>{summary || 'Details'}</Text>
       </Press>
       {open && (
-        <View style={s.detailsBody}>
-          <Text style={s.detailsBodyText} selectable={selectable}>
+        <View style={[s.detailsBody, t.detailsBody]}>
+          <Text style={[s.detailsBodyText, t.detailsBodyText]} selectable={selectable}>
             {body.map((line, li) => (
-              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `db${li}`, onLinkPress)}</Text>
+              <Text key={li}>{li > 0 ? '\n' : ''}{renderInline(line, `db${li}`, onLinkPress, t)}</Text>
             ))}
           </Text>
         </View>
@@ -623,9 +711,13 @@ export function RichText({
   paragraphSpacing,
   flow,
   selectable,
+  tone,
 }: RichTextProps): React.JSX.Element {
   const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
   const onLinkPress = (url: string, title: string): void => setDlg({url, title});
+  // Block-chrome overrides for the surface this body is painted on. Two frozen module constants, so
+  // this is a reference pick, not an allocation — safe to read on every render.
+  const t = toneStyles(tone);
 
   // Open a vetted link: close this dialog and hand the URL to the app-root private browser via
   // openSafeLink() → <SafeLinkHost/>. The host keeps ONE always-mounted <Modal> and just toggles its
@@ -665,29 +757,29 @@ export function RichText({
   // Render one text chunk (a run of prose between inline media) as paragraphs-with-spacing or grouped
   // blocks. Returns null for an empty/whitespace-only chunk so media that abuts media leaves no gap.
   const renderTextChunk = (chunk: string, keyBase: string): React.ReactNode => {
-    const t = cleanChunk(chunk);
-    if (!t) return null;
+    const chunkText = cleanChunk(chunk);
+    if (!chunkText) return null;
     if (asParagraphs) {
       // PER-PARAGRAPH direction: each paragraph resolves its OWN first-strong direction so an Arabic
       // paragraph right-aligns RTL while an adjacent English one stays LTR. The direction rides on the
       // text style passed into renderBlock, so the inline runs (bold/link/mention) inherit it.
-      const paras = t.split(/\n{2,}/).filter(p => p.trim().length > 0);
+      const paras = chunkText.split(/\n{2,}/).filter(p => p.trim().length > 0);
       return paras.map((para, pi) => {
         const blocks = groupBlocks(para.split('\n'));
         const wrapStyle = pi < paras.length - 1 ? {marginBottom: paragraphSpacing} : null;
         const paraStyle = [style, dirAlign(firstStrongDir(para))];
         return (
           <View key={`${keyBase}p${pi}`} style={wrapStyle}>
-            {blocks.map((b, bi) => renderBlock(b, `${keyBase}p${pi}b${bi}`, paraStyle, onLinkPress, canSelect))}
+            {blocks.map((b, bi) => renderBlock(b, `${keyBase}p${pi}b${bi}`, paraStyle, onLinkPress, canSelect, t))}
           </View>
         );
       });
     }
     // Group line/block constructs (lists, quotes, dividers) as blocks. Direction from first-strong.
-    const blocks = groupBlocks(t.split('\n'));
-    const blockStyle = [style, dirAlign(firstStrongDir(t))];
+    const blocks = groupBlocks(chunkText.split('\n'));
+    const blockStyle = [style, dirAlign(firstStrongDir(chunkText))];
     return (
-      <View key={keyBase}>{blocks.map((b, bi) => renderBlock(b, `${keyBase}b${bi}`, blockStyle, onLinkPress, canSelect))}</View>
+      <View key={keyBase}>{blocks.map((b, bi) => renderBlock(b, `${keyBase}b${bi}`, blockStyle, onLinkPress, canSelect, t))}</View>
     );
   };
 
@@ -714,7 +806,7 @@ export function RichText({
     bodyContent = (
       <Text style={[style, dirAlign(firstStrongDir(compact))]} numberOfLines={numberOfLines} selectable={canSelect}>
         {lines.map((line, li) => (
-          <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress)}</Text>
+          <Text key={li}>{li > 0 ? '\n' : ''}{renderLine(line, `l${li}`, onLinkPress, t)}</Text>
         ))}
       </Text>
     );

@@ -37,6 +37,7 @@ import {GradientDot} from '../../ui/GradientDot';
 import {Press} from '../../ui/Press';
 import {colors} from '../../ui/theme';
 import {ThreadView} from '../../feed/components/ThreadView';
+import {RichText} from '../../feed/components/RichText';
 import {CommentComposer} from '../../feed/components/CommentComposer';
 
 // ── Props ─────────────────────────────────────────────────────────────────────
@@ -195,9 +196,15 @@ export function LogPostView({
           </View>
         </View>
 
-        {/* ── Body ────────────────────────────────────────────────────────── */}
+        {/* ── Body ──────────────────────────────────────────────────────────
+            RichText, not a bare <Text>: this is a real post being re-read in context, and post
+            bodies carry the app's markdown dialect (headings, tables, collapsible "details",
+            task lists, pullquotes). Rendering it raw leaked the syntax itself onto the page —
+            `| a | b |`, `:::`, `-#` — which is precisely what a moderation record must NOT do,
+            since the whole point of this screen is showing what the content actually was.
+            `paragraphSpacing` matches the feed's post detail (MainScreen's article body). */}
         <View style={s.bodyPad}>
-          <Text style={s.bodyText}>{body}</Text>
+          <RichText content={body} style={s.bodyText} paragraphSpacing={15} />
         </View>
 
         {/* ── Engagement row ───────────────────────────────────────────────── */}

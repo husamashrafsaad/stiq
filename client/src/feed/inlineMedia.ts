@@ -12,6 +12,7 @@
 import {stripInlineVoices, hasInlineVoice, extractInlineVoices, countInlineVoices, type VoiceMessage} from './voice';
 import {stripInlinePictures, hasInlinePicture, extractInlinePictures, countInlinePictures, type InlinePicture} from './picture';
 import {stripEmbedTokens, labelEmbedTokens, firstEmbedLabel} from './embedTokens';
+import {stripBlockMarkdown} from './plainText';
 
 /**
  * Replace inline media and embed tokens with short placeholders IN PLACE, preserving surrounding
@@ -104,9 +105,17 @@ export function segmentInlineMedia(body: string): BodySegment[] {
  * Collapse a body into a one-line preview: prose if any, else a media label ("🎙️ Voice message" /
  * "🖼️ Picture"), else the label of the embed it carries ("📅 Event"), else ''. Replaces per-modality
  * summaries so a message that is media- or embed-only never leaks its base64 into a quote/preview.
+ *
+ * The prose is reduced through {@link stripBlockMarkdown} first. Bodies are RICH everywhere now —
+ * the same dialect the feed uses — and this feeds the DM inbox row, notification excerpts, quoted
+ * replies and collapsed broadcast previews, none of which render markdown. Without the reduction a
+ * message containing a table or a collapsible block previewed as `| a | b | ::: spoiler ## Heading`.
+ * The strip runs BEFORE the whitespace collapse because its rules are line-anchored (`^`), and a
+ * body whose every line is markup can reduce to nothing — hence re-testing for emptiness after it,
+ * so such a body still falls through to a media/embed label rather than previewing blank.
  */
 export function inlineMediaSummary(text: string): string {
-  const stripped = bodyForMeasure(text).replace(/\s+/g, ' ').trim();
+  const stripped = stripBlockMarkdown(bodyForMeasure(text)).replace(/\s+/g, ' ').trim();
   if (stripped) return stripped;
   if (hasInlineVoice(text)) return '🎙️ Voice message';
   if (hasInlinePicture(text)) return '🖼️ Picture';

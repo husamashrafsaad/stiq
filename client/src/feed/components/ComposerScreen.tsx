@@ -37,6 +37,7 @@ import * as nip19 from 'nostr-tools/nip19';
 import {Press} from '../../ui/Press';
 import {withNostrScheme} from '../../channels/savedEmbeds';
 import {hasEmbedToken, labelEmbedTokens} from '../embedTokens';
+import {stripBlockMarkdown} from '../plainText';
 import {colors, radius} from '../../ui/theme';
 import {paragraphAlign} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -206,28 +207,16 @@ export function pendingPictureBytes(body: string, media: MediaRefs): number {
  * embed tokens reduce to their placeholder labels (feed/embedTokens.ts owns the embed set) —
  * otherwise a raw base64 payload leaks straight into the preview text. */
 export function previewText(md: string): string {
-  return labelEmbedTokens(
-    md
-      .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice clip')
-      .replace(/\[\[pic:[^\]]+\]\]/g, '🖼 picture'),
-  )
-    // v2 blocks reduce to compact teaser lines (checked before the generic quote/bullet strips).
-    .replace(/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/gm, '')
-    .replace(/^\|(.*)\|\s*$/gm, (_m, inner: string) => inner.replace(/\s*\|\s*/g, ' · ').trim())
-    .replace(/^:::\s?(.*)$/gm, (_m, sum: string) => (sum.trim() ? `▸ ${sum.trim()}` : ''))
-    .replace(/^>>\s?/gm, '')
-    .replace(/^-#\s?/gm, '')
-    .replace(/^-\s+\[[xX]\]\s?/gm, '☑ ')
-    .replace(/^-\s+\[ \]\s?/gm, '☐ ')
-    .replace(/^#{1,3}\s+/gm, '')
-    .replace(/^>\s?/gm, '')
-    .replace(/^[-*]\s+/gm, '• ')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1')
-    .replace(/[*_`]/g, '')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/\n{2,}/g, '\n')
-    .trim();
+  // Media/embed tokens become their LABELS here (this preview is the author's own recap, so "🖼
+  // picture" is the useful answer), then the shared markdown reduction flattens the rest — the same
+  // one every other excerpt surface uses, so a Details-step recap and a DM inbox row can't drift.
+  return stripBlockMarkdown(
+    labelEmbedTokens(
+      md
+        .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice clip')
+        .replace(/\[\[pic:[^\]]+\]\]/g, '🖼 picture'),
+    ),
+  );
 }
 
 const METER_TRACK: Record<WriteState, string> = {

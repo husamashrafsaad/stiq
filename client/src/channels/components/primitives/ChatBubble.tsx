@@ -101,6 +101,12 @@ export function ChatBubble({
             <RichText
               content={content}
               style={[s.textMine, bodyAlign]}
+              // YOUR bubble is filled with the accent, so the block chrome has to follow: `style`
+              // only recolours the prose, while a heading / quote bar / pullquote rule / checkbox /
+              // table border each carry their own colour and would otherwise paint the feed's dark
+              // ink onto the accent fill. Their bubble (below) sits on the normal surface and keeps
+              // the default tone.
+              tone="onAccent"
               onLookupEvent={onLookupEvent}
               onOpenNostrPost={onOpenNostrPost}
               onOpenInviteLink={onOpenInviteLink}
