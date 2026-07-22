@@ -2270,6 +2270,30 @@ export function MainScreen({
     (tab === 'channels' &&
       (openChannelId !== null || openGroupId !== null || showCreateChannel || showNewMessage));
 
+  // Tap-latency fix (2026-07-22 follow-up round): while ANY opaque full-screen surface covers the
+  // tab stage — a drill-in sub-screen, or one of the full-screen Modal sub-screens (notifications
+  // center, composer, settings, drafts, moderator console, events organizer, community log, the
+  // log full-post view) — the tab bodies beneath cannot be seen or touched, so re-rendering them
+  // is pure tap-latency tax. FeedList's props include per-render inline lambdas (renderItem churn
+  // → every visible PostCard re-renders, RichText and all), which made the OPENING commit of a
+  // post/notifications pay a few hundred debug-build milliseconds for pixels behind an opaque
+  // cover. TabLayer's `covered` freezes the subtree in that very commit; the closing commit
+  // unfreezes it with the latest props, so the underlay is repainted fresh in the same frame the
+  // cover comes down. Deliberately EXCLUDES partial sheets (TimeFrameSheet, detail menus, pickers)
+  // — the stage stays visible under those.
+  const tabsCovered =
+    onSubScreen ||
+    notifOpen ||
+    composerOpen ||
+    settingsOpen ||
+    draftsOpen ||
+    (modConsoleOpen && isModerator) ||
+    eventsOrgOpen ||
+    communityLogOpen ||
+    logPostInfo !== null ||
+    openEventCoord !== null ||
+    embedReader !== null;
+
   // Cross-tab transition (Phase 4.2): when a DOCK press changes the top-level tab, the whole tab
   // stage fades in from transparent — a soft, clearly-visible ease-in on the dark theme (a
   // bg-coloured scrim is invisible here, and content opacity reads on any background). This replaces
@@ -2743,7 +2767,7 @@ export function MainScreen({
           feed already worked this way for the thread overlay; now every surface does. */}
       <Reanimated.View testID="tab-stage" style={[styles.flex, stageAnim]} pointerEvents="box-none">
       {/* ── Feed tab ── */}
-      <TabLayer active={tab === 'feed'} testID="tab-layer-feed">
+      <TabLayer active={tab === 'feed'} covered={tabsCovered} testID="tab-layer-feed">
         {/* Feed list stays fully mounted AND laid out while a thread is open (the thread renders as
             an absolute overlay below). On Android `display:none` resets a FlatList's scroll offset,
             so we must NOT hide it — keeping it laid out is what preserves the native scroll position,
@@ -3239,7 +3263,7 @@ export function MainScreen({
           included: a channel/group/create/new-message opens as an opaque overlay ABOVE it, so the
           entrance animates over real content and Back reveals the untouched list with zero remount
           (exactly how the feed treats its thread overlay). */}
-      <TabLayer active={tab === 'channels'} testID="tab-layer-channels">
+      <TabLayer active={tab === 'channels'} covered={tabsCovered} testID="tab-layer-channels">
         <View style={styles.flex}>
           {/* One toolbar: the All/DMs/Public/Private/Group filter (scrolls) on the left, the new-DM
               (✏️) and "+ New" actions pinned on the right. The old "Channels" title row is gone — the
@@ -3718,7 +3742,7 @@ export function MainScreen({
       {profileContent}
 
       {/* ── Moderation / guide log tab ── */}
-      <TabLayer active={tab === 'log'} testID="tab-layer-log">
+      <TabLayer active={tab === 'log'} covered={tabsCovered} testID="tab-layer-log">
         <View style={styles.flex}>
           {logContent}
         </View>

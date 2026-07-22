@@ -129,4 +129,45 @@ describe('TabLayer', () => {
     expect(tree.root.findByType(Probe).props.label).toBe('four');
     expect(renders).toBeGreaterThan(after);
   });
+
+  it('freezes children in the very commit that covers the layer — the tap-latency fix', () => {
+    const tree = render(
+      <TabLayer active testID="layer">
+        <Probe label="one" />
+      </TabLayer>,
+    );
+    const after = renders;
+
+    // The commit that OPENS an overlay flips `covered` and re-renders children in ONE update —
+    // the freeze must prune the child from that same commit, or the tap pays for it.
+    act(() => {
+      tree.update(
+        <TabLayer active covered testID="layer">
+          <Probe label="two" />
+        </TabLayer>,
+      );
+    });
+    expect(renders).toBe(after);
+    expect(tree.root.findByType(Probe).props.label).toBe('one');
+
+    // Covered stays VISIBLE (no opacity:0 — it peeks through the entrance slide and must be
+    // painted the instant the cover unmounts) but untouchable and hidden from accessibility.
+    const host = layer(tree);
+    if (!host) throw new Error('layer host not found');
+    expect(host.props.pointerEvents).toBe('none');
+    const flat = Object.assign({}, ...[host.props.style].flat(Infinity).filter(Boolean));
+    expect(flat.opacity).toBeUndefined();
+    expect(host.props.accessibilityElementsHidden).toBe(true);
+
+    // Uncovering re-renders with the CURRENT props in the same commit the cover comes down.
+    act(() => {
+      tree.update(
+        <TabLayer active testID="layer">
+          <Probe label="three" />
+        </TabLayer>,
+      );
+    });
+    expect(tree.root.findByType(Probe).props.label).toBe('three');
+    expect(layer(tree)!.props.pointerEvents).toBe('box-none');
+  });
 });

@@ -17,6 +17,13 @@
  * - Frozen while hidden: the children subtree skips React reconciliation entirely (a memo wrapper
  *   whose comparator reports "unchanged" while frozen), so runtime snapshot emits cost nothing for
  *   the two invisible tabs. The first render after re-activation picks up all the latest props.
+ * - Frozen while COVERED (2026-07-22 latency round): when an opaque full-screen surface sits above
+ *   the stage — a drill-in sub-screen overlay, the notifications center, the composer — the layer
+ *   beneath stays VISIBLE and laid out (it must be painted the instant the cover unmounts, and it
+ *   peeks through the entrance slide's top sliver) but skips reconciliation and refuses touches.
+ *   This is the tap-latency fix: the commit that OPENS a cover flips `covered` in the same render,
+ *   so the freeze comparator prunes the entire tab body from that very commit — opening a post
+ *   re-renders the overlay, not the ~10 memo-defeated PostCards underneath it.
  *
  * Layers are absolutely-filled siblings inside the stage container, so hidden layers take no part
  * in layout and the active one always spans the stage.
@@ -38,25 +45,30 @@ const Freeze = React.memo(
 export interface TabLayerProps {
   /** Is this layer the surface the user is currently on? */
   active: boolean;
+  /** An opaque full-screen surface (sub-screen overlay / full-screen Modal) sits above the stage.
+   * The layer keeps its visibility (opacity untouched — see the header note) but is frozen and
+   * untouchable for the duration. Meaningful for the ACTIVE layer; hidden layers are frozen anyway. */
+  covered?: boolean;
   testID?: string;
   children: React.ReactNode;
 }
 
-export function TabLayer({active, testID, children}: TabLayerProps): React.JSX.Element | null {
+export function TabLayer({active, covered = false, testID, children}: TabLayerProps): React.JSX.Element | null {
   const everActive = useRef(active);
   if (active) everActive.current = true;
   // Never visited → costs nothing (neither mount time nor memory).
   if (!everActive.current) return null;
+  const interactive = active && !covered;
   return (
     <View
       testID={testID}
       // collapsable would let Android flatten this wrapper away and lose the opacity toggle.
       collapsable={false}
       style={[StyleSheet.absoluteFill, !active && styles.hidden]}
-      pointerEvents={active ? 'box-none' : 'none'}
-      importantForAccessibility={active ? 'auto' : 'no-hide-descendants'}
-      accessibilityElementsHidden={!active}>
-      <Freeze frozen={!active}>{children}</Freeze>
+      pointerEvents={interactive ? 'box-none' : 'none'}
+      importantForAccessibility={interactive ? 'auto' : 'no-hide-descendants'}
+      accessibilityElementsHidden={!interactive}>
+      <Freeze frozen={!active || covered}>{children}</Freeze>
     </View>
   );
 }

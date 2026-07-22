@@ -8,6 +8,7 @@ import renderer, {act} from 'react-test-renderer';
 import {MainScreen, type MainScreenProps} from './MainScreen';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock} from '../../ui/BottomDock';
+import {BackButton} from '../../ui/BackButton';
 import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
 
 /**
@@ -242,5 +243,59 @@ describe('stage crossfade fires only on dock presses', () => {
     });
     expect(tabLayer(tree, 'tab-layer-feed').props.pointerEvents).toBe('none');
     expect(stageOpacity(tree)).toBe(1);
+  });
+});
+
+/**
+ * Covered tab bodies (tap-latency fix, 2026-07-22 follow-up round 2).
+ *
+ * THE BUG (user): "clicking a post seems like is taking a long time between click and open".
+ * Opening any opaque cover (thread overlay, notifications center, composer, …) re-rendered the
+ * whole active tab body underneath it in the SAME commit — FeedList's per-render inline lambdas
+ * defeat PostCard's memo, so ~10 cards paid RichText re-renders for pixels behind an opaque
+ * overlay. TabLayer's `covered` freezes the body in the opening commit itself. The wiring pinned
+ * here: a covered layer is untouchable but stays MOUNTED and VISIBLE (no opacity:0 — it peeks
+ * through the entrance slide and must be painted the instant the cover closes), and closing the
+ * cover restores interactivity.
+ */
+describe('tab bodies freeze under opaque covers', () => {
+  function makeFeedItem(): import('../../feed/feed').FeedItem {
+    const {toFeedItem} = jest.requireActual('../../feed/feed') as typeof import('../../feed/feed');
+    const {buildPost} = jest.requireActual('../../feed/compose') as typeof import('../../feed/compose');
+    return toFeedItem({
+      ...buildPost('hello covered body', []),
+      id: 'p1',
+      pubkey: 'a'.repeat(64),
+      created_at: 42,
+      sig: 's',
+    } as unknown as import('nostr-tools/pure').Event);
+  }
+
+  it('opening a post covers the feed layer (untouchable, still mounted + visible); closing uncovers it', () => {
+    const item = makeFeedItem();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen {...(baseProps as MainScreenProps)} feed={{items: [item], log: []}} inbox={[]} channels={[]} />,
+      );
+    });
+
+    act(() => {
+      (tree.root.findByType(FeedList).props.onItemPress as (i: typeof item) => void)(item);
+    });
+
+    // Covered: untouchable — but NOT hidden (no opacity:0) and never unmounted.
+    const host = tabLayer(tree, 'tab-layer-feed');
+    expect(host.props.pointerEvents).toBe('none');
+    const flat = Object.assign({}, ...[host.props.style].flat(Infinity).filter(Boolean)) as Record<string, unknown>;
+    expect(flat.opacity).toBeUndefined();
+    expect(tree.root.findAllByType(FeedList)).toHaveLength(1);
+
+    // Close the thread (its Back button) — the same commit uncovers and re-activates the feed.
+    act(() => {
+      (tree.root.findByType(BackButton).props.onPress as () => void)();
+    });
+    expect(tabLayer(tree, 'tab-layer-feed').props.pointerEvents).toBe('box-none');
+    expect(tree.root.findAllByType(FeedList)).toHaveLength(1);
   });
 });
