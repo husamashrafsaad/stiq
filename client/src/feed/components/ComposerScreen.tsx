@@ -37,6 +37,9 @@ import {
 import * as nip19 from 'nostr-tools/nip19';
 import {withNostrScheme} from '../../channels/savedEmbeds';
 import {EVENT_EMBED_RE} from '../../events/eventEmbed';
+import {SPACE_EMBED_RE} from '../../channels/spaceEmbed';
+import {MSG_EMBED_RE} from '../../channels/msgEmbed';
+import {DRAFT_EMBED_RE} from '../draftEmbed';
 import {colors, radius} from '../../ui/theme';
 import {paragraphAlign} from '../../ui/textDirection';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -165,12 +168,17 @@ const SLIDE_MS = 260;
  */
 const PUBLISH_CEILING_MS = 2_000;
 
-/** True when the body carries an inserted reference/voice/event embed (so an embed-only body isn't "empty"). */
-function bodyHasEmbed(md: string): boolean {
+/** True when the body carries an inserted reference/voice/embed token (event/space/private-post/draft)
+ * so an embed-only body isn't "empty". Every self-contained `stiq:` embed kind must be listed here —
+ * missing one is exactly bug #12 (a token that renders as a chip but still trips the empty-body gate). */
+export function bodyHasEmbed(md: string): boolean {
   return (
     /nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/i.test(md) ||
     /\[\[voice:[^\]]+\]\]/.test(md) ||
-    new RegExp(EVENT_EMBED_RE.source).test(md)
+    new RegExp(EVENT_EMBED_RE.source).test(md) ||
+    new RegExp(SPACE_EMBED_RE.source).test(md) ||
+    new RegExp(MSG_EMBED_RE.source).test(md) ||
+    new RegExp(DRAFT_EMBED_RE.source).test(md)
   );
 }
 
@@ -203,12 +211,19 @@ export function pendingPictureBytes(body: string, media: MediaRefs): number {
   return total;
 }
 
-/** A light plain-text reduction of the markdown body for the Details preview snippet. */
-function previewText(md: string): string {
+/** A light plain-text reduction of the markdown body for the Details preview snippet. Every
+ * self-contained `stiq:` embed kind (event/space/private-post/draft) must reduce to a placeholder
+ * HERE too — otherwise its raw base64 payload leaks straight into the preview text. */
+export function previewText(md: string): string {
   return md
     .replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice clip')
     .replace(/\[\[pic:[^\]]+\]\]/g, '🖼 picture')
     .replace(new RegExp(EVENT_EMBED_RE.source, 'g'), '📅 event card')
+    // NOT a leading '#' — a line-initial '#' would itself be stripped a few steps down by the
+    // heading rule (`/^#{1,3}\s+/gm`), silently eating the placeholder's own marker.
+    .replace(new RegExp(SPACE_EMBED_RE.source, 'g'), '🌐 space card')
+    .replace(new RegExp(MSG_EMBED_RE.source, 'g'), '🔒 private post')
+    .replace(new RegExp(DRAFT_EMBED_RE.source, 'g'), '✍ draft')
     .replace(/nostr:(?:nevent1|note1|naddr1)[a-z0-9]+/gi, '🔗 referenced post')
     // v2 blocks reduce to compact teaser lines (checked before the generic quote/bullet strips).
     .replace(/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/gm, '')
