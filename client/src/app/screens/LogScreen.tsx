@@ -64,7 +64,6 @@ import {GradientDot} from '../../ui/GradientDot';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {colors, weight} from '../../ui/theme';
 import {BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
-import {fonts} from '../../ui/typography';
 import {relTime as relTimeStyled} from '../../ui/relTime';
 
 // ── Exported types ────────────────────────────────────────────────────────────
@@ -495,7 +494,7 @@ function OwnerNoteCard({
             </View>
           </View>
 
-          {/* the note — the one serif body on the surface: a letter, not UI */}
+          {/* the note — a letter in the app's own font, not UI: carried by rhythm, not a serif face */}
           <Text style={s.noteBody}>{note.body}</Text>
           {!!note.signature && <Text style={s.noteSignature}>{note.signature}</Text>}
 
@@ -555,7 +554,12 @@ function CollapsedNoteStrip({hearth, onReopen}: {hearth: LogHearthData; onReopen
         accessibilityLabel={`${note.title} — collapsed. Reopen`}>
         <GradientAvatar gradient={note.gradient} seed={note.seed} size={26} shape="circle" />
         <Text style={s.noteStripLabel} numberOfLines={1}>{note.title}</Text>
-        <Text style={s.noteStripReopen}>{`${hearth.copy.reopenLabel} ⌄`}</Text>
+        {/* The word + chevron are nested in one non-shrinking Text (matching tuck/rules), so the
+            title's flex:1 can never squeeze "reopen" and clip it mid-word on Android. */}
+        <Text style={s.noteStripReopen} numberOfLines={1}>
+          {hearth.copy.reopenLabel}
+          <Text style={s.noteStripReopenChevron}>{'  ⌄'}</Text>
+        </Text>
       </Press>
     </View>
   );
@@ -571,7 +575,7 @@ function PickCard({pick, onOpen}: {pick: LogPickRow; onOpen?: () => void}): Reac
       variant="row"
       style={s.pickCard}
       onPress={onOpen}
-      accessibilityLabel={`${pick.name}, ${pick.chip} channel${pick.membersLabel ? `, ${pick.membersLabel}` : ''}`}>
+      accessibilityLabel={`${pick.name}, ${pick.chip} channel${pick.unread ? `, ${pick.unread} unread` : ''}${pick.membersLabel ? `, ${pick.membersLabel}` : ''}`}>
       <GradientAvatar gradient={pick.gradient} seed={pick.seed} size={40} shape={pick.shape} />
       <View style={s.pickBody}>
         <View style={s.pickNameRow}>
@@ -586,6 +590,13 @@ function PickCard({pick, onOpen}: {pick: LogPickRow; onOpen?: () => void}): Reac
         )}
         {!!pick.membersLabel && <Text style={s.pickMembers}>{pick.membersLabel}</Text>}
       </View>
+      {/* live unread bubble (Point 2) — the app's standard unread pill, at the list-row's right edge
+          so "3" reads the same here as on the Spaces list. */}
+      {!!pick.unread && (
+        <View style={s.pickUnread}>
+          <Text style={s.pickUnreadText}>{pick.unread > 99 ? '99+' : pick.unread}</Text>
+        </View>
+      )}
       <Text style={s.pickChevron}>›</Text>
     </Press>
   );
@@ -1399,12 +1410,11 @@ const s = StyleSheet.create({
     borderColor: 'rgba(184,154,255,0.45)',
   },
   noteIdentityText: {minWidth: 0, flex: 1},
-  // The card is a LETTER from the organizer — one serif voice throughout. The title joins the
-  // serif family (the old bold system-sans 15 clashed with the serif body), sized as a small
-  // display line; the subline becomes a quiet tracked-caps meta line so the hierarchy reads
-  // eyebrow-title-letter rather than three competing sans/serif weights.
+  // The card is a LETTER from the organizer, set in the APP's own system font so it never reads as a
+  // unique serif island (the rest of the app is sans). The generous body line-height + the italic
+  // signature keep the letter's warmth; the title is a small display line, the subline a quiet
+  // tracked-caps meta line, so the hierarchy reads eyebrow-title-letter.
   noteTitle: {
-    fontFamily: fonts.serif,
     fontSize: 18,
     lineHeight: 23,
     fontWeight: '600',
@@ -1420,7 +1430,6 @@ const s = StyleSheet.create({
     marginTop: 3,
   },
   noteBody: {
-    fontFamily: fonts.serif,
     fontSize: 16,
     lineHeight: 26.4,
     letterSpacing: 0.1,
@@ -1428,7 +1437,6 @@ const s = StyleSheet.create({
     marginTop: 14,
   },
   noteSignature: {
-    fontFamily: fonts.serif,
     fontStyle: 'italic',
     fontSize: 15,
     lineHeight: 21,
@@ -1443,8 +1451,8 @@ const s = StyleSheet.create({
 
   // standing rules (§1.5)
   rulesBlock: {marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: colors.border},
-  // Matches the subline's tracked-caps treatment (one meta style across the card), and the rules
-  // text joins the letter's serif voice at a step down from the body.
+  // Matches the subline's tracked-caps treatment (one meta style across the card); the rules text
+  // sits a step down from the letter body in the same app font.
   rulesEyebrow: {
     fontSize: 10.5,
     color: colors.textMuted,
@@ -1454,7 +1462,6 @@ const s = StyleSheet.create({
     marginBottom: 8,
   },
   rulesBody: {
-    fontFamily: fonts.serif,
     fontSize: 14.5,
     lineHeight: 24,
     color: colors.textSecondary,
@@ -1482,7 +1489,8 @@ const s = StyleSheet.create({
     fontWeight: '600',
     color: colors.textSecondary,
   },
-  noteStripReopen: {color: colors.textMuted, fontSize: 11.5},
+  noteStripReopen: {flexShrink: 0, color: colors.textMuted, fontSize: 11.5},
+  noteStripReopenChevron: {fontSize: 11, color: colors.textMuted},
 
   // section headers (§2/§3)
   sectionHeader: {
@@ -1538,6 +1546,17 @@ const s = StyleSheet.create({
   },
   pickBlurb: {fontSize: 12.5, color: colors.textSecondary, fontStyle: 'italic', marginTop: 3},
   pickMembers: {fontSize: 11, color: colors.textMuted, marginTop: 3},
+  // Live unread bubble (Point 2) — the app's standard unread pill (accent fill, white bold), sized
+  // for the pick row and sitting just left of the chevron, exactly as on the Spaces list.
+  pickUnread: {
+    backgroundColor: colors.accent,
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    flexShrink: 0,
+    marginLeft: 4,
+  },
+  pickUnreadText: {color: '#ffffff', fontSize: 10.5, fontWeight: '700', lineHeight: 16},
   pickChevron: {color: colors.textMuted, fontSize: 16},
 
   // people rail (§3)
