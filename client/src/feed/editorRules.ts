@@ -204,6 +204,60 @@ export function validateDetails(
   return {ok: tagsOk && labelOk, tagsOk, labelNeeded, labelOk};
 }
 
+/**
+ * The organizer's caps for a LONG body, applied universally — to channel broadcasts, group messages,
+ * DMs and comments, not just to the feed's article. 0 means unbounded on either axis.
+ *
+ * Deliberately NOT derived through {@link limitsFromRules}. That function substitutes design
+ * defaults (a 2000-word ceiling) wherever the organizer left a bound at 0, which is right for the
+ * feed's soft advisory — it demonstrates the editor's intended shape out of the box — and wrong
+ * here: inventing a 2000-word ceiling for a message would block writing that the relay is perfectly
+ * happy to accept. These numbers are the organizer's alone, and match what the relay enforces (see
+ * relay/internal/policy/organizer.go checkPostRules).
+ *
+ * The note rule is deliberately absent. A note's character cap is the feed note's own; every other
+ * surface answers to the long-body rule.
+ */
+export interface UniversalLimits {
+  /** Word ceiling for any long body. 0 = unbounded. */
+  words: number;
+  /** Inline-media (picture + voice) ceiling for any long body. 0 = unbounded. */
+  media: number;
+}
+
+export function universalLimits(rules: PostRules = DEFAULT_POST_RULES): UniversalLimits {
+  return {words: rules.article.max, media: rules.article.mediaMax};
+}
+
+export interface UniversalValidation {
+  /** False once the body exceeds a cap the relay would reject it for. */
+  ok: boolean;
+  /** A single quiet sentence when over; '' when fine. NEVER a running count — see the note below. */
+  msg: string;
+}
+
+/**
+ * Check a body against {@link UniversalLimits}.
+ *
+ * Returns a message ONLY when the body is actually over a cap. This is the whole difference from the
+ * feed's meter: writing on a message surface is not narrated by a live counter ticking toward a
+ * limit. In a default community both caps are 0, so this never says anything at all.
+ *
+ * `words` must already be measured on PROSE (media and embed tokens stripped — see `bodyForMeasure`),
+ * matching how the relay measures it, so a body this accepts is never rejected on the wire.
+ */
+export function validateUniversalBody(words: number, mediaCount: number, L: UniversalLimits): UniversalValidation {
+  if (L.words > 0 && words > L.words) {
+    const over = words - L.words;
+    return {ok: false, msg: `${over} word${over === 1 ? '' : 's'} over this community's limit of ${L.words}`};
+  }
+  if (L.media > 0 && mediaCount > L.media) {
+    const noun = L.media === 1 ? '1 picture or voice note' : `${L.media} pictures or voice notes`;
+    return {ok: false, msg: `Only ${noun} allowed here — remove ${mediaCount - L.media}`};
+  }
+  return {ok: true, msg: ''};
+}
+
 export type DraftStatus = {cls: 'ok' | 'warn'; msg: string};
 
 /**

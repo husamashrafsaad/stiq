@@ -20,6 +20,7 @@ import {PictureComposer} from './PictureComposer';
 import {encodeInlineVoice} from '../voice';
 import {extractInlinePictures} from '../picture';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
+import type {PostRules} from '../postRules';
 import type {GradientSpec} from '../../media/gradient';
 import type {SavedEmbedRow} from '../../channels/savedEmbeds';
 import type {DraftLocation, DraftStoreApi} from '../drafts';
@@ -35,6 +36,9 @@ export interface CommentComposerProps {
   pictureRules?: PictureRules;
   /** Picture token bytes the member has already spent this period (for the allowance gate). */
   picturesSpentBytes?: number;
+  /** Organizer post rules — supplies the expanded editor's universal long-body caps (words + media).
+   *  Absent ⇒ unbounded, which is also the relay's default. */
+  postRules?: PostRules;
   /** Organizer-allowed voice — gates the "Record voice" action. Omit/false → no voice. */
   allowVoice?: boolean;
   /** The commenter's own gradient identity, for the expanded editor's byline. */
@@ -65,6 +69,7 @@ export function CommentComposer({
   onGetEvent,
   pictureRules,
   picturesSpentBytes,
+  postRules,
   allowVoice,
   myGradient,
   myPubkey,
@@ -139,19 +144,20 @@ export function CommentComposer({
           onAdd={token => appendToken(token)}
         />
       )}
-      {/* `+` → Expand: the same Post Editor v2 engine, message-mode, over the same draft. */}
+      {/* `+` → Expand: the same Post Editor v2 engine, message-mode, over the same draft. It does NOT
+          submit — its pill is Done, which closes with the draft synced back through onChangeDraft,
+          and the comment is posted by the composer bubble's ↑ above (`submit`). */}
       <ComposerScreen
         visible={editorOpen}
         onClose={() => setEditorOpen(false)}
         messageMode
         headerTitle={submitLabel}
-        submitLabel={submitLabel === 'Reply' ? 'Reply' : 'Comment'}
         value={content}
         allowVoice={allowVoice}
         pictureRules={pictureRules}
         pictureSpentBytes={picturesSpentBytes}
+        postRules={postRules}
         onChangeDraft={setContent}
-        onSubmit={text => { onSubmit(text); setContent(''); }}
         savedEmbedTokens={editorEmbeds}
         myGradient={myGradient}
         myPubkey={myPubkey}

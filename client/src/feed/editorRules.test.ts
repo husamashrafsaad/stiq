@@ -7,7 +7,9 @@ import {
   mediaMaxFor,
   modeOf,
   validateDetails,
+  universalLimits,
   validateMedia,
+  validateUniversalBody,
   validateWrite,
   type Limits,
 } from './editorRules';
@@ -262,5 +264,78 @@ describe('validateMedia — the per-post media-count gate', () => {
   it('surfaces a cap hint that names the type', () => {
     expect(validateMedia('note', 1, DEFAULT_LIMITS).hint).toMatch(/per post/);
     expect(validateMedia('article', 1, DEFAULT_LIMITS).hint).toMatch(/per article/);
+  });
+});
+
+/**
+ * The UNIVERSAL long-body caps — the organizer's article numbers applied to every surface that
+ * isn't the feed note: channel broadcasts, group messages, DMs, comments. Mirrors what the relay
+ * enforces (relay/internal/policy/organizer.go checkPostRules).
+ */
+describe('universalLimits — the organizer numbers, raw', () => {
+  const rules = (max: number, mediaMax: number): PostRules => ({
+    ...DEFAULT_POST_RULES,
+    article: {...DEFAULT_POST_RULES.article, max, mediaMax},
+  });
+
+  it('reads the ARTICLE bounds, never the note ones', () => {
+    const r: PostRules = {
+      ...DEFAULT_POST_RULES,
+      note: {...DEFAULT_POST_RULES.note, max: 280, mediaMax: 1},
+      article: {...DEFAULT_POST_RULES.article, max: 500, mediaMax: 4},
+    };
+    expect(universalLimits(r)).toEqual({words: 500, media: 4});
+  });
+
+  it('does NOT substitute the design default the way limitsFromRules does', () => {
+    // limitsFromRules turns an unset article ceiling into the 2000-word DESIGN default, which is
+    // right for the feed's soft advisory and wrong here: inventing a ceiling would block writing
+    // the relay is perfectly happy to accept.
+    const unset = rules(0, 0);
+    expect(limitsFromRules(unset).articleMax).toBe(2000);
+    expect(universalLimits(unset)).toEqual({words: 0, media: 0});
+  });
+});
+
+describe('validateUniversalBody', () => {
+  it('says nothing at all while the body is within the caps', () => {
+    expect(validateUniversalBody(400, 2, {words: 500, media: 4})).toEqual({ok: true, msg: ''});
+    // Exactly at the cap is fine — the relay rejects only ABOVE it.
+    expect(validateUniversalBody(500, 4, {words: 500, media: 4})).toEqual({ok: true, msg: ''});
+  });
+
+  it('never mentions LENGTH in a default community (the word cap ships unbounded)', () => {
+    const L0 = universalLimits(DEFAULT_POST_RULES);
+    expect(L0.words).toBe(0);
+    expect(validateUniversalBody(100000, 0, L0)).toEqual({ok: true, msg: ''});
+    // The media cap, by contrast, is NOT unbounded by default — it is the app's shipped article
+    // number and the relay enforces it, so it is real and must still be reported.
+    expect(L0.media).toBe(DEFAULT_ARTICLE_MEDIA_MAX);
+    expect(validateUniversalBody(10, DEFAULT_ARTICLE_MEDIA_MAX, L0).ok).toBe(true);
+    expect(validateUniversalBody(10, DEFAULT_ARTICLE_MEDIA_MAX + 1, L0).ok).toBe(false);
+  });
+
+  it('reports how far over the word cap the body is', () => {
+    const v = validateUniversalBody(503, 0, {words: 500, media: 0});
+    expect(v.ok).toBe(false);
+    expect(v.msg).toContain('3 words over');
+    expect(v.msg).toContain('500');
+  });
+
+  it('singularises a one-word overrun', () => {
+    expect(validateUniversalBody(501, 0, {words: 500, media: 0}).msg).toContain('1 word over');
+  });
+
+  it('reports the media cap once the body is over it', () => {
+    const v = validateUniversalBody(10, 6, {words: 0, media: 4});
+    expect(v.ok).toBe(false);
+    expect(v.msg).toContain('remove 2');
+  });
+
+  it('never emits a running count — only an over-the-cap sentence', () => {
+    // The whole difference from the feed's meter: writing on a message surface is not narrated.
+    for (const words of [0, 1, 250, 499, 500]) {
+      expect(validateUniversalBody(words, 0, {words: 500, media: 0}).msg).toBe('');
+    }
   });
 });

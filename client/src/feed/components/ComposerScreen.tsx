@@ -52,8 +52,10 @@ import {
   countStats,
   limitsFromRules,
   modeOf,
+  universalLimits,
   validateDetails,
   validateMedia,
+  validateUniversalBody,
   validateWrite,
   type WriteState,
 } from '../editorRules';
@@ -86,8 +88,13 @@ export interface ComposerScreenProps {
    * declined it (App.tsx's rate limit) and has already told the user why. The composer then stays
    * open with its text and draft intact, since nothing was published. Anything else — a void return
    * or a resolving promise — means the write is under way and the composer closes.
+   *
+   * REQUIRED for the feed flow and for plain `bodyOnly`. Optional only because `messageMode` has no
+   * submit path at all — its pill is Done, and the message is posted by the composer bubble's ↑
+   * (see the `messageMode` doc). A messageMode caller passing one would be describing a send that
+   * never happens, so they pass none.
    */
-  onSubmit: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void | Promise<unknown>;
+  onSubmit?: (content: string, tags: string[], title?: string, label?: PostLabel, contentWarning?: string) => void | Promise<unknown>;
   draftStore?: DraftStoreApi;
   /** Pre-fill from a saved draft. */
   initialDraft?: Draft;
@@ -165,23 +172,40 @@ export interface ComposerScreenProps {
    * hidden for plain bodyOnly. Always shown when `messageMode` is set. */
   showByline?: boolean;
   /**
-   * Message mode — the chat composer variant (channels/groups/DMs/comments' "expand to editor").
-   * Implies a bodyOnly-shaped single-step editor (no title/tags/label/CW/Details) with the byline
-   * shown, but with two load-bearing differences from plain bodyOnly:
-   *  - The body is CONTROLLED (`value`/`onChangeDraft`, mirroring the retired FullMessageEditor's
-   *    contract) so the caller's own draft state / autosave slot stays in sync on every keystroke —
-   *    this is what makes Cancel safe to close immediately with no confirm (nothing can be lost; the
-   *    caller already has the latest text).
-   *  - No word-ceiling meter (a chat message isn't an article) — Send is gated on non-empty + media
-   *    caps only, mirroring FullMessageEditor's `canSend`.
-   * `draftStore`/tags/labels/title/Details are unused in this mode.
+   * Message mode — the "expand to editor" variant used by channels, groups, DMs and comments.
+   *
+   * It is THE SAME editor the feed uses — same rich body, same Aa block sheet (headings, quote,
+   * pullquote, footer, lists, tasks, collapsible details), same insert bar (link, saved embeds,
+   * table, picture, voice, paste), same undo/redo — with three deliberate subtractions:
+   *
+   *  - **No title.** A message has no headline, and the note-vs-article distinction it drives is a
+   *    feed concept.
+   *  - **No length UI.** No meter, no `n / max`, no word floor. The organizer's caps still apply
+   *    (they are the relay's rule) but are surfaced as a quiet advisory, never as a running counter
+   *    over someone's shoulder while they write.
+   *  - **No two-step.** No Next → Details → Publish. One screen, one pill: **Done**.
+   *
+   * And one difference that is not a subtraction: **Done is not Send.** It closes with the body
+   * synced back through `onChangeDraft`; the message is posted by the classic ↑ button on the
+   * composer bubble, the same way a message typed without ever opening this editor is. The editor is
+   * a bigger way to WRITE, never a second way to PUBLISH — see handleDone for why that matters.
+   *
+   * The body is CONTROLLED (`value` + `onChangeDraft`) and syncs on every keystroke, which is what
+   * makes Cancel safe to close with no confirm: nothing can be lost, because the caller already has
+   * the latest text.
+   *
+   * `tags`/`labels`/`title`/Details are unused in this mode.
    */
   messageMode?: boolean;
   /** Controlled body for `messageMode` (ignored otherwise). */
   value?: string;
-  /** Fires on every body edit in `messageMode` — mirrors the retired FullMessageEditor's onChangeDraft. */
+  /**
+   * Fires on every body edit in `messageMode`, and once more on Done with the flushed markdown.
+   * This is how the writing gets back to the caller — there is no submit path in this mode.
+   */
   onChangeDraft?: (md: string) => void;
-  /** Right-pill label. `messageMode` default 'Send'; plain bodyOnly default 'Done'. */
+  /** Right-pill label for plain `bodyOnly` (default 'Done'). Ignored in `messageMode`, which is
+   *  always 'Done' because it does not send. */
   submitLabel?: string;
   /**
    * `messageMode` only (No.7/Phase 4): the caller's channel/group/DM location. Paired with
@@ -613,6 +637,13 @@ export function ComposerScreen({
   const mediaCount = useMemo(() => countInlineMedia(content), [content]);
   const media = useMemo(() => validateMedia(postKind, mediaCount, limits), [postKind, mediaCount, limits]);
   const atMediaCap = media.max > 0 && mediaCount >= media.max;
+  // messageMode's caps: the organizer's LONG-BODY numbers, read raw (0 ⇒ unbounded) rather than
+  // through `limits`, whose 2000-word design default would invent a ceiling the relay does not
+  // enforce. Surfaced as a one-line advisory, never as a counter — see the render site.
+  const universal = useMemo(
+    () => validateUniversalBody(stats.words, mediaCount, universalLimits(postRules)),
+    [stats.words, mediaCount, postRules],
+  );
 
   const visibleLabels = useMemo(
     () => labels.filter(l => scopeAppliesTo(l.appliesTo, postKind)),
@@ -776,6 +807,10 @@ export function ComposerScreen({
     // Reassemble the editor's placeholders back into real base64 media tokens for the published event.
     const body = mediaRefs.current.reassemble(rawBody);
     if (!body.trim() && !title.trim()) { setPublishing(false); return; } // nothing to publish — re-arm
+    // Unreachable from the feed/bodyOnly flows, which always wire onSubmit (it is optional in the
+    // props ONLY for messageMode, which never reaches this function). Re-arm rather than latch
+    // `publishing` forever if a future caller ever gets this wrong.
+    if (!onSubmit) { setPublishing(false); return; }
     // The editor's flush ('flushed') fires onChange BEFORE this runs, which re-arms the debounced
     // autosave — cancel it now so a stale save can't later fire against a swapped media map and
     // persist a dangling placeholder (nor resurrect the draft deleted on the closing path below).
@@ -850,8 +885,25 @@ export function ComposerScreen({
     }
   };
 
-  /** bodyOnly: flush the editor (same latch as handlePublish), hand the markdown back, close.
-   * onSubmit here is a local setState in the caller, so there is no ceiling machinery to run. */
+  /**
+   * The single-step right pill: flush the editor (same latch as handlePublish) and hand the markdown
+   * back, then close.
+   *
+   * The two modes differ in WHO receives it, and that difference is the whole point:
+   *
+   *  - `bodyOnly` (the Events description editor) hands the body to `onSubmit`, because the caller
+   *    has no other way to collect it — Done IS the apply.
+   *
+   *  - `messageMode` hands it to `onChangeDraft` and does nothing else. **Done is not Send.** A
+   *    message is posted by the classic ↑ button on the composer bubble, exactly as it is for a
+   *    message typed without ever opening this editor — so the editor is only ever a bigger way to
+   *    WRITE, never a second way to PUBLISH. That keeps one send path per surface (the call sites'
+   *    own `send()`, which already handle edit-vs-new, reply targets, token spend, and slot
+   *    clearing) instead of two that have to be kept in agreement forever.
+   *
+   * Consequently messageMode does NOT delete the draft slot here: nothing was sent, and the writing
+   * must survive until the bubble actually sends it — or until the next time the editor is opened.
+   */
   const handleDone = (): void => {
     let settled = false;
     let flushTimer: ReturnType<typeof setTimeout> | undefined;
@@ -859,14 +911,12 @@ export function ComposerScreen({
       if (settled) return;
       settled = true;
       if (flushTimer) clearTimeout(flushTimer);
+      // An empty flush means the bridge raced, not that the user cleared the body — fall back to the
+      // last debounced state. A genuinely emptied body still round-tripped through onChangeDraft on
+      // the keystroke that emptied it, so the caller already has it.
       const body = mediaRefs.current.reassemble(raw.trim() ? raw : content);
-      void onSubmit(body, []);
-      // messageMode: the send just now retired this location's in-progress slot — delete it
-      // (mirrors doPublish's publish-time delete). The compact bubble composer's own Send button
-      // bypasses this screen entirely and clears its slot itself; this covers the full-editor Send
-      // path on its own authority, so a message has exactly one source of truth for "is this draft
-      // still live" regardless of which composer sent it.
-      if (messageMode) void draftStore?.delete(draftId.current);
+      if (messageMode) onChangeDraft?.(body);
+      else void onSubmit?.(body, []);
       onClose();
     };
     if (edRef.current) {
@@ -970,10 +1020,15 @@ export function ComposerScreen({
   };
 
   const titleDir = paragraphAlign(title);
-  // messageMode: no word-ceiling gate (a chat message isn't an article) — Send is gated on non-empty
-  // body + media caps only, mirroring the retired FullMessageEditor's `canSend`.
+  // messageMode's pill is DONE, not Send — it dismisses back to the composer bubble with the draft
+  // synced, and the bubble's ↑ does the posting (see handleDone). So it gates on nothing: an empty
+  // body is a legitimate Done (the writer cleared it), and the bubble's ↑ already refuses to send
+  // empty. Gating it on non-empty would trap someone who deleted everything behind a dead pill with
+  // no way out but Cancel. The organizer's caps are surfaced as an advisory below the editor rather
+  // than by disabling this, since they are the relay's rule to enforce, not a reason to strand a
+  // draft inside a modal.
   const rightEnabled = messageMode
-    ? content.trim().length > 0 && media.ok
+    ? true
     : step === 1 ? write.ok && media.ok : details.ok && !publishing;
   // A per-user seed for the byline's fallback gradient (when myGradient is unset) — without it every
   // un-gradiented user renders the identical fallback swatch (gradientFromSeed is deterministic).
@@ -996,7 +1051,11 @@ export function ComposerScreen({
               onPress={bodyOnly ? handleDone : step === 1 ? handleNext : handlePublish}
               disabled={!rightEnabled}
               hitSlop={10}>
-              <Text style={s.pillText}>{bodyOnly ? submitLabel ?? 'Done' : step === 1 ? 'Next' : 'Publish'}</Text>
+              {/* messageMode is always 'Done' — a caller cannot relabel it 'Send'/'Save', because it
+                  does not send (handleDone). Only plain bodyOnly honours an override. */}
+              <Text style={s.pillText}>
+                {messageMode ? 'Done' : bodyOnly ? submitLabel ?? 'Done' : step === 1 ? 'Next' : 'Publish'}
+              </Text>
             </Press>
           </View>
         </View>
@@ -1207,9 +1266,18 @@ export function ComposerScreen({
                 {/* Media-cap hint: pictures/voice don't count toward the length meter, but a post
                     carries at most `media.max` of them (1 per note, the organizer's number per
                     article). Show the cap; turn it red once the body is over it. */}
-                {media.max > 0 && (media.error !== '' || atMediaCap) && (
+                {!messageMode && media.max > 0 && (media.error !== '' || atMediaCap) && (
                   <Text style={[s.mediaHint, !media.ok && {color: colors.danger}]} numberOfLines={1}>
                     {media.ok ? media.hint : media.error}
+                  </Text>
+                )}
+                {/* messageMode: the organizer's caps still apply — they are the relay's rule — but
+                    they are never narrated while writing. No meter, no "n / max", no words-left. One
+                    quiet line appears only once the body is ACTUALLY over, and in a default community
+                    (both caps 0) it never appears at all. */}
+                {messageMode && !universal.ok && (
+                  <Text style={[s.mediaHint, {color: colors.danger}]} numberOfLines={2}>
+                    {universal.msg}
                   </Text>
                 )}
               </KeyboardAvoidingView>

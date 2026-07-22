@@ -2081,6 +2081,7 @@ export function MainScreen({
         allowVoice={allowVoice}
         pictureRules={pictureRules}
         picturesSpentBytes={picturesSpentBytes}
+        postRules={postRules}
         selfPubkey={currentUserPubkey ?? ''}
         peerDisplayName={onGetProfile?.(openConversation.peer)?.name}
         getPeerGradient={pk => onGetProfile?.(pk)?.gradient}
@@ -3316,6 +3317,7 @@ export function MainScreen({
                 allowVoice={allowVoice}
                 pictureRules={pictureRules}
                 picturesSpentBytes={picturesSpentBytes}
+                postRules={postRules}
                 myGradient={myGradient}
                 myPubkey={currentUserPubkey ?? undefined}
                 rootTitle={openPost.title || undefined}
@@ -3589,6 +3591,7 @@ export function MainScreen({
           allowVoice={allowVoice}
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
+          postRules={postRules}
           draftStore={draftStore}
           onOpenDrafts={() => { void openDrafts(); }}
           onGetPhonebook={buildPhonebookContacts}
@@ -3757,6 +3760,7 @@ export function MainScreen({
             allowVoice={allowVoice}
             pictureRules={pictureRules}
             picturesSpentBytes={picturesSpentBytes}
+            postRules={postRules}
             draftStore={draftStore}
             onOpenDrafts={() => { void openDrafts(); }}
             messages={searchActive ? filterMessages(channelMsgs, m => m.content, m => m.created_at) : channelMsgs}

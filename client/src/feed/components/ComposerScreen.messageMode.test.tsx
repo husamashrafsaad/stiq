@@ -67,7 +67,7 @@ function hasText(tree: renderer.ReactTestRenderer, needle: string): boolean {
 describe('ComposerScreen messageMode', () => {
   beforeEach(() => { rich.onChangeCb = undefined; });
 
-  it('seeds the body from the controlled `value` prop on open', () => {
+  it('seeds the body from the controlled `value` prop on open, behind a DONE pill', () => {
     let tree!: renderer.ReactTestRenderer;
     act(() => {
       tree = renderer.create(
@@ -78,12 +78,13 @@ describe('ComposerScreen messageMode', () => {
           headerTitle="#general"
           value="already typed in the bubble"
           onChangeDraft={jest.fn()}
-          onSubmit={jest.fn()}
+          // A caller cannot relabel the pill into a send it does not perform.
           submitLabel="Send"
         />,
       );
     });
-    expect(hasText(tree, 'Send')).toBe(true);
+    expect(hasText(tree, 'Done')).toBe(true);
+    expect(hasText(tree, 'Send')).toBe(false);
     act(() => { tree.unmount(); });
   });
 
@@ -293,9 +294,20 @@ describe('ComposerScreen messageMode — Phase 4 (self-persisting DraftStore dra
     act(() => { tree.unmount(); });
   });
 
-  it('deletes the location draft on Send (mirrors doPublish\'s publish-time delete)', () => {
+  /**
+   * DONE IS NOT SEND. The editor is a bigger way to WRITE; the message is posted by the composer
+   * bubble's ↑, the same path a message typed without ever opening the editor takes. Two things
+   * follow, and both are what this pins:
+   *
+   *  - `onSubmit` is never called. If it were, a surface would have two send paths to keep in
+   *    agreement forever — and each call site's own `send()` is the one that knows about edit-vs-new,
+   *    reply targets and slot clearing.
+   *  - the draft slot is NOT deleted. Nothing was sent, so the writing has to survive Done.
+   */
+  it('Done hands the body back and closes — it does not send, and does not retire the draft', () => {
     const {deleted, store} = recordingDraftStore();
     const onSubmit = jest.fn();
+    const onChangeDraft = jest.fn();
     const onClose = jest.fn();
     let tree!: renderer.ReactTestRenderer;
     act(() => {
@@ -306,17 +318,32 @@ describe('ComposerScreen messageMode — Phase 4 (self-persisting DraftStore dra
           onClose={onClose}
           headerTitle="#general"
           value="ready to send"
-          onChangeDraft={jest.fn()}
+          onChangeDraft={onChangeDraft}
           onSubmit={onSubmit}
           draftStore={store as never}
           draftLocation={LOCATION}
-          submitLabel="Send"
         />,
       );
     });
-    press(tree, 'Send');
-    expect(onSubmit).toHaveBeenCalledTimes(1);
-    expect(deleted).toContain(inProgressDraftId(LOCATION));
+    press(tree, 'Done');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onChangeDraft).toHaveBeenCalledWith('ready to send');
+    expect(deleted).not.toContain(inProgressDraftId(LOCATION));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    act(() => { tree.unmount(); });
+  });
+
+  it('Done stays available on an emptied body (nothing to trap the writer behind)', () => {
+    const onClose = jest.fn();
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <ComposerScreen visible messageMode onClose={onClose} headerTitle="#general" value="" onChangeDraft={jest.fn()} />,
+      );
+    });
+    // A writer who deletes everything must still be able to leave by the front door; the bubble's ↑
+    // is what refuses to send an empty message.
+    press(tree, 'Done');
     expect(onClose).toHaveBeenCalledTimes(1);
     act(() => { tree.unmount(); });
   });

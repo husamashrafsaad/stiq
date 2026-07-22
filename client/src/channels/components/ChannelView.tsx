@@ -30,6 +30,7 @@ import {encodeInlineVoice} from '../../feed/voice';
 import {PictureComposer} from '../../feed/components/PictureComposer';
 import {extractInlinePictures} from '../../feed/picture';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
+import type {PostRules} from '../../feed/postRules';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {promotedFeedId} from '../promote';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
@@ -137,6 +138,9 @@ export interface ChannelViewProps {
   pictureRules?: PictureRules;
   /** Picture token bytes the member has already spent this period (for the allowance gate). */
   picturesSpentBytes?: number;
+  /** Organizer post rules — supplies the expanded editor's universal long-body caps (words + media).
+   *  Absent ⇒ unbounded, which is also the relay's default. */
+  postRules?: PostRules;
   /** Persists the in-progress broadcast so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
   /** Open the unified Drafts list from the expanded editor's byline. */
@@ -194,6 +198,7 @@ export function ChannelView({
   allowVoice,
   pictureRules,
   picturesSpentBytes,
+  postRules,
   draftStore,
   onOpenDrafts,
   onLoadOlder,
@@ -756,25 +761,27 @@ export function ChannelView({
       {/* §2: the `+` → Expand action opens the full Post Editor v2 engine, message-mode, over the
           same draft — the same rich body/Aa-blocks/insert-bar/byline the feed uses, minus title/
           tags/label/CW/Details (a broadcast stays a broadcast; see ComposerScreen's messageMode doc).
+          It does NOT send: its pill is Done, which closes with the draft synced back through
+          onChangeDraft, and the broadcast goes out via the composer bubble's ↑ below (`send`) — the
+          same one path whether or not the writer ever opened the editor, editing included.
           Phase 4: `draftStore`/`draftLocation` make the editor itself the DraftStore participant
-          (autosave, long-press "Saved ✓", delete-on-send all self-run, keyed by the SAME stable
-          `inProgressDraftId` the compact `ChannelComposer` below already writes to via `slot`) — both
-          composers converge on one row. Withheld while editing an EXISTING broadcast (`editingId`):
-          the slot is for the next NEW broadcast only, never an edit-in-progress (matches the compact
-          composer's own `if (!editingId)` guard on `slot.persist` below). */}
+          (autosave, long-press "Saved ✓", keyed by the SAME stable `inProgressDraftId` the compact
+          `ChannelComposer` below already writes to via `slot`) — both composers converge on one row.
+          Withheld while editing an EXISTING broadcast (`editingId`): the slot is for the next NEW
+          broadcast only, never an edit-in-progress (matches the compact composer's own
+          `if (!editingId)` guard on `slot.persist` below). */}
       {canPost && (
         <ComposerScreen
           visible={editorOpen}
           onClose={() => setEditorOpen(false)}
           messageMode
           headerTitle={editingId ? 'Edit broadcast' : channel.name}
-          submitLabel={editingId ? 'Save' : 'Send'}
           value={draft}
           allowVoice={allowVoice}
           pictureRules={pictureRules}
           pictureSpentBytes={picturesSpentBytes}
+          postRules={postRules}
           onChangeDraft={v => setDraft(v)}
-          onSubmit={sendText}
           savedEmbedTokens={editorEmbeds}
           onRemoveSavedToken={handleRemoveEmbed}
           space={{name: channel.name, gradient: channel.gradient, shape: isOpen ? 'octagon' : 'square'}}

@@ -63,6 +63,7 @@ import {inlineMediaSummary} from '../../feed/inlineMedia';
 import {PictureComposer} from '../../feed/components/PictureComposer';
 import {extractInlinePictures} from '../../feed/picture';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
+import type {PostRules} from '../../feed/postRules';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 
@@ -186,6 +187,9 @@ export interface GroupViewProps {
   pictureRules?: PictureRules;
   /** Picture token bytes the member has already spent this period (for the allowance gate). */
   picturesSpentBytes?: number;
+  /** Organizer post rules — supplies the expanded editor's universal long-body caps (words + media).
+   *  Absent ⇒ unbounded, which is also the relay's default. */
+  postRules?: PostRules;
   /** Resolve a referenced nostr: event for inline REFERENCED cards. */
   onLookupEvent?: (id: string) => NostrEventSummary | null;
   /** Tap a REFERENCED card → open that event. */
@@ -690,7 +694,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onOpenMember, onGetDisplayName,
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
     getAuthorGradient, onEditGroupMessage, onIsSpaceKeyMissing, onLookupEvent, onOpenRef, onOpenInviteLink, onEnableReplies, onOpenPromoted,
-    getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
+    getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, postRules, pinnedMessageId, onSetPinned, onSaveReactions,
     sendStatus, sendReasons, onRetry, onCancel, draftStore, onOpenDrafts, onLoadOlder, onGetPhonebook,
     initialScreen, listKeyFor,
   } = props;
@@ -1705,24 +1709,26 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       {/* No.8: the ⤢ expand button opens the full Post Editor v2 engine, message-mode, over the same
           draft — the same rich body/Aa-blocks/insert-bar/byline the feed uses, minus title/tags/
           label/CW/Details (a group message stays a message; see ComposerScreen's messageMode doc).
+          It does NOT send: its pill is Done, which closes with the draft synced back through
+          onChangeDraft, and the message goes out via the composer bubble's ↑ above (`send`) — the
+          same one path whether or not the writer ever opened the editor, editing included.
           Phase 4: `draftStore`/`draftLocation` make the editor itself the DraftStore participant
-          (autosave, long-press "Saved ✓", delete-on-send all self-run, keyed by the SAME stable
-          `inProgressDraftId` the compact `ChannelComposer` above already writes to via `slot`) — both
-          composers converge on one row. Withheld while editing an EXISTING message (`editingId`): the
-          slot is for the next NEW message only, never an edit-in-progress (matches the compact
-          composer's own `if (!editingId)` guard on `slot.persist` above). */}
+          (autosave, long-press "Saved ✓", keyed by the SAME stable `inProgressDraftId` the compact
+          `ChannelComposer` above already writes to via `slot`) — both composers converge on one row.
+          Withheld while editing an EXISTING message (`editingId`): the slot is for the next NEW
+          message only, never an edit-in-progress (matches the compact composer's own
+          `if (!editingId)` guard on `slot.persist` above). */}
       <ComposerScreen
         visible={editorOpen}
         onClose={() => setEditorOpen(false)}
         messageMode
         headerTitle={editingId ? 'Edit message' : name}
-        submitLabel={editingId ? 'Save' : 'Send'}
         value={draft}
         allowVoice={allowVoice}
         pictureRules={pictureRules}
         pictureSpentBytes={picturesSpentBytes}
+        postRules={postRules}
         onChangeDraft={v => setDraft(v)}
-        onSubmit={sendText}
         savedEmbedTokens={editorEmbeds}
         onRemoveSavedToken={handleRemoveEmbed}
         space={{name, gradient, shape: avatarShape}}

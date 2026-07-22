@@ -34,6 +34,7 @@ import {inlineMediaSummary} from '../../feed/inlineMedia';
 import {PictureComposer} from '../../feed/components/PictureComposer';
 import {extractInlinePictures} from '../../feed/picture';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
+import type {PostRules} from '../../feed/postRules';
 import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import {calmRejection} from '../../feed/rejectionMessages';
@@ -99,6 +100,9 @@ export interface ConversationViewProps {
   pictureRules?: PictureRules;
   /** Picture token bytes the member has spent this period (allowance gate). */
   picturesSpentBytes?: number;
+  /** Organizer post rules — supplies the expanded editor's universal long-body caps (words + media).
+   *  Absent ⇒ unbounded, which is also the relay's default. */
+  postRules?: PostRules;
   /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
   /** Open the unified Drafts list from the expanded editor's byline. */
@@ -125,6 +129,7 @@ export function ConversationView({
   allowVoice,
   pictureRules,
   picturesSpentBytes,
+  postRules,
   draftStore,
   onOpenDrafts,
 }: ConversationViewProps): React.JSX.Element {
@@ -409,6 +414,7 @@ export function ConversationView({
           allowVoice={allowVoice}
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
+          postRules={postRules}
           onOpenDrafts={onOpenDrafts}
         />
       )}
@@ -731,6 +737,7 @@ function Composer({
   allowVoice,
   pictureRules,
   picturesSpentBytes,
+  postRules,
   onOpenDrafts,
 }: {
   slot: ReturnType<typeof useInProgressDraft>;
@@ -755,6 +762,7 @@ function Composer({
   allowVoice?: boolean;
   pictureRules?: PictureRules;
   picturesSpentBytes?: number;
+  postRules?: PostRules;
 }): React.JSX.Element {
   const [draft, setDraft] = useState('');
   const [voiceOpen, setVoiceOpen] = useState(false);
@@ -832,21 +840,23 @@ function Composer({
       )}
       {/* `+` → Expand: the same Post Editor v2 engine, message-mode, over the same draft — the byline
           shows the PEER's identity (a circle, not a space shape — a DM is 1:1, not a shaped space).
+          It does NOT send: its pill is Done, which closes with the draft synced back through
+          onChangeDraft, and the message goes out via the composer bubble's ↑ above (`send`), which
+          owns the reply target and the slot clear.
           Phase 4: `draftStore`/`draftLocation` make the editor itself the DraftStore participant
-          (autosave, long-press "Saved ✓", delete-on-send all self-run, keyed by the SAME stable
-          `inProgressDraftId` the compact MessageComposer above already writes to via `slot`). */}
+          (autosave, long-press "Saved ✓", keyed by the SAME stable `inProgressDraftId` the compact
+          MessageComposer above already writes to via `slot`). */}
       <ComposerScreen
         visible={editorOpen}
         onClose={() => setEditorOpen(false)}
         messageMode
         headerTitle={peerName}
-        submitLabel="Send"
         value={draft}
         allowVoice={allowVoice}
         pictureRules={pictureRules}
         pictureSpentBytes={picturesSpentBytes}
+        postRules={postRules}
         onChangeDraft={v => setDraft(v)}
-        onSubmit={text => { onSend(text, replyingTo?.id); onClearReply(); slot.clear(); setDraft(''); }}
         savedEmbedTokens={editorEmbeds}
         myGradient={peerGradient}
         myPubkey={peerPubkey}
