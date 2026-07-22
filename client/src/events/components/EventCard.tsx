@@ -464,7 +464,12 @@ const styles = StyleSheet.create({
   feedCard: {
     flexDirection: 'column',
     width: '100%',
-    backgroundColor: colors.surface,
+    // Same reasoning as compactCard: the Feed density also renders INSIDE post bodies (RichText
+    // eventDensity='Feed'), where the host card is `surface`. One fill for both densities keeps the
+    // event card a single recognisable object whether it is embedded or standing alone on `bg`.
+    backgroundColor: colors.embed,
+    borderWidth: 1,
+    borderColor: colors.embedBorder,
     borderRadius: 20,
     overflow: 'hidden',
     shadowColor: '#000',
@@ -473,7 +478,7 @@ const styles = StyleSheet.create({
     shadowOffset: {width: 0, height: 8},
     elevation: 8,
   },
-  feedCardPressed: {backgroundColor: colors.surfaceHover},
+  feedCardPressed: {backgroundColor: colors.embedHover},
 
   externalBanner: {
     flexDirection: 'row',
@@ -628,7 +633,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 12,
     width: '100%',
-    backgroundColor: colors.surface,
+    // `embed`, not `surface`: the compact card is ALWAYS nested inside another reading surface
+    // (channel message card, chat bubble, comment), and `surface` is that host's own fill — the two
+    // merged into one indistinguishable slab. The raised neutral + hairline is what separates them;
+    // the shadow alone is invisible on dark. See theme `embed`.
+    backgroundColor: colors.embed,
+    borderWidth: 1,
+    borderColor: colors.embedBorder,
     borderRadius: 15,
     paddingVertical: 11,
     paddingHorizontal: 13,
@@ -638,7 +649,7 @@ const styles = StyleSheet.create({
     shadowOffset: {width: 0, height: 4},
     elevation: 4,
   },
-  compactCardPressed: {backgroundColor: colors.surfaceHover},
+  compactCardPressed: {backgroundColor: colors.embedHover},
   compactBody: {flex: 1, minWidth: 0},
   compactTitle: {fontSize: 14.5, fontWeight: weight.semibold, color: colors.textPrimary},
   compactSub: {fontSize: 12, fontWeight: weight.regular, color: colors.textMuted, marginTop: 2},

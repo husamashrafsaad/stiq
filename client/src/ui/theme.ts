@@ -22,6 +22,16 @@ export const darkColors = {
   border: '#2c2c2e',
   borderLight: '#3a3a3c',
 
+  // Inline-embed surface — a card dropped INTO a reading surface (channel message, chat bubble,
+  // post body, comment). Deliberately one step ABOVE every background it can land on — bg #111111,
+  // surfaceAlt #161618, surface #1c1c1e, surfaceHover #242426, and the accent-blue "mine" bubble —
+  // so an embed never merges with its host. Neutral grey by design: it must not compete with the
+  // identity gradients or the accent. Always paired with `embedBorder`; the hairline is what keeps
+  // it separate on the one background it sits close to (a pressed #242426 card).
+  embed: '#2b2b2f',
+  embedHover: '#343439',
+  embedBorder: '#48484d',
+
   // Cornflower accent — aligned to blue end of identity gradient (#7cb2ff, hue ~258)
   accent: '#4f8eec',
   accentPressed: '#3970c2',
