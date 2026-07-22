@@ -25,10 +25,11 @@ jest.mock('./primitives', () => {
 
 import 'react-native';
 import React from 'react';
-import {Alert} from 'react-native';
+import {Alert, BackHandler} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {GroupView, type GroupViewProps} from './GroupView';
+import {RootBackScope} from '../../ui/back';
 import * as displayName from '../../profile/displayName';
 import {saveSpaceEmbed, removeEmbed} from '../savedEmbeds';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -1005,5 +1006,62 @@ describe('stale-first empty state (Phase 5)', () => {
     const tree = render({...base(), historyPending: true});
     expect(allText(tree)).toContain('hi group');
     expect(allText(tree)).not.toContain('No messages yet.');
+  });
+});
+
+/**
+ * Hardware BACK peels ONE level of the space's own screen stack.
+ *
+ * THE BUG: `screen` ('chat' | 'manage' | 'addpeople') lived entirely inside this component, so the
+ * only thing that could answer the back key was MainScreen's root ladder — whose closeOpenGroupView
+ * shut the WHOLE space. One press from Add people threw away two levels and the space with them.
+ * The registered action (BACK_PRIORITY.page) now mirrors the ‹ controls exactly; on 'chat' it stands
+ * down so the root ladder can do its job and close the space.
+ */
+describe('hardware BACK peels one screen at a time', () => {
+  /** Renders inside the root scope and returns a press-the-back-key callable. */
+  function renderWithBack(props: GroupViewProps): {tree: renderer.ReactTestRenderer; back: () => boolean} {
+    const handlers: Array<() => boolean> = [];
+    jest.spyOn(BackHandler, 'addEventListener').mockImplementation(((_e: string, cb: () => boolean) => {
+      handlers.push(cb);
+      return {remove: jest.fn()};
+    }) as unknown as typeof BackHandler.addEventListener);
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <RootBackScope>
+          <GroupView {...props} />
+        </RootBackScope>,
+      );
+    });
+    return {tree: tree!, back: () => handlers[handlers.length - 1]!()};
+  }
+
+  afterEach(() => jest.restoreAllMocks());
+
+  it('Add people → Manage → chat, one press each, never closing the space', () => {
+    const onBack = jest.fn();
+    const {tree, back} = renderWithBack({...base(), onBack, onGetPhonebook: () => [], onInvitePeople: jest.fn()});
+    openManage(tree);
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'add-people')[0]!.props.onPress();
+    });
+    expect(allText(tree)).toContain('Select people to invite'); // on Add people
+
+    act(() => { expect(back()).toBe(true); });
+    // Back on Manage, NOT closed — the "add-people" chip is a Manage-page control.
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'add-people').length).toBeGreaterThan(0);
+    expect(onBack).not.toHaveBeenCalled();
+
+    act(() => { expect(back()).toBe(true); });
+    // Back on chat: the Manage page's own back control is gone.
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'manage-back')).toHaveLength(0);
+    expect(onBack).not.toHaveBeenCalled();
+  });
+
+  it('stands down on the chat screen, so the space itself is what closes', () => {
+    const {back} = renderWithBack({...base(), onBack: jest.fn()});
+    // Nothing registered at this level → unhandled here, and MainScreen's ladder closes the space.
+    act(() => { expect(back()).toBe(false); });
   });
 });

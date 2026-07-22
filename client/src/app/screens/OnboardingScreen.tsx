@@ -18,6 +18,7 @@
  */
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
+  Alert,
   Animated,
   Easing,
   KeyboardAvoidingView,
@@ -31,6 +32,7 @@ import {
 } from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {Press} from '../../ui/Press';
+import {BACK_PRIORITY, useBackAction} from '../../ui/back';
 import {parseJoinCode} from '../../onboarding/join';
 import type {ExchangeResult, CircuitHooks} from '../../onboarding/exchange';
 import type {Session} from '../../onboarding/enrollment';
@@ -316,6 +318,57 @@ export function OnboardingScreen({
       }
     });
   }
+
+  // ── Hardware BACK ──────────────────────────────────────────────────────────────
+  // Setup is a linear wizard, so BACK walks it one step at a time — the same "one press, one level"
+  // rule the rest of the app follows (ui/back.tsx). It had none before: this screen is a SIBLING of
+  // MainScreen in AppShell's resolveScreen, and the app's only BackHandler used to live INSIDE
+  // MainScreen, so a press anywhere in signup fell straight through to "background the app". In add
+  // mode the same actions run inside AppShell's BackModal, whose onClose cancels the join — so the
+  // steps peel here first and only the first one dismisses the flow.
+  //
+  //  · welcome — nothing registered: BACK leaves the app, which is right for the first screen.
+  //  · code    — the ‹ arrow's own handler, verbatim (welcome, or cancel the add-mode join).
+  //  · connecting — cancel the attempt and return to the code field, like "Try again"'s sibling.
+  //  · identity — the session is already established, so leaving discards a completed exchange:
+  //    confirm, then drop back to the code step. The one step where BACK asks first.
+  //  · pin / done — plain steps back; nothing is persisted until DoneStep's "Enter".
+  const backToCode = (): void => {
+    setError('');
+    setStep({kind: 'code'});
+  };
+  const handleBack = (): boolean => {
+    switch (step.kind) {
+      case 'welcome':
+        return false;
+      case 'code':
+        setError('');
+        if (addMode) onDone?.();
+        else setStep({kind: 'welcome'});
+        return true;
+      case 'connecting':
+        backToCode();
+        return true;
+      case 'identity':
+        Alert.alert('Leave setup?', 'You will need to enter your join code again.', [
+          {text: 'Stay', style: 'cancel'},
+          {text: 'Leave', style: 'destructive', onPress: backToCode},
+        ]);
+        return true;
+      case 'pin':
+        setStep({kind: 'identity', session: step.session});
+        return true;
+      case 'done':
+        // Mirror stepAfterIdentity exactly, so BACK returns through the step that actually ran.
+        setStep(
+          PIN_LOCK_UI && !addMode
+            ? {kind: 'pin', session: step.session}
+            : {kind: 'identity', session: step.session},
+        );
+        return true;
+    }
+  };
+  useBackAction(handleBack, {priority: BACK_PRIORITY.page});
 
   // ── Render ─────────────────────────────────────────────────────────────────────
 

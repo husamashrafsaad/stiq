@@ -19,6 +19,7 @@ import {GradientMaker} from '../../ui/GradientMaker';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {BackButton} from '../../ui/BackButton';
+import {BACK_PRIORITY, useBackAction, useBackDismiss} from '../../ui/back';
 import {ReactionSlots} from './ReactionPicker';
 import {colors, radius, type as typeScale, weight} from '../../ui/theme';
 
@@ -94,6 +95,17 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
   // emoji from the ⋯ menu, so this set is not used for them. Starts empty — the admin fills the slots.
   const [reactions, setReactions] = useState<string[]>([]);
 
+  // Hardware BACK leaves this form exactly as the ‹ Channels button does, and asks first once the
+  // admin has typed something — a half-composed space is real work to lose to a stray gesture.
+  // Registered at BACK_PRIORITY.host rather than left to MainScreen's ladder so the confirm lives
+  // WITH the form that knows whether it is dirty (ui/back.tsx contract rules 2 and 5).
+  const dismiss = useBackDismiss(
+    name.trim().length > 0 || about.trim().length > 0,
+    () => onBack?.(),
+    {title: 'Discard this space?', message: 'The details you entered will not be kept.'},
+  );
+  useBackAction(() => { dismiss(); return true; }, {enabled: !!onBack, priority: BACK_PRIORITY.host});
+
   const selected = TYPES.find(t => t.type === spaceType) ?? TYPES[0]!;
   // Channels + the private channel carry an admin-configured one-tap reaction set; the group chat
   // reacts with any emoji from the ⋯ menu, so hide the field for it.
@@ -129,7 +141,7 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
     <View style={s.flex}>
       {onBack && (
         <View style={s.backBar}>
-          <BackButton label="Channels" onPress={onBack} size="sm" style={s.backNav} />
+          <BackButton label="Channels" onPress={dismiss} size="sm" style={s.backNav} />
         </View>
       )}
 

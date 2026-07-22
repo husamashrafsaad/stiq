@@ -31,6 +31,7 @@ import type {GradientSpec} from '../../media/gradient';
 import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
+import {BACK_PRIORITY, useBackAction} from '../../ui/back';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, shortNpub} from './primitives';
@@ -826,6 +827,22 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   // Seeded from initialScreen (a join-request notification opens straight on 'manage'); read once at
   // mount — a fresh group open remounts this component (keyed on openGroupId) and re-seeds.
   const [screen, setScreen] = useState<'chat' | 'manage' | 'addpeople'>(initialScreen ?? 'chat');
+  // Hardware BACK peels exactly ONE of those levels, mirroring the ‹ buttons below (the
+  // "addpeople-back" press returns to Manage, "manage-back" returns to chat) — contract rule 2 in
+  // ui/back.tsx: the key and the button are the same function, so they cannot drift.
+  //
+  // BACK_PRIORITY.page puts this ahead of MainScreen's root ladder, whose closeOpenGroupView would
+  // otherwise close the WHOLE space from two levels deep — the bug this fixes. On 'chat' the action
+  // is disabled and that ladder gets the press, which is what closes the space. The sheets layered
+  // over these pages (member ⋯, info, reactors, saved embeds, edit) are all native <Modal>s, so each
+  // already consumes BACK in its own onRequestClose and none of them needs an entry here.
+  useBackAction(
+    () => {
+      setScreen(screen === 'addpeople' ? 'manage' : 'chat');
+      return true;
+    },
+    {enabled: screen !== 'chat', priority: BACK_PRIORITY.page},
+  );
   // Resolved request cards stay visible for the session after the live pending entry vanishes
   // ("✓ Approved — added to members" / "Declined quietly…"), exactly like the prototype. Keyed by
   // pubkey; also drives the members list's NEW tag (approved this session).

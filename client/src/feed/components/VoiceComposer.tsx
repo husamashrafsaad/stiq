@@ -5,8 +5,9 @@
  * mounted when the organizer allows voice (snapshot.allowVoice).
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {ActivityIndicator, Modal, StyleSheet, Text, View} from 'react-native';
+import {ActivityIndicator, StyleSheet, Text, View} from 'react-native';
 import {Press} from '../../ui/Press';
+import {BackModal, useBackDismiss} from '../../ui/back';
 import type {VoiceMessage} from '../voice';
 import {activeAudioRules} from '../audioRules';
 import {
@@ -122,9 +123,23 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
 
   const fmt = (s: number): string => `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 
+  // A recorded-but-unsent clip cannot be reproduced by retyping, so BACK asks before dropping it.
+  // While RECORDING, BACK is swallowed entirely — matching the scrim, which already refuses to
+  // dismiss mid-take (below): a stray gesture must not end a recording in progress. Sending is
+  // likewise uninterruptible. See ui/back.tsx contract rule 5.
+  const dismiss = useBackDismiss(phase === 'recorded' && !!clip, onClose, {
+    title: 'Discard this recording?',
+    discardLabel: 'Discard',
+  });
+  const handleBack = (): boolean => {
+    if (phase === 'recording' || phase === 'sending') return true; // consume, do nothing
+    dismiss();
+    return true;
+  };
+
   return (
-    <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <Press variant="bare" style={s.overlay} onPress={phase === 'recording' ? undefined : onClose} accessibilityRole="none">
+    <BackModal visible={visible} transparent animationType="slide" onClose={onClose} onBack={handleBack}>
+      <Press variant="bare" style={s.overlay} onPress={phase === 'recording' ? undefined : dismiss} accessibilityRole="none">
         <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <Text style={s.title}>Voice message</Text>
 
@@ -187,7 +202,7 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
           </View>
         </Press>
       </Press>
-    </Modal>
+    </BackModal>
   );
 }
 

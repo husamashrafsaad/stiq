@@ -4,8 +4,8 @@
  * dumb. State (enrollment, lock, connection, feed) is supplied by App.tsx.
  */
 import React from 'react';
-import {Modal} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
+import {BackModal, RootBackScope} from '../ui/back';
 import type {ConnectionState} from '../connection';
 import type {LockState} from '../lock/autolock';
 import type {Feed} from '../feed/feed';
@@ -649,15 +649,20 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   // feed (the user is already enrolled, so the normal enrolled→feed route can't reach onboarding).
   // On finish (or cancel) it dismisses via onExitAddCommunity; a successful join has already
   // switched the runtime to the new community, so the feed underneath is already the new one.
+  // RootBackScope owns the app's ONE hardware-back listener and must sit above renderScreen():
+  // onboarding and the lock screen are siblings of MainScreen here (resolveScreen), so a listener
+  // living inside MainScreen — where it used to — could never see them. See ui/back.tsx.
   return (
-    <>
+    <RootBackScope>
       {renderScreen()}
       {/* Presented in a full-screen Modal so it covers the feed edge-to-edge; rendered as a bare
-          fragment sibling it would share the flex column with MainScreen and get squeezed. */}
-      <Modal
+          fragment sibling it would share the flex column with MainScreen and get squeezed.
+          BackModal (not Modal) so OnboardingScreen's per-step back actions work identically here
+          and on first run — this modal is its own window, so its own scope answers the key. */}
+      <BackModal
         visible={!!props.addCommunityMode}
         animationType="slide"
-        onRequestClose={props.onExitAddCommunity}
+        onClose={() => props.onExitAddCommunity?.()}
         presentationStyle="fullScreen">
         <OnboardingScreen
           mode="add"
@@ -673,7 +678,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetConnectionPrefs={props.onGetConnectionPrefs}
           onApplyConnectionPrefs={props.onApplyConnectionPrefs}
         />
-      </Modal>
-    </>
+      </BackModal>
+    </RootBackScope>
   );
 }

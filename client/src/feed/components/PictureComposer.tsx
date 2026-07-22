@@ -19,7 +19,6 @@ import {
   ActivityIndicator,
   Animated,
   Image,
-  Modal,
   PanResponder,
   SafeAreaView,
   ScrollView,
@@ -29,6 +28,7 @@ import {
   View,
 } from 'react-native';
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
+import {BackModal, useBackDismiss} from '../../ui/back';
 import Svg, {Circle} from 'react-native-svg';
 import {Press} from '../../ui/Press';
 import {colors, radius, space, weight as fweight} from '../../ui/theme';
@@ -385,11 +385,26 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
 
   const picked = !!src;
 
+  // BACK peels one level of this composer, mirroring the on-screen controls: from Pixelate it drops
+  // to Crop & zoom (the same `backToCrop` the ‹ control uses), and from Crop & zoom it leaves — but
+  // only after asking, because a picked-and-framed image is real work. With nothing picked yet
+  // there is nothing to lose, so it just closes. See ui/back.tsx (contract rules 1, 2 and 5).
+  const dismiss = useBackDismiss(picked, onClose, {
+    title: 'Discard this picture?',
+    message: 'Your crop and pixelate settings will not be kept.',
+  });
+  const handleBack = (): boolean => {
+    if (added) return false; // the "Added ✓" recap owns the modal — Done/Add another are the exits
+    if (picked && stage === 'pixelate') { backToCrop(); return true; }
+    dismiss();
+    return true;
+  };
+
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <BackModal visible={visible} animationType="slide" onClose={onClose} onBack={handleBack}>
       <SafeAreaView style={s.page}>
         <View style={s.header}>
-          <Press onPress={onClose}>
+          <Press onPress={dismiss}>
             <Text style={s.cancel}>Cancel</Text>
           </Press>
           <Text style={s.headerTitle}>{!picked ? 'Add picture' : stage === 'frame' ? 'Crop & zoom' : 'Pixelate'}</Text>
@@ -616,7 +631,7 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
           </View>
         )}
       </SafeAreaView>
-    </Modal>
+    </BackModal>
   );
 }
 

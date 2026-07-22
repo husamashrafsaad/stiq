@@ -19,6 +19,14 @@ import {ChannelPostView} from '../../channels/components/ChannelPostView';
 import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
 import type {Channel} from '../../channels/channels';
+import {setDockPrefsSlot} from '../dockPrefs';
+
+// MainScreen persists whatever tab it lands on as the launch default (dockPrefs module mirror), and
+// these tests navigate cross-tab on purpose — so without a fresh slot per test, an earlier test's
+// jump to Spaces makes the NEXT MainScreen mount on the channels tab and the FeedList never mounts.
+// Same isolation idiom as MainScreen.storeVersions.test.tsx.
+let dockSlotSeq = 0;
+beforeEach(() => setDockPrefsSlot(`space-embed-${dockSlotSeq++}`));
 
 const noop = (): void => undefined;
 const OWNER = 'a'.repeat(64);

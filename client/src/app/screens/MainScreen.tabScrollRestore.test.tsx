@@ -10,6 +10,7 @@ import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock} from '../../ui/BottomDock';
 import {BackButton} from '../../ui/BackButton';
 import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
+import {setDockPrefsSlot} from '../dockPrefs';
 
 /**
  * Tab-switch scroll survival — Phase 4.1 (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md) upgraded the
@@ -22,6 +23,12 @@ import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
  */
 
 const noop = (): void => undefined;
+
+// MainScreen persists whatever tab it lands on as the launch default (dockPrefs module mirror), and
+// this suite switches tabs in every test — so each one gets its own slot, or the previous test's
+// last tab becomes the next mount's starting tab. Same idiom as MainScreen.storeVersions.test.tsx.
+let dockSlotSeq = 0;
+beforeEach(() => setDockPrefsSlot(`tab-scroll-restore-${dockSlotSeq++}`));
 
 const baseProps: Partial<MainScreenProps> = {
   currentUserPubkey: 'a'.repeat(64),

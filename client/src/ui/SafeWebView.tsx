@@ -27,7 +27,6 @@ import React, {useCallback, useEffect, useRef, useState} from 'react';
 import {
   ActivityIndicator,
   Linking,
-  Modal,
   NativeModules,
   Platform,
   SafeAreaView,
@@ -37,6 +36,7 @@ import {
   View,
 } from 'react-native';
 import {WebView, type WebViewProps} from 'react-native-webview';
+import {BACK_PRIORITY, BackModal, useBackAction} from './back';
 import {Press} from './Press';
 import {colors, radius, space, type as typeScale, weight} from './theme';
 import {getMediaService} from '../media/mediaService';
@@ -66,6 +66,7 @@ interface WebProxyNative {
 interface WebViewHandle {
   injectJavaScript(js: string): void;
   reload(): void;
+  goBack(): void;
 }
 const RefWebView = WebView as unknown as React.ForwardRefExoticComponent<
   WebViewProps & React.RefAttributes<WebViewHandle>
@@ -153,6 +154,9 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
 
   // Safe Browsing state.
   const webRef = useRef<WebViewHandle>(null);
+  /** Whether the page has history to walk — the browser's BACK contract (see the useBackActions
+   *  below). Reported by the WebView on every committed navigation. */
+  const [canGoBack, setCanGoBack] = useState(false);
   const [verdict, setVerdict] = useState<ThreatVerdict | null>(null);
   const [threatDismissed, setThreatDismissed] = useState(false);
   // External browser resolution: an installed Tor browser (forced default, always wins) and/or the
@@ -266,6 +270,28 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
     onClose();
   };
 
+  // ── BACK inside the browser ──────────────────────────────────────────────────
+  // The rest of the app peels overlays; a browser also has a page history, and a reader who followed
+  // three links expects BACK to walk them, not to throw the whole session away. Registered into the
+  // scope this component's own <Modal> provides (see the SafeWebView wrapper below), because that
+  // Dialog window is what actually receives the key — a BackHandler outside it never fires.
+  //
+  // Order, innermost first: the hand-off sheet, then the Safe-Browsing interstitial, then page
+  // history. Those two are plain absolute-fill Views, NOT nested Modals (Android drops a Modal
+  // nested inside this one — see the note at the sheets themselves), so nothing else would ever
+  // dismiss them; before this they were unreachable and BACK closed the browser out from under
+  // them. Falling through all three closes the browser, which is `close` via BackModal's onClose.
+  useBackAction(() => { setHandoff(null); setShowOtherTor(false); return true; },
+    {enabled: handoff !== null, priority: BACK_PRIORITY.sheet});
+  // The interstitial's own two buttons are "Go back" (close) and "Open anyway" (dismiss). BACK takes
+  // the SAFE one — it must never be a one-key shortcut past a Safe-Browsing warning. Registered
+  // rather than left to fall through so it outranks the history walk below, which would otherwise
+  // navigate underneath a warning the reader never answered.
+  useBackAction(() => { close(); return true; },
+    {enabled: !!verdict?.flagged && !threatDismissed, priority: BACK_PRIORITY.sheet});
+  useBackAction(() => { webRef.current?.goBack(); return true; },
+    {enabled: mode === 'fullpage' && canGoBack, priority: BACK_PRIORITY.page});
+
   // Manual reset: wipe on-device browsing data, rotate the Tor exit identity, restart the memory
   // window, and reload the page fresh. Same effect as the automatic ~1h rollover, on demand.
   const newIdentity = async (): Promise<void> => {
@@ -321,8 +347,9 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
 
   // Fires on every committed main-frame navigation (redirects, back/forward, in-page) — the earliest
   // point the trust chrome can be updated to the real destination.
-  const handleNavStateChange = (nav: {url?: string}): void => {
+  const handleNavStateChange = (nav: {url?: string; canGoBack?: boolean}): void => {
     applyCommittedUrl(nav.url);
+    setCanGoBack(!!nav.canGoBack);
   };
 
   return (
@@ -718,13 +745,16 @@ export function SafeLinkHost(): React.JSX.Element {
     return () => registerSafeLinkHost(null);
   }, []);
   const close = (): void => setUrl(null);
+  // BackModal, so SafeWebViewBody's back actions (hand-off sheet → Safe-Browsing interstitial → page
+  // history) resolve inside THIS Dialog window, which is the only thing that receives the key while
+  // the browser is up. Nothing consumed → onClose, i.e. the browser closes, exactly as before.
   return (
-    <Modal visible={url != null} animationType="slide" onRequestClose={close}>
+    <BackModal visible={url != null} animationType="slide" onClose={close}>
       {url != null ? (
         <SafeLinkErrorBoundary onClose={close}>
           <SafeWebViewBody key={url} url={url} onClose={close} />
         </SafeLinkErrorBoundary>
       ) : null}
-    </Modal>
+    </BackModal>
   );
 }

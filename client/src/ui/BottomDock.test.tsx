@@ -2,19 +2,15 @@
  * BottomDock — the always-on, centred Current/Spaces/Updates nav pill (no toggle, no ≡ bubble).
  *
  * What these pin:
- *  - it renders the items as pressable text labels with the ACTIVE item in the centre slot (tests
- *    elsewhere press nav by that text — string children only);
+ *  - it renders the items as pressable text labels in the FIXED order given, whichever one is
+ *    active (tests elsewhere press nav by that text — string children only);
  *  - exactly the active item reports `accessibilityState.selected` — the single-active invariant;
- *  - tapping an item fires its onPress AND persists it as the user's default tab;
+ *  - tapping an item fires its onPress (persisting the launch default is MainScreen's job — this
+ *    component is presentational);
  *  - the pill is always visible when the dock is mounted (there is nothing to expand/collapse).
  */
-jest.mock('@react-native-async-storage/async-storage', () =>
-  require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
-);
-
 import 'react-native';
 import React from 'react';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import {Pressable, Text} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
 import {BottomDock, type DockItem} from './BottomDock';
@@ -54,15 +50,18 @@ afterEach(() => {
   jest.useRealTimers();
 });
 
-test('renders each item as a text label, ACTIVE centred', async () => {
-  // feed active → it moves to the centre slot; the other two flank it in their given order.
+test('renders each item as a text label in the given order — the row NEVER reshuffles', async () => {
+  // The order is whatever the caller passed, regardless of which item is active…
   const tree = render(<BottomDock items={items('feed')} />);
   await flush();
-  expect(textLabels(tree)).toEqual(['Spaces', 'Current', 'Updates']);
-  // A different active tab takes the centre slot instead.
+  expect(textLabels(tree)).toEqual(['Current', 'Spaces', 'Updates']);
+  // …so selecting a different tab leaves every label exactly where the thumb last found it.
   const tree2 = render(<BottomDock items={items('log')} />);
   await flush();
-  expect(textLabels(tree2)).toEqual(['Current', 'Updates', 'Spaces']);
+  expect(textLabels(tree2)).toEqual(['Current', 'Spaces', 'Updates']);
+  const tree3 = render(<BottomDock items={items('channels')} />);
+  await flush();
+  expect(textLabels(tree3)).toEqual(['Current', 'Spaces', 'Updates']);
 });
 
 test('exactly the active item is selected', async () => {
@@ -75,7 +74,7 @@ test('exactly the active item is selected', async () => {
   expect(selected).toEqual(['Spaces']);
 });
 
-test('pressing an item fires its onPress and persists it as the default tab', async () => {
+test('pressing an item fires its onPress', async () => {
   const log = jest.fn();
   const tree = render(<BottomDock items={items('feed', {log})} />);
   await flush();
@@ -85,15 +84,13 @@ test('pressing an item fires its onPress and persists it as the default tab', as
   await act(async () => logBtn.props.onPress());
   await flush();
   expect(log).toHaveBeenCalledTimes(1);
-  expect(await AsyncStorage.getItem('stiq.dock.defaultTab')).toBe('log');
 });
 
 test('the pill is always visible — there is no collapse toggle or ≡ bubble', async () => {
   const tree = render(<BottomDock items={items('feed')} />);
   await flush();
-  // All tab labels render immediately and stay put (nothing to expand/collapse) — feed active, so
-  // it takes the centre slot flanked by the others...
-  expect(textLabels(tree)).toEqual(['Spaces', 'Current', 'Updates']);
+  // All tab labels render immediately and stay put (nothing to expand/collapse)...
+  expect(textLabels(tree)).toEqual(['Current', 'Spaces', 'Updates']);
   // ...and there is no navigation-menu / toggle bubble to press.
   const toggle = tree.root
     .findAllByType(Pressable)

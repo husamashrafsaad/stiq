@@ -7,8 +7,9 @@
  * message-all, the real .csv download, cancel, and Add to embeds.
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Modal, View, StyleSheet} from 'react-native';
+import {View, StyleSheet} from 'react-native';
 import {colors} from '../../ui/theme';
+import {BackModal} from '../../ui/back';
 import type {PictureRules} from '../../feed/pictureRules';
 import {saveEventEmbed} from '../../channels/savedEmbeds';
 import type {EventsApi} from '../api';
@@ -242,8 +243,20 @@ export function EventsOrganizerHost({
     return saveTextFile(name, 'text/csv', csv);
   };
 
+  // BACK peels one screen at a time — the editor returns to whatever opened it, Manage returns to
+  // the list, and only the list itself closes the organizer. BackModal (ui/back.tsx) is what makes
+  // that expressible: this is a native <Modal>, so its own Dialog window eats the back key and no
+  // BackHandler outside it ever fires — before this, `onRequestClose={onClose}` meant one press from
+  // the editor threw the whole organizer away. Each branch mirrors the `onBack` already wired to
+  // that screen's own ‹ control, so the key and the button stay one behaviour.
+  const handleBack = (): boolean => {
+    if (screen === 'create') { setScreen(managing && editorMode === 'edit' ? 'manage' : 'list'); return true; }
+    if (screen === 'manage') { setScreen('list'); return true; }
+    return false; // on the list, fall through to onClose
+  };
+
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <BackModal visible={visible} animationType="slide" onClose={onClose} onBack={handleBack}>
       {mounted.current && (
         <View style={s.root}>
           {screen === 'list' && (
@@ -319,7 +332,7 @@ export function EventsOrganizerHost({
           )}
         </View>
       )}
-    </Modal>
+    </BackModal>
   );
 }
 

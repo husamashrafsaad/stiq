@@ -11,6 +11,7 @@ import {Press} from '../../ui/Press';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {BackButton} from '../../ui/BackButton';
+import {BACK_PRIORITY, useBackAction} from '../../ui/back';
 import {colors, ctType, ctRadius, ctWeight} from '../tokens';
 import {shortNpub} from './primitives';
 
@@ -52,6 +53,12 @@ export function NewMessageScreen({
 }): React.JSX.Element {
   const [scope, setScope] = useState<'people' | 'channels'>('people');
   const [query, setQuery] = useState('');
+
+  // Hardware BACK == the ‹ Channels button. No discard confirm here on purpose: the only state this
+  // screen holds is a search filter, which is a way of LOOKING at the list rather than authored
+  // work, so prompting about it would be noise. (ui/back.tsx contract rule 5 — guard typed work,
+  // not every keystroke.)
+  useBackAction(() => { onBack(); return true; }, {priority: BACK_PRIORITY.host});
 
   const filteredPeople = useMemo(() => {
     const q = query.trim().toLowerCase();

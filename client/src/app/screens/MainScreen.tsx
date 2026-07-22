@@ -14,7 +14,6 @@ const SORT_STORAGE_KEY = 'stiq_sort_mode';
 import {
   Alert,
   Animated,
-  BackHandler,
   Easing,
   FlatList,
   InteractionManager,
@@ -39,6 +38,7 @@ import {useScrollChrome} from '../../ui/useScrollChrome';
 import {useLazyModalMount} from '../../ui/useLazyModalMount';
 import {TabLayer} from '../../ui/TabLayer';
 import {SubScreen, subScreenEntering} from '../../ui/SubScreen';
+import {BACK_PRIORITY, useBackAction} from '../../ui/back';
 import {Press} from '../../ui/Press';
 import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
@@ -57,7 +57,8 @@ import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
-import {dockDefaultTab} from '../dockPrefs';
+import {useTabSwipe} from '../../ui/useTabSwipe';
+import {dockDefaultTab, setDockDefaultTab} from '../dockPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET, resolveReactionPalette} from '../../channels/spaceRules';
@@ -145,6 +146,19 @@ import {DEFAULT_PREFS, type NotificationPrefs} from '../../notifications/prefs';
 
 type Tab = 'feed' | 'channels' | 'log';
 
+/**
+ * The dock's fixed left→right order — Current · Spaces · Updates — and, because the dock row IS the
+ * mental model of the app's top level, the axis a sideways swipe across the stage travels along.
+ * One source of truth: the dock renders these in order and never reshuffles them, and the swipe
+ * steps between neighbours here. (Routing keys, not labels — see the dock's `items` below.)
+ */
+const TAB_ORDER = ['feed', 'channels', 'log'] as const satisfies readonly Tab[];
+
+/** How far (px) the incoming stage slides on a SWIPE before settling. Short on purpose: a full-width
+ *  slide would need the real screen width and reads as a heavy page turn, while this much travel is
+ *  enough to say "you moved that way" under the crossfade. */
+const STAGE_SLIDE = 48;
+
 // ── Generic nav-origin stack (back always means "back") ─────────────────────────
 // Replaces the old single-purpose logReturnRef / profileReturnRef: ANY surface that navigates AWAY
 // from where the reader was (notifications → post, profile → DM, a Log pick → channel/group, a
@@ -156,16 +170,28 @@ type Tab = 'feed' | 'channels' | 'log';
 // Named `NavDestination` rather than `NavTarget` — `NavTarget` is already imported above from
 // notifications.ts for a differently-shaped (notification-routing) purpose, and the name collision
 // would either shadow that import or need it renamed at every notification call site.
+//
+// `tabRoot` is the one origin that is a TAB rather than a surface: it is pushed when a navigation
+// crosses tabs from a bare root (an embed card tapped in the Current feed that lands in a Spaces
+// channel, a Log pick, a notification). Without it, closing the destination left the reader stranded
+// on a tab they never chose. Restoring it is also where back's hardest rule is enforced — see the
+// `tabRoot` case in restoreNavOrigin: BACK is allowed AT MOST ONE tab hop, ever. Once it lands you
+// on a bare tab root, the next press leaves the app; it never chains tab → tab → tab.
 type NavOrigin =
   | {kind: 'notifications'}
   | {kind: 'profile'; pubkey: string; tab: Tab}
   | {kind: 'modConsole'}
-  | {kind: 'logHearth'; ref: string}
+  | {kind: 'tabRoot'; tab: Tab}
   | {kind: 'logPost'; info: LogPostOpenInfo; entryKey: string | null}
   | {kind: 'group'; groupId: string}
   | {kind: 'channel'; channelId: string}
   | {kind: 'post'; postId: string}
-  | {kind: 'dm'; peer: string}
+  // `tab` is OPTIONAL here, unlike on `profile`, because the DM overlay floats over any tab: most
+  // pushes (a profile's Message button, a notification) open it without changing tabs, and those
+  // must not force one on the way back. It is set only where the navigation AWAY from the DM
+  // crossed tabs — otherwise closing the restored DM drops the reader on the destination's tab
+  // rather than the one they started on, which is the same stranding `tabRoot` exists to prevent.
+  | {kind: 'dm'; peer: string; tab?: Tab}
   | {kind: 'event'; coordinate: string};
 
 type NavDestination =
@@ -936,7 +962,7 @@ export function MainScreen({
   // The channel/group-opened-from-a-Log-pick and profile-opened-from-a-drill-in return points used
   // to be tracked here by two single-purpose refs (logReturnRef / profileReturnRef). Both are now
   // just entries on the generic nav-origin stack (see navStackRef near openEmbedTarget) — a
-  // {kind:'logHearth'}/{kind:'profile'} origin pushed at the same arm sites, popped+restored by the
+  // {kind:'tabRoot'}/{kind:'profile'} origin pushed at the same arm sites, popped+restored by the
   // same closeOpenChannelView/closeOpenGroupView/closeOpenPostView/closeProfileView helpers below.
   /** Whether the moderator console (reports queue + bans) is open — moderators only. */
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
@@ -1300,8 +1326,16 @@ export function MainScreen({
       case 'modConsole':
         setModConsoleOpen(true);
         break;
-      case 'logHearth':
-        setTab('log');
+      // Contract rule 3, and the ONLY place it is enforced: BACK gets AT MOST ONE tab hop. We are
+      // landing the reader on a bare tab root, so everything still queued behind this entry is a
+      // return point they navigated PAST, not one they can navigate back OUT of — clearing the stack
+      // guarantees the very next BACK falls through to the OS default and backgrounds the app rather
+      // than hopping to a third tab. (Equivalent to what the stack-GC effect below would do on the
+      // next render, since none of those targets are on screen once we are at a root — but stated
+      // here, where the rule lives, instead of left to a side effect.)
+      case 'tabRoot':
+        setTab(origin.tab);
+        navStackRef.current = [];
         break;
       case 'logPost':
         setLogPostInfo(origin.info);
@@ -1325,6 +1359,7 @@ export function MainScreen({
         break;
       }
       case 'dm':
+        if (origin.tab) setTab(origin.tab);
         setOpenPeer(origin.peer);
         break;
       case 'event':
@@ -1369,16 +1404,31 @@ export function MainScreen({
     // stale non-null value left over from a tab the user has since navigated away from (e.g. the
     // Feed dock press doesn't clear openChannelId), which would otherwise be mistaken for "still
     // open". DM peer is NOT tab-gated: a DM can be the open surface on any tab (see the onSubScreen
-    // fix below). No open surface at all → origin stays null → no push (the in-tab case, where
-    // closing the destination already lands back in the right place with no restore needed).
+    // fix below). No open surface at all → the reader is on a bare tab root, so there is nothing to
+    // reopen — but if the tap is about to CROSS TABS there is still somewhere to come back to: the
+    // tab itself. That is the `tabRoot` fallback below, and without it a card tapped on the Current
+    // feed that lands in a Spaces channel stranded the reader on Spaces when they closed it (BACK
+    // had no return point and simply fell through to "leave the app"). Same tab + nothing open needs
+    // no push at all: closing the destination already lands back in the right place.
     const origin: NavOrigin | null =
       navTabRef.current === 'feed' && navOpenPostRef.current ? {kind: 'post', postId: navOpenPostRef.current.id} :
       navTabRef.current === 'channels' && navOpenChannelIdRef.current ? {kind: 'channel', channelId: navOpenChannelIdRef.current} :
       navTabRef.current === 'channels' && navOpenGroupIdRef.current ? {kind: 'group', groupId: navOpenGroupIdRef.current} :
       navOpenPeerRef.current ? {kind: 'dm', peer: navOpenPeerRef.current} :
       null;
-    const pushIfOrigin = (target: NavDestination): void => {
-      if (origin) pushNavOriginRef.current(origin, target);
+    /** `destTab` is the tab this navigation lands on — omit it for destinations that change no tab
+     *  (the event detail is a Modal over whatever is showing), since then there is no hop to undo. */
+    const pushIfOrigin = (target: NavDestination, destTab?: Tab): void => {
+      const from = navTabRef.current;
+      const crossesTabs = !!destTab && destTab !== from;
+      // A DM floats over any tab, so a dm origin only learns which tab to come back to here, where
+      // we know the trip crossed one. Every other origin either carries its tab already (profile) or
+      // implies it (post → Current, channel/group → Spaces).
+      const withTab: NavOrigin | null =
+        origin && origin.kind === 'dm' && crossesTabs ? {...origin, tab: from} : origin;
+      const effective: NavOrigin | null =
+        withTab ?? (crossesTabs ? {kind: 'tabRoot', tab: from} : null);
+      if (effective) pushNavOriginRef.current(effective, target);
     };
 
     // Self-contained `stiq:draft:…` (unpublished writing) and `stiq:msg:…` (a decrypted snapshot of a
@@ -1420,7 +1470,7 @@ export function MainScreen({
       if (spaceRef.kind === 30311) {
         // Public channel: coordinate === Channel.id. Joinable by anyone, no key required.
         const known = channels.find(c => c.id === spaceRef.coordinate);
-        pushIfOrigin({kind: 'channel', channelId: spaceRef.coordinate});
+        pushIfOrigin({kind: 'channel', channelId: spaceRef.coordinate}, 'channels');
         setTab('channels');
         setOpenGroupId(null);
         setChannelDetailOpen(false);
@@ -1445,7 +1495,7 @@ export function MainScreen({
       // Private group (kind 39000): identifier is the group's h/d id.
       const isMember = groups.some(g => g.id === spaceRef.identifier);
       if (isMember) {
-        pushIfOrigin({kind: 'group', groupId: spaceRef.identifier});
+        pushIfOrigin({kind: 'group', groupId: spaceRef.identifier}, 'channels');
         setTab('channels');
         setOpenChannelId(null);
         setChannelDetailOpen(false);
@@ -1472,7 +1522,7 @@ export function MainScreen({
     for (const ch of channels) {
       const msg = onGetChannelMessages(ch.id).find(m => m.id === id);
       if (msg) {
-        pushIfOrigin({kind: 'channelPost', postId: id});
+        pushIfOrigin({kind: 'channelPost', postId: id}, 'channels');
         setTab('channels');
         setOpenGroupId(null);
         setChannelDetailOpen(false);
@@ -1486,7 +1536,7 @@ export function MainScreen({
     for (const g of groups) {
       const msgs = onGetGroupMessages?.(g.id);
       if (msgs?.some(m => m.id === id)) {
-        pushIfOrigin({kind: 'group', groupId: g.id});
+        pushIfOrigin({kind: 'group', groupId: g.id}, 'channels');
         setTab('channels');
         setOpenChannelId(null);
         setChannelDetailOpen(false);
@@ -1499,7 +1549,7 @@ export function MainScreen({
     // keyed (see channels.ts), so a direct id match opens that channel.
     const asChannel = channels.find(c => c.id === id);
     if (asChannel) {
-      pushIfOrigin({kind: 'channel', channelId: asChannel.id});
+      pushIfOrigin({kind: 'channel', channelId: asChannel.id}, 'channels');
       setTab('channels');
       setOpenGroupId(null);
       setChannelDetailOpen(false);
@@ -2156,7 +2206,7 @@ export function MainScreen({
             // switch tabs or the tap sets openChannelId against nothing on screen (a dead tap).
             // Remember this hearth pick as the nav-origin (FIX 1) so closing the channel returns to
             // the Log tab instead of stranding the reader on the Channels tab.
-            pushNavOrigin({kind: 'logHearth', ref}, {kind: 'channel', channelId: ref});
+            pushNavOrigin({kind: 'tabRoot', tab: 'log'}, {kind: 'channel', channelId: ref});
             setTab('channels');
             setOpenChannelId(ref);
           } else if (type === 'user') {
@@ -2165,7 +2215,7 @@ export function MainScreen({
             if (onGetProfile) setOpenProfile(onGetProfile(ref));
           } else if (groups.some(g => g.id === ref)) {
             // A joined group renders under the Channels tab — switch or it's a dead tap.
-            pushNavOrigin({kind: 'logHearth', ref}, {kind: 'group', groupId: ref});
+            pushNavOrigin({kind: 'tabRoot', tab: 'log'}, {kind: 'group', groupId: ref});
             setTab('channels');
             setOpenGroupId(ref);
           } else {
@@ -2403,34 +2453,110 @@ export function MainScreen({
   // node graph, so the fade wraps ALL THREE tabs uniformly — device checklist item: search-over-feed
   // + tab switching must not hang (fallback if it ever does: drop stageAnim from the stage and fades
   // die, nothing else).
-  // The fade is ARMED only by the dock's own handlers: it is a dock-gesture affordance, not a
-  // property of `tab` changing. Programmatic tab jumps — a channel/group pick on the Updates
-  // hearth, an embed card, a profile drill-in, a nav-origin restore on close, hardware back —
-  // must land INSTANTLY: fading there blanks the app for 260 ms and (worse) lets the target tab's
-  // bare list show through while the destination sub-screen mounts over it, which reads as a
-  // flicker through a wrong screen. Sub-screen opens/closes inside a tab never touch the stage
+  // The fade is ARMED only by a deliberate NAV GESTURE — a dock press or a stage swipe. It is a
+  // gesture affordance, not a property of `tab` changing. Programmatic tab jumps — a channel/group
+  // pick on the Updates hearth, an embed card, a profile drill-in, a nav-origin restore on close,
+  // hardware back — must land INSTANTLY: fading there blanks the app for 260 ms and (worse) lets the
+  // target tab's bare list show through while the destination sub-screen mounts over it, which reads
+  // as a flicker through a wrong screen. Sub-screen opens/closes inside a tab never touch the stage
   // either (they animate themselves via SubScreen). Under jest the reanimated mock applies
   // withTiming's final value synchronously, so no timer can outlive a unit test.
+  //
+  // A SWIPE additionally arms a direction, and the incoming stage slides in from the side the finger
+  // swept away — the short travel that tells the reader which way along the row they just moved. A
+  // dock press has no direction (you can jump two tabs at once) and stays the plain crossfade.
   const stageOpacity = useSharedValue(1);
+  const stageShift = useSharedValue(0);
   const stageFadeArmedRef = useRef(false);
+  const stageSlideRef = useRef<-1 | 0 | 1>(0);
   useLayoutEffect(() => {
     if (!stageFadeArmedRef.current) return;
     stageFadeArmedRef.current = false;
+    const dir = stageSlideRef.current;
+    stageSlideRef.current = 0;
+    const curve = {duration: 260, easing: ReEasing.out(ReEasing.quad)};
     stageOpacity.value = 0;
-    stageOpacity.value = withTiming(1, {duration: 260, easing: ReEasing.out(ReEasing.quad)});
-  }, [tab, stageOpacity]);
-  const stageAnim = useAnimatedStyle(() => ({opacity: stageOpacity.value}));
+    stageOpacity.value = withTiming(1, curve);
+    if (dir !== 0) {
+      stageShift.value = dir * STAGE_SLIDE;
+      stageShift.value = withTiming(0, curve);
+    }
+  }, [tab, stageOpacity, stageShift]);
+  const stageAnim = useAnimatedStyle(() => ({
+    opacity: stageOpacity.value,
+    transform: [{translateX: stageShift.value}],
+  }));
+
+  // ── Top-level tab selection (dock press · stage swipe) ────────────────────────
+  // ONE handler behind both gestures so what navigation DOES can never drift between them: clear the
+  // nav-origin stack (FIX 1 — a top-level nav is not a "back", so no later back press may restore a
+  // return point from before it), drop any live search, then switch and reset that tab's sub-state
+  // exactly as the old top tab bar did. `direction` only decorates the transition (see stageSlideRef
+  // above). Arming happens ONLY when the tab really changes — arming on a re-press would leave a
+  // stale flag for the NEXT, possibly programmatic, tab change to wrongly consume as a fade.
+  const selectTab = useCallback(
+    (next: Tab, direction: -1 | 0 | 1): void => {
+      navStackRef.current = [];
+      cancelSearch();
+      if (next !== tab) {
+        stageFadeArmedRef.current = true;
+        stageSlideRef.current = direction;
+      }
+      setTab(next);
+      if (next === 'feed') setOpenPost(null);
+      if (next === 'channels') {
+        setOpenChannelId(null);
+        setChannelDetailOpen(false);
+        setShowCreateChannel(false);
+        setShowNewMessage(false);
+        setOpenGroupId(null);
+      }
+    },
+    [tab, cancelSearch],
+  );
+
+  // A sideways flick across the stage steps one tab along TAB_ORDER. Deliberately NON-wrapping:
+  // swiping past either end does nothing, so the row's two edges stay felt rather than looping the
+  // reader around to the far side. Disabled while anything opaque covers the stage.
+  const tabSwipeHandlers = useTabSwipe({
+    enabled: !tabsCovered,
+    onSwipe: direction => {
+      const next = TAB_ORDER[TAB_ORDER.indexOf(tab) + direction];
+      if (next) selectTab(next, direction);
+    },
+  });
+
+  // Whichever tab the member is on IS the launch default: record EVERY change — dock press, swipe
+  // or programmatic jump alike — so leaving the app and coming back lands them where they left off.
+  // (dockPrefs no-ops when the value is unchanged, so the mount-time pass never writes.)
+  useEffect(() => {
+    setDockDefaultTab(tab);
+  }, [tab]);
 
   // ── Android hardware BACK ────────────────────────────────────────────────────
-  // One app-level listener closes the INNERMOST open overlay (deepest first) and returns true to
-  // swallow the press, mirroring each sub-screen's on-screen back button. Only the plain-View overlays
-  // MainScreen manages are handled here: native <Modal>s (Settings, KeyBackup, Composer, Drafts,
-  // TimeFrame, ModeratorConsole, the detail action-sheet / history dialog, channel detail) register
-  // their OWN hardware-back handler while visible and consume the press before this one runs, so they
-  // are intentionally absent. Overlays that render ABOVE the base tab body are checked first; search is
-  // a mode embedded in the base view, so it closes just before the view it filters. When nothing is
-  // open we return false and the OS default runs (the app backgrounds). The closure is rebuilt every
-  // render and reached through a ref, so the listener registers exactly once yet never goes stale.
+  // MainScreen's own level of the app-wide back contract (ui/back.tsx): ONE action registered at
+  // BACK_PRIORITY.root — the fallback that peels whichever plain-View overlay MainScreen itself owns,
+  // deepest first, mirroring each sub-screen's on-screen back button. Surfaces with internal pages of
+  // their own (GroupView's Manage/Add-people, the events organizer, the browser) register their own
+  // higher-priority actions next to the buttons they mirror, so those are peeled before this runs.
+  // Overlays that render ABOVE the base tab body are checked first; search is a mode embedded in the
+  // base view, so it closes just before the view it filters.
+  //
+  // Deliberately absent: every surface hosted in a native <Modal> (notifications, the community log
+  // and its detail sheet, the log full-post view, channel detail, settings, composer, drafts, the
+  // moderator console, the action-sheet / history dialogs, …). On Android a Modal is a separate
+  // Dialog WINDOW: it consumes the back key itself and calls its own onRequestClose, so the
+  // Activity's onBackPressed — and therefore every BackHandler listener — never fires while one is
+  // up. Branches for `notifOpen` / `logPostInfo` / `openLogEntryKey` / `communityLogOpen` /
+  // `channelDetailOpen` used to sit in this ladder and could never run. Each of those surfaces
+  // expresses its back behaviour in its own onRequestClose, which is also the ONLY place that can
+  // (NotificationsScreen's pane-aware `goBack` is the model to copy).
+  //
+  // Nothing consumed → we return false, RN runs the default, and MainActivity.kt's
+  // invokeDefaultOnBackPressed override BACKGROUNDS the app (moveTaskToBack) instead of finishing it
+  // — finishing would unmount React and tear the Tor daemon down. That is contract rule 4: on a bare
+  // tab root, BACK leaves the app. Rule 3 (at most one tab hop, ever) is enforced upstream by the
+  // nav-origin stack's `tabRoot` case in restoreNavOrigin.
   // closeOpenChannelView / closeOpenChannelPostView / closeOpenGroupView / closeOpenPostView /
   // closeOpenPeerView / closeProfileView are declared earlier (right after openEmbedTarget) — ahead
   // of messagesContent/logContent/profileContent above, which call them. Used by BOTH close paths
@@ -2472,33 +2598,18 @@ export function MainScreen({
   }, [tab, openChannelId, openGroupId, openPost, openPeer, openProfile, notifOpen, openEventCoord]);
 
   const closeInnermostOverlay = (): boolean => {
-    if (notifOpen) { setNotifOpen(false); return true; }
     if (openProfile !== null) { closeProfileView(); return true; }
-    // The log full-post view + detail sheet are Modals — normally they consume BACK themselves
-    // via onRequestClose — but keep the one-level-per-press ordering here too as a net, so a
-    // platform that routes BACK to JS first still peels the stack innermost-first.
-    if (tab === 'log' && logPostInfo !== null) { setLogPostInfo(null); return true; }
-    if (tab === 'log' && openLogEntryKey !== null) { setOpenLogEntryKey(null); return true; }
-    if (tab === 'log' && communityLogOpen) { setCommunityLogOpen(false); return true; }
     if (openPeer !== null) { closeOpenPeerView(); return true; }
     if (tab === 'channels' && openChannelPostId !== null) { closeOpenChannelPostView(); return true; }
     if (tab === 'feed' && openPost !== null) { closeOpenPostView(); return true; }
     if (searchActive) { cancelSearch(); return true; }
-    // The channel-detail sheet sits OVER the channel: peel it alone first, so BACK returns to the
-    // channel instead of skipping past it (Phase 3.6 — this branch was missing entirely).
-    if (tab === 'channels' && channelDetailOpen) { setChannelDetailOpen(false); return true; }
     if (tab === 'channels' && openChannelId !== null) { closeOpenChannelView(); return true; }
     if (tab === 'channels' && openGroupId !== null) { closeOpenGroupView(); return true; }
-    if (tab === 'channels' && showNewMessage) { setShowNewMessage(false); return true; }
-    if (tab === 'channels' && showCreateChannel) { setShowCreateChannel(false); return true; }
     return false;
   };
-  const closeInnermostOverlayRef = useRef(closeInnermostOverlay);
-  closeInnermostOverlayRef.current = closeInnermostOverlay;
-  useEffect(() => {
-    const sub = BackHandler.addEventListener('hardwareBackPress', () => closeInnermostOverlayRef.current());
-    return () => sub.remove();
-  }, []);
+  // The create/new-message sub-screens are NOT in the ladder: they are forms, so they own their back
+  // at BACK_PRIORITY.host next to their own Cancel buttons, where the discard confirm lives too.
+  useBackAction(closeInnermostOverlay, {priority: BACK_PRIORITY.root});
 
   // Route a notification tap to its target surface — reuses the exact same primitives every other
   // entry point into these surfaces already uses (draft-resume above, ⋯ "view post" in the mod
@@ -2556,6 +2667,14 @@ export function MainScreen({
     }
   };
 
+  /** Which tab {@link navigateToNotification} lands on, or undefined for the targets that change no
+   *  tab (an event reminder opens a Modal over whatever is showing; a draft-access queue likewise).
+   *  Kept adjacent to that function so the two are edited together. */
+  const notifTargetTab = (t: NavTarget): Tab | undefined =>
+    t.kind === 'event' || t.kind === 'draft_requests' ? undefined :
+    t.kind === 'channel' || t.kind === 'group_requests' ? 'channels' :
+    'feed';
+
   // FIX 1: the notifications module's own `NavTarget` (imported above) into a `NavDestination` for
   // the nav-origin stack — same three shapes navigateToNotification itself switches on, just
   // re-keyed onto the generic destination shape (its 'channel' + channelType:'group' maps to the
@@ -2573,8 +2692,15 @@ export function MainScreen({
   // Cold-start / background taps arrive as a pendingNav prop (App.tsx routes notifee's
   // getInitialNotification / event streams here after runtime hydration) — apply it once, then
   // signal it's been consumed so it isn't re-applied on the next render.
+  // Unlike an in-app row tap (which pushes a {kind:'notifications'} origin so BACK reopens the
+  // center), a tap from OUTSIDE the app has no center to return to — the app was not open. Record
+  // the tab it was showing when the tap landed, so BACK gets the reader off a tab they never chose
+  // and back onto their own; the next press then leaves, per contract rule 3.
   useEffect(() => {
     if (pendingNav) {
+      const from = navTabRef.current;
+      const dest = notifTargetTab(pendingNav);
+      if (dest && dest !== from) pushNavOrigin({kind: 'tabRoot', tab: from}, notifTargetToDestination(pendingNav));
       navigateToNotification(pendingNav);
       onPendingNavHandled?.();
     }
@@ -2924,7 +3050,14 @@ export function MainScreen({
           sub-screens render as opaque absolute overlays ABOVE their tab's layer (SubScreen /
           threadOverlay / dmOverlay / profileOverlay), so the list beneath stays laid out — the
           feed already worked this way for the thread overlay; now every surface does. */}
-      <Reanimated.View testID="tab-stage" style={[styles.flex, stageAnim]} pointerEvents="box-none">
+      {/* The stage carries the tab-swipe responder. It claims only clearly-horizontal drags, and
+          only in the bubbling phase, so the lists beneath keep scrolling and the horizontal chip
+          rails inside each tab keep scrubbing (see ui/useTabSwipe.ts). */}
+      <Reanimated.View
+        testID="tab-stage"
+        style={[styles.flex, stageAnim]}
+        pointerEvents="box-none"
+        {...tabSwipeHandlers}>
       {/* ── Feed tab ── */}
       <TabLayer active={tab === 'feed'} covered={tabsCovered} testID="tab-layer-feed">
         {/* Feed list stays fully mounted AND laid out while a thread is open (the thread renders as
@@ -4121,17 +4254,15 @@ export function MainScreen({
           `onSubScreen` is true, i.e. when the dock is hidden, so there is no z-order conflict. */}
       {!onSubScreen && (
         <BottomDock
-          items={[
-            // FIX 1: a dock press is a fresh top-level navigation, not a "back" — clear the whole
-            // nav-origin stack so a later back press never restores a return point from wherever
-            // the reader was before this tap.
-            // Each handler arms the stage crossfade ONLY when it actually switches tabs — arming on
-            // a re-press of the active tab would leave a stale armed flag that the NEXT (possibly
-            // programmatic) tab change would wrongly consume as a fade.
-            {key: 'feed', label: 'Current', active: tab === 'feed', onPress: () => { navStackRef.current = []; cancelSearch(); if (tab !== 'feed') stageFadeArmedRef.current = true; setTab('feed'); setOpenPost(null); }},
-            {key: 'channels', label: 'Spaces', active: tab === 'channels', onPress: () => { navStackRef.current = []; cancelSearch(); if (tab !== 'channels') stageFadeArmedRef.current = true; setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
-            {key: 'log', label: 'Updates', active: tab === 'log', onPress: () => { navStackRef.current = []; cancelSearch(); if (tab !== 'log') stageFadeArmedRef.current = true; setTab('log'); }},
-          ]}
+          // Built straight off TAB_ORDER so the row's order is the swipe's order, always. The dock
+          // renders them exactly like this, left to right, with no reshuffling on selection; a press
+          // is a directionless jump (it can cross two tabs at once), hence direction 0.
+          items={TAB_ORDER.map(key => ({
+            key,
+            label: key === 'feed' ? 'Current' : key === 'channels' ? 'Spaces' : 'Updates',
+            active: tab === key,
+            onPress: () => selectTab(key, 0),
+          }))}
           // The feed's return-to-top control lives IN the dock row now (the ↑ bubble mirroring the
           // ≡ bubble). Other tabs pass nothing; sub-screens keep their own standalone JumpButtons
           // (the dock — and so this bubble — is hidden there anyway).

@@ -6,9 +6,13 @@
  * show. This evolves the earlier fluid-bubble dock (a ≡ circle that sprang open a pill) per user
  * direction: drop the toggle, keep the pill always on, centred.
  *
- *  - The ACTIVE tab always sits in the CENTRE slot, flanked by the other tabs in their given order.
- *  - Tapping a tab switches to it AND persists it as the user's default (dockPrefs — the app opens
- *    on it next launch). This tap mechanic is unchanged from the earlier bubble dock.
+ *  - The tabs render in the FIXED order they are given (Current · Spaces · Updates) and never move.
+ *    Earlier versions rotated the active tab into the centre slot; a nav bar whose items shuffle
+ *    under the thumb costs the reader their spatial memory of where each destination lives, so the
+ *    row is now static and "you are here" is carried purely by the active chip's highlight.
+ *  - Tapping a tab switches to it. Persisting the choice as the launch default is the SCREEN's job
+ *    (MainScreen writes dockPrefs on every tab change — dock press, stage swipe or a programmatic
+ *    jump alike), so this component stays presentational.
  *  - The pill keeps the dark surface + faint identity aurora treatment (the Log hearth's
  *    blue/violet/pink radial washes at low opacity) with the light hairline + lifted shadow.
  *  - Optional `jump` slot: a matching ↑ bubble pinned to the row's RIGHT edge (the feed's
@@ -29,7 +33,6 @@ import {Animated, Easing, StyleSheet, Text, View} from 'react-native';
 import {Press} from './Press';
 import Svg, {Defs, RadialGradient, Rect, Stop} from 'react-native-svg';
 import {colors, radius, weight, DENSE_MAX_FONT_SCALE} from './theme';
-import {setDockDefaultTab, type DockTab} from '../app/dockPrefs';
 
 /** The dock's bottom offset inside the root SafeAreaView — lifted well off the bottom edge so the
  *  pill sits inside the natural thumb arc rather than down in the gesture-bar zone. */
@@ -90,9 +93,6 @@ function AuroraWash({idPrefix}: {idPrefix: string}): React.JSX.Element {
   );
 }
 
-const isDockTab = (key: string): key is DockTab =>
-  key === 'feed' || key === 'channels' || key === 'log';
-
 export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: DockJump}): React.JSX.Element {
   // The ↑ bubble follows the mount-before-show / animate-then-unmount discipline so it never pops
   // while the reader scrolls past the show threshold.
@@ -116,13 +116,6 @@ export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: Do
     return () => jumpAnim.stopAnimation();
   }, [jumpVisible, jumpAnim]);
 
-  // The ACTIVE tab sits in the CENTRE slot of the pill; the other tabs keep their given order and
-  // flank it (for the 3-tab row: one to its left, one to its right). Stable — no churn while active
-  // doesn't change.
-  const inactive = items.filter(i => !i.active);
-  const mid = Math.floor(items.length / 2);
-  const ordered = [...inactive.slice(0, mid), ...items.filter(i => i.active), ...inactive.slice(mid)];
-
   return (
     // Full-width strip pinned to the bottom; `box-none` keeps it transparent to touches everywhere
     // except the pill/↑ bubble, so content still scrolls through the empty space beside the dock.
@@ -130,13 +123,11 @@ export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: Do
     <View style={s.wrap} pointerEvents="box-none">
       <View style={s.dock} accessibilityRole="tablist">
         <AuroraWash idPrefix="stiqDockAu" />
-        {ordered.map(it => (
+        {/* Fixed order — the row is rendered exactly as given and never reshuffles on selection. */}
+        {items.map(it => (
           <Press
             key={it.key}
-            onPress={() => {
-              it.onPress();
-              if (isDockTab(it.key)) void setDockDefaultTab(it.key);
-            }}
+            onPress={it.onPress}
             // The pill is deliberately compact; generous invisible hit-slop keeps every item an
             // easy thumb target without bloating the visual size.
             hitSlop={{top: 12, bottom: 12, left: 4, right: 4}}
@@ -255,8 +246,8 @@ const s = StyleSheet.create({
   // The aurora layer: absolutely fills its container and clips itself to the rounded shape. A large
   // radius clips correctly for both the pill and the circle (the circle's own radius is smaller).
   auroraFill: {...StyleSheet.absoluteFillObject, borderRadius: radius.pill, overflow: 'hidden'},
-  // Every tab gets an identical fixed footprint so the pill stays symmetrical no matter which tab is
-  // reordered into the centre slot. The fixed width (not intrinsic text width) supplies the spacing,
+  // Every tab gets an identical fixed footprint so the pill stays symmetrical and its total width
+  // never changes as the selection moves. The fixed width (not intrinsic text width) supplies the spacing,
   // so paddingHorizontal is trimmed right down and the centred label floats in an equal-width chip.
   // Sized to fit the longest label (~7 chars at 13.5px) while keeping the 3-tab pill compact enough
   // to still clear the right-pinned ↑ bubble on a 360dp screen.

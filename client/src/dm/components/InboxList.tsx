@@ -5,6 +5,7 @@
 import React, {useState} from 'react';
 import {FlatList, Modal, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
+import {useBackDismiss} from '../../ui/back';
 import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -37,6 +38,18 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
     setNpubDraft('');
     setNewPeerModal(false);
   };
+  // This dialog had NO onRequestClose, which on Android makes BACK a dead key inside it — the one
+  // modal in the app where the system's own navigation gesture did nothing at all. Cancel and BACK
+  // are now the same function, and a pasted-but-unsent key asks before it is thrown away (a pasted
+  // npub is genuinely tedious to reproduce). See ui/back.tsx.
+  const dismiss = useBackDismiss(
+    npubDraft.trim().length > 0,
+    () => {
+      setNpubDraft('');
+      setNewPeerModal(false);
+    },
+    {title: 'Discard this key?', discardLabel: 'Discard'},
+  );
 
   return (
     <View style={s.root}>
@@ -84,7 +97,12 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
       )}
 
       {/* New conversation modal */}
-      <Modal visible={newPeerModal} animationType="slide" transparent presentationStyle="overFullScreen">
+      <Modal
+        visible={newPeerModal}
+        animationType="slide"
+        transparent
+        presentationStyle="overFullScreen"
+        onRequestClose={dismiss}>
         <View style={s.modalOverlay}>
           <View style={s.modalCard}>
             <Text style={s.modalTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>New conversation</Text>
@@ -98,7 +116,7 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
               autoCorrect={false}
             />
             <View style={s.modalActions}>
-              <Press style={s.modalCancel} onPress={() => setNewPeerModal(false)}>
+              <Press style={s.modalCancel} onPress={dismiss}>
                 <Text style={s.modalCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
               </Press>
               <Press style={s.modalConfirm} onPress={startNew}>

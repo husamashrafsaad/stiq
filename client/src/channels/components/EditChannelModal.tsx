@@ -8,13 +8,14 @@
  * `group` variant). The `channel` variant drops those, since a public NIP-53 channel has no
  * membership model. This is the "+/- the feature differences" the two share.
  */
-import React, {useState} from 'react';
+import React, {useRef, useState} from 'react';
 import {Modal, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {ReactionSlots} from './ReactionPicker';
 import {gradientFromSeed, type GradientSpec} from '../../media/gradient';
+import {useBackDismiss} from '../../ui/back';
 import {colors, space, radius, type as typeScale, weight} from '../../ui/theme';
 
 /** The values handed back on Save. Callers pick the fields that apply to their channel kind. */
@@ -75,6 +76,23 @@ export function EditChannelModal({
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
+  // Dirty == anything the admin actually changed, compared against what the sheet opened with.
+  // BACK, the Cancel button and a tap on the scrim are all the same dismiss, so edits can only be
+  // lost after an explicit answer (ui/back.tsx contract rule 5).
+  //
+  // The gradient is compared BY VALUE, not by identity: when the space has no gradient of its own
+  // the field seeds from gradientFromSeed(), which returns a fresh (equal but distinct) object on
+  // every call — an identity check would report "dirty" the instant the sheet opened.
+  const pristineGrad = useRef(JSON.stringify(initial.gradient ?? gradientFromSeed(initial.seed))).current;
+  const dirty =
+    name !== initial.name ||
+    about !== (initial.about ?? '') ||
+    JSON.stringify(grad) !== pristineGrad ||
+    reactions.join(',') !== (initial.reactions ?? []).join(',');
+  const dismiss = useBackDismiss(dirty, onClose, {
+    title: `Discard ${noun} changes?`,
+    message: 'Your edits will not be saved.',
+  });
   const save = (): void => {
     if (!name.trim()) return;
     // Type/privacy are immutable after creation — pass initial closed/private straight through.
@@ -90,9 +108,9 @@ export function EditChannelModal({
   };
 
   return (
-    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={dismiss}>
       {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
-      <Press variant="bare" style={s.overlay} onPress={onClose} accessibilityRole="none">
+      <Press variant="bare" style={s.overlay} onPress={dismiss} accessibilityRole="none">
         {/* Inner event-swallowing wrapper — stops a tap on the sheet body from bubbling to the scrim. */}
         <Press variant="bare" style={s.sheet} onPress={e => e.stopPropagation()} accessibilityRole="none">
           <Text style={s.sheetTitle}>Edit {noun}</Text>
@@ -152,7 +170,7 @@ export function EditChannelModal({
           )}
 
           <View style={s.sheetBtns}>
-            <Press style={s.sheetCancel} onPress={onClose}>
+            <Press style={s.sheetCancel} onPress={dismiss}>
               <Text style={s.sheetCancelText}>Cancel</Text>
             </Press>
             <Press style={s.sheetConfirm} onPress={save} accessibilityLabel="save-channel">
