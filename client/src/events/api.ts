@@ -78,6 +78,10 @@ export interface EventsApi {
   cancel(coordinate: string): Promise<void>;
   /** Publish (or republish for an edit); returns the coordinate. */
   publish(draft: EventDraft, opts?: {notifyGoing?: boolean}): Promise<string | null>;
+  /** Republish every event I host — fired when the events management surface opens, so a doc that
+   * silently never landed on the relay (the 2026-07-21 incident) self-heals without waiting for the
+   * next relay reconnect. Fire-and-forget; internally throttled. */
+  republishMine(): void;
 
   // ── Draft/live records (host-local source of truth) ──
   listEntries(): Promise<EventDraftEntry[]>;

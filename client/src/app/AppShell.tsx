@@ -164,6 +164,9 @@ export interface AppShellProps {
   /** Resolve the original post + thread behind a mod-log entry (for the Log's full-post view). */
   onGetLogPost?: (targetId: string) => {item: import('../feed/feed').FeedItem | null; thread: import('../feed/thread').CommentNode[]};
   onGetPostItem?: (id: string) => import('../feed/feed').FeedItem | null;
+  /** The shared attribution resolver (profile/resolveDisplayIdentity.ts), by event id — forwarded
+   *  through to MainScreen's post-detail header / comment / LogPostView attribution. */
+  onResolveIdentity?: (id: string) => {name?: string; gradient?: import('../media/gradient').GradientSpec} | null;
   onModeratePost?: (postId: string, authorPubkey: string, action: 'hide' | 'hideUser') => void;
   /** Block / unblock a DM peer LOCALLY (device-only; nothing published to the relay). */
   onBlockUser?: (pubkey: string) => void;
@@ -488,6 +491,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetModLog={props.onGetModLog}
           onGetLogPost={props.onGetLogPost}
           onGetPostItem={props.onGetPostItem}
+          onResolveIdentity={props.onResolveIdentity}
           onModeratePost={props.onModeratePost}
           onBlockUser={props.onBlockUser}
           onUnblockUser={props.onUnblockUser}

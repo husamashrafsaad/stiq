@@ -183,4 +183,36 @@ describe('runReadUnlock', () => {
     });
     expect(result.ok).toBe(false);
   });
+
+  // 2026-07-22 investigation: while Tor/WS is still connecting, the host's `connect` throws
+  // synchronously (App.tsx's connectForDraw wrapper) rather than ever returning a socket. Proves
+  // that failure is QUEUED (retried across every sub-attempt this call makes) rather than DROPPED —
+  // the request never even reaches the wire, but the call still ends in a typed transient failure
+  // the OUTER caller (AppRuntime.noteLockedEpochs) can act on, not a silent hang or an unhandled throw.
+  it('a connect() that throws (relay socket not live yet) is retried across sub-attempts, not dropped', async () => {
+    const org = organizer();
+    let connectCalls = 0;
+    const connect = (): never => {
+      connectCalls++;
+      throw new Error('draw socket unavailable (relay not connected)');
+    };
+
+    const result = await runReadUnlock({
+      connect,
+      attempts: 3,
+      backoffMs: 1,
+      organizerPubkey: org.pub,
+      token: readToken,
+      epoch: 11,
+      powDifficulty: 0,
+      timeoutMs: 5_000,
+    });
+
+    expect(connectCalls).toBe(3); // every attempt actually tried to open a socket — nothing skipped
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.timedOut).toBe(true); // transient, not fatal — the outer ladder should retry
+      expect(result.error).toContain('could not open a relay connection');
+    }
+  });
 });

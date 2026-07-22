@@ -43,10 +43,6 @@ import {EditChannelModal} from './EditChannelModal';
 import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveMessageEmbed, removeEmbed, nostrLinkForEvent, savedEmbedUri, savedEmbedIsPrivate, toSavedEmbedRow, type SavedEmbed, type SavedEmbedRow} from '../savedEmbeds';
 import {encodeMsgEmbed} from '../msgEmbed';
 
-/** Stable empty reaction-palette — a module constant so it never changes identity across renders
- * (keeps the reaction-tally useMemo dependencies stable). An unconfigured space has NO one-tap
- * palette; real reactions people sent still render via tallyEmojiReactions's off-palette union. */
-const EMPTY_REACTIONS: string[] = [];
 /** Stable empty tally array (mirrors ChannelView) so a message with no reactions doesn't hand
  * MessageItem a fresh `[]` every render — that would defeat its React.memo below. */
 const EMPTY_TALLIES: EmojiTally[] = [];
@@ -57,6 +53,7 @@ import {promotedFeedId} from '../promote';
 import {groupReplyParentId} from '../groups';
 import {tallyEmojiReactions, tallyAllReactions, type EmojiTally} from '../reactions';
 import {ReactionBar} from './ReactionPicker';
+import {resolveReactionPalette} from '../spaceRules';
 import {decodeNameHeader} from '../../profile/displayName';
 import type {CommentNode} from '../../feed/thread';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
@@ -496,7 +493,11 @@ const MessageItem = React.memo(function MessageItem({
     );
   }
 
-  // Group chat: a left/right bubble with a minimal ⋯ (copy link only — no replies).
+  // Group chat: a left/right bubble with a minimal ⋯ — historically copy-link only, no replies.
+  // Surface audit (T4.4): promoteChannelPost accepts ANY GroupKind.Chat message, broadcast or not, so
+  // a plain multi-author chat message is just as promotable as a private-channel broadcast card — the
+  // affordance was simply missing here. Author-only (isMine), hidden once already promoted.
+  const promoted = promotedFeedId(item);
   const copyLink = (): void => {
     Clipboard.setString(nostrLinkForEvent({id: item.id, author: item.pubkey}));
     Alert.alert('Link copied');
@@ -564,6 +565,19 @@ const MessageItem = React.memo(function MessageItem({
       ) : isMine && statusIcon ? (
         <Text style={s.msgStatus}>{statusIcon}</Text>
       ) : null}
+      {promoted && onOpenPromoted && (
+        // Mirrors BroadcastCard's "✦ On the feed" footer for a promoted PLAIN chat message — this
+        // surface has no card frame to accent, so a small tappable row under the bubble carries the
+        // same signal + tap-through to the feed thread (clickability, T4.4).
+        <Pressable
+          style={[s.promotedRow, isMine && s.promotedRowMine]}
+          onPress={() => onOpenPromoted(promoted)}
+          accessibilityLabel={`open-promoted-${item.id}`}>
+          <Text style={s.promotedRowText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+            ✦ On the feed · 💬 {promotedReplyCount ?? 0} · view discussion ›
+          </Text>
+        </Pressable>
+      )}
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
         <Pressable style={s.actionBackdrop} onPress={() => setMenuOpen(false)} />
         <View style={s.actionWrap}>
@@ -573,10 +587,22 @@ const MessageItem = React.memo(function MessageItem({
             </View>
           )}
           <View style={s.actionCard}>
-            <Pressable style={[s.actionRow, s.actionRowLast]} onPress={copyLink} accessibilityLabel={`copy-link-${item.id}`}>
+            <Pressable
+              style={[s.actionRow, !(isMine && onEnableReplies && !promoted) && s.actionRowLast]}
+              onPress={copyLink}
+              accessibilityLabel={`copy-link-${item.id}`}>
               <Text style={s.actionIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔗</Text>
               <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Copy link</Text>
             </Pressable>
+            {isMine && onEnableReplies && !promoted && (
+              <Pressable
+                style={[s.actionRow, s.actionRowLast]}
+                onPress={() => { setMenuOpen(false); onEnableReplies(item); }}
+                accessibilityLabel={`enable-replies-${item.id}`}>
+                <Text style={s.actionIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>💬</Text>
+                <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Turn on replies</Text>
+              </Pressable>
+            )}
           </View>
           <Pressable style={s.actionCancel} onPress={() => setMenuOpen(false)}>
             <Text style={s.actionCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
@@ -666,10 +692,13 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     [messages, channelFeed],
   );
   // Prefer the group's admin-configured reaction set (parsed GroupMeta.reactions); fall back to an
-  // explicit reactionEmojis prop, then no palette at all for a space that never configured one — an
-  // unconfigured space shows no one-tap chips (real reactions still render via the tally's union).
+  // explicit reactionEmojis prop, then — for a space that never configured one — the STANDARD default
+  // palette (resolveReactionPalette, spaceRules.ts) rather than no chips at all. Only matters for a
+  // BROADCAST-type space (channelFeed below): a plain group chat's bubbles react with any emoji via
+  // bubbleTallies instead and never read this. Real reactions people actually sent still render via
+  // tallyEmojiReactions' off-palette union regardless of what the configured/default set is.
   const configuredReactions = props.reactions && props.reactions.length > 0 ? props.reactions : undefined;
-  const reactionEmojis = configuredReactions ?? props.reactionEmojis ?? EMPTY_REACTIONS;
+  const reactionEmojis = resolveReactionPalette(configuredReactions ?? props.reactionEmojis);
   // Comment counts + reaction tallies for the channel-card path, computed once per snapshot (mirrors
   // ChannelView). Cheap no-ops for plain group chats (channelFeed false → BroadcastCard not used).
   const commentCounts = useMemo(() => {
@@ -715,16 +744,19 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     return map;
   }, [channelFeed, messages]);
   // No.3: reply count of each promoted post's feed thread (mirrors the feed post's own count).
+  // NOT gated on channelFeed — promoteChannelPost accepts a plain (non-broadcast) group chat message
+  // just as readily as a broadcast one (surface audit, T4.4), so a promoted PLAIN chat bubble needs
+  // its reply count too, not just the BroadcastCard path.
   const promotedCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    if (channelFeed && getFeedReplyCount) {
+    if (getFeedReplyCount) {
       for (const m of messages) {
         const fid = promotedFeedId(m);
         if (fid) counts.set(m.id, getFeedReplyCount(fid));
       }
     }
     return counts;
-  }, [channelFeed, messages, getFeedReplyCount]);
+  }, [messages, getFeedReplyCount]);
   const memberName = (pk: string): string =>
     pk === currentUserPubkey ? 'You' : (onGetDisplayName?.(pk)?.trim() || short(pk));
   const npubShort = (pk: string): string => shortenNpub(npubFor(pk), {lead: 11, tail: 3});
@@ -1888,6 +1920,11 @@ const s = StyleSheet.create({
   retryLink: {color: colors.accent, fontSize: 11, fontWeight: weight.bold, marginLeft: 10},
   cancelLink: {color: colors.textMuted, fontSize: 11, fontWeight: weight.semibold, marginLeft: 10},
   failReason: {color: colors.textMuted, fontSize: 10, textAlign: 'right', marginTop: 1},
+  // Promoted-chat-bubble tap-through row (T4.4) — the plain-chat mirror of BroadcastCard's "✦ On the
+  // feed" eyebrow/footer, since a bare ChatBubble has no card frame to accent.
+  promotedRow: {alignSelf: 'flex-start', marginTop: 2},
+  promotedRowMine: {alignSelf: 'flex-end'},
+  promotedRowText: {color: colors.accent, fontSize: 11.5, fontWeight: weight.semibold},
   // Reply rows (kept lightweight; the card/bubble visuals come from the shared primitives).
   msgHeader: {flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 8, marginLeft: 2},
   msgTime: {color: colors.textMuted, fontSize: typeScale.micro, marginLeft: 'auto'},

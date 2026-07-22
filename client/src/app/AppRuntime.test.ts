@@ -744,12 +744,12 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
   const orgHex = getPublicKey(orgSK);
   const orgNpub = nip19.npubEncode(orgHex);
 
-  async function enrolledRuntime(store: InMemoryEventStore) {
+  async function enrolledRuntime(store: InMemoryEventStore, autoLockMs = 60_000) {
     const runtime = new AppRuntime({
       secureStorage: new InMemorySecureStorage(),
       store,
       hash: identityHash,
-      autoLockMs: 60_000,
+      autoLockMs,
       organizerNpub: orgNpub,
       publish: async () => ({accepted: true, message: 'ok'}),
     });
@@ -973,7 +973,11 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
   //    multiple macrotasks (instead of rebuilding the whole feed in one synchronous shot) ─────────
   it('chunks the scored item-cache warm across macrotasks and lands an identical, fully-scored feed', async () => {
     const store = new InMemoryEventStore();
-    const runtime = await enrolledRuntime(store);
+    // Idle-lock OFF for this test: the pending-timer waves below fire EVERY pending timer, and the
+    // fixture's 60s autolock is pending from enrollment — firing it locks the app and blanks the
+    // snapshot mid-assert (the failure mode the runAllTimersAsync note below describes). This test
+    // is about chunk-warm equivalence, not lock gating, so it must not arm an idle timer at all.
+    const runtime = await enrolledRuntime(store, Infinity);
 
     // More than one item-warm chunk of posts, each with a single upvote, so the scored pass must
     // span ≥2 chunks and yield a real setTimeout(0) macrotask between them.
@@ -2463,6 +2467,69 @@ describe('AppRuntime publish durability — token-exhaustion compose recovery (F
     runtime.dispose();
   });
 
+  // T-G2 — no-foreground-wait invariant: extends the FIX B suite above with the one assertion it
+  // didn't make explicit — that the durable placeholder renders BEFORE the on-demand draw safety net
+  // (feedSigner's drawNow()) ever settles, so a dry wallet can never make post()'s CALLER wait on a
+  // multi-second Tor round-trip. The composer itself never awaits post() (App.tsx's onSubmit calls it
+  // fire-and-forget) — this pins the underlying guarantee that makes that safe: by the time `post()`
+  // has been called, the write is already visible and durable, with zero microtasks elapsed.
+  it('renders the durable placeholder BEFORE the on-demand draw settles — a dry wallet never makes the caller wait on the draw', async () => {
+    const published: Event[] = [];
+    let releaseDraw!: (drew: boolean) => void;
+    const drawGate = new Promise<boolean>(resolve => {
+      releaseDraw = resolve;
+    });
+    let drawNowCalls = 0;
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store: new InMemoryEventStore(),
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async (e: Event) => {
+        published.push(e);
+        return {accepted: true, message: 'ok'};
+      },
+      // The on-demand draw hangs until the test explicitly releases it — proving whatever happens
+      // BEFORE that release is happening entirely without having waited on the draw.
+      drawTokensNow: async () => {
+        drawNowCalls++;
+        return drawGate;
+      },
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    published.length = 0; // drop the kind-9011 binding-event publish from enrollment itself
+
+    // Call post() and do NOT await it — the on-demand draw is (deliberately) still hanging. If the
+    // write's visibility depended on the draw resolving, NONE of the assertions below could pass yet.
+    const p = runtime.post('instant placeholder, slow draw');
+
+    // Zero microtasks have elapsed here — this is the literal synchronous continuation of the post()
+    // call. The placeholder is ALREADY rendered: renderPlaceholder runs synchronously inside
+    // queuePendingWrite, before the first await in the chain, exactly so a caller never has anything
+    // to wait for.
+    const midFlightSnap = runtime.getSnapshot();
+    const placeholder = midFlightSnap.feed.items.find(i => i.content === 'instant placeholder, slow draw');
+    expect(placeholder).toBeDefined();
+    expect(midFlightSnap.sendStatus.get(placeholder!.id)).toBe('sending');
+    // Zero microtasks elapsed, so feedSigner cannot possibly have reached its drawNow() call yet
+    // either (that's several awaits deeper — mintMediaBlobs, the silo guard, signPendingEvent) — the
+    // placeholder above is rendered strictly BEFORE any draw is even attempted, not merely before it
+    // resolves.
+    expect(drawNowCalls).toBe(0);
+
+    releaseDraw(false); // let the draw fail (offline/organizer cap) — post() keeps its existing contract
+    await expect(p).rejects.toThrow(BlindTokensExhausted);
+    expect(drawNowCalls).toBe(1); // exactly one on-demand draw for this one write, never re-entrant
+
+    // Still durably queued (T0.1's contract), not lost — the invariant under test doesn't relax that.
+    const failedSnap = runtime.getSnapshot();
+    expect(failedSnap.sendStatus.get(placeholder!.id)).toBe('failed');
+
+    runtime.dispose();
+  });
+
   it('a single Retry after a token-exhausted compose publishes the post ONCE — the on-demand draw must not re-entrantly double-sign it (hardening: retry double-post/double-spend)', async () => {
     const published: Event[] = [];
     let runtime!: AppRuntime;
@@ -3117,6 +3184,152 @@ describe("learnNameFrom — a sealed post's identity header is never parsed from
     setContentEpochKey(13, key);
     runtime.handleIncomingEvent(sealedPost); // re-sighted now that this device holds the key
     expect(runtime.getProfile(sealedPost.pubkey).name).toBe('Peer');
+
+    runtime.dispose();
+  });
+
+  // Beyond-the-audit finding (item 4): the original guard only fired for GroupKind.Chat — any OTHER
+  // kind forging the same ['encrypted','nip44'] marker (without a real content-epoch seal, i.e. not
+  // a blind/token post) slipped straight past it into resolveContent, which treats a non-blind event
+  // as already-plaintext (isSealedContent gates on isBlindPost) — poisoning displayNames.
+  it("generalizes the ciphertext guard beyond GroupKind.Chat: a non-blind event forging ['encrypted','nip44'] is never learned from", async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+
+    const forgerSk = generateSecretKey();
+    const forgerPk = getPublicKey(forgerSk);
+    // NOT a blind post (no stiq_token tag) — isSealedContent is therefore false — yet it carries the
+    // same ['encrypted','nip44'] marker a real seal (or a private-group message) would, with a
+    // plaintext-shaped identity header sitting right behind it (not actually encrypted).
+    const forged = finalizeEvent(
+      {kind: 1, created_at: 900, tags: [[TAG_ENC, ENC_NIP44]], content: encodeIdentityHeader('hi', 'Forged', '')},
+      forgerSk,
+    );
+    store.save(forged);
+    runtime.handleIncomingEvent(forged);
+    expect(runtime.getProfile(forgerPk).name).toBeUndefined();
+
+    runtime.dispose();
+  });
+});
+
+// F-attribution fix: a member's post used to render bare-npub ("anonymous") while their comment on
+// the SAME screen — resolved via a different chain (resolveAuthor directly) — showed their display
+// name. The shared resolver (profile/resolveDisplayIdentity.ts) is now the ONE path every
+// attribution surface reads through, so the two can never diverge again.
+describe('AppRuntime — shared attribution resolver (F-attribution)', () => {
+  const CK = Buffer.from(new Uint8Array(32).fill(9)).toString('base64');
+  const ORG_PUB = 'd'.repeat(64);
+
+  /** A v3 (blind-posting) session, mirroring the FIX B suite's blindSession() helper. */
+  async function blindSession(): Promise<Session> {
+    const {enrollment} = await Enrollment.begin(
+      {...community, communityKey: CK, organizerPubkey: ORG_PUB},
+      new MockBlindRsa(),
+      'STIQ-TEST-0001',
+    );
+    const result = await enrollment.complete('stiq:cred-resp:1;AQIDBA==');
+    if (!result.ok) throw new Error('enrollment failed in setup');
+    return result.session;
+  }
+
+  afterEach(() => {
+    clearAuthorCache();
+    clearActiveContentKeys();
+  });
+
+  it('feedItemFor AND resolveIdentityById agree on a blind post never touched by any prior buildFeed pass — neither renders anonymous', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const communityKeyBytes = decodeCommunityKey(runtime.getActiveCommunityKey()!)!;
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    const ev = toBlindEvent(
+      {kind: 1, created_at: Math.floor(Date.now() / 1000), tags: [], content: 'hello community'},
+      [makeToken()],
+      authorSk,
+      communityKeyBytes,
+      {name: 'Bo'},
+    );
+    store.save(ev);
+    // Deliberately skip handleIncomingEvent/buildFeed — this event has NEVER been through any
+    // attestation-teaching pass. That gap (a phonebook-only lookup with no attestation fallback) is
+    // exactly what let the post-detail header render "anonymous" for a first-ever-seen member.
+
+    const viaFeedItemFor = runtime.feedItemFor(ev.id);
+    const viaDetailResolver = runtime.resolveIdentityById(ev.id);
+    expect(viaFeedItemFor?.authorPubkey).toBe(authorPk);
+    expect(viaFeedItemFor?.authorName).toBe('Bo');
+    expect(viaDetailResolver?.pubkey).toBe(authorPk);
+    expect(viaDetailResolver?.name).toBe('Bo');
+    // The two surfaces must agree — this is what used to diverge (post "anonymous", comment named).
+    expect(viaDetailResolver?.name).toBe(viaFeedItemFor?.authorName);
+
+    runtime.dispose();
+  });
+
+  it('resolveIdentityById is null for an id the store has never seen (never crashes, never fabricates an identity)', async () => {
+    const runtime = newRuntime();
+    await runtime.init();
+    expect(runtime.resolveIdentityById('0'.repeat(64))).toBeNull();
+    runtime.dispose();
+  });
+
+  it('learnFromUnlockedEpoch (item 3b): the moment a sealed epoch unlocks, an already-synced blind post sealed under it teaches the phonebook — keyed on the REAL author, never the throwaway signer', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const communityKeyBytes = decodeCommunityKey(runtime.getActiveCommunityKey()!)!;
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+
+    const key = mintContentKey();
+    const withHeader = encodeIdentityHeader('sealed body', 'SealedName', '');
+    const ct = encryptForSpace(withHeader, key);
+    const sealedBlindPost = toBlindEvent(
+      {kind: 1, created_at: 900, tags: [[TAG_ENC, ENC_NIP44], [TAG_KE, '77']], content: ct},
+      [makeToken()],
+      authorSk,
+      communityKeyBytes,
+      {},
+    );
+    store.save(sealedBlindPost);
+    runtime.handleIncomingEvent(sealedBlindPost); // arrives while locked — the guard skips it
+    expect(runtime.getProfile(authorPk).name).toBeUndefined();
+    expect(runtime.getProfile(sealedBlindPost.pubkey).name).toBeUndefined(); // never the throwaway either
+
+    setContentEpochKey(77, key);
+    // The automatic sweep (called from unlockContentEpoch in production) — invoked directly here to
+    // isolate it from the Tor-backed draw/unlock round-trip.
+    (runtime as unknown as {learnFromUnlockedEpoch(epoch: number): void}).learnFromUnlockedEpoch(77);
+    expect(runtime.getProfile(authorPk).name).toBe('SealedName');
 
     runtime.dispose();
   });

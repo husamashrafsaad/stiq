@@ -184,3 +184,41 @@ describe('ChannelPostView — onOpenRef threading (finding 2: embedded cards mus
     expect(onOpenRef).toHaveBeenCalledWith(spaceToken);
   });
 });
+
+// Surface audit (T4.4): the single-post overlay was the one place "Enable replies" was missing
+// entirely (isOwner arrived as `_isOwner`, unused) — this pins the fix and its promoted-tap-through.
+describe('ChannelPostView — "Enable replies" surface (T4.4 surface audit)', () => {
+  it('offers "Turn on replies" via the ⋯ menu for the OWNER of an un-promoted post', () => {
+    const onEnableReplies = jest.fn();
+    const tree = renderView([], {isOwner: true, onEnableReplies});
+    const menuBtn = tree.root.findByProps({accessibilityLabel: 'post-more'});
+    act(() => menuBtn.props.onPress());
+    const row = tree.root.findByProps({accessibilityLabel: 'enable-replies'});
+    act(() => row.props.onPress());
+    expect(onEnableReplies).toHaveBeenCalledWith(post);
+  });
+
+  it('hides the ⋯ menu for a NON-owner (author-only affordance)', () => {
+    const onEnableReplies = jest.fn();
+    const tree = renderView([], {isOwner: false, onEnableReplies});
+    expect(tree.root.findAllByProps({accessibilityLabel: 'post-more'})).toHaveLength(0);
+  });
+
+  it('hides the ⋯ menu once the post is already promoted (nothing left to enable)', () => {
+    const onEnableReplies = jest.fn();
+    const promoted: Event = {...post, tags: [['promoted', 'f'.repeat(64)]]};
+    const tree = renderView([], {message: promoted, isOwner: true, onEnableReplies});
+    expect(tree.root.findAllByProps({accessibilityLabel: 'post-more'})).toHaveLength(0);
+  });
+
+  it('a PROMOTED post renders a tap-through "view discussion" row wired to onOpenPromoted', () => {
+    const feedId = 'f'.repeat(64);
+    const onOpenPromoted = jest.fn();
+    const promoted: Event = {...post, tags: [['promoted', feedId]]};
+    const tree = renderView([], {message: promoted, onOpenPromoted, promotedReplyCount: 3});
+    const row = tree.root.findByProps({accessibilityLabel: 'open-promoted'});
+    expect(JSON.stringify(tree.toJSON())).toContain('view discussion');
+    act(() => row.props.onPress());
+    expect(onOpenPromoted).toHaveBeenCalledWith(feedId);
+  });
+});

@@ -162,6 +162,27 @@ export function clampHighWater(createdAt, nowSec) {
   return createdAt > nowSec + HIGHWATER_SKEW_SECONDS ? nowSec : createdAt;
 }
 
+// ── Unanswered-request log lines (2026-07-22 incident) ────────────────────────────────
+// Prod showed 4 answered content-epoch unlocks against 11 sealed posts, with nothing in the log
+// explaining the gap: a dropped (policy: dropInvalid) or shed (concurrency cap) request left zero
+// trace of WHY it never got a reply. Both lines are pure + exported (mirrors isOnionRelayUrl below)
+// so the reason string is unit-tested directly, without standing up a real relay/socket.
+
+/**
+ * Log line for an unlock request the mailbox answers with silence (drop-eligible per the
+ * dropInvalid policy — see contentEpochKeys.mjs's unlockEpoch, which always pairs `drop:true` with a
+ * `body.error` explaining the refusal: bad/unknown epoch, missing/malformed/invalid read-token, etc).
+ */
+export function describeDroppedUnlock(body) {
+  return 'dropped unlock request (no response sent): ' + (body?.error || 'unknown reason');
+}
+
+/** Log line for ANY mailbox request (enroll/draw/unlock) shed under the concurrency cap — names the
+ * request kind so an unlock-specific shed burst is distinguishable from an enroll/draw one. */
+export function describeShedRequest(kind, maxConc) {
+  return 'shed mailbox request kind=' + kind + ' (at concurrency cap ' + maxConc + ')';
+}
+
 // Route .onion through Tor's SOCKS proxy; reach a direct ws (e.g. an SSH tunnel to the relay's
 // localhost port) without it, so a Tor-less dashboard host can still service the mailbox. The
 // transport is chosen purely from the URL — pure + exported so the branch (previously inline and
@@ -364,7 +385,7 @@ export async function startMailbox(o) {
       // to answer with silence — strip it and send NOTHING, so a junk-9026 flood can't force a mined +
       // signed reply per request (mirrors handleDraw). `body` is the client-facing payload.
       const {drop, ...body} = (await o.unlockEpoch(payload)) || {};
-      if (drop) { log('dropped invalid unlock request (no response sent)'); return; }
+      if (drop) { log(describeDroppedUnlock(body)); return; }
       await sendResponse(ws, replyPubkey, body, KIND_UNLOCK_RESPONSE);
       if (body.key) log('unlocked content epoch ' + payload.epoch);
     } catch (e) {
@@ -443,7 +464,7 @@ export async function startMailbox(o) {
       // processed once capacity frees (marking it seen here would dedupe the retry away forever).
       const maxConc = o.maxConcurrent ? o.maxConcurrent() : 0;
       if (maxConc > 0 && inFlight >= maxConc) {
-        log('shed mailbox request (at concurrency cap ' + maxConc + ')');
+        log(describeShedRequest(ev.kind, maxConc));
         return;
       }
       // Dedupe BEFORE decrypt/PoW: stale replays (from the overlap window or a since-less relay)

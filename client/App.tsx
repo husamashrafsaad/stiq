@@ -1412,6 +1412,14 @@ function App(): React.JSX.Element {
             // same warm-path resync pull-to-refresh already uses (RelayClient.resyncFeed coalesces if
             // one is already in flight, so this can never pile up redundant rounds).
             void runtimeRef.current?.refreshFeed();
+            // G4/foreground hook: a still-live connection never reruns startRelay()'s post-connect
+            // token top-up (maybeDrawTokens/stockAuxiliaryWallets — both live in setup()'s scope,
+            // unreachable from this outer AppState handler). foregroundLowWaterRefill is the
+            // runtime-side equivalent, reachable via runtimeRef from anywhere: it uses
+            // deps.drawTokensNow/deps.connectForDraw directly, both already wired into the runtime
+            // regardless of which scope calls it, and is internally gated/single-flighted at the host
+            // — a free no-op on an already-warm wallet, never a foreground wait.
+            void runtimeRef.current?.foregroundLowWaterRefill();
           }
         }
         // Consumed by exit()/the legacy branch above (both read backgroundedAtRef via closure while
@@ -2810,6 +2818,14 @@ function App(): React.JSX.Element {
               else startRelay();
             } else if (bounce) {
               forceRelayReconnectRef.current?.(activeRelayUrl);
+            } else {
+              // G4/foreground hook: dormancy never actually entered (a quick background→foreground
+              // inside the grace window) — the relay stayed live and NOTHING here reconnects, so
+              // startRelay()'s post-connect token top-up (maybeDrawTokens/stockAuxiliaryWallets) never
+              // reruns. foregroundLowWaterRefill is the runtime-side equivalent (deps.drawTokensNow +
+              // deps.connectForDraw are already wired), internally gated/single-flighted at the host —
+              // a free no-op on an already-warm wallet, never a foreground wait.
+              void runtime.foregroundLowWaterRefill();
             }
           } else {
             // Daemon died while backgrounded (OEM kill): full cold reconnect cascade.
@@ -2881,6 +2897,9 @@ function App(): React.JSX.Element {
       cleanups.push(() => bootstrapCoalescer.dispose());
 
       const unsubscribeTor = manager.onChange(state => {
+        // T-G1c: every Tor transport state transition, permanent + cheap — `adb logcat | grep perf`
+        // reconstructs the circuit's health alongside the write-timeline/draw/unlock lines above.
+        log.info('perf:tor', `manager state=${state} relayLive=${relay !== null}`);
         setConnection(state);
 
         // Step 5: when Tor finishes bootstrapping, open the relay WebSocket through it.
@@ -3354,6 +3373,7 @@ function App(): React.JSX.Element {
     messageAll: (c, message) => runtimeRef.current?.messageEventGuests(c, message) ?? Promise.resolve(0),
     cancel: c => runtimeRef.current?.cancelEvent(c) ?? Promise.resolve(),
     publish: (draft, opts) => runtimeRef.current?.publishEvent(draft, opts) ?? Promise.resolve(null),
+    republishMine: () => void runtimeRef.current?.republishMyEventDocs(),
     tokenForDraft: draft => runtimeRef.current?.eventEmbedTokenForDraft(draft) ?? null,
     listEntries: () => runtimeRef.current?.eventDrafts.list() ?? Promise.resolve([]),
     getEntry: id => runtimeRef.current?.eventDrafts.get(id) ?? Promise.resolve(null),
@@ -3635,6 +3655,7 @@ function App(): React.JSX.Element {
       onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
       onGetLogPost={targetId => runtimeRef.current?.getLogPost(targetId) ?? {item: null, thread: []}}
       onGetPostItem={id => runtimeRef.current?.feedItemFor(id) ?? null}
+      onResolveIdentity={id => runtimeRef.current?.resolveIdentityById(id) ?? null}
       onModeratePost={(postId, authorPubkey, action) => {
         if (action === 'hideUser') setPendingBan({pubkey: authorPubkey});
         else setPendingRemoval({kind: 'post', targetId: postId, authorPubkey});

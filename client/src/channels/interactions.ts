@@ -82,9 +82,12 @@ export function buildChannelInteractionControl(
 /**
  * The authoritative interaction state for a group post: the latest (greatest `created_at`)
  * among relay-signed kind-39005 (`PostState`) and any locally-cached own kind-9009 optimistic
- * control whose `e` tag is `postId`. Defaults to CLOSED.
+ * control whose `e` tag is `postId`. Falls back to `fallback` (CLOSED unless the caller passes
+ * the space's own default — see AppRuntime.getGroupPostInteractions/spaceRules' `defaultReactions`)
+ * when no per-message override has ever been published; an explicit override always wins regardless
+ * of what `fallback` says.
  */
-export function groupPostInteractions(store: EventStore, postId: string): PostInteractions {
+export function groupPostInteractions(store: EventStore, postId: string, fallback: PostInteractions = CLOSED): PostInteractions {
   let latest: Event | undefined;
   for (const kind of [PostState, Kind.SetInteractions]) {
     for (const ev of store.query({kinds: [kind]})) {
@@ -92,22 +95,25 @@ export function groupPostInteractions(store: EventStore, postId: string): PostIn
       if (!latest || ev.created_at > latest.created_at) latest = ev;
     }
   }
-  return latest ? readFlags(latest) : CLOSED;
+  return latest ? readFlags(latest) : fallback;
 }
 
 /**
  * The interaction state an NIP-53 channel owner has set for a message: the latest kind-30078
- * authored by `ownerPubkey` addressable as `stiq:interactions:<postId>`. Defaults to CLOSED.
+ * authored by `ownerPubkey` addressable as `stiq:interactions:<postId>`. Falls back to `fallback`
+ * (CLOSED unless the caller passes the space's own default) when no per-message override has ever
+ * been published; an explicit override always wins regardless of what `fallback` says.
  */
 export function channelPostInteractions(
   store: EventStore,
   ownerPubkey: string,
   postId: string,
+  fallback: PostInteractions = CLOSED,
 ): PostInteractions {
   const d = 'stiq:interactions:' + postId;
   const latest = store
     .query({kinds: [Kind.AppData], authors: [ownerPubkey]})
     .filter(ev => tagValue(ev, 'd') === d)
     .sort((a, b) => b.created_at - a.created_at)[0];
-  return latest ? readFlags(latest) : CLOSED;
+  return latest ? readFlags(latest) : fallback;
 }

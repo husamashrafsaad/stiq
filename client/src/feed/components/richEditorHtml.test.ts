@@ -209,6 +209,95 @@ describe('richEditorHtml', () => {
     expect(guard.test('vbscript:msgbox(1)')).toBe(false);
   });
 
+  describe('stiq: embed tokens (event/space/msg/draft) flow through the chip pipeline (bug: only ' +
+    'the feed post composer / FullMessageEditor dropped them — plain-TextInput composers were fine)', () => {
+    const TOKENS: {type: string; label: string; sample: string}[] = [
+      {type: 'event', label: 'Event', sample: 'stiq:event:eyJ2IjoxfQ'},
+      {type: 'space', label: 'Space', sample: 'stiq:space:eyJraW5kIjozMDMxMX0'},
+      {type: 'msg', label: 'Private post', sample: 'stiq:msg:eyJwIjoiYWJjIn0'},
+      {type: 'draft', label: 'Draft', sample: 'stiq:draft:eyJiIjoiaGVsbG8ifQ'},
+    ];
+
+    it('isChipToken recognizes all four (insertToken silently discards anything it fails)', () => {
+      // The exact guard insertToken() gates on — a missed anchor here is the exact silent-drop bug.
+      expect(html).toContain(
+        'return EMBED_ANCHOR.test(tok) || VOICE_ANCHOR.test(tok) || PIC_ANCHOR.test(tok) ||\n' +
+        '      STIQ_EVENT_ANCHOR.test(tok) || STIQ_SPACE_ANCHOR.test(tok) || STIQ_MSG_ANCHOR.test(tok) ||\n' +
+        '      STIQ_DRAFT_ANCHOR.test(tok);',
+      );
+      expect(html).toContain('if (!isChipToken(tok)) return;'); // insertToken's guard, unchanged
+      for (const {sample} of TOKENS) {
+        const kind = sample.split(':')[1] ?? '';
+        const anchorName = 'STIQ_' + kind.toUpperCase() + '_ANCHOR';
+        const anchorSrc = html.match(new RegExp(`var ${anchorName} = (/\\^stiq:[a-z]+:[^$]+\\$/);`));
+        expect(anchorSrc).toBeTruthy();
+        // eslint-disable-next-line no-eval -- reconstruct the exact shipped regex literal from source
+        const anchor = eval(anchorSrc?.[1] ?? '') as RegExp;
+        expect(anchor.test(sample)).toBe(true);
+        expect(anchor.test(sample + '<b>')).toBe(false); // no surrounding markup
+        expect(anchor.test(' ' + sample)).toBe(false); // no leading whitespace
+      }
+    });
+
+    it('chipParts classifies each stiq: token with its own type + label (mirrors savedEmbedRowLabel)', () => {
+      for (const {type, label} of TOKENS) {
+        expect(html).toContain(`return { type: '${type}', label: '${label}' };`);
+      }
+    });
+
+    it('chipGlyph gives each stiq: type its own icon, shared by chipEl (DOM) and chipHtml (string)', () => {
+      expect(html).toContain("if (type === 'event') return '\\uD83D\\uDCC5';"); // 📅
+      expect(html).toContain("if (type === 'space') return '#';");
+      expect(html).toContain("if (type === 'msg') return '\\uD83D\\uDD12';"); // 🔒
+      expect(html).toContain("if (type === 'draft') return '\\u270D\\uFE0F';"); // ✍️
+      // Both rendering paths route through the one glyph function — no independent ternary to drift.
+      expect(html).toContain('ci.textContent = chipGlyph(p.type);');
+      expect(html).toContain('var glyph = chipGlyph(p.type);');
+    });
+
+    it('lineToHtml’s TOKEN splitter recognizes stiq: tokens loaded from markdown, so a chip ' +
+      'survives a draft reload instead of flattening to raw base64 text', () => {
+      const m = html.match(/var TOKEN = (\/.*\/g);/);
+      expect(m).toBeTruthy();
+      // eslint-disable-next-line no-eval -- reconstruct the exact shipped TOKEN regex from source
+      const TOKEN = eval(m?.[1] ?? '') as RegExp;
+      for (const {sample} of TOKENS) {
+        TOKEN.lastIndex = 0;
+        expect(TOKEN.test(sample)).toBe(true);
+        TOKEN.lastIndex = 0;
+        expect(`before ${sample} after`.match(TOKEN)?.[0]).toBe(sample);
+      }
+    });
+
+    it('chipHtml/chipEl assign a distinct CSS class per stiq: token type, quiet-tile styled like "ref"', () => {
+      const css = html.slice(0, html.indexOf('</style>')).replace(/\s+/g, ' ');
+      expect(css).toContain(
+        '#ed .chip.ref .ci, #ed .chip.event .ci, #ed .chip.space .ci, #ed .chip.msg .ci, ' +
+        '#ed .chip.draft .ci {',
+      );
+      // chipEl (DOM path) and chipHtml (string path) both set className/class from `'chip ' + p.type`
+      // — already asserted generically above — so an 'event'/'space'/'msg'/'draft' token gets its
+      // own class name through the SAME code every other chip type uses (no per-type special-casing
+      // that could fork the two paths).
+      expect(html).toContain("span.className = 'chip ' + p.type;");
+      expect(html).toContain(`<span class="chip ' + p.type + '"`);
+    });
+
+    it('a stiq: token round-trips through insertToken -> chip -> domToMarkdown back to the exact ' +
+      'original token string (data-token is read verbatim, never re-derived)', () => {
+      // insertToken builds the chip from chipEl(tok), which stores the token VERBATIM in data-token
+      // (chipEl never re-encodes it from chipParts' type/label). nodeInline — domToMarkdown's inline
+      // serializer — reads data-token straight back off any '.chip' element, so what goes in via
+      // insertToken/setMarkdown is byte-identical to what requestMarkdown/flush hands back to RN.
+      expect(html).toContain("span.setAttribute('data-token', tok);");
+      expect(html).toContain("if (el.classList && el.classList.contains('chip')) {\n" +
+        "      return el.getAttribute('data-token') || '';          // verbatim token\n    }");
+      // And chipHtml (the markdown→HTML path used by setMarkdown when a draft is reloaded) escapes
+      // but never mutates the token into data-token, so the SAME verbatim contract holds on load too.
+      expect(html).toContain(`data-token="' + esc(tok) + '"`);
+    });
+  });
+
   it('the embedded page script parses (guards the WebView editor against a syntax error)', () => {
     const m = html.match(/<script>([\s\S]*?)<\/script>/);
     expect(m).toBeTruthy();

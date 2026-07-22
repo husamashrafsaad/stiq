@@ -76,6 +76,37 @@ function defaultSave(statePath) {
   };
 }
 
+/**
+ * Build the `stiq:content-epoch` kind-30078 doc BODY the organizer publishes (organizer-server.mjs's
+ * publishContentEpoch), gated on whether content encryption is currently active (READ_AUTH there — the
+ * in-memory mirror of the relay's content_encryption/read_auth_required flags).
+ *
+ * 2026-07-22 incident: while inactive, publishing a real epoch integer is actively harmful — an OLD
+ * field client (one that predates the client-side relay-flag gate added to ensureWriteEpoch /
+ * sealRequiredNow) has NO OTHER signal that encryption is off, and keeps provisioning + sealing under
+ * whatever epoch this doc names. So while inactive this returns a DEACTIVATION body: `epoch: null`
+ * (+ advisory `active: false`, for a future client) instead of an integer.
+ *
+ * Compatibility (client/src/blind/contentKey.ts's parseContentEpochDoc): it returns `{epoch}` only
+ * when `epoch` is `typeof 'number' && Number.isInteger && >= 0`; anything else — including `null` —
+ * makes it return `null`, and AppRuntime's CONTENT_EPOCH_D_TAG handler then does `if (!v) return null`,
+ * i.e. leaves `_announcedContentEpoch` untouched rather than clearing it. So this body reliably stops a
+ * client from ever being TOLD "epoch N is active" (a fresh install, or a member whose local community
+ * record has no cached epoch yet, never provisions one) — but it CANNOT reach into a client that
+ * already holds a provisioned epoch's key: getWriteContentKey() there reads only the in-memory/on-disk
+ * `_writeEpoch`/`_epochKeys` (rehydrated at every app launch by loadContentKeys()), and nothing in the
+ * client's event-handling path clears those in response to ANY announcement — only an explicit account
+ * wipe/switch does. There is no doc shape that un-seals an already-provisioned client.
+ *
+ * The ACTIVE body is intentionally byte-identical to before this fix (no `active` key) — turning
+ * encryption back on must not perturb what an already-compliant client sees.
+ */
+export function buildContentEpochDoc(active, epoch, rotateEvery) {
+  return active
+    ? {epoch, rotateEvery}
+    : {epoch: null, rotateEvery, active: false};
+}
+
 // Bound on the answered-unlock memory below (2026-07-21 incident: a lost mailbox reply burned the
 // member's read token with no key ever delivered). 1000 is a simple, easy-to-reason-about cap — an
 // entry is one small object, so even 1000 of them is negligible next to the keys/spent state already
