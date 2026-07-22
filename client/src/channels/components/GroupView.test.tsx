@@ -668,12 +668,11 @@ describe('group-chat bubble failed/Retry (T0.4)', () => {
   });
 });
 
-// 2026-07-22 (T-reactions space-defaults audit): a fresh space with no configured reaction set now
-// renders the STANDARD default palette (spaceRules.ts DEFAULT_SPACE_REACTIONS via
-// resolveReactionPalette) instead of zero chips — "react to a broadcast" used to be a two-tap action
-// (open the emoji picker → pick) for every space that never got specifically configured, i.e. almost
-// all of them. A space that DOES configure its own set still renders exactly that set, unchanged.
-describe('reaction chips (unconfigured space falls back to the standard default palette)', () => {
+// 2026-07-22 (owner directive, reverting that day's earlier space-defaults fallback): a space whose
+// owner never set reaction emojis renders ZERO chips. The fallback to spaceRules.ts
+// DEFAULT_SPACE_REACTIONS shipped seven emojis on every fresh channel that nobody chose; that list is
+// now suggestion-only. A space that DOES configure its own set still renders exactly that set.
+describe('reaction chips (unconfigured space renders NO chips — no default palette)', () => {
   function broadcastChatProps(extra: Partial<GroupViewProps> = {}) {
     return {
       ...base(),
@@ -693,9 +692,16 @@ describe('reaction chips (unconfigured space falls back to the standard default 
     return [...new Set(labels)];
   }
 
-  it('a broadcast/private-channel message in a space with no configured reactions renders the standard default set', () => {
+  it('a broadcast/private-channel message in a space with no configured reactions renders NO chips', () => {
     const tree = render(broadcastChatProps());
-    expect(reactionChipLabels(tree)).toEqual(DEFAULT_SPACE_REACTIONS.map(e => `react ${e}`));
+    expect(reactionChipLabels(tree)).toEqual([]);
+  });
+
+  it('renders none of the suggestion-palette emojis when the space configured nothing', () => {
+    const tree = render(broadcastChatProps());
+    for (const emoji of DEFAULT_SPACE_REACTIONS) {
+      expect(reactionChipLabels(tree)).not.toContain(`react ${emoji}`);
+    }
   });
 
   it('reactions={["👍"]} renders exactly the one configured 👍 chip — an owner set still wins outright', () => {

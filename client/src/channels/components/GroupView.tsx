@@ -706,12 +706,13 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     () => (channelFeed ? messages.slice().reverse() : messages),
     [messages, channelFeed],
   );
-  // Prefer the group's admin-configured reaction set (parsed GroupMeta.reactions); fall back to an
-  // explicit reactionEmojis prop, then — for a space that never configured one — the STANDARD default
-  // palette (resolveReactionPalette, spaceRules.ts) rather than no chips at all. Only matters for a
-  // BROADCAST-type space (channelFeed below): a plain group chat's bubbles react with any emoji via
-  // bubbleTallies instead and never read this. Real reactions people actually sent still render via
-  // tallyEmojiReactions' off-palette union regardless of what the configured/default set is.
+  // Prefer the group's admin-configured reaction set (parsed GroupMeta.reactions), else an explicit
+  // reactionEmojis prop — and for a space that configured NEITHER, an EMPTY palette: no chips at all
+  // (resolveReactionPalette, spaceRules.ts). Reaction emojis are an owner's choice; a space that never
+  // made one doesn't get a set invented for it. Only matters for a BROADCAST-type space (channelFeed
+  // below): a plain group chat's bubbles react with any emoji via bubbleTallies instead and never read
+  // this. Real reactions people actually sent still render via tallyEmojiReactions' off-palette union
+  // regardless of what the configured set is.
   const configuredReactions = props.reactions && props.reactions.length > 0 ? props.reactions : undefined;
   const reactionEmojis = resolveReactionPalette(configuredReactions ?? props.reactionEmojis);
   // Comment counts + reaction tallies for the channel-card path, computed once per snapshot (mirrors

@@ -2,9 +2,10 @@
  * Space-reaction DEFAULTS audit (2026-07-22 "check if reactions in spaces work"):
  *
  * (a) A channel/group's one-tap reaction PALETTE (see channels/spaceRules.ts `resolveReactionPalette`)
- *     now falls back to a sensible STANDARD set when the owner has never configured one, instead of an
- *     empty chip row — pinned in channels/spaceRules.test.ts (the palette resolver is pure and doesn't
- *     need a live AppRuntime to test).
+ *     is EXACTLY what the owner configured, and an empty chip row when they configured nothing — the
+ *     standard-set fallback this audit originally introduced was reverted the same day on owner
+ *     directive (no emojis a space never chose). Pinned in channels/spaceRules.test.ts (the palette
+ *     resolver is pure and doesn't need a live AppRuntime to test).
  *
  * (b) Per-message interaction gating (channels/interactions.ts channelPostInteractions/
  *     groupPostInteractions) used to hardcode BOTH comments and reactions CLOSED for any message with
