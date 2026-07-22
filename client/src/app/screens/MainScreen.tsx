@@ -2270,25 +2270,28 @@ export function MainScreen({
     (tab === 'channels' &&
       (openChannelId !== null || openGroupId !== null || showCreateChannel || showNewMessage));
 
-  // Cross-tab transition (Phase 4.2): when the top-level tab CHANGES, the whole tab stage fades in
-  // from transparent — a soft, clearly-visible ease-in on the dark theme (a bg-coloured scrim is
-  // invisible here, and content opacity reads on any background). This replaces the classic-Animated
-  // tabContentFade, whose native-driver graph conflicted with the feed's Animated scroll chrome and
-  // forced the Feed body to be carved out (the old "never Animated-wrap the feed" landmine).
-  // Reanimated's worklet runtime is independent of classic Animated's native node graph, so the fade
-  // now wraps ALL THREE tabs uniformly — device checklist item: search-over-feed + tab switching must
-  // not hang (fallback if it ever does: drop stageAnim from the stage and fades die, nothing else).
-  // The fade fires ONLY on a tab change — sub-screen opens/closes inside a tab never re-fade the
-  // stage (they animate themselves via SubScreen). First mount is skipped (no fade on the opening
-  // screen). Under jest the reanimated mock applies withTiming's final value synchronously, so no
-  // timer can outlive a unit test.
+  // Cross-tab transition (Phase 4.2): when a DOCK press changes the top-level tab, the whole tab
+  // stage fades in from transparent — a soft, clearly-visible ease-in on the dark theme (a
+  // bg-coloured scrim is invisible here, and content opacity reads on any background). This replaces
+  // the classic-Animated tabContentFade, whose native-driver graph conflicted with the feed's
+  // Animated scroll chrome and forced the Feed body to be carved out (the old "never Animated-wrap
+  // the feed" landmine). Reanimated's worklet runtime is independent of classic Animated's native
+  // node graph, so the fade wraps ALL THREE tabs uniformly — device checklist item: search-over-feed
+  // + tab switching must not hang (fallback if it ever does: drop stageAnim from the stage and fades
+  // die, nothing else).
+  // The fade is ARMED only by the dock's own handlers: it is a dock-gesture affordance, not a
+  // property of `tab` changing. Programmatic tab jumps — a channel/group pick on the Updates
+  // hearth, an embed card, a profile drill-in, a nav-origin restore on close, hardware back —
+  // must land INSTANTLY: fading there blanks the app for 260 ms and (worse) lets the target tab's
+  // bare list show through while the destination sub-screen mounts over it, which reads as a
+  // flicker through a wrong screen. Sub-screen opens/closes inside a tab never touch the stage
+  // either (they animate themselves via SubScreen). Under jest the reanimated mock applies
+  // withTiming's final value synchronously, so no timer can outlive a unit test.
   const stageOpacity = useSharedValue(1);
-  const tabFadedOnce = useRef(false);
+  const stageFadeArmedRef = useRef(false);
   useLayoutEffect(() => {
-    if (!tabFadedOnce.current) {
-      tabFadedOnce.current = true;
-      return;
-    }
+    if (!stageFadeArmedRef.current) return;
+    stageFadeArmedRef.current = false;
     stageOpacity.value = 0;
     stageOpacity.value = withTiming(1, {duration: 260, easing: ReEasing.out(ReEasing.quad)});
   }, [tab, stageOpacity]);
@@ -2738,7 +2741,7 @@ export function MainScreen({
           sub-screens render as opaque absolute overlays ABOVE their tab's layer (SubScreen /
           threadOverlay / dmOverlay / profileOverlay), so the list beneath stays laid out — the
           feed already worked this way for the thread overlay; now every surface does. */}
-      <Reanimated.View style={[styles.flex, stageAnim]} pointerEvents="box-none">
+      <Reanimated.View testID="tab-stage" style={[styles.flex, stageAnim]} pointerEvents="box-none">
       {/* ── Feed tab ── */}
       <TabLayer active={tab === 'feed'} testID="tab-layer-feed">
         {/* Feed list stays fully mounted AND laid out while a thread is open (the thread renders as
@@ -3922,9 +3925,12 @@ export function MainScreen({
             // FIX 1: a dock press is a fresh top-level navigation, not a "back" — clear the whole
             // nav-origin stack so a later back press never restores a return point from wherever
             // the reader was before this tap.
-            {key: 'feed', label: 'Current', active: tab === 'feed', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('feed'); setOpenPost(null); }},
-            {key: 'channels', label: 'Spaces', active: tab === 'channels', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
-            {key: 'log', label: 'Updates', active: tab === 'log', onPress: () => { navStackRef.current = []; cancelSearch(); setTab('log'); }},
+            // Each handler arms the stage crossfade ONLY when it actually switches tabs — arming on
+            // a re-press of the active tab would leave a stale armed flag that the NEXT (possibly
+            // programmatic) tab change would wrongly consume as a fade.
+            {key: 'feed', label: 'Current', active: tab === 'feed', onPress: () => { navStackRef.current = []; cancelSearch(); if (tab !== 'feed') stageFadeArmedRef.current = true; setTab('feed'); setOpenPost(null); }},
+            {key: 'channels', label: 'Spaces', active: tab === 'channels', onPress: () => { navStackRef.current = []; cancelSearch(); if (tab !== 'channels') stageFadeArmedRef.current = true; setTab('channels'); setOpenChannelId(null); setChannelDetailOpen(false); setShowCreateChannel(false); setShowNewMessage(false); setOpenGroupId(null); }},
+            {key: 'log', label: 'Updates', active: tab === 'log', onPress: () => { navStackRef.current = []; cancelSearch(); if (tab !== 'log') stageFadeArmedRef.current = true; setTab('log'); }},
           ]}
           // The feed's return-to-top control lives IN the dock row now (the ↑ bubble mirroring the
           // ≡ bubble). Other tabs pass nothing; sub-screens keep their own standalone JumpButtons

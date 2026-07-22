@@ -7,7 +7,15 @@
  * transition, and they fought the always-mounted tab stage (Phase 4.1) for flex space. This
  * wrapper renders them the way the codebase's proven overlays already work (threadOverlay /
  * dmOverlay: absolute inset-0 over the root SafeAreaView, opaque background, explicit top inset)
- * and adds a light reanimated entrance: ~150 ms fade + 12 px slide-up, on the UI thread.
+ * and adds a light reanimated entrance: a ~120 ms 12 px slide-up at FULL opacity, on the UI thread.
+ *
+ * Why no fade: the entrance must never start transparent. A sub-screen can open over a surface
+ * that is NOT the one the user was looking at — a cross-tab deep link (Updates → channel) lands
+ * over the target tab's bare list, and even a same-tab open reflows the underlay (the header/dock
+ * unmount when `onSubScreen` flips). An opacity-0 start lets all of that show through for the
+ * fade's whole duration, which reads as "flickered to another screen, then the real one opened".
+ * Opaque-from-frame-one means the destination is present and readable in the very commit the tap
+ * lands — the slide alone supplies the motion.
  *
  * Exit is deliberately instant (no `exiting`): reanimated exit animations keep an unmounting
  * subtree alive while the chrome (header/dock) is already remounting underneath, and that
@@ -28,10 +36,12 @@ import {colors} from './theme';
 export const subScreenEntering: EntryExitAnimationFunction = () => {
   'worklet';
   return {
-    initialValues: {opacity: 0, transform: [{translateY: 12}]},
+    // Opacity is deliberately untouched (stays at the style's 1) — see the header note. The 12 px
+    // offset exposes only a sliver of underlay at the top edge for ~120 ms, invisible on the dark
+    // theme, while the opaque body covers everything else from the first frame.
+    initialValues: {transform: [{translateY: 12}]},
     animations: {
-      opacity: withTiming(1, {duration: 150, easing: Easing.out(Easing.quad)}),
-      transform: [{translateY: withTiming(0, {duration: 150, easing: Easing.out(Easing.quad)})}],
+      transform: [{translateY: withTiming(0, {duration: 120, easing: Easing.out(Easing.quad)})}],
     },
   };
 };

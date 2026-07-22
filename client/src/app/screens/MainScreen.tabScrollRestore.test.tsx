@@ -3,10 +3,12 @@ jest.mock('../../config', () => ({...jest.requireActual('../../config'), TIMING_
 import 'react-native';
 import React from 'react';
 import {FlatList} from 'react-native';
+import {getAnimatedStyle} from 'react-native-reanimated';
 import renderer, {act} from 'react-test-renderer';
 import {MainScreen, type MainScreenProps} from './MainScreen';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock} from '../../ui/BottomDock';
+import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
 
 /**
  * Tab-switch scroll survival — Phase 4.1 (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md) upgraded the
@@ -54,6 +56,17 @@ function tabLayer(tree: renderer.ReactTestRenderer, id: string): renderer.ReactT
   )[0];
   if (!host) throw new Error(`tab layer ${id} not mounted`);
   return host;
+}
+
+/** The stage's painted opacity right now, via reanimated's jest side-channel (host node only —
+ * the composite Animated.View forwards the same testID). Undefined = never animated = 1. */
+function stageOpacity(tree: renderer.ReactTestRenderer): number {
+  const host = tree.root.findAll(
+    n => typeof n.type === 'string' && n.props.testID === 'tab-stage',
+  )[0];
+  if (!host) throw new Error('tab stage not mounted');
+  const o = (getAnimatedStyle(host) as {opacity?: unknown}).opacity;
+  return Number(o ?? 1);
 }
 
 afterEach(async () => {
@@ -148,5 +161,86 @@ describe('MainScreen tab-switch scroll survival (Phase 4.1) + stale jump bubble 
     dockPress(tree, 'feed');
 
     expect(tree.root.findByType(BottomDock).props.jump?.visible).toBe(false);
+  });
+});
+
+/**
+ * Stage crossfade arming (flicker/latency fix, 2026-07-22 follow-up round).
+ *
+ * THE BUG (user, verbatim): "the delay between click and action increased … the screen for a
+ * moment flickers to another screen, then opens the targeted screen". The stage fade used to fire
+ * on EVERY `tab` change — including programmatic jumps like a hearth pick or an embed card — which
+ * blanked the app for 260 ms and let the target tab's bare list show through while the destination
+ * sub-screen mounted. The rule pinned here: the crossfade is a DOCK-GESTURE affordance. Dock
+ * presses fade; programmatic navigation lands instantly, fully opaque.
+ */
+describe('stage crossfade fires only on dock presses', () => {
+  it('a dock press crossfades the stage (dips to transparent, recovers to opaque)', async () => {
+    jest.useFakeTimers();
+    try {
+      let tree!: renderer.ReactTestRenderer;
+      await act(async () => {
+        tree = renderer.create(
+          <MainScreen {...(baseProps as MainScreenProps)} feed={emptyFeed} inbox={[]} channels={[]} />,
+        );
+      });
+      expect(stageOpacity(tree)).toBe(1);
+
+      dockPress(tree, 'channels');
+      // Reanimated lands style writes on animation frames (timer-backed under jest), so step one
+      // 16 ms frame: the fade must now be mid-flight — visibly below opaque…
+      act(() => {
+        jest.advanceTimersByTime(16);
+      });
+      expect(stageOpacity(tree)).toBeLessThan(1);
+      // …and recovers to opaque once the 260 ms timing completes (frames are fake-timer driven).
+      act(() => {
+        jest.advanceTimersByTime(400);
+      });
+      expect(stageOpacity(tree)).toBe(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a programmatic cross-tab jump lands instantly — the stage never dips', () => {
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen {...(baseProps as MainScreenProps)} feed={emptyFeed} inbox={[]} channels={[]} />,
+      );
+    });
+
+    // An embed-card tap is the canonical programmatic jump: feed → channels + open the target.
+    const token = encodeSpaceEmbed({kind: 30311, owner: 'a'.repeat(64), identifier: 'd1', name: 'General', private: false});
+    const feedList = tree.root.findByType(FeedList);
+    act(() => {
+      (feedList.props.onOpenNostrPost as (id: string) => void)(token);
+    });
+
+    // Tab DID switch (the feed layer is now the hidden one) — with no fade-out at any point.
+    expect(tabLayer(tree, 'tab-layer-feed').props.pointerEvents).toBe('none');
+    expect(stageOpacity(tree)).toBe(1);
+  });
+
+  it('re-pressing the ACTIVE dock tab never arms a fade for a later programmatic jump', () => {
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen {...(baseProps as MainScreenProps)} feed={emptyFeed} inbox={[]} channels={[]} />,
+      );
+    });
+
+    // Re-press the tab we are already on: no tab change, so no fade may arm…
+    dockPress(tree, 'feed');
+    expect(stageOpacity(tree)).toBe(1);
+
+    // …and the NEXT tab change — a programmatic one — must not consume a stale armed flag.
+    const token = encodeSpaceEmbed({kind: 30311, owner: 'a'.repeat(64), identifier: 'd2', name: 'Other', private: false});
+    act(() => {
+      (tree.root.findByType(FeedList).props.onOpenNostrPost as (id: string) => void)(token);
+    });
+    expect(tabLayer(tree, 'tab-layer-feed').props.pointerEvents).toBe('none');
+    expect(stageOpacity(tree)).toBe(1);
   });
 });
