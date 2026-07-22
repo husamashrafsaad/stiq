@@ -880,6 +880,21 @@ export interface AppSnapshot {
      *  announcement/guide/featured memos key on instead of `feed`, which never moves for a
      *  config-only write. Optional for the same static-fallback reason as `thread`. */
     config?: number;
+    /**
+     * Bumps on anything a draft's access state is derived from: a `DraftAccessRequest`, a
+     * `DraftDelivery`, or the owner's `draft-access:<id>` AppData doc — plus the two counters that
+     * move with NO relay-visible event (a silent deny, and a delivery decrypt that resolves after
+     * `ver` was already read).
+     *
+     * Load-bearing for `EmbedReader`: the reader's access check must re-run when an approval lands
+     * while the reader is ALREADY OPEN, or a requester sits on "Requested · waiting for the owner"
+     * until they back out and re-enter. Before this existed the re-check happened only incidentally
+     * — App.tsx passes the draft callbacks as inline arrows, so their identity changed every render
+     * and the effect re-fired as a side effect of that. Wrapping those callbacks in `useCallback`
+     * (an ordinary perf change) would have silently killed the live unlock. This makes the signal
+     * explicit. Optional for the same static-fallback reason as `thread`.
+     */
+    draftAccess?: number;
   };
   /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
   notifUnreadCount: number;
@@ -2090,6 +2105,19 @@ export class AppRuntime {
     Kind.Comment,
     Kind.Report,
     Kind.MuteList,
+  ];
+
+  /**
+   * Everything a draft's access state is derived from (Phase 5§D) — the scoped signal behind
+   * `AppSnapshot.storeVersions.draftAccess`. `AppData` is in here because the owner's grant/revoke
+   * doc (`draft-access:<draftId>`) rides kind-30078; that makes this counter move on unrelated
+   * AppData writes too, which is the correct direction to err (a redundant re-check costs one cheap
+   * derive; a MISSED one leaves an approved reader staring at the teaser).
+   */
+  private static readonly DRAFT_ACCESS_VIEW_KINDS: readonly number[] = [
+    Kind.DraftAccessRequest,
+    Kind.DraftDelivery,
+    Kind.AppData,
   ];
 
   /**
@@ -5456,6 +5484,10 @@ export class AppRuntime {
         identity: this._identityVersion,
         thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
         config: this.storeVersionOf(AppRuntime.CONFIG_VIEW_KINDS) ?? 0,
+        draftAccess:
+          (this.storeVersionOf(AppRuntime.DRAFT_ACCESS_VIEW_KINDS) ?? 0) +
+          this._draftAccessDenyVersion +
+          this._draftDeliveryDecryptVersion,
       },
       notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
       syncing: this.relaySyncing(),
@@ -5516,6 +5548,10 @@ export class AppRuntime {
         identity: this._identityVersion,
         thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
         config: this.storeVersionOf(AppRuntime.CONFIG_VIEW_KINDS) ?? 0,
+        draftAccess:
+          (this.storeVersionOf(AppRuntime.DRAFT_ACCESS_VIEW_KINDS) ?? 0) +
+          this._draftAccessDenyVersion +
+          this._draftDeliveryDecryptVersion,
       },
       // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
       // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.
@@ -6194,12 +6230,11 @@ export class AppRuntime {
         const queue = this.getDraftAccessQueue(draftId);
         if (queue.length === 0) continue;
         const latest = queue[0]!; // sorted desc by `at` — the most recently asking requester
-        // Reuses the SAME toggle the join-request block gates on (channels.byType.group) — there is
-        // no dedicated "draft requests" preference category (prefs.ts is owned by a different work
-        // item), and this is the closest existing analog: both are pending, owner-facing decisions
-        // routed to a Manage queue. channelId=draftId is a SHA-256 hex shareId, so it can never
-        // collide with a real channel/group id sharing that same per-channel override map.
-        const desc: NotifDescriptor = {kind: 'channel', channelId: draftId, channelType: 'group'};
+        // Gated on the dedicated `drafts` category. This first shipped borrowing the group-channel
+        // descriptor as the closest existing analog, which meant silencing draft requests also
+        // silenced group-join requests — one switch could not express "join requests yes, draft
+        // chatter no". See NotificationPrefs.drafts.
+        const desc: NotifDescriptor = {kind: 'draft', event: 'request'};
         if (!isNotifAllowed(prefs, desc)) continue;
         const others = queue.length - 1;
         items.push({
@@ -6249,11 +6284,12 @@ export class AppRuntime {
         }
         if (!cached.snapshot) continue; // tombstone (revoked) or corrupt — nothing to notify about
         if (isSourceMutedSync(dmMuteId(ev.pubkey))) continue; // honor a DM mute of the owner too
-        // Reuses the DM descriptor/toggle: a DraftDelivery is a private, directly-addressed seal to
-        // ME from the owner, mechanically the same shape as a DM (both ride a `#p == me` scope) —
-        // the closest existing preference category, absent a dedicated one (see the request block's
-        // comment above for why prefs.ts isn't touched here).
-        const desc: NotifDescriptor = {kind: 'dm', peer: ev.pubkey};
+        // Gated on the dedicated `drafts` category — same switch as the request block above, since
+        // the two are halves of one conversation. Previously this borrowed the DM descriptor (a
+        // DraftDelivery is mechanically DM-shaped: a private seal riding `#p == me`), which meant
+        // turning off draft approvals also turned off DMs. The explicit DM-mute check on the line
+        // above is kept: muting the OWNER as a person still suppresses their approval.
+        const desc: NotifDescriptor = {kind: 'draft', event: 'granted'};
         if (!isNotifAllowed(prefs, desc)) continue;
         items.push({
           id: ev.id,

@@ -1,4 +1,4 @@
-import {DraftStore, newDraftId, newShareId, draftLocationLabel, inProgressDraftId} from './drafts';
+import {DraftStore, newDraftId, newShareId, draftLocationLabel, inProgressDraftId, type DraftLocation} from './drafts';
 import {InMemorySecureStorage} from '../keys/keystore';
 
 describe('DraftStore', () => {
@@ -120,5 +120,34 @@ describe('inProgressDraftId', () => {
     const loc = {kind: 'channel', channelId: 'c1', channelType: 'public', channelName: '#g'} as const;
     expect(inProgressDraftId(loc)).toBe('inprogress:public:c1');
     expect(inProgressDraftId(loc)).toBe(inProgressDraftId(loc));
+  });
+});
+
+describe('comment drafts — their own location namespace', () => {
+  // A comment is keyed on the ROOT POST, not a channel. If it reused the `channel` variant it would
+  // share `inProgressDraftId` with the surrounding channel, so typing a reply would silently clobber
+  // a half-written broadcast sitting in that channel's composer. These pin the separation.
+  const post: DraftLocation = {kind: 'comment', rootId: 'post-1', rootLabel: 'On rivers'};
+
+  it('keys its in-progress slot on the root post id, in its own namespace', () => {
+    expect(inProgressDraftId(post)).toBe('inprogress:comment:post-1');
+  });
+
+  it('never collides with a channel that happens to share the id', () => {
+    const channel: DraftLocation = {
+      kind: 'channel', channelId: 'post-1', channelType: 'public', channelName: '#general',
+    };
+    expect(inProgressDraftId(post)).not.toBe(inProgressDraftId(channel));
+  });
+
+  it('gives every distinct thread its own slot, and one thread a STABLE slot', () => {
+    const other: DraftLocation = {kind: 'comment', rootId: 'post-2', rootLabel: 'Elsewhere'};
+    expect(inProgressDraftId(post)).not.toBe(inProgressDraftId(other));
+    expect(inProgressDraftId({kind: 'comment', rootId: 'post-1', rootLabel: 'renamed since'}))
+      .toBe(inProgressDraftId(post));
+  });
+
+  it('labels itself by the thread it belongs to', () => {
+    expect(draftLocationLabel(post)).toBe('On rivers · comment');
   });
 });

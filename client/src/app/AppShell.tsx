@@ -43,7 +43,7 @@ export interface AppShellProps {
   onRetryTor?: () => void;
   feed: Feed;
   /** Scoped invalidation counters (bug #6) — see MainScreenProps.storeVersions / AppSnapshot.storeVersions. */
-  storeVersions?: {channels: number; groups: number; identity: number; thread?: number; config?: number};
+  storeVersions?: {channels: number; groups: number; identity: number; thread?: number; config?: number; draftAccess?: number};
   inbox: Conversation[];
   channels: Channel[];
   /** Hex pubkey of the enrolled user (null before enrollment). */

@@ -294,3 +294,76 @@ describe('Phase 7§A — synthetic draft comment root round-trips through the RE
     expect(nodes[0]!.event.content).toBe('great read');
   });
 });
+
+describe('EmbedReader — live unlock while the reader is ALREADY OPEN (accessVersion)', () => {
+  /**
+   * The trap this pins. Before `accessVersion` existed, the reader's access check re-ran only
+   * because App.tsx passes the draft callbacks as inline arrows, so their identity changed on every
+   * parent render and the effect re-fired as a side effect of that. Wrapping those callbacks in
+   * `useCallback` — an ordinary perf change, and this app is actively receiving one — would have
+   * stranded an approved reader on the teaser with no test failing.
+   *
+   * So: every callback identity below is FROZEN for the life of the test. The only thing that moves
+   * between renders is `accessVersion`. If the effect ever stops depending on it, this fails.
+   */
+  const target: EmbedReaderTarget = {token: 'stiq:draft:v2', draft: draftRef};
+  const snapshot: DraftDeliverySnapshot = {b: 'the real writing, delivered'};
+
+  it('unlocks in place when accessVersion bumps, with stable callback identities', async () => {
+    let state: 'none' | 'pending' | 'approved' = 'pending';
+    const onGetDraftAccessState = jest.fn(() => Promise.resolve(state));
+    const onGetMyDraftDelivery = jest.fn(() => Promise.resolve(snapshot));
+    const onGetDraftThread = jest.fn(() => []);
+    const onGetDraftCommentCount = jest.fn(() => 0);
+    const onRequestDraftAccess = jest.fn(() => Promise.resolve());
+    const view = (v: number): React.JSX.Element => (
+      <EmbedReader
+        target={target}
+        onClose={noop}
+        accessVersion={v}
+        onGetDraftAccessState={onGetDraftAccessState}
+        onRequestDraftAccess={onRequestDraftAccess}
+        onGetMyDraftDelivery={onGetMyDraftDelivery}
+        onGetDraftThread={onGetDraftThread}
+        onGetDraftCommentCount={onGetDraftCommentCount}
+      />
+    );
+
+    let tree!: renderer.ReactTestRenderer;
+    act(() => { tree = renderer.create(view(1)); });
+    await flush();
+    expect(textOf(tree)).toContain('Requested · waiting for the owner');
+    expect(textOf(tree)).not.toContain('the real writing, delivered');
+
+    // The owner approves: the delivery lands and the runtime's counter moves. NOTHING else changes —
+    // same target, same frozen callbacks, same component instance.
+    state = 'approved';
+    act(() => { tree.update(view(2)); });
+    await flush();
+    expect(textOf(tree)).toContain('the real writing, delivered');
+    expect(textOf(tree)).not.toContain('Requested · waiting for the owner');
+  });
+
+  it('does not re-check when nothing access-relevant moved', async () => {
+    const onGetDraftAccessState = jest.fn(() => Promise.resolve<'pending'>('pending'));
+    const onRequestDraftAccess = jest.fn(() => Promise.resolve());
+    const view = (v: number): React.JSX.Element => (
+      <EmbedReader
+        target={target}
+        onClose={noop}
+        accessVersion={v}
+        onGetDraftAccessState={onGetDraftAccessState}
+        onRequestDraftAccess={onRequestDraftAccess}
+      />
+    );
+    let tree!: renderer.ReactTestRenderer;
+    act(() => { tree = renderer.create(view(7)); });
+    await flush();
+    const callsAfterMount = onGetDraftAccessState.mock.calls.length;
+
+    // A re-render with the SAME version is ordinary parent churn — it must not trigger a re-derive.
+    act(() => { tree.update(view(7)); });
+    await flush();
+    expect(onGetDraftAccessState).toHaveBeenCalledTimes(callsAfterMount);
+  });
+});

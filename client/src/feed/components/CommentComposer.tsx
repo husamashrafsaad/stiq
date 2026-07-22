@@ -22,6 +22,7 @@ import {extractInlinePictures} from '../picture';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../pictureRules';
 import type {GradientSpec} from '../../media/gradient';
 import type {SavedEmbedRow} from '../../channels/savedEmbeds';
+import type {DraftLocation, DraftStoreApi} from '../drafts';
 
 export interface CommentComposerProps {
   onSubmit: (content: string) => void;
@@ -42,6 +43,19 @@ export interface CommentComposerProps {
   myPubkey?: string;
   /** The post/thread being commented on, for the byline ("Replying to <b>{rootTitle}</b>"). */
   rootTitle?: string;
+  /**
+   * Makes a half-written comment survive leaving the thread. Pair BOTH: the expanded editor becomes
+   * a real DraftStore participant keyed on {@link inProgressDraftId}, exactly as the channel/DM
+   * composers already are, and the long-press "Drafts" gesture saves on its own authority instead of
+   * falling back to the `onLongPressDrafts` delegate.
+   *
+   * Deliberately opt-in per call site. A persisted comment draft is only useful if the thread it
+   * belongs to can be REOPENED from the Drafts list, and only the feed post thread has a proven
+   * path for that (MainScreen's `resume`). The channel-post, Log and draft-embed comment surfaces
+   * leave these unset and keep their previous behavior — better than listing a draft that dead-ends.
+   */
+  draftStore?: DraftStoreApi;
+  draftLocation?: DraftLocation;
 }
 
 export function CommentComposer({
@@ -55,6 +69,8 @@ export function CommentComposer({
   myGradient,
   myPubkey,
   rootTitle,
+  draftStore,
+  draftLocation,
 }: CommentComposerProps): React.JSX.Element {
   const [content, setContent] = useState('');
   const [savedOpen, setSavedOpen] = useState(false);
@@ -141,6 +157,8 @@ export function CommentComposer({
         myPubkey={myPubkey}
         bylineVerb={submitLabel === 'Reply' ? 'Replying to' : 'Commenting on'}
         communityName={rootTitle ?? 'this post'}
+        draftStore={draftStore}
+        draftLocation={draftLocation}
       />
     </>
   );

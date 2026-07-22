@@ -75,6 +75,18 @@ export interface EmbedReaderProps {
   onGetDraftAccessState?: (draftId: string) => Promise<DraftAccessState>;
   onGetMyDraftDelivery?: (draftId: string, ownerPubkey?: string) => Promise<DraftDeliverySnapshot | null>;
   onRequestDraftAccess?: (draftId: string, ownerPubkey: string) => Promise<void>;
+  /**
+   * Monotonic counter that moves whenever anything access-relevant lands (`AppSnapshot
+   * .storeVersions.draftAccess`). The access check re-runs on every change, which is what makes an
+   * approval arriving while this reader is ALREADY OPEN unlock it in place, instead of stranding the
+   * viewer on "Requested · waiting for the owner" until they back out and re-enter.
+   *
+   * Do not drop this on the grounds that "it re-renders anyway": before it existed the re-check
+   * fired only because App.tsx passes the draft callbacks as inline arrows, so their identity
+   * changed every render. Wrapping those in `useCallback` — an ordinary perf change, and this app is
+   * actively receiving one — would have silently killed the live unlock with no test failing.
+   */
+  accessVersion?: number;
   /** An OWNER's own live draft, read straight from the local, already-loaded DraftStore echo — an
    *  owner is never their own requester, so there is no `DraftDelivery` to fetch (sync; no round-trip). */
   onGetOwnerDraftSnapshot?: (shareId: string) => DraftDeliverySnapshot | null;
@@ -124,6 +136,7 @@ export function EmbedReader({
   onGetDraftAccessState,
   onGetMyDraftDelivery,
   onRequestDraftAccess,
+  accessVersion,
   onGetOwnerDraftSnapshot,
   onForkDraft,
   onGetDraftThread,
@@ -178,6 +191,7 @@ export function EmbedReader({
             onGetDraftAccessState={onGetDraftAccessState}
             onGetMyDraftDelivery={onGetMyDraftDelivery}
             onRequestDraftAccess={onRequestDraftAccess}
+            accessVersion={accessVersion}
             onGetOwnerDraftSnapshot={onGetOwnerDraftSnapshot}
             onForkDraft={onForkDraft}
             onGetDraftThread={onGetDraftThread}
@@ -239,6 +253,8 @@ interface DraftReaderBodyProps {
   onGetDraftAccessState?: (draftId: string) => Promise<DraftAccessState>;
   onGetMyDraftDelivery?: (draftId: string, ownerPubkey?: string) => Promise<DraftDeliverySnapshot | null>;
   onRequestDraftAccess?: (draftId: string, ownerPubkey: string) => Promise<void>;
+  /** See {@link EmbedReaderProps.accessVersion} — drives the live re-check while open. */
+  accessVersion?: number;
   onGetOwnerDraftSnapshot?: (shareId: string) => DraftDeliverySnapshot | null;
   onForkDraft?: (ref: DraftRef, snapshot: DraftDeliverySnapshot) => void;
   onGetDraftThread?: (shareId: string) => CommentNode[];
@@ -292,6 +308,7 @@ function DraftReaderBody({
   onGetDraftAccessState,
   onGetMyDraftDelivery,
   onRequestDraftAccess,
+  accessVersion,
   onGetOwnerDraftSnapshot,
   onForkDraft,
   onGetDraftThread,
@@ -319,7 +336,10 @@ function DraftReaderBody({
     if (!onGetDraftAccessState) { setAccess('none'); return; }
     void onGetDraftAccessState(draft.id).then(setAccess).catch(() => setAccess('none'));
   }, [draft.id, onGetDraftAccessState]);
-  useEffect(() => { refreshAccess(); }, [refreshAccess]);
+  // `accessVersion` is the load-bearing dependency here, NOT `refreshAccess` — it is what re-runs
+  // the check when an approval lands while this reader is already open. See the prop's own doc for
+  // why relying on the callback's identity changing was a trap rather than a design.
+  useEffect(() => { refreshAccess(); }, [refreshAccess, accessVersion]);
 
   const unlocked = access === 'owner' || access === 'approved';
 

@@ -210,7 +210,7 @@ export interface MainScreenProps {
    * channel/group-only writes (LiveChat/LiveActivity/GroupChat are excluded from the feed cache), so
    * memos that read channel/group/identity data key on these instead. See AppSnapshot.storeVersions.
    */
-  storeVersions?: {channels: number; groups: number; identity: number; thread?: number; config?: number};
+  storeVersions?: {channels: number; groups: number; identity: number; thread?: number; config?: number; draftAccess?: number};
   inbox: Conversation[];
   channels: Channel[];
   currentUserPubkey: string | null;
@@ -629,7 +629,7 @@ export function MainScreen({
   torBootstrap,
   torPhase,
   feed,
-  storeVersions = {channels: 0, groups: 0, identity: 0, thread: 0, config: 0},
+  storeVersions = {channels: 0, groups: 0, identity: 0, thread: 0, config: 0, draftAccess: 0},
   inbox,
   channels,
   currentUserPubkey,
@@ -1005,6 +1005,21 @@ export function MainScreen({
   const resume = (d: Draft): void => {
     setDraftsOpen(false);
     const loc = d.location;
+    // A comment draft resumes by REOPENING ITS THREAD — the composer there re-loads the slot keyed
+    // on this same rootId. Same lookup the nav-origin stack uses to restore an open post, so a root
+    // that has since fallen out of the feed cache still resolves via onGetPostItem. If it resolves
+    // to nothing (the post is genuinely gone), fall through to the full-page composer rather than
+    // silently doing nothing — the writing is still the user's, and it is never lost.
+    if (loc && loc.kind === 'comment') {
+      const item = feed.items.find(f => f.id === loc.rootId) ?? onGetPostItem?.(loc.rootId) ?? null;
+      if (item) {
+        setComposerOpen(false);
+        setResumeDraft(undefined);
+        setTab('feed');
+        setOpenPost(item);
+        return;
+      }
+    }
     // A channel/group/DM draft resumes IN its home surface — navigating there re-loads its
     // in-progress slot (No.5/No.7). Only feed drafts open the full-page composer.
     if (loc && loc.kind === 'channel') {
@@ -2794,6 +2809,9 @@ export function MainScreen({
         onGetDraftAccessState={onGetDraftAccessState}
         onGetMyDraftDelivery={onGetMyDraftDelivery}
         onRequestDraftAccess={onRequestDraftAccess}
+        // Re-runs the reader's access check whenever an access-relevant event lands, so an approval
+        // arriving while the reader is ALREADY OPEN unlocks it in place (see storeVersions.draftAccess).
+        accessVersion={storeVersions.draftAccess ?? 0}
         onGetOwnerDraftSnapshot={getOwnerDraftSnapshot}
         onForkDraft={forkDraftFromDelivery}
         onGetDraftThread={onGetDraftThread}
@@ -3277,6 +3295,15 @@ export function MainScreen({
                 myGradient={myGradient}
                 myPubkey={currentUserPubkey ?? undefined}
                 rootTitle={openPost.title || undefined}
+                // A half-written comment survives leaving the thread, keyed on the ROOT POST. Only
+                // wired here (of the four CommentComposer surfaces) because `resume` below can
+                // genuinely reopen a feed post by id — see DraftLocation's 'comment' variant doc.
+                draftStore={draftStore}
+                draftLocation={{
+                  kind: 'comment',
+                  rootId: openPost.id,
+                  rootLabel: openPost.title?.trim() || openPost.content.trim().slice(0, 60) || 'a post',
+                }}
                 onSubmit={text => {
                   const parent = replyTarget
                     ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}

@@ -141,7 +141,9 @@ export function DraftsScreen({
   const now = Date.now();
   const filtered = items.filter(d => {
     if (filter === 'all') return true;
-    if (filter === 'channel') return d.location?.kind === 'channel';
+    // A comment draft belongs to a conversation, not the feed — group it with the other
+    // "somewhere other than the feed" drafts rather than stranding it under the note/article modes.
+    if (filter === 'channel') return d.location?.kind === 'channel' || d.location?.kind === 'comment';
     return modeOf(d.title) === filter;
   });
   const groups: {bucket: Bucket; rows: Draft[]}[] = (['Today', 'This week', 'Older'] as Bucket[])
@@ -278,16 +280,25 @@ function DraftCard({
   const status = draftStatus(kind, chars, words, draft.label ?? null, limits);
   const meta = draft.label ? labelMetaFor(draft.label, labels) : null;
   const channel = draft.location?.kind === 'channel' ? draft.location : null;
+  // A comment draft carries its ROOT POST, not a channel — same chip treatment, seeded on the root
+  // so the swatch is stable per thread, with the eyebrow saying what it actually is.
+  const comment = draft.location?.kind === 'comment' ? draft.location : null;
   const count = kind === 'article' ? `${words.toLocaleString()} words` : `${chars} chars`;
 
   return (
     <Press variant="row" style={s.card} onPress={onPress}>
       <View style={s.cardTopRow}>
-        <Text style={s.cardEyebrow}>{kind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
+        <Text style={s.cardEyebrow}>{comment ? 'COMMENT' : kind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
         {channel && (
           <View style={s.cardChannel}>
             <GradientAvatar seed={channel.channelId} size={14} />
             <Text style={s.cardChannelName} numberOfLines={1}>{channel.channelName}</Text>
+          </View>
+        )}
+        {comment && (
+          <View style={s.cardChannel}>
+            <GradientAvatar seed={comment.rootId} size={14} />
+            <Text style={s.cardChannelName} numberOfLines={1}>{comment.rootLabel}</Text>
           </View>
         )}
         {meta && (

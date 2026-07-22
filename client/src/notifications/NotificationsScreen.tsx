@@ -560,6 +560,17 @@ function InAppSettingsTab({
         onValueChange={v => commit({...draft, replies: v})}
         c={c}
       />
+
+      {/* Shared drafts (Phase 5§G) — its own category so muting draft chatter no longer also
+          mutes group-join requests (owner side) or DMs (requester side). */}
+      <SectionHeader label="SHARED DRAFTS" color={c.textMuted} />
+      <ToggleRow
+        label="Draft access"
+        sub="When someone asks to read your draft, or an owner approves your request"
+        value={draft.drafts}
+        onValueChange={v => commit({...draft, drafts: v})}
+        c={c}
+      />
     </>
   );
 }
@@ -644,6 +655,16 @@ function PushSettingsTab({
         value={draft.push.replies}
         disabled={masterOff || !draft.replies}
         onValueChange={v => commit({...draft, push: {...draft.push, replies: v}})}
+        c={c}
+      />
+
+      <SectionHeader label="SHARED DRAFTS" color={c.textMuted} />
+      <ToggleRow
+        label="Draft access push"
+        sub={subFor(draft.drafts)}
+        value={draft.push.drafts}
+        disabled={masterOff || !draft.drafts}
+        onValueChange={v => commit({...draft, push: {...draft.push, drafts: v}})}
         c={c}
       />
 

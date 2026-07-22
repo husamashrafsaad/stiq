@@ -37,6 +37,14 @@ export interface NotificationPrefs {
   };
   postTypes: {note: boolean; article: boolean; picture: boolean; voice: boolean; poll: boolean};
   replies: boolean;
+  /**
+   * Shared-draft access (Phase 5§G): someone asking to read a draft of YOURS, and an owner
+   * approving YOUR request. Its own category deliberately — these first shipped borrowing the
+   * `channel`/`dm` descriptors as the closest existing analogs, which meant silencing draft
+   * requests also silenced group-join requests, and silencing an approval also silenced DMs. One
+   * switch could not express "I want DMs but not draft chatter".
+   */
+  drafts: boolean;
   /** Hide the actual name/handle in the notification title. Default FALSE — names are shown. */
   hideNamesOnLockscreen: boolean;
   /**
@@ -54,6 +62,7 @@ export interface NotificationPrefs {
     dms: boolean;
     channels: boolean;
     replies: boolean;
+    drafts: boolean;
     postTypes: {note: boolean; article: boolean; picture: boolean; voice: boolean; poll: boolean};
   };
 }
@@ -63,6 +72,7 @@ export const DEFAULT_PREFS: NotificationPrefs = {
   channels: {enabled: true, perChannel: {}, byType: {channel: true, group: true, broadcast: true}},
   postTypes: {note: true, article: true, picture: true, voice: true, poll: true},
   replies: true,
+  drafts: true,
   hideNamesOnLockscreen: false,
   // Every field ON by default so an upgrading install's push behavior is byte-for-byte identical to
   // today's (before this split, "in-app allowed" WAS "push allowed" — this preserves that outcome).
@@ -71,6 +81,7 @@ export const DEFAULT_PREFS: NotificationPrefs = {
     dms: true,
     channels: true,
     replies: true,
+    drafts: true,
     postTypes: {note: true, article: true, picture: true, voice: true, poll: true},
   },
 };
@@ -81,7 +92,13 @@ export type NotifDescriptor =
   | {kind: 'channel'; channelId: string; channelType: ChannelType; postType?: PostType}
   | {kind: 'reply'; postType?: PostType}
   /** A member's new public feed post (notification-center "Posts" source; no push composer). */
-  | {kind: 'post'; postType?: PostType};
+  | {kind: 'post'; postType?: PostType}
+  /**
+   * Shared-draft access (Phase 5§G) — `request` is someone asking to read a draft of mine,
+   * `granted` is an owner approving my request. One prefs switch covers both: they are two halves
+   * of one conversation, and a user who does not want draft chatter does not want either half.
+   */
+  | {kind: 'draft'; event: 'request' | 'granted'};
 
 // ─── Persistence ──────────────────────────────────────────────────────────────
 
@@ -126,6 +143,10 @@ function mergeWithDefaults(raw: unknown): NotificationPrefs {
       poll: typeof postTypes.poll === 'boolean' ? postTypes.poll : DEFAULT_PREFS.postTypes.poll,
     },
     replies: typeof p.replies === 'boolean' ? p.replies : DEFAULT_PREFS.replies,
+    // Absent on every blob persisted before this category existed, so an upgrading install falls
+    // through to the default (ON) — matching how these notifications already behaved when they were
+    // riding the channels/dms toggles, which also defaulted ON.
+    drafts: typeof p.drafts === 'boolean' ? p.drafts : DEFAULT_PREFS.drafts,
     hideNamesOnLockscreen:
       typeof p.hideNamesOnLockscreen === 'boolean' ? p.hideNamesOnLockscreen : DEFAULT_PREFS.hideNamesOnLockscreen,
     push: {
@@ -133,6 +154,7 @@ function mergeWithDefaults(raw: unknown): NotificationPrefs {
       dms: typeof push.dms === 'boolean' ? push.dms : DEFAULT_PREFS.push.dms,
       channels: typeof push.channels === 'boolean' ? push.channels : DEFAULT_PREFS.push.channels,
       replies: typeof push.replies === 'boolean' ? push.replies : DEFAULT_PREFS.push.replies,
+      drafts: typeof push.drafts === 'boolean' ? push.drafts : DEFAULT_PREFS.push.drafts,
       postTypes: {
         note: typeof pushPostTypes.note === 'boolean' ? pushPostTypes.note : DEFAULT_PREFS.push.postTypes.note,
         article:
@@ -210,6 +232,8 @@ export function isNotifAllowed(prefs: NotificationPrefs, d: NotifDescriptor): bo
       if (d.postType && !prefs.postTypes[d.postType]) return false;
       return true;
     }
+    case 'draft':
+      return prefs.drafts;
   }
 }
 
@@ -239,6 +263,11 @@ export function isPushAllowed(prefs: NotificationPrefs, d: NotifDescriptor): boo
       // implemented for parity/future-proofing, mirroring isNotifAllowed's own 'post' case.
       if (d.postType && !prefs.push.postTypes[d.postType]) return false;
       return true;
+    case 'draft':
+      // Like 'post', no push composer exists for draft access yet — these are derived live in
+      // AppRuntime.deriveNotifications. Implemented for parity so a push composer added later is
+      // gated the moment it calls through, rather than silently pushing past a disabled category.
+      return prefs.push.drafts;
   }
 }
 

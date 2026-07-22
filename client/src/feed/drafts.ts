@@ -26,6 +26,25 @@ export type DraftLocation =
       channelType: 'public' | 'private' | 'broadcast' | 'dm';
       /** Display name for the drafts list (e.g. "#general", a group title, or a peer handle). */
       channelName: string;
+    }
+  | {
+      /**
+       * A comment/reply being composed on a post's thread. Its own variant rather than a reuse of
+       * `channel`: a comment is keyed on the ROOT POST, not on a channel, and reusing `channel`
+       * would make a comment draft collide with the surrounding channel's single in-progress slot
+       * (`inProgressDraftId` keys on channelId) — typing a reply would silently clobber the
+       * half-written broadcast sitting in that channel's composer.
+       *
+       * Only set where the draft can actually be RESUMED — i.e. the feed post thread, which has a
+       * proven "open this post by id" path. The channel-post, Log and draft-embed comment surfaces
+       * deliberately leave it unset (they keep their previous non-persisting behavior) rather than
+       * list a draft that cannot be reopened; see MainScreen's `resume`.
+       */
+      kind: 'comment';
+      /** The root post's event id — what the thread is reopened by. */
+      rootId: string;
+      /** Display label for the drafts list (the post's title, or a short excerpt of it). */
+      rootLabel: string;
     };
 
 export interface Draft {
@@ -61,6 +80,7 @@ export interface Draft {
 /** A short, human label for a draft's location, shown in the unified drafts list. */
 export function draftLocationLabel(location?: DraftLocation): string {
   if (!location || location.kind === 'feed') return 'Feed';
+  if (location.kind === 'comment') return `${location.rootLabel} · comment`;
   const kindLabel =
     location.channelType === 'public'
       ? 'public channel'
@@ -75,6 +95,9 @@ export function draftLocationLabel(location?: DraftLocation): string {
 /** Build the stable, per-location draft id used for the in-progress autosave slot (No.7). */
 export function inProgressDraftId(location?: DraftLocation): string {
   if (!location || location.kind === 'feed') return 'inprogress:feed';
+  // Its own namespace, so a reply being written on a post can never collide with the in-progress
+  // slot of a channel that happens to share the id — see DraftLocation's 'comment' variant doc.
+  if (location.kind === 'comment') return `inprogress:comment:${location.rootId}`;
   return `inprogress:${location.channelType}:${location.channelId}`;
 }
 
