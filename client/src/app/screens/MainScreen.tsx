@@ -20,10 +20,7 @@ import {
   InteractionManager,
   Modal,
   type NativeScrollEvent,
-  NativeModules,
   type NativeSyntheticEvent,
-  Platform,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -32,7 +29,17 @@ import {
   View,
 } from 'react-native';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import Reanimated, {
+  Easing as ReEasing,
+  useAnimatedStyle,
+  useSharedValue,
+  withTiming,
+} from 'react-native-reanimated';
 import {useScrollChrome} from '../../ui/useScrollChrome';
+import {useLazyModalMount} from '../../ui/useLazyModalMount';
+import {TabLayer} from '../../ui/TabLayer';
+import {SubScreen, subScreenEntering} from '../../ui/SubScreen';
+import {Press} from '../../ui/Press';
 import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {relTime, relTimeShort} from '../../ui/relTime';
@@ -44,7 +51,7 @@ import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {isOnline, phaseAwareLabel, type ConnectionState} from '../../connection';
 import type {ConnectionPhase} from '../../tor/ladder';
-import {GUIDED_AUTO_LADDER, AUTHOR_NOTE_ENABLED} from '../../config';
+import {GUIDED_AUTO_LADDER, AUTHOR_NOTE_ENABLED, SCOPED_CHANNEL_SYNC} from '../../config';
 import type {Feed, FeedItem} from '../../feed/feed';
 import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
@@ -281,6 +288,20 @@ export interface MainScreenProps {
   onSubscribeChannel?: (channelId: string) => void;
   onUnsubscribeChannel?: (channelId: string) => void;
   onGetThread: (postId: string) => CommentNode[];
+  /**
+   * Stable React list key for an event id (AppRuntime.stableListKey): the `local-…` placeholder id
+   * an optimistic write rendered under, carried across the placeholder→real-id swap. Threaded to
+   * every message list (thread comments, channel broadcasts, group chat) so a just-sent row never
+   * unmounts/remounts when its id swaps (Phase 3.2). Omitted → lists key on raw event ids.
+   */
+  listKeyFor?: (id: string) => string;
+  /**
+   * Has the scoped sub `channel:<id>` / `group:<id>` settled its stored-history replay this
+   * session (EOSE or CLOSED)? Phase 5 stale-first: until it settles, an empty message list means
+   * "still loading over Tor", so ChannelView/GroupView suppress their "No broadcasts/messages
+   * yet." empty states instead of flashing a false claim. Omitted → empty states show as before.
+   */
+  onIsSpaceSynced?: (subKey: string) => boolean;
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
@@ -627,6 +648,8 @@ export function MainScreen({
   onSubscribeChannel,
   onUnsubscribeChannel,
   onGetThread,
+  listKeyFor,
+  onIsSpaceSynced,
   onGetChannelMessages,
   onComment,
   onSetPinnedComment,
@@ -760,23 +783,9 @@ export function MainScreen({
   onMarkAllNotificationsRead,
 }: MainScreenProps): React.JSX.Element {
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // Top safe-area inset (Dynamic Island / notch). The full-screen overlays below are
-  // position:absolute and each nests a SafeAreaView inside the root SafeAreaView, which iOS collapses
-  // to a 0 top inset (the ancestor already consumed it) — so their back headers flanked the island.
-  // Measure the inset once and pad each overlay by it. StatusBarManager.getHeight reports the
-  // status-bar frame height, which equals the top safe-area inset on notch/island iOS. Avoids adding
-  // a react-native-safe-area-context dependency (which would need a native rebuild).
-  const [topInset, setTopInset] = useState(0);
-  useEffect(() => {
-    const sbm = NativeModules.StatusBarManager as
-      | {getHeight?: (cb: (r: {height: number}) => void) => void}
-      | undefined;
-    if (Platform.OS === 'ios' && sbm?.getHeight) {
-      sbm.getHeight(r => {
-        if (typeof r?.height === 'number' && r.height > 0) setTopInset(r.height);
-      });
-    }
-  }, []);
+  // (The old measured-topInset hook is gone: full-screen overlays are now absolute children of the
+  // tab stage, a flow child of the root SafeAreaView whose origin already sits below the iOS
+  // notch/Dynamic Island — so no manual status-bar padding is needed on any overlay.)
   // The app opens on the user's persisted default tab (the last dock item they chose — see
   // BottomDock/dockPrefs). The prefs mirror is eager-loaded during loadWorkspaceState (splash-
   // gated), so this lazy initializer reads the hydrated value on first mount; a fresh install
@@ -784,12 +793,12 @@ export function MainScreen({
   const [tab, setTab] = useState<Tab>(() => dockDefaultTab());
   const feedListRef = useRef<FlatList<FeedItem>>(null);
   const feedScroll = useScrollChrome();
-  // FIX 2 (tab-switch scroll restore): each top-level tab body unmounts on tab switch
-  // (`{tab === 'feed' && …}` / `{tab === 'channels' && …}` / `{tab === 'log' && …}` below), which
-  // would otherwise reset its list to offset 0 on return. These refs remember the last scroll
-  // offset per surface (updated from each list's onScroll) so the freshly-remounted list can jump
-  // straight back — see FeedList's restoreOffset, ChannelList's restoreOffset, and LogScreen's
-  // restoreHearthOffset.
+  // FIX 2 (tab-switch scroll restore), post-Phase 4.1: the tab bodies now stay MOUNTED across dock
+  // presses (TabLayer stage below), so native scroll positions survive on their own and the
+  // restoreOffset plumbing is ordinarily a mount-time no-op (offset 0). These refs still matter:
+  // feedScrollYRef drives FIX 3 (the pre-paint jump-bubble re-derivation on tab return), and the
+  // one-shot restores (FeedList/ChannelList/LogScreen restoreHearthOffset) remain the safety net
+  // for the rare REAL remounts — an ErrorBoundary reset re-mounting a surface mid-session.
   const feedScrollYRef = useRef(0);
   const channelsScrollYRef = useRef(0);
   const logHearthScrollYRef = useRef(0);
@@ -912,22 +921,21 @@ export function MainScreen({
   // executes each body + builds its (discarded) element tree on every MainScreen render. Gate the
   // MOUNT on "has this ever been opened": until first open the tree is never constructed; after first
   // open the component STAYS mounted so its Modal still plays the normal slide/fade EXIT animation on
-  // close (unmounting on close would make it vanish instantly). Refs, not state: latching during
-  // render is a pure idempotent assignment and triggers no extra re-render.
-  const settingsMounted = useRef(false);
-  settingsMounted.current ||= settingsOpen;
-  const modConsoleMounted = useRef(false);
-  modConsoleMounted.current ||= modConsoleOpen && isModerator;
-  const timeSheetMounted = useRef(false);
-  timeSheetMounted.current ||= timeSheetOpen;
-  const draftsMounted = useRef(false);
-  draftsMounted.current ||= draftsOpen;
-  const composerMounted = useRef(false);
-  composerMounted.current ||= composerOpen;
-  const notifMounted = useRef(false);
-  notifMounted.current ||= notifOpen;
-  const eventsOrgMounted = useRef(false);
-  eventsOrgMounted.current ||= eventsOrgOpen;
+  // close (unmounting on close would make it vanish instantly).
+  //
+  // Phase 3.4 (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md): the old `mounted.current ||= open` ref
+  // idiom set mount + visible in the SAME render on first open — the exact Android RN 0.76
+  // mount-already-visible failure mode the app-wide "always-mount + toggle visible" rule exists to
+  // avoid (LogScreen.tsx DetailSheet, StiqAlert.tsx). useLazyModalMount keeps the lazy mount but
+  // sequences first open as mount-hidden → flip-visible-next-commit; each sub-screen's `visible`
+  // prop now comes from the hook, NOT from the raw open state.
+  const settingsModal = useLazyModalMount(settingsOpen);
+  const modConsoleModal = useLazyModalMount(modConsoleOpen && isModerator);
+  const timeSheetModal = useLazyModalMount(timeSheetOpen);
+  const draftsModal = useLazyModalMount(draftsOpen);
+  const composerModal = useLazyModalMount(composerOpen);
+  const notifModal = useLazyModalMount(notifOpen);
+  const eventsOrgModal = useLazyModalMount(eventsOrgOpen);
 
   const openDrafts = async (): Promise<void> => {
     if (!draftStore) return;
@@ -985,7 +993,10 @@ export function MainScreen({
   // the tap that opens the overlay. Held in state and filled by a deferred InteractionManager pass
   // (see below), mirroring openNotifications. Cleared in the same commit as a post switch/close (the
   // prev-id reset block) so a different post never briefly shows the previous post's thread.
-  const [threadNodes, setThreadNodes] = useState<CommentNode[]>([]);
+  // `null` = not computed yet for the open post (render NOTHING in the empty slot — never the
+  // "No comments yet." copy, which used to flash on every open of a commented post); `[]` =
+  // computed and genuinely empty (Phase 3.1 null-vs-[] discipline / stale-first rule).
+  const [threadNodes, setThreadNodes] = useState<CommentNode[] | null>(null);
   // Author's-note edit-history dialog (scrollable list of every prior version).
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   // Post detail: inline author's-note editor, the ⋯ action sheet, and the Comments/Post jump.
@@ -1018,7 +1029,9 @@ export function MainScreen({
     // Drop the previous post's thread in the SAME commit as the new/closed post — the deferred
     // compute below refills it for the new post; this prevents the old thread flashing under the
     // new header (and empties it on close). A stale deferred pass is guarded off by openPost.id.
-    setThreadNodes([]);
+    // `null`, NOT `[]`: not-yet-computed must be distinguishable from genuinely-empty so the
+    // "No comments yet." empty state can't flash during the compute gap (Phase 3.1).
+    setThreadNodes(null);
   }
   // Profile: open from tapped author
   const [openProfile, setOpenProfile] = useState<Profile | null>(null);
@@ -1464,6 +1477,10 @@ export function MainScreen({
       (openChannelId !== null ? popNavOriginIfMatches({kind: 'channel', channelId: openChannelId}) : null);
     setOpenChannelId(null);
     setOpenChannelPostId(null);
+    // Also drop the channel-detail sheet flag: leaving it latched meant the NEXT channel could
+    // mount its detail Modal already-visible (the Android mount-visible failure) or open straight
+    // into the detail sheet instead of the channel (Phase 3.6 reset gap).
+    setChannelDetailOpen(false);
     if (origin) restoreNavOrigin(origin);
   };
   const closeOpenGroupView = (): void => {
@@ -1620,6 +1637,17 @@ export function MainScreen({
     () => (openChannelId ? onGetChannelMessages(openChannelId) : []),
     [openChannelId, storeVersions.channels],
   );
+  // Phase 5 stale-first: an opened channel kicks off a scoped history fetch over Tor
+  // (SCOPED_CHANNEL_SYNC → AppRuntime.openChannel), so an empty channelMsgs is "still loading"
+  // until that sub settles (EOSE/CLOSED — onIsSpaceSynced) — ChannelView must not claim
+  // "No broadcasts yet." in that window. Flag off → no scoped sub ever settles, so the gate
+  // must stay open (never-pending) or an empty channel would suppress its empty state forever.
+  const channelHistoryPending =
+    SCOPED_CHANNEL_SYNC &&
+    channelMsgs.length === 0 &&
+    openChannelId !== null &&
+    onIsSpaceSynced !== undefined &&
+    !onIsSpaceSynced(`channel:${openChannelId}`);
   // Open-group prop cluster (finding #4). Each of these is a full store scan and, for a PRIVATE
   // group, a NIP-44 decrypt of the whole history — so computing them inline on every MainScreen
   // render (composer keystrokes, search keystrokes, expand/collapse) re-decrypted the group each
@@ -1630,6 +1658,13 @@ export function MainScreen({
     () => (openGroupId ? onGetGroupMessages?.(openGroupId) ?? [] : []),
     [openGroupId, storeVersions.groups],
   );
+  // Phase 5 stale-first — GroupView twin of channelHistoryPending above (openGroup's scoped sub is
+  // always wired, no flag): suppress "No messages yet." until the group's history replay settles.
+  const groupHistoryPending =
+    openGroupMsgs.length === 0 &&
+    openGroupId !== null &&
+    onIsSpaceSynced !== undefined &&
+    !onIsSpaceSynced(`group:${openGroupId}`);
   const openGroupState = useMemo(
     () => (openGroupId ? onGetGroupState?.(openGroupId) ?? undefined : undefined),
     [openGroupId, storeVersions.groups],
@@ -2087,26 +2122,26 @@ export function MainScreen({
       contentContainerStyle={styles.qbarContent}>
       <View style={styles.qsortGroup}>
         {sorts.map((mode: SortMode) => (
-          <Pressable key={mode} style={styles.qsort} onPress={() => onSelectSort(mode)}>
+          <Press key={mode} style={styles.qsort} onPress={() => onSelectSort(mode)}>
             <Text style={[styles.qsortText, activeSort === mode && styles.qsortTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               {mode === 'hot' ? 'Rising' : mode === 'new' ? 'New' : 'Top'}
             </Text>
             {activeSort === mode && <View style={styles.qsortUnderline} />}
-          </Pressable>
+          </Press>
         ))}
       </View>
       <View style={styles.qtagGroup}>
-        <Pressable
+        <Press
           style={[styles.qchip, selectedTags.length === 0 && styles.qchipActive]}
           onPress={() => { setSelectedTags([]); void AsyncStorage.setItem(TAGS_STORAGE_KEY, '[]'); }}>
           <Text style={[styles.qchipText, selectedTags.length === 0 && styles.qchipTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>All</Text>
-        </Pressable>
+        </Press>
         {orderedTags.map(({tag: t}) => {
           const active = selectedTags.includes(t);
           return (
-            <Pressable key={t} style={[styles.qchip, active && styles.qchipActive]} onPress={() => toggleTag(t)}>
+            <Press key={t} style={[styles.qchip, active && styles.qchipActive]} onPress={() => toggleTag(t)}>
               <Text style={[styles.qchipText, active && styles.qchipTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{t}</Text>
-            </Pressable>
+            </Press>
           );
         })}
       </View>
@@ -2118,13 +2153,13 @@ export function MainScreen({
       {/* Sort + tag filter row — redesigned "Quiet" bar (drives the feed's persisted sort) */}
       {renderQuietBar(['hot', 'new'], sort, changeSort)}
       {/* Inline composer (pinned) — opens the full composer on tap */}
-      <Pressable style={styles.composer} onPress={startNewPost}>
+      <Press variant="row" style={styles.composer} onPress={startNewPost}>
         <GradientAvatar gradient={myGradient} seed={currentUserPubkey ?? ''} size={30} />
         <View style={styles.cfield}>
           <Text style={styles.ctext} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Share an idea…</Text>
           <Text style={{fontSize: 15, color: colors.textMuted}} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✎</Text>
         </View>
-      </Pressable>
+      </Press>
     </View>
   );
 
@@ -2160,9 +2195,9 @@ export function MainScreen({
   // Quiet fallback footer: infinite scroll handles paging, so this is just a subtle affordance
   // (and a tap target) shown while more items remain — not the primary mechanism.
   const loadMoreFooter = hasMoreFeed ? (
-    <Pressable style={styles.loadMoreBtn} onPress={loadMore} hitSlop={8}>
+    <Press style={styles.loadMoreBtn} onPress={loadMore}>
       <Text style={styles.loadMoreText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Load more</Text>
-    </Pressable>
+    </Press>
   ) : null;
 
   // Profile overlay — memoised so relay snapshots don't re-render it (same pattern as messagesContent).
@@ -2171,11 +2206,10 @@ export function MainScreen({
   const profileContent = useMemo(() => {
     if (!openProfile) return null;
     return (
-      // position:absolute top:0 overlay covering the root SafeAreaView. A SafeAreaView nested inside
-      // the root gets a 0 top inset on iOS (the ancestor consumed it), so instead we pad by the
-      // measured topInset (see the topInset hook). ProfileScreen's own root is a plain View, so this
-      // is the SINGLE top inset for the surface.
-      <View style={[styles.flex, styles.profileOverlay, {paddingTop: topInset}]}>
+      // Absolute overlay covering the tab stage (whose origin already clears the iOS notch — see
+      // the stage note; the header unmounts while a profile is open, so the stage spans the root).
+      // ProfileScreen's own root is a plain View, so no extra inset is needed here.
+      <Reanimated.View entering={subScreenEntering} style={[styles.flex, styles.profileOverlay]}>
         <BackButton label="Back" onPress={closeProfileView} style={styles.backBtn} />
         <ProfileScreen
           profile={openProfile}
@@ -2206,10 +2240,10 @@ export function MainScreen({
             setTab('feed');
           }}
         />
-      </View>
+      </Reanimated.View>
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openProfile, currentUserPubkey, topInset]);
+  }, [openProfile, currentUserPubkey]);
 
   // Memoised wrappers for ChannelList props — stable identity per render, and undefined when the
   // underlying prop is absent (so ChannelList's own "is this provided?" checks stay correct).
@@ -2236,35 +2270,29 @@ export function MainScreen({
     (tab === 'channels' &&
       (openChannelId !== null || openGroupId !== null || showCreateChannel || showNewMessage));
 
-  // Cross-tab transition: when the top-level tab CHANGES, the incoming Channels/Log body fades in from
-  // transparent — a soft, clearly-visible ease-in on the dark theme (a bg-coloured scrim is invisible
-  // here, and content opacity reads on any background). The Feed body is deliberately NOT wrapped: it
-  // drives an Animated scroll event (useScrollChrome) that conflicts with an Animated.View ancestor and
-  // hangs when search opens over it, so switching to Feed is an instant show. Channels/Log have no
-  // Animated scroll, so wrapping them is safe. First mount is skipped (no fade on the opening screen);
-  // a no-op under jest so a real timer can't outlive a synchronous unit test and fire post-teardown.
-  const tabContentFade = useRef(new Animated.Value(1)).current;
+  // Cross-tab transition (Phase 4.2): when the top-level tab CHANGES, the whole tab stage fades in
+  // from transparent — a soft, clearly-visible ease-in on the dark theme (a bg-coloured scrim is
+  // invisible here, and content opacity reads on any background). This replaces the classic-Animated
+  // tabContentFade, whose native-driver graph conflicted with the feed's Animated scroll chrome and
+  // forced the Feed body to be carved out (the old "never Animated-wrap the feed" landmine).
+  // Reanimated's worklet runtime is independent of classic Animated's native node graph, so the fade
+  // now wraps ALL THREE tabs uniformly — device checklist item: search-over-feed + tab switching must
+  // not hang (fallback if it ever does: drop stageAnim from the stage and fades die, nothing else).
+  // The fade fires ONLY on a tab change — sub-screen opens/closes inside a tab never re-fade the
+  // stage (they animate themselves via SubScreen). First mount is skipped (no fade on the opening
+  // screen). Under jest the reanimated mock applies withTiming's final value synchronously, so no
+  // timer can outlive a unit test.
+  const stageOpacity = useSharedValue(1);
   const tabFadedOnce = useRef(false);
   useLayoutEffect(() => {
     if (!tabFadedOnce.current) {
       tabFadedOnce.current = true;
       return;
     }
-    if (process.env.NODE_ENV === 'test') {
-      tabContentFade.setValue(1);
-      return;
-    }
-    tabContentFade.setValue(0);
-    const a = Animated.timing(tabContentFade, {
-      toValue: 1,
-      duration: 260,
-      easing: Easing.out(Easing.quad),
-      useNativeDriver: true,
-    });
-    a.start();
-    return () => a.stop();
-  }, [tab, tabContentFade]);
-  const tabContentStyle = useMemo(() => ({opacity: tabContentFade}), [tabContentFade]);
+    stageOpacity.value = 0;
+    stageOpacity.value = withTiming(1, {duration: 260, easing: ReEasing.out(ReEasing.quad)});
+  }, [tab, stageOpacity]);
+  const stageAnim = useAnimatedStyle(() => ({opacity: stageOpacity.value}));
 
   // ── Android hardware BACK ────────────────────────────────────────────────────
   // One app-level listener closes the INNERMOST open overlay (deepest first) and returns true to
@@ -2324,6 +2352,9 @@ export function MainScreen({
     if (tab === 'channels' && openChannelPostId !== null) { closeOpenChannelPostView(); return true; }
     if (tab === 'feed' && openPost !== null) { closeOpenPostView(); return true; }
     if (searchActive) { cancelSearch(); return true; }
+    // The channel-detail sheet sits OVER the channel: peel it alone first, so BACK returns to the
+    // channel instead of skipping past it (Phase 3.6 — this branch was missing entirely).
+    if (tab === 'channels' && channelDetailOpen) { setChannelDetailOpen(false); return true; }
     if (tab === 'channels' && openChannelId !== null) { closeOpenChannelView(); return true; }
     if (tab === 'channels' && openGroupId !== null) { closeOpenGroupView(); return true; }
     if (tab === 'channels' && showNewMessage) { setShowNewMessage(false); return true; }
@@ -2418,11 +2449,11 @@ export function MainScreen({
           ) : (
             <>
               <View style={styles.headerLeft}>
-                <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
+                <Press onPress={() => setSettingsOpen(true)}>
                   <Text style={styles.stiqTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Stiq<Text style={styles.stiqDot} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>.</Text>
                   </Text>
-                </Pressable>
+                </Press>
                 {/* M7: quiet "background sync" legibility — present only while a relay sync round is
                     actually running, so the widened 1 Hz emit cadence during a backlog reads as
                     intentional rather than the app being laggy. No icon libs: a plain muted dot. */}
@@ -2435,21 +2466,17 @@ export function MainScreen({
               </View>
               <View style={styles.headerActions}>
                 {searchAvailable && (
-                  <Pressable
-                    accessibilityRole="button"
+                  <Press
                     accessibilityLabel="Search"
                     style={styles.headerIconBtn}
-                    hitSlop={8}
                     onPress={() => setSearchActive(true)}>
                     <View><Icon name="🔍" size={17}/></View>
-                  </Pressable>
+                  </Press>
                 )}
                 {(tab === 'feed' || tab === 'channels') && (
-                  <Pressable
-                    accessibilityRole="button"
+                  <Press
                     accessibilityLabel="Notifications"
                     style={styles.headerIconBtn}
-                    hitSlop={8}
                     onPress={openNotifications}>
                     <View><Icon name="🔔" size={17}/></View>
                     {notifUnreadCount > 0 && (
@@ -2459,13 +2486,11 @@ export function MainScreen({
                         </Text>
                       </View>
                     )}
-                  </Pressable>
+                  </Press>
                 )}
                 {currentUserPubkey && (
-                  <Pressable
-                    accessibilityRole="button"
+                  <Press
                     accessibilityLabel="Your identity"
-                    hitSlop={8}
                     style={styles.meAvatar}
                     onPress={openMyProfile}>
                     <GradientAvatar
@@ -2473,15 +2498,15 @@ export function MainScreen({
                       seed={safeNpubEncode(currentUserPubkey)}
                       size={30}
                     />
-                  </Pressable>
+                  </Press>
                 )}
               </View>
             </>
           )}
         </View>
       )}
-      {settingsMounted.current && <SettingsScreen
-        visible={settingsOpen}
+      {settingsModal.mounted && <SettingsScreen
+        visible={settingsModal.visible}
         onClose={() => setSettingsOpen(false)}
         profile={myProfile}
         onOpenProfile={() => {
@@ -2536,9 +2561,9 @@ export function MainScreen({
 
 
       {/* Notification center — live-derived list, snapshotted at open time (no persisted log). */}
-      {notifMounted.current && (
+      {notifModal.mounted && (
         <NotificationsScreen
-          visible={notifOpen}
+          visible={notifModal.visible}
           onClose={() => setNotifOpen(false)}
           items={notifItems}
           prefs={onGetNotificationPrefs?.() ?? DEFAULT_PREFS}
@@ -2563,10 +2588,10 @@ export function MainScreen({
           the organizer-signed roster makes this user a moderator. Moderation here removes nothing:
           the actions publish signed advisories that route an author's/post's content to the mod log
           (reversible from the "Logged" tab). Lift-ban keeps the legacy hard-ban liftable. */}
-      {modConsoleMounted.current && (
+      {modConsoleModal.mounted && (
         <ErrorBoundary scope="moderator-console" onReset={() => setModConsoleOpen(false)}>
           <ModeratorConsole
-            visible={modConsoleOpen && isModerator}
+            visible={modConsoleModal.visible}
             onClose={() => setModConsoleOpen(false)}
             scopes={modScopes}
             reports={pendingReports}
@@ -2592,8 +2617,8 @@ export function MainScreen({
       )}
 
       {/* Search time-frame picker — feed, channels and groups share this single instance. */}
-      {timeSheetMounted.current && <TimeFrameSheet
-        visible={timeSheetOpen}
+      {timeSheetModal.mounted && <TimeFrameSheet
+        visible={timeSheetModal.visible}
         value={timeSel}
         onClose={() => setTimeSheetOpen(false)}
         onApply={setTimeSel}
@@ -2602,19 +2627,19 @@ export function MainScreen({
       {/* Connection banner only when NOT fully online (no banner when connected). Non-blocking —
           the cached feed stays scrollable while Tor connects; tap to open Connection settings. */}
       {!isOnline(connection) && (
-        <Pressable
+        <Press
+          variant="row"
           style={[styles.banner, styles.bannerOff]}
-          onPress={() => setSettingsOpen(true)}
-          android_ripple={{color: '#ffffff14'}}>
+          onPress={() => setSettingsOpen(true)}>
           <Text style={styles.bannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
-        </Pressable>
+        </Press>
       )}
       {/* Primary Current/Spaces/Updates navigation now lives in the floating <BottomDock> (rendered near the
           end of this SafeAreaView), not a top tab bar. It binds to the same `tab`/`setTab` state. */}
 
       {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
-      {draftsMounted.current && <DraftsScreen
-        visible={draftsOpen}
+      {draftsModal.mounted && <DraftsScreen
+        visible={draftsModal.visible}
         drafts={draftList}
         limits={limitsFromRules(postRules)}
         labels={labels}
@@ -2656,10 +2681,10 @@ export function MainScreen({
           }}
         />
       )}
-      {events && eventsOrgMounted.current && (
+      {events && eventsOrgModal.mounted && (
         <EventsOrganizerHost
           api={events}
-          visible={eventsOrgOpen}
+          visible={eventsOrgModal.visible}
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
           allowVoice={allowVoice}
@@ -2676,10 +2701,11 @@ export function MainScreen({
 
       {/* Full-page composer (No.1) — a slide-up editor. Lazy-mounted on first open (its RichEditor
           WebView subtree is the heaviest element here), then kept mounted so the slide-down close
-          animation still plays. `key` forces a clean remount when a different draft is resumed. */}
-      {composerMounted.current && <ComposerScreen
-        key={resumeDraft?.id ?? 'new'}
-        visible={composerOpen}
+          animation still plays. Deliberately NOT keyed by draft id: ComposerScreen resets its own
+          state via effect when `initialDraft` changes (Phase 3.5) — the old `key={draft.id}` forced
+          a full unmount/rebuild of the WebView editor on every draft resume. */}
+      {composerModal.mounted && <ComposerScreen
+        visible={composerModal.visible}
         allowVoice={allowVoice}
         pictureRules={pictureRules}
         pictureSpentBytes={picturesSpentBytes}
@@ -2703,9 +2729,18 @@ export function MainScreen({
         onRemoveSavedToken={removeSavedEmbedToken}
       />}
 
+      {/* ── Tab stage (Phase 4.1) ─────────────────────────────────────────────
+          ALL THREE top-level tab bodies live here as TabLayers: lazy until first visit, mounted
+          forever after, hidden via opacity + frozen re-renders (never display:none — Android resets
+          a FlatList's scroll offset when display'd away). Dock presses therefore stop unmounting
+          whole surfaces: native scroll positions survive with no restore machinery, and switching
+          back to a visited tab costs one unfreeze render instead of a full remount. Drill-in
+          sub-screens render as opaque absolute overlays ABOVE their tab's layer (SubScreen /
+          threadOverlay / dmOverlay / profileOverlay), so the list beneath stays laid out — the
+          feed already worked this way for the thread overlay; now every surface does. */}
+      <Reanimated.View style={[styles.flex, stageAnim]} pointerEvents="box-none">
       {/* ── Feed tab ── */}
-      {tab === 'feed' && (
-      <>
+      <TabLayer active={tab === 'feed'} testID="tab-layer-feed">
         {/* Feed list stays fully mounted AND laid out while a thread is open (the thread renders as
             an absolute overlay below). On Android `display:none` resets a FlatList's scroll offset,
             so we must NOT hide it — keeping it laid out is what preserves the native scroll position,
@@ -2765,16 +2800,17 @@ export function MainScreen({
             onUnlockContent={onUnlockContent}
           />
         </View>
-        {openPost && (
+      </TabLayer>
+        {tab === 'feed' && openPost && (
         <ErrorBoundary scope="thread-detail" onReset={() => setOpenPost(null)}>
-        {/* position:absolute top:0 overlay covering the root SafeAreaView. A nested SafeAreaView gets
-            a 0 top inset on iOS, so we pad by the measured topInset (see the topInset hook) — the
-            appbar below then sits under the Dynamic Island. ThreadView has no inset of its own. */}
-        <View style={[styles.flex, styles.threadOverlay, {paddingTop: topInset}]}>
+        {/* Absolute overlay covering the tab stage (which spans the root while a sub-screen is open —
+            the header unmounts — and whose origin already clears the iOS notch, so no manual inset
+            is needed). Enters with the shared sub-screen fade+slide. */}
+        <Reanimated.View entering={subScreenEntering} style={[styles.flex, styles.threadOverlay]}>
           <View style={styles.appbar}>
             <BackButton label="Back" onPress={closeOpenPostView} />
             <View style={styles.appbarRight}>
-              <Pressable
+              <Press
                 style={styles.jumpBtn}
                 onPress={() => {
                   // FIX 2E: deterministic jump via measured offset (scrollToOffset always lands —
@@ -2799,14 +2835,16 @@ export function MainScreen({
                 }}>
                 <Text style={styles.jumpLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{jumpDir === 'down' ? 'Comments' : 'Post'}</Text>
                 <Text style={styles.jumpArrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{jumpDir === 'down' ? '↓' : '↑'}</Text>
-              </Pressable>
-              <Pressable style={styles.appbarMore} onPress={() => setDetailMenuOpen(true)} hitSlop={6} accessibilityRole="button" accessibilityLabel="post details">
+              </Press>
+              <Press style={styles.appbarMore} onPress={() => setDetailMenuOpen(true)} accessibilityLabel="post details">
                 <Text style={styles.appbarMoreText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
           <ThreadView
-            nodes={threadNodes}
+            nodes={threadNodes ?? []}
+            pending={threadNodes === null}
+            listKeyFor={listKeyFor}
             listRef={threadListRef}
             opPubkey={openPost.authorPubkey}
             sendStatus={sendStatus}
@@ -2885,14 +2923,13 @@ export function MainScreen({
               const detailScoreText = livePost.score > 0 ? `+${livePost.score}` : `${livePost.score}`;
               const detailCounters = (
                 <View style={styles.detailCounters}>
-                  <Pressable
+                  <Press
                     style={styles.pvVote}
                     onPress={() => onVote(openPost.id, openPost.authorPubkey, 'up')}
-                    hitSlop={6}
                     accessibilityLabel="upvote">
                     <Text style={[styles.pvVoteGlyph, detailVoted && styles.pvVoteOnText]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✦</Text>
                     <Text style={[styles.pvVoteText, detailVoted && styles.pvVoteOnText]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailScoreText}</Text>
-                  </Pressable>
+                  </Press>
                   <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
                     <Icon name="💬" size={14} />
                     <Text style={styles.detailReplies} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{`${livePost.commentCount ?? 0}`}</Text>
@@ -2914,9 +2951,9 @@ export function MainScreen({
                       />
                       {/* FIX 5A: ONE horizontal row — avatar · name · npub · date · ✦ · 💬 */}
                       <View style={styles.dtMeta}>
-                        <Pressable onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))} hitSlop={6} accessibilityRole="button" accessibilityLabel="View author profile">
+                        <Press onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))} accessibilityLabel="View author profile">
                           <GradientAvatar gradient={detailGrad} seed={openPost.author} size={22} />
-                        </Pressable>
+                        </Press>
                         {detailName ? <Text style={styles.dtName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailName}</Text> : null}
                         {/* npub shrinks (from the middle) so the date is NEVER clipped. */}
                         <Text style={styles.dtSub} numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailNpub}</Text>
@@ -2941,10 +2978,9 @@ export function MainScreen({
                   ) : (
                     <>
                       {livePost.title ? <Text style={[styles.pvTitle, paragraphAlign(livePost.title ?? ''), rtlVerticalFix(livePost.title ?? '')]}>{livePost.title}</Text> : null}
-                      <Pressable
+                      <Press
                         style={styles.byline}
-                        onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))}
-                        hitSlop={6}>
+                        onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))}>
                         <GradientAvatar gradient={detailGrad} seed={openPost.author} size={38} />
                         <View style={styles.bylineId}>
                           <Text style={styles.bylineName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailName || detailNpub}</Text>
@@ -2967,7 +3003,7 @@ export function MainScreen({
                             <Text style={[styles.dLabelText, {color: lblMeta.color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{lblMeta.text}</Text>
                           </View>
                         )}
-                      </Pressable>
+                      </Press>
                       <RichText
                         style={styles.articleBody}
                         content={openPost.content}
@@ -3017,17 +3053,17 @@ export function MainScreen({
                             {authorNoteMax > 0 ? `${noteDraft.length} / ${authorNoteMax}` : `${noteDraft.length}`}
                           </Text>
                           <View style={styles.noteBtnRow}>
-                            <Pressable style={[styles.noteBtn, styles.noteBtnGhost]} onPress={() => setNoteEditing(false)}>
+                            <Press style={[styles.noteBtn, styles.noteBtnGhost]} onPress={() => setNoteEditing(false)}>
                               <Text style={styles.noteBtnGhostText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-                            </Pressable>
-                            <Pressable
+                            </Press>
+                            <Press
                               style={[styles.noteBtn, styles.noteBtnPrimary]}
                               onPress={() => {
                                 onSetPinnedComment?.(openPost.id, openPost.authorPubkey, openPost.kind, noteDraft.trim());
                                 setNoteEditing(false);
                               }}>
                               <Text style={styles.noteBtnPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save note</Text>
-                            </Pressable>
+                            </Press>
                           </View>
                         </View>
                       </View>
@@ -3039,10 +3075,10 @@ export function MainScreen({
                             <Text style={styles.noteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>AUTHOR'S NOTE</Text>
                           </View>
                           {isAuthor && onSetPinnedComment && (
-                            <Pressable style={styles.noteEdit} onPress={() => { setNoteDraft(noteText ?? ''); setNoteEditing(true); }}>
+                            <Press style={styles.noteEdit} onPress={() => { setNoteDraft(noteText ?? ''); setNoteEditing(true); }}>
                               <Icon name="✏️" size={12}/>
                               <Text style={styles.noteEditText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{noteText ? 'Edit' : 'Add note'}</Text>
-                            </Pressable>
+                            </Press>
                           )}
                         </View>
                         {noteText ? (
@@ -3058,11 +3094,11 @@ export function MainScreen({
                           </View>
                         )}
                         {pinnedHistory && pinnedHistory.history.length > 0 && (
-                          <Pressable onPress={() => setHistoryModalOpen(true)}>
+                          <Press onPress={() => setHistoryModalOpen(true)}>
                             <Text style={styles.pinnedHistoryToggle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                               {`View prior edits (${pinnedHistory.history.length})`}
                             </Text>
-                          </Pressable>
+                          </Press>
                         )}
                       </View>
                     )}
@@ -3075,7 +3111,7 @@ export function MainScreen({
                   style={styles.commentsHead}
                   onLayout={e => { detailHeaderHeightRef.current = e.nativeEvent.layout.y; }}>
                   <Text style={styles.commentsEyebrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>COMMENTS</Text>
-                  <Text style={styles.commentsNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{countComments(threadNodes)}</Text>
+                  <Text style={styles.commentsNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{countComments(threadNodes ?? [])}</Text>
                   <View style={styles.commentsRule} />
                 </View>
               </View>
@@ -3107,10 +3143,11 @@ export function MainScreen({
           )}
           {/* ── Post detail ⋯ action sheet ── */}
           <Modal visible={detailMenuOpen} transparent animationType="fade" onRequestClose={() => setDetailMenuOpen(false)}>
-            <Pressable style={styles.aSheetBack} onPress={() => setDetailMenuOpen(false)}>
-              <Pressable style={styles.aSheet} onPress={() => {}}>
+            <Press variant="bare" style={styles.aSheetBack} onPress={() => setDetailMenuOpen(false)} accessibilityRole="none">
+              <Press variant="bare" style={styles.aSheet} onPress={() => {}} accessibilityRole="none">
                 <View style={styles.aSheetCard}>
-                  <Pressable
+                  <Press
+                    variant="row"
                     style={styles.aSheetItem}
                     onPress={() => {
                       const uri = openPost.identifier.startsWith('nostr:') ? openPost.identifier : `nostr:${openPost.identifier}`;
@@ -3123,35 +3160,35 @@ export function MainScreen({
                       <Icon name="🔗" size={16}/>
                     </View>
                     <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailCopied ? 'Copied ✓' : 'Copy link'}</Text>
-                  </Pressable>
+                  </Press>
                   {onToggleBookmark && (
-                    <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); onToggleBookmark(openPost.id); }}>
+                    <Press variant="row" style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); onToggleBookmark(openPost.id); }}>
                       <View style={styles.aSheetIcon}>
                         <Icon name={bookmarkedSet.has(openPost.id) ? '✅' : '🔖'} size={16}/>
                       </View>
                       <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{bookmarkedSet.has(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
-                    </Pressable>
+                    </Press>
                   )}
-                  <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); /* TODO wire mute */ }}>
+                  <Press variant="row" style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); /* TODO wire mute */ }}>
                     <View style={styles.aSheetIcon}>
                       <Icon name="🔕" size={16}/>
                     </View>
                     <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Mute this author</Text>
-                  </Pressable>
+                  </Press>
                   {onReportPost && (
-                    <Pressable style={[styles.aSheetItem, styles.aSheetItemLast]} onPress={() => { setDetailMenuOpen(false); onReportPost(openPost.id, openPost.authorPubkey); }}>
+                    <Press variant="row" style={[styles.aSheetItem, styles.aSheetItemLast]} onPress={() => { setDetailMenuOpen(false); onReportPost(openPost.id, openPost.authorPubkey); }}>
                       <View style={styles.aSheetIcon}>
                         <Icon name="🚩" size={16}/>
                       </View>
                       <Text style={[styles.aSheetText, styles.aSheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Report</Text>
-                    </Pressable>
+                    </Press>
                   )}
                 </View>
-                <Pressable style={styles.aSheetCancel} onPress={() => setDetailMenuOpen(false)}>
+                <Press style={styles.aSheetCancel} onPress={() => setDetailMenuOpen(false)}>
                   <Text style={styles.aSheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-                </Pressable>
-              </Pressable>
-            </Pressable>
+                </Press>
+              </Press>
+            </Press>
           </Modal>
           {/* ── Author's-note edit-history dialog — scrollable list of every version ──
               AUTHOR_NOTE_ENABLED (config.ts): its only entry point ("view prior edits" above)
@@ -3159,8 +3196,8 @@ export function MainScreen({
               is also gated directly as defense-in-depth so no trace of the surface remains. */}
           {AUTHOR_NOTE_ENABLED && (
           <Modal visible={historyModalOpen} transparent animationType="fade" onRequestClose={() => setHistoryModalOpen(false)}>
-            <Pressable style={styles.histBack} onPress={() => setHistoryModalOpen(false)}>
-              <Pressable style={styles.histSheet} onPress={() => {}}>
+            <Press variant="bare" style={styles.histBack} onPress={() => setHistoryModalOpen(false)} accessibilityRole="none">
+              <Press variant="bare" style={styles.histSheet} onPress={() => {}} accessibilityRole="none">
                 <View style={styles.histHead}>
                   <Text style={styles.histHeadTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>AUTHOR'S NOTE · PRIOR EDITS</Text>
                   <Text style={styles.histHeadNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
@@ -3183,22 +3220,24 @@ export function MainScreen({
                     </View>
                   ))}
                 </ScrollView>
-                <Pressable style={styles.histDone} onPress={() => setHistoryModalOpen(false)}>
+                <Press style={styles.histDone} onPress={() => setHistoryModalOpen(false)}>
                   <Text style={styles.histDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
-                </Pressable>
-              </Pressable>
-            </Pressable>
+                </Press>
+              </Press>
+            </Press>
           </Modal>
           )}
-        </View>
+        </Reanimated.View>
         </ErrorBoundary>
         )}
-      </>
-      )}
 
-      {/* ── Channels tab ── */}
-      {tab === 'channels' && !openChannelId && !openGroupId && !showCreateChannel && !showNewMessage && (
-        <Animated.View style={[styles.flex, tabContentStyle]}>
+      {/* ── Channels tab ──
+          The list layer stays active (visible + live) for the WHOLE channels tab, sub-screens
+          included: a channel/group/create/new-message opens as an opaque overlay ABOVE it, so the
+          entrance animates over real content and Back reveals the untouched list with zero remount
+          (exactly how the feed treats its thread overlay). */}
+      <TabLayer active={tab === 'channels'} testID="tab-layer-channels">
+        <View style={styles.flex}>
           {/* One toolbar: the All/DMs/Public/Private/Group filter (scrolls) on the left, the new-DM
               (✏️) and "+ New" actions pinned on the right. The old "Channels" title row is gone — the
               bottom dock already names the tab — and folding it into the filter row collapses two
@@ -3219,9 +3258,8 @@ export function MainScreen({
                   {key: 'private', label: 'Private'},
                   {key: 'group',   label: 'Group'},
                 ] as const).map(({key, label}) => (
-                  <Pressable
+                  <Press
                     key={key}
-                    accessibilityRole="button"
                     accessibilityLabel={`Filter ${label}`}
                     style={[styles.channelFilterChip, channelFilter === key && styles.channelFilterChipActive]}
                     onPress={() => setChannelFilter(key)}>
@@ -3230,7 +3268,7 @@ export function MainScreen({
                       maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       {label}
                     </Text>
-                  </Pressable>
+                  </Press>
                 ))}
               </ScrollView>
             </View>
@@ -3249,12 +3287,12 @@ export function MainScreen({
                   <Rect x="0" y="0" width="100%" height="100%" fill="url(#chActFade)" />
                 </Svg>
               </View>
-              <Pressable style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
+              <Press style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
                 <Text style={styles.channelNewDmIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️</Text>
-              </Pressable>
-              <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
+              </Press>
+              <Press style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
                 <Text style={styles.newChannelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>+ New</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
 
@@ -3283,18 +3321,18 @@ export function MainScreen({
                   </View>
                 </View>
                 <View style={styles.invActions}>
-                  <Pressable
+                  <Press
                     style={styles.invAccept}
                     onPress={() => onAcceptSpaceInvite?.(inv.groupId)}
                     accessibilityLabel={`accept-invite-${inv.groupId}`}>
                     <Text style={styles.invAcceptText}>Accept</Text>
-                  </Pressable>
-                  <Pressable
+                  </Press>
+                  <Press
                     style={styles.invDecline}
                     onPress={() => onDismissSpaceInvite?.(inv.groupId)}
                     accessibilityLabel={`dismiss-invite-${inv.groupId}`}>
                     <Text style={styles.invDeclineText}>Not now</Text>
-                  </Pressable>
+                  </Press>
                 </View>
                 <Text style={styles.invCaption}>Nothing is shared with the space until you accept.</Text>
               </View>
@@ -3336,14 +3374,16 @@ export function MainScreen({
             onScroll={e => { channelsScrollYRef.current = e.nativeEvent.contentOffset.y; }}
             restoreOffset={channelsScrollYRef.current}
           />
-        </Animated.View>
-      )}
+        </View>
+      </TabLayer>
       {tab === 'channels' && openGroupId && (
         <ErrorBoundary scope="group-view" onReset={() => setOpenGroupId(null)}>
-        <View style={styles.flex}>
+        <SubScreen>
           {searchActive && renderSearchBar('Search messages…')}
           <GroupView
           key={openGroupId}
+          listKeyFor={listKeyFor}
+          historyPending={groupHistoryPending}
           groupId={openGroupId}
           initialScreen={openGroupInitialScreen}
           onEnableReplies={startEnableReplies}
@@ -3443,10 +3483,11 @@ export function MainScreen({
           } : undefined}
           onBack={closeOpenGroupView}
           />
-        </View>
+        </SubScreen>
         </ErrorBoundary>
       )}
       {tab === 'channels' && showNewMessage && (
+        <SubScreen>
         <NewMessageScreen
           contacts={newMessageContacts}
           channels={newMessageChannels}
@@ -3460,9 +3501,10 @@ export function MainScreen({
           }}
           onBack={() => setShowNewMessage(false)}
         />
+        </SubScreen>
       )}
       {tab === 'channels' && showCreateChannel && (
-        <View style={styles.flex}>
+        <SubScreen>
           <CreateChannel
             managedAvailable={relaySupportsNip29 && !!onCreateGroup}
             onBack={() => setShowCreateChannel(false)}
@@ -3482,7 +3524,7 @@ export function MainScreen({
               }
             }}
           />
-        </View>
+        </SubScreen>
       )}
       {/* A tapped public-channel card (finding 1) can point at a coordinate NOT yet in the local
           `channels` store — openChannelId is set optimistically while the 30311 metadata is
@@ -3492,21 +3534,23 @@ export function MainScreen({
           the metadata event lands, `channels` picks it up on the next snapshot and this gives way
           to the real ChannelView below. */}
       {tab === 'channels' && openChannelId && !openChannel && !showCreateChannel && !showNewMessage && (
-        <View style={styles.flex}>
+        <SubScreen>
           <View style={styles.channelHeader}>
             <BackButton label="Back" onPress={closeOpenChannelView} size="sm" />
           </View>
           <View style={styles.channelLoadingWrap}>
             <Text style={styles.channelLoadingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Opening channel…</Text>
           </View>
-        </View>
+        </SubScreen>
       )}
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
         <ErrorBoundary scope="channel-view" onReset={() => setOpenChannelId(null)}>
-        <View style={styles.flex}>
+        <SubScreen>
           {searchActive && renderSearchBar('Search messages…')}
           <ChannelView
             key={openChannel.id}
+            listKeyFor={listKeyFor}
+            historyPending={channelHistoryPending}
             onBack={closeOpenChannelView}
             channel={openChannel}
             onEnableReplies={startEnableReplies}
@@ -3565,7 +3609,7 @@ export function MainScreen({
             }}
             onReportMessage={onReportPost}
           />
-        </View>
+        </SubScreen>
         </ErrorBoundary>
       )}
       {tab === 'channels' && openChannelId && openChannel && openChannelPostId && (() => {
@@ -3574,7 +3618,7 @@ export function MainScreen({
         const isChOwner = openChannel.owner === currentUserPubkey;
         const interactions = getChannelMessageInteractions?.(openChannel.id, post.id) ?? {comments: false, reactions: false};
         return (
-          <View style={[styles.threadOverlay, {paddingTop: topInset}]}>
+          <Reanimated.View entering={subScreenEntering} style={styles.threadOverlay}>
             <ChannelPostView
               channelName={openChannel.name}
               message={post}
@@ -3616,7 +3660,7 @@ export function MainScreen({
                 else openEmbedTarget(mid);
               }}
             />
-          </View>
+          </Reanimated.View>
         );
       })()}
       {tab === 'channels' && openChannelId && openChannel && (
@@ -3625,7 +3669,7 @@ export function MainScreen({
           transparent
           animationType="slide"
           onRequestClose={() => setChannelDetailOpen(false)}>
-          <Pressable style={styles.sheetBackdrop} onPress={() => setChannelDetailOpen(false)} />
+          <Press variant="bare" style={styles.sheetBackdrop} onPress={() => setChannelDetailOpen(false)} accessibilityRole="none" />
           <View style={styles.sheet}>
             <View style={styles.sheetHandle} />
             <ChannelDetail
@@ -3661,9 +3705,9 @@ export function MainScreen({
       {/* ── DM overlay (accessed via Profile → Message, not a dedicated tab) ── */}
       {messagesContent && (
         <ErrorBoundary scope="dm-conversation" onReset={() => setOpenPeer(null)}>
-        <View style={[styles.dmOverlay, {paddingTop: topInset}]}>
+        <Reanimated.View entering={subScreenEntering} style={styles.dmOverlay}>
           {messagesContent}
-        </View>
+        </Reanimated.View>
         </ErrorBoundary>
       )}
 
@@ -3671,11 +3715,13 @@ export function MainScreen({
       {profileContent}
 
       {/* ── Moderation / guide log tab ── */}
-      {tab === 'log' && (
-        <Animated.View style={[styles.flex, tabContentStyle]}>
+      <TabLayer active={tab === 'log'} testID="tab-layer-log">
+        <View style={styles.flex}>
           {logContent}
-        </Animated.View>
-      )}
+        </View>
+      </TabLayer>
+      </Reanimated.View>
+      {/* ── end of tab stage ── */}
 
       {/* ── Log full-post view (Overlay B): the original post behind a mod-log entry.
           A Modal (always-mounted, visible-toggled per the Android rule) so it stacks ABOVE the
@@ -3774,9 +3820,9 @@ export function MainScreen({
             return (
               <>
                 <View style={styles.pvHeader}>
-                  <Pressable onPress={() => setJoinReq(null)} hitSlop={8} accessibilityLabel="preview-back">
+                  <Press onPress={() => setJoinReq(null)} accessibilityLabel="preview-back">
                     <Text style={styles.pvBack}>‹ Back</Text>
-                  </Pressable>
+                  </Press>
                 </View>
                 <ScrollView contentContainerStyle={styles.pvScroll} keyboardShouldPersistTaps="handled">
                   <View style={styles.pvHead}>
@@ -3810,7 +3856,7 @@ export function MainScreen({
                         maxLength={500}
                         accessibilityLabel="join-note"
                       />
-                      <Pressable
+                      <Press
                         style={styles.pvRequestBtn}
                         accessibilityLabel="request-to-join"
                         onPress={() => {
@@ -3820,7 +3866,7 @@ export function MainScreen({
                           setJoinReqSent(true);
                         }}>
                         <Text style={styles.pvRequestBtnText}>Request to join</Text>
-                      </Pressable>
+                      </Press>
                       <Text style={styles.pvCaption}>
                         Your display name and npub go with the request — nothing else.
                       </Text>
@@ -3831,17 +3877,17 @@ export function MainScreen({
                       <Text style={styles.pvPendingBody}>
                         An admin has to approve you. You'll be notified here when you're in.
                       </Text>
-                      <Pressable
+                      <Press
                         accessibilityLabel="withdraw-request"
                         onPress={() => {
                           onWithdrawJoinRequest?.(joinReq.groupId);
                           setJoinReqSent(false);
                         }}>
                         <Text style={styles.pvWithdraw}>Withdraw request</Text>
-                      </Pressable>
+                      </Press>
                     </View>
                   ) : (
-                    <Pressable
+                    <Press
                       style={styles.pvRequestBtn}
                       accessibilityLabel="open-space"
                       onPress={() => {
@@ -3853,7 +3899,7 @@ export function MainScreen({
                         setOpenGroupId(gid);
                       }}>
                       <Text style={styles.pvRequestBtnText}>You're in — open it</Text>
-                    </Pressable>
+                    </Press>
                   )}
                 </ScrollView>
               </>
@@ -4121,7 +4167,8 @@ const ChannelList = React.memo(function ChannelList({
     }
     const isRun = item.section === 'run';
     return (
-      <Pressable
+      <Press
+        variant="row"
         style={styles.channelRow}
         onPress={item.onPress}>
         <GradientAvatar gradient={item.gradient} seed={item.seed} size={44} shape={item.shape} />
@@ -4150,7 +4197,7 @@ const ChannelList = React.memo(function ChannelList({
             </>
           )}
         </View>
-      </Pressable>
+      </Press>
     );
   }, []);
 
@@ -4279,9 +4326,9 @@ function SearchBar({
         />
       </View>
       {showTimeFrame && <SearchTimeButton selection={timeSel} onPress={onOpenTimeSheet} />}
-      <Pressable onPress={onCancel} hitSlop={8} accessibilityLabel="cancel-search">
+      <Press onPress={onCancel} accessibilityLabel="cancel-search">
         <Text style={styles.sCancel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-      </Pressable>
+      </Press>
     </Animated.View>
   );
 }

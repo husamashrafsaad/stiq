@@ -16,7 +16,6 @@ import React, {useCallback, useMemo, useRef, useState} from 'react';
 import {
   Modal,
   PanResponder,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -24,6 +23,7 @@ import {
   View,
 } from 'react-native';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
+import {Press} from '../../ui/Press';
 import {
   DEFAULT_LINEAR_ANGLE,
   gradientSpecEqual,
@@ -227,7 +227,7 @@ export function CoverColorsSheet({visible, value, onChange, onDone, onClose}: Co
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={s.sheetRoot}>
-        <Pressable style={s.scrim} onPress={onClose} accessibilityLabel="Close" />
+        <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close" />
         <View style={s.card}>
           <View style={s.grabber} />
           <Text style={s.title}>Cover colors</Text>
@@ -239,18 +239,17 @@ export function CoverColorsSheet({visible, value, onChange, onDone, onClose}: Co
                 const isActive = picking === idx;
                 const hex = idx === 0 ? start : end;
                 return (
-                  <Pressable
+                  <Press
                     key={idx}
                     onPress={() => setPicking(isActive ? null : idx)}
                     style={[s.stopChip, isActive && s.stopChipActive]}
-                    accessibilityRole="button"
                     accessibilityLabel={idx === 0 ? 'Start colour' : 'End colour'}>
                     <View style={[s.stopSwatch, {backgroundColor: hex}]} />
                     <View style={s.flexMin}>
                       <Text style={s.stopLabel}>{idx === 0 ? 'Start' : 'End'}</Text>
                       <Text style={s.stopHex} numberOfLines={1}>{hex.toUpperCase()}</Text>
                     </View>
-                  </Pressable>
+                  </Press>
                 );
               })}
             </View>
@@ -270,21 +269,20 @@ export function CoverColorsSheet({visible, value, onChange, onDone, onClose}: Co
               {PRESET_GRADIENTS.map((g, i) => {
                 const selected = gradientSpecEqual(value, g);
                 return (
-                  <Pressable
+                  <Press
                     key={i}
                     onPress={() => onChange(g)}
                     style={[s.preset, {borderColor: selected ? colors.accent : 'rgba(255,255,255,0.16)'}]}
-                    accessibilityRole="button"
                     accessibilityLabel={`Preset ${i + 1}`}>
                     <GradientRect gradient={g} radius={9} style={StyleSheet.absoluteFill} />
-                  </Pressable>
+                  </Press>
                 );
               })}
             </View>
 
-            <Pressable onPress={onDone} style={s.doneBtn} accessibilityRole="button">
+            <Press onPress={onDone} style={s.doneBtn}>
               <Text style={s.doneText}>Done</Text>
-            </Pressable>
+            </Press>
           </ScrollView>
         </View>
       </View>

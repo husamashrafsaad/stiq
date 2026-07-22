@@ -12,7 +12,8 @@
  * the spec'd layout lives here rather than mutating shared code.
  */
 import React, {useState} from 'react';
-import {Alert, Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Alert, Modal, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../../feed/thread';
 import {countComments} from '../../feed/thread';
@@ -187,17 +188,17 @@ function Comment({
           <View style={s.controlsRow}>
             <Text style={s.controlReply} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Reply</Text>
             {!reply && childCount > 0 && (
-              <Pressable onPress={() => setExpanded(v => !v)} hitSlop={6}>
+              <Press onPress={() => setExpanded(v => !v)}>
                 <Text style={s.controlToggle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   {expanded ? '▾' : '▸'} {childCount} {childCount === 1 ? 'reply' : 'replies'}
                 </Text>
-              </Pressable>
+              </Press>
             )}
             <View style={s.controlsSpacer} />
             <SendProgress status={status} reason={reason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
-            <Pressable onPress={onMenu} hitSlop={6} accessibilityLabel="comment-more">
+            <Press onPress={onMenu} accessibilityLabel="comment-more">
               <Text style={s.controlMore} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-            </Pressable>
+            </Press>
           </View>
           {!reply && expanded && childCount > 0 && (
             <View style={s.replies}>
@@ -283,27 +284,28 @@ export function ChannelPostView({
       <View style={s.backRow}>
         <BackButton label={channelName} onPress={onBack} size="sm" style={s.backNav} />
         {isOwner && onEnableReplies && !promoted && (
-          <Pressable style={s.backMenuBtn} onPress={() => setMenuOpen(true)} hitSlop={8} accessibilityLabel="post-more">
+          <Press style={s.backMenuBtn} onPress={() => setMenuOpen(true)} accessibilityLabel="post-more">
             <Text style={s.backMenuDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-          </Pressable>
+          </Press>
         )}
       </View>
 
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={s.sheetBackdrop} onPress={() => setMenuOpen(false)} />
+        <Press variant="bare" style={s.sheetBackdrop} onPress={() => setMenuOpen(false)} accessibilityRole="none" />
         <View style={s.sheetWrap}>
           <View style={s.sheetCard}>
-            <Pressable
+            <Press
+              variant="row"
               style={[s.menuRow, s.menuRowLast]}
               onPress={() => { setMenuOpen(false); onEnableReplies?.(message); }}
               accessibilityLabel="enable-replies">
               <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>💬</Text>
               <Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Turn on replies</Text>
-            </Pressable>
+            </Press>
           </View>
-          <Pressable style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
+          <Press style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
             <Text style={s.sheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-          </Pressable>
+          </Press>
         </View>
       </Modal>
 
@@ -326,11 +328,11 @@ export function ChannelPostView({
           {promoted && feedId && onOpenPromoted && (
             /* Mirrors BroadcastCard's "✦ On the feed" eyebrow — this full-screen overlay has no card
                frame to accent, so a tappable row carries the same signal + tap-through (clickability). */
-            <Pressable onPress={() => onOpenPromoted(feedId)} accessibilityLabel="open-promoted">
+            <Press variant="row" onPress={() => onOpenPromoted(feedId)} accessibilityLabel="open-promoted">
               <Text style={s.promotedEyebrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 ✦ On the feed · 💬 {promotedReplyCount} · view discussion ›
               </Text>
-            </Pressable>
+            </Press>
           )}
           {!promoted && <ReactionChips reactions={tallies} onReact={onReact} />}
           <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{relativeTime(message.created_at)}</Text>

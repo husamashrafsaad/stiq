@@ -5,7 +5,8 @@
  * mounted when the organizer allows voice (snapshot.allowVoice).
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {ActivityIndicator, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {ActivityIndicator, Modal, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import type {VoiceMessage} from '../voice';
 import {activeAudioRules} from '../audioRules';
 import {
@@ -123,8 +124,8 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <Pressable style={s.overlay} onPress={phase === 'recording' ? undefined : onClose}>
-        <Pressable style={s.sheet} onPress={() => {}}>
+      <Press variant="bare" style={s.overlay} onPress={phase === 'recording' ? undefined : onClose} accessibilityRole="none">
+        <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <Text style={s.title}>Voice message</Text>
 
           {error && <Text style={s.error}>{error}</Text>}
@@ -154,38 +155,38 @@ export function VoiceComposer({visible, onClose, onSend}: VoiceComposerProps): R
           <View style={s.actions}>
             {phase === 'idle' && (
               <View style={s.idleCol}>
-                <Pressable style={s.micBtn} onPress={beginRecording} accessibilityLabel="voice-record">
+                <Press style={s.micBtn} onPress={beginRecording} accessibilityLabel="voice-record">
                   <Icon name="🎙️" size={28} />
-                </Pressable>
+                </Press>
                 {canUpload && (
-                  <Pressable style={s.uploadBtn} onPress={chooseFile} accessibilityLabel="voice-upload">
+                  <Press style={s.uploadBtn} onPress={chooseFile} accessibilityLabel="voice-upload">
                     <Icon name="📁" size={18} />
                     <Text style={s.uploadText}>Upload a file</Text>
-                  </Pressable>
+                  </Press>
                 )}
               </View>
             )}
             {phase === 'recording' && (
-              <Pressable style={[s.micBtn, s.stopBtn]} onPress={finish}>
+              <Press style={[s.micBtn, s.stopBtn]} onPress={finish}>
                 <Text style={s.stopIcon}>■</Text>
-              </Pressable>
+              </Press>
             )}
             {phase === 'recorded' && (
               <View style={s.recordedActions}>
-                <Pressable
+                <Press
                   style={[s.btn, s.ghost]}
                   onPress={source === 'upload' ? chooseFile : beginRecording}>
                   <Text style={s.ghostText}>{source === 'upload' ? 'Choose another' : 'Re-record'}</Text>
-                </Pressable>
-                <Pressable style={s.btn} onPress={send}>
+                </Press>
+                <Press style={s.btn} onPress={send}>
                   <Text style={s.btnText}>Send</Text>
-                </Pressable>
+                </Press>
               </View>
             )}
             {phase === 'sending' && <ActivityIndicator color={colors.accent} />}
           </View>
-        </Pressable>
-      </Pressable>
+        </Press>
+      </Press>
     </Modal>
   );
 }

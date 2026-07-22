@@ -14,13 +14,15 @@
  *   • the chip's face must still be painted at the instant the stage takes over, so there is no frame
  *     where neither is on screen.
  *
- * A "frame" here is one `requestAnimationFrame` tick, which RN's jest preset drives off the timer
- * queue — so advancing the fake clock 16ms at a time genuinely steps Animated's interpolation, and
- * reading `stageH.__getValue()` reads the height that would have been committed to the view.
+ * A "frame" here is one `requestAnimationFrame` tick, which reanimated's jest runtime drives off
+ * the fake-timer queue (its rAF is timer-backed; see setUpTests in jest.setup.js) — so advancing
+ * the fake clock 16ms at a time genuinely steps the tween, and `getAnimatedStyle` reads the height
+ * that would have been committed to the view (the jestAnimatedStyle side-channel the real module
+ * maintains under jest for exactly this purpose).
  */
 import 'react-native';
 import React from 'react';
-import {Animated} from 'react-native';
+import {getAnimatedStyle} from 'react-native-reanimated';
 import renderer, {act} from 'react-test-renderer';
 import {PictureChip} from './PictureChip';
 import {encodeInlinePicture, extractInlinePictures, type InlinePicture} from '../picture';
@@ -78,24 +80,23 @@ function frame(tree: renderer.ReactTestRenderer): renderer.ReactTestInstance {
   return hits[0]!;
 }
 
-/** The height the frame is actually painted at this instant: the animated value, or the chip's own. */
+/** The height the frame is actually painted at this instant: the live animated value (via
+ * reanimated's jest side-channel), or — while resting at height:auto — the chip's own. */
 function frameHeight(tree: renderer.ReactTestRenderer): number {
-  const h = flatten(frame(tree).props.style).height;
+  const h = (getAnimatedStyle(frame(tree)) as {height?: unknown}).height;
   if (h === undefined || h === null) return CHIP_H; // resting: height is auto, i.e. the chip's
-  return h instanceof Animated.Value ? (h as unknown as {__getValue(): number}).__getValue() : Number(h);
-}
-
-function flatten(style: unknown): Record<string, unknown> {
-  if (Array.isArray(style)) return style.reduce((acc: Record<string, unknown>, s) => ({...acc, ...flatten(s)}), {});
-  return (style ?? {}) as Record<string, unknown>;
+  return Number(h);
 }
 
 /** Is anything at all painted inside the frame? The chip's face and/or the stage. */
 function facesOn(tree: renderer.ReactTestRenderer): {chip: number; stage: boolean} {
-  const chipLayer = tree.root.findAllByProps({accessibilityLabel: 'picture-chip'})[0]!.parent!;
-  const opacity = flatten(chipLayer.props.style).opacity;
+  // The chip face's HOST node — the nearest ancestor of the chip Press that carries a style. With
+  // reanimated, that host holds the jestAnimatedStyle side-channel getAnimatedStyle reads.
+  let chipLayer = tree.root.findAllByProps({accessibilityLabel: 'picture-chip'})[0]!.parent!;
+  while (chipLayer.props.style === undefined && chipLayer.parent) chipLayer = chipLayer.parent;
+  const opacity = (getAnimatedStyle(chipLayer) as {opacity?: unknown}).opacity;
   return {
-    chip: opacity instanceof Animated.Value ? (opacity as unknown as {__getValue(): number}).__getValue() : Number(opacity ?? 1),
+    chip: Number(opacity ?? 1),
     stage: tree.root.findAllByProps({accessibilityLabel: 'picture-stage'}).length > 0,
   };
 }

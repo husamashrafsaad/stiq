@@ -6,8 +6,9 @@
  * it navigates to the target — it works the same inside a feed card, a post detail, or a comment.
  */
 import React from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
+import {Press} from '../../ui/Press';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {colors} from '../../ui/theme';
 import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
@@ -214,11 +215,11 @@ export interface RefEmbedProps {
 
 export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
   return (
-    <Pressable
-      style={({pressed}) => [s.embed, pressed && s.embedPressed]}
-      onPress={onPress}
-      accessibilityRole="button"
-      android_ripple={{color: '#ffffff08'}}>
+    <Press
+      variant="row"
+      style={s.embed}
+      pressedStyle={s.embedPressed}
+      onPress={onPress}>
       <View style={s.top}>
         <Text style={s.kind} numberOfLines={1}>{view.kind.toUpperCase()}</Text>
         {view.where ? <Text style={s.where} numberOfLines={1}>{`in ${view.where}`}</Text> : null}
@@ -236,7 +237,7 @@ export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
           <Text style={s.byName} numberOfLines={1}>{view.name}</Text>
         </View>
       ) : null}
-    </Pressable>
+    </Press>
   );
 }
 

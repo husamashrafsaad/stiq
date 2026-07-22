@@ -14,7 +14,8 @@
  * `error` must always be caller-supplied generic copy.
  */
 import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {Animated, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Animated, StyleSheet, Text, View} from 'react-native';
+import {Press} from './Press';
 import {colors, weight} from './theme';
 
 /** How long the final filled dot is shown before the pad clears + hands off — long enough to read
@@ -167,16 +168,17 @@ export function PinKeypad({
               k === '' ? (
                 <View key={c} style={s.keyBlank} />
               ) : k === '⌫' ? (
-                <Pressable key={c} style={s.keyBack} onPress={backspace}>
+                <Press key={c} style={s.keyBack} onPress={backspace} accessibilityLabel="backspace">
                   <Text style={s.keyBackText}>⌫</Text>
-                </Pressable>
+                </Press>
               ) : (
-                <Pressable
+                <Press
                   key={c}
-                  style={({pressed}) => [s.key, pressed && s.keyPressed]}
+                  style={s.key}
+                  pressedStyle={s.keyPressed}
                   onPress={() => press(k)}>
                   <Text style={s.keyText}>{k}</Text>
-                </Pressable>
+                </Press>
               ),
             )}
           </View>

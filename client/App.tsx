@@ -2735,6 +2735,10 @@ function App(): React.JSX.Element {
           // disconnected handler and the effect cleanup), exactly like onSynced/onSeen/onEvent.
           relay.onSubError(err => runtime.handleSubError(err));
           relay.onNotice(msg => runtime.handleNotice(msg));
+          // Phase 5 stale-first: a scoped sub's EOSE means that channel/group's stored history has
+          // fully replayed — from then on an empty local list is GENUINELY empty, and the space's
+          // "No broadcasts/messages yet." empty state may show (see AppRuntime.markScopedSubSynced).
+          relay.onScopedEose(subId => runtime.markScopedSubSynced(subId));
           // Scoped group/channel subs must be (re)opened AFTER the socket opens and the plan's
           // sendSubscribe() has reset the sub registry — never from onRelayConnected below, which
           // runs right now, pre-open, and whose scoped subs the reset would silently wipe.
@@ -3553,6 +3557,8 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.unsubscribeChannel(channelId);
       }}
       onGetThread={postId => runtimeRef.current?.getThread(postId) ?? []}
+      listKeyFor={id => runtimeRef.current?.stableListKey(id) ?? id}
+      onIsSpaceSynced={subKey => runtimeRef.current?.isScopedSubSynced(subKey) ?? false}
       onGetChannelMessages={channelId =>
         runtimeRef.current?.getChannelMessages(channelId) ?? []
       }

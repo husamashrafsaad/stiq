@@ -15,7 +15,8 @@
  * token, a blinding secret, or a private key. See tokenEconomyStatus.ts's module doc.
  */
 import React from 'react';
-import {Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Modal, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {
   EMPTY_TOKEN_STATUS,
@@ -87,13 +88,13 @@ export function TokenStatusScreen({
           re-applies the top inset — otherwise the header flanks the Dynamic Island. */}
       <SafeAreaView style={[s.root, {backgroundColor: c.bg}]}>
         <View style={[s.header, {borderBottomColor: c.border}]}>
-          <Pressable onPress={onClose} hitSlop={10} style={s.back}>
+          <Press onPress={onClose} hitSlop={10} style={s.back}>
             <Text style={[s.backText, {color: c.textSecondary}]}>‹</Text>
-          </Pressable>
+          </Press>
           <Text style={[s.title, {color: c.textPrimary}]}>Token status</Text>
-          <Pressable onPress={() => onRefresh?.()} hitSlop={10} style={s.refreshBtn} disabled={!onRefresh}>
+          <Press onPress={() => onRefresh?.()} hitSlop={10} style={s.refreshBtn} disabled={!onRefresh}>
             <Text style={[s.refreshText, {color: onRefresh ? c.accent : c.textMuted}]}>Refresh</Text>
-          </Pressable>
+          </Press>
         </View>
 
         <ScrollView contentContainerStyle={s.listPad} showsVerticalScrollIndicator={false}>

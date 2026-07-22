@@ -9,7 +9,8 @@
  * copy is pulled from reliability.ts's RELIABILITY_COPY — this file holds no strings of its own.
  */
 import React, {useCallback, useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Modal, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {DENSE_MAX_FONT_SCALE, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {
   RELIABILITY_COPY,
@@ -86,11 +87,11 @@ export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): 
                 {RELIABILITY_COPY.sheetTitle}
               </Text>
             </View>
-            <Pressable onPress={onClose} hitSlop={10}>
+            <Press onPress={onClose} hitSlop={10}>
               <Text style={[s.done, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 Done
               </Text>
-            </Pressable>
+            </Press>
           </View>
 
           <ScrollView style={s.list} showsVerticalScrollIndicator={false}>
@@ -115,17 +116,16 @@ export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): 
             </View>
 
             {exempt === false && (
-              <Pressable
+              <Press
                 style={[s.allowBtn, {backgroundColor: c.accent}]}
                 onPress={handleAllow}
-                disabled={checking}
-                android_ripple={{color: '#ffffff20'}}>
+                disabled={checking}>
                 <Text
                   style={[s.allowText, {color: c.onAccent}]}
                   maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   {RELIABILITY_COPY.allowButtonLabel}
                 </Text>
-              </Pressable>
+              </Press>
             )}
             {exempt === false && (
               <Text

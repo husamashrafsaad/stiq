@@ -7,7 +7,8 @@
  * `getSummary` to show the referenced post's name/snippet; without it, rows show a generic title.
  */
 import React, {useEffect, useState} from 'react';
-import {Alert, Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Alert, Modal, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, weight} from '../../ui/theme';
 import {decodeNameHeader} from '../../profile/displayName';
 import {
@@ -54,7 +55,7 @@ export function SavedEmbedSheet({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <Pressable style={s.scrim} onPress={onClose} />
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" />
       <View style={s.wrap}>
         <View style={s.card}>
           <View style={s.header}>
@@ -84,19 +85,19 @@ export function SavedEmbedSheet({
                   : summary?.name?.trim() || 'Saved post';
                 const snippet = isSelfContained ? '' : decodeNameHeader(summary?.content ?? '').text.replace(/\s+/g, ' ').trim();
                 return (
-                  <Pressable key={item.id} style={s.row} onPress={() => pick(item)}>
+                  <Press key={item.id} variant="row" style={s.row} onPress={() => pick(item)}>
                     <Text style={s.rowLabel}>{label}</Text>
                     <Text style={s.rowTitle} numberOfLines={1}>{title}</Text>
                     {snippet ? <Text style={s.rowSnippet} numberOfLines={2}>{snippet}</Text> : null}
-                  </Pressable>
+                  </Press>
                 );
               })}
             </ScrollView>
           )}
         </View>
-        <Pressable style={s.done} onPress={onClose}>
+        <Press style={s.done} onPress={onClose}>
           <Text style={s.doneText}>Done</Text>
-        </Pressable>
+        </Press>
       </View>
     </Modal>
   );

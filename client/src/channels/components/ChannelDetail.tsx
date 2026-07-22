@@ -12,7 +12,8 @@
  * canEdit, onSaveToEmbed) are backward-compatible and default to the prior behavior.
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {Alert, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Alert, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import * as nip19 from 'nostr-tools/nip19';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
@@ -241,13 +242,14 @@ export function ChannelDetail({
       {/* ── Edit channel (owner / admin) — collapsible ── */}
       {showEdit && (
         <View style={s.card}>
-          <Pressable
+          <Press
+            variant="row"
             style={s.collapseHead}
             onPress={() => setEditExpanded(e => !e)}
             accessibilityLabel={editExpanded ? 'collapse edit channel' : 'expand edit channel'}>
             <Text style={s.eyebrowFlush} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>EDIT CHANNEL</Text>
             <Text style={s.collapseChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{editExpanded ? '▴' : '▾'}</Text>
-          </Pressable>
+          </Press>
 
           {editExpanded && (
             <View style={s.collapseBody}>
@@ -297,9 +299,9 @@ export function ChannelDetail({
                   <Text style={s.memberName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(pk)}</Text>
                 </View>
                 <Text style={s.rolePill} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Admin</Text>
-                <Pressable hitSlop={8} onPress={() => removeAdmin(pk)} accessibilityLabel={`demote-admin-${pk}`}>
+                <Press onPress={() => removeAdmin(pk)} accessibilityLabel={`demote-admin-${pk}`}>
                   <Text style={s.adminRemove} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>
-                </Pressable>
+                </Press>
               </View>
             ))}
           </View>
@@ -314,9 +316,9 @@ export function ChannelDetail({
               autoCorrect={false}
               accessibilityLabel="add-admin-npub"
             />
-            <Pressable style={s.adminAddBtn} onPress={addAdmin} accessibilityLabel="add-admin">
+            <Press style={s.adminAddBtn} onPress={addAdmin} accessibilityLabel="add-admin">
               <Text style={s.adminAddBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Add</Text>
-            </Pressable>
+            </Press>
           </View>
         </View>
       )}
@@ -329,7 +331,8 @@ export function ChannelDetail({
             {members.map(mb => {
               const isYou = !!isOwner && mb.pubkey === channel.owner;
               return (
-                <Pressable
+                <Press
+                  variant="row"
                   key={mb.pubkey}
                   style={s.memberRow}
                   onPress={onOpenOwner ? () => onOpenOwner(mb.pubkey) : undefined}>
@@ -340,7 +343,7 @@ export function ChannelDetail({
                   </View>
                   {isYou && <Text style={s.youTag} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>you</Text>}
                   {!!mb.role && <Text style={s.rolePill} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{mb.role}</Text>}
-                </Pressable>
+                </Press>
               );
             })}
           </View>
@@ -352,23 +355,23 @@ export function ChannelDetail({
 
       {/* ── Owner profile (preserved behavior — broadcast channels are owner-voiced) ── */}
       {!showMembers && onOpenOwner && (
-        <Pressable style={s.linkRow} onPress={() => onOpenOwner(channel.owner)}>
+        <Press variant="row" style={s.linkRow} onPress={() => onOpenOwner(channel.owner)}>
           <Text style={s.linkRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(channel.owner)}</Text>
           <Text style={s.linkRowAction} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>View profile ›</Text>
-        </Pressable>
+        </Press>
       )}
 
       {/* ── Save to embed ── */}
       {onSaveToEmbed && (
-        <Pressable style={s.saveEmbedRow} onPress={onSaveToEmbed} accessibilityLabel="save channel to embed">
+        <Press variant="row" style={s.saveEmbedRow} onPress={onSaveToEmbed} accessibilityLabel="save channel to embed">
           <Text style={s.saveEmbedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save channel to embed</Text>
           <Text style={s.saveEmbedAction} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save ›</Text>
-        </Pressable>
+        </Press>
       )}
 
       {/* ── Actions ── */}
       <View style={s.actions}>
-        <Pressable style={s.muteRow} onPress={handleMuteToggle}>
+        <Press variant="row" style={s.muteRow} onPress={handleMuteToggle}>
           <Text style={s.muteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔕 Mute notifications</Text>
           <Switch
             value={muted}
@@ -376,12 +379,12 @@ export function ChannelDetail({
             trackColor={{true: colors.accent, false: colors.borderLight}}
             thumbColor={colors.onAccent}
           />
-        </Pressable>
+        </Press>
 
         {hasLeaveAction && (
-          <Pressable style={s.leaveBtn} onPress={handleLeavePress}>
+          <Press variant="row" style={s.leaveBtn} onPress={handleLeavePress}>
             <Text style={s.leaveBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{LEAVE_LABEL[rel]}</Text>
-          </Pressable>
+          </Press>
         )}
       </View>
     </ScrollView>
