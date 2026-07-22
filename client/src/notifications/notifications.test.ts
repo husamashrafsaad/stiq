@@ -334,6 +334,18 @@ describe('encodeNavTarget / decodeNavTarget', () => {
     expect(notif.decodeNavTarget(notif.encodeNavTarget(t))).toEqual(t);
   });
 
+  it('round-trips a draft_requests target (Phase 5§G owner-side manage-access queue)', () => {
+    const notif = require('./notifications');
+    const t = {kind: 'draft_requests', draftId: 'share123'};
+    expect(notif.decodeNavTarget(notif.encodeNavTarget(t))).toEqual(t);
+  });
+
+  it('round-trips a draft_reader target (Phase 5§G requester-side unlocked draft)', () => {
+    const notif = require('./notifications');
+    const t = {kind: 'draft_reader', draftId: 'share123', ownerPubkey: 'owner456'};
+    expect(notif.decodeNavTarget(notif.encodeNavTarget(t))).toEqual(t);
+  });
+
   it('returns null for malformed or unrecognized input instead of throwing', () => {
     const notif = require('./notifications');
     expect(notif.decodeNavTarget(null)).toBeNull();
@@ -348,7 +360,19 @@ describe('encodeNavTarget / decodeNavTarget', () => {
     expect(notif.decodeNavTarget({kind: 'post'})).toBeNull(); // missing rootId
     expect(notif.decodeNavTarget({kind: 'group_requests'})).toBeNull(); // missing groupId
     expect(notif.decodeNavTarget({kind: 'group_requests', groupId: ''})).toBeNull(); // empty groupId
+    expect(notif.decodeNavTarget({kind: 'draft_requests'})).toBeNull(); // missing draftId
+    expect(notif.decodeNavTarget({kind: 'draft_requests', draftId: ''})).toBeNull(); // empty draftId
+    expect(notif.decodeNavTarget({kind: 'draft_reader', draftId: 'x'})).toBeNull(); // missing ownerPubkey
+    expect(notif.decodeNavTarget({kind: 'draft_reader', draftId: '', ownerPubkey: 'o'})).toBeNull(); // empty draftId
+    expect(notif.decodeNavTarget({kind: 'draft_reader', draftId: 'x', ownerPubkey: ''})).toBeNull(); // empty ownerPubkey
     expect(notif.decodeNavTarget({kind: 'bogus', peer: 'x'})).toBeNull();
+  });
+});
+
+describe('draftMuteId', () => {
+  it('formats a stable draft-scoped mute id, mirroring dmMuteId/chMuteId', () => {
+    const notif = require('./notifications');
+    expect(notif.draftMuteId('share123')).toBe('draft:share123');
   });
 });
 

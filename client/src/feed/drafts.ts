@@ -5,8 +5,12 @@
  * them encrypted at rest without requiring the SQLite native driver in tests.
  * The DraftStore is intentionally kept simple: at most a few dozen drafts.
  */
+import {utf8ToBytes} from '@noble/hashes/utils.js';
 import type {SecureStorage} from '../keys/keystore';
 import {LEGACY_DRAFTS, draftsKey} from '../app/workspaceKeys';
+import {sha256Hex} from '../util/hash';
+import {randomBytes} from '../util/random';
+import {bytesToHex} from '../util/hex';
 
 /**
  * Where a draft belongs (No.7). A draft is either for the main feed, or for composing into a
@@ -39,6 +43,19 @@ export interface Draft {
   location?: DraftLocation;
   /** Content-warning reason, when the author enabled CW. Absent ⇒ no content warning. */
   contentWarning?: string;
+  /**
+   * The stable, high-entropy id a shared `stiq:draft:` embed carries (Phase 5§B — see
+   * `feed/draftAccess.ts`). Generated ONCE, at first share, via {@link newShareId}, and persisted
+   * here so every later edit or re-share keeps addressing the SAME access-control doc
+   * (`draft-access:<shareId>`) and the SAME comment thread (`buildThread(store, shareId)`) — this
+   * is what lets "frozen snapshot per grant, but one unified thread across every place it's
+   * shared" hold. Absent until the draft is first shared; a fork (§5E) mints its own fresh id when
+   * the forker first shares it themselves, since ownership genuinely changed. Deliberately NOT
+   * {@link newDraftId} — that generator is coarse (timestamp + 4 random chars), fine for a private
+   * per-device autosave slot nobody else ever addresses, but guessable enough that reusing it here
+   * would let an attacker precompute another author's shareId and forge requests/comments against it.
+   */
+  shareId?: string;
 }
 
 /** A short, human label for a draft's location, shown in the unified drafts list. */
@@ -116,4 +133,23 @@ export class DraftStore implements DraftStoreApi {
 /** Generate a short unique draft id (timestamp + 4 random chars). */
 export function newDraftId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+/**
+ * Mint a fresh, high-entropy `shareId` (Phase 5§B) — call this ONCE, at first share, and persist the
+ * result on the {@link Draft} (`draft.shareId`) so every subsequent edit/re-share reuses it.
+ *
+ * Unlike {@link newDraftId} (a coarse, guessable per-device slot id — fine when nothing but this
+ * device ever reads it), a shareId is the anchor for a real access-control surface: the
+ * `draft-access:<shareId>` grant/revoke doc, every `DraftAccessRequest`/`DraftDelivery`, and the
+ * shared comment thread (`buildThread(store, shareId)`). It hashes the author's pubkey + the
+ * body + a fresh CSPRNG salt (SHA-256, hex) so it is infeasible to guess or precompute — hashing in
+ * the author + body means it is also tied to THIS piece of writing (a coincidental salt collision
+ * between two different authors' drafts still can't produce the same id), and the random salt means
+ * even the SAME author re-sharing byte-identical content later can't be forced toward a value
+ * anyone else could predict ahead of time.
+ */
+export function newShareId(authorPubkey: string, body: string): string {
+  const salt = bytesToHex(randomBytes(16));
+  return sha256Hex(utf8ToBytes(`${authorPubkey}:${body.length}:${body}:${salt}`));
 }

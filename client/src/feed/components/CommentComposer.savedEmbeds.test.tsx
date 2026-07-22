@@ -1,7 +1,8 @@
 /**
  * CommentComposer's "Expand to editor" embed picker — a saved SPACE (channel/private group) must
- * show up in the FullMessageEditor's "SAVED · TAP TO EMBED" picker as a channel-card row (label +
- * name, no post snippet) and insert its `stiq:space:…` token verbatim, mirroring channels/groups/DMs.
+ * show up in ComposerScreen's (message-mode) "SAVED · TAP TO EMBED" picker as a channel-card row
+ * (label + name, no post snippet) and insert its `stiq:space:…` token verbatim, mirroring channels/
+ * groups/DMs.
  */
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -32,16 +33,6 @@ import renderer, {act} from 'react-test-renderer';
 import {CommentComposer} from './CommentComposer';
 import {saveChannelEmbed, removeEmbed} from '../../channels/savedEmbeds';
 
-function press(tree: renderer.ReactTestRenderer, label: string): void {
-  const target = tree.root
-    .findAll(n => typeof n.props?.onPress === 'function')
-    .find(n => n.findAll(() => true)
-      .flatMap(x => (Array.isArray(x.children) ? x.children : []))
-      .filter((c): c is string => typeof c === 'string').join('').trim() === label);
-  if (!target) throw new Error(`no pressable labelled "${label}"`);
-  act(() => { target.props.onPress(); });
-}
-
 /** Walk UP from a matching title Text node to the nearest onPress ancestor (the sheet's backdrop
  *  Pressable also wraps every row's title text and would otherwise match first). */
 function pressSavedRow(tree: renderer.ReactTestRenderer, title: string): void {
@@ -69,10 +60,10 @@ describe('CommentComposer "Expand to editor" saved-embed picker', () => {
       tree = renderer.create(<CommentComposer onSubmit={jest.fn()} />);
     });
 
-    // `+` → "Expand to editor" opens the shared FullMessageEditor with editorEmbeds wired in.
+    // `+` → "Expand to editor" opens ComposerScreen (message-mode) with savedEmbedTokens wired in.
     act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'composer-add')[0]!.props.onPress(); });
     act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'composer-add-Expand to editor')[0]!.props.onPress(); });
-    press(tree!, 'Saved');
+    act(() => { tree!.root.findAll(n => n.props.accessibilityLabel === 'Embed a saved post')[0]!.props.onPress(); });
 
     const text = JSON.stringify(tree!.toJSON());
     expect(text).toContain('CHANNEL');

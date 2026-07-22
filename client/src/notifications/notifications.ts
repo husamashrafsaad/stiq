@@ -47,7 +47,22 @@ export type NavTarget =
   | {kind: 'post'; rootId: string}
   | {kind: 'group_requests'; groupId: string}
   /** Event detail by 31923 coordinate — used by event reminders (events/reminders.ts). */
-  | {kind: 'event'; coordinate: string};
+  | {kind: 'event'; coordinate: string}
+  /**
+   * Owner's "Manage access" queue for one of THEIR OWN shared drafts (Phase 5§G — see
+   * AppRuntime.deriveNotifications' draft-access-request block). `draftId` is the draft's stable
+   * `shareId` (feed/drafts.ts) — the SAME id `getDraftAccessQueue`/`approveDraftAccess`/
+   * `denyDraftAccess` key on, never the draft's local per-device `id`. Mirrors `group_requests`
+   * exactly (a pending-decision queue, not a single request).
+   */
+  | {kind: 'draft_requests'; draftId: string}
+  /**
+   * A requester's now-unlocked draft, opened straight into its reader (Phase 5§G — the
+   * draft-access-granted block). `draftId` is the shareId; `ownerPubkey` is the `DraftDelivery`'s
+   * signer, threaded through so the reader can resolve `getMyDraftDelivery(draftId, ownerPubkey)`
+   * without re-deriving the owner from scratch.
+   */
+  | {kind: 'draft_reader'; draftId: string; ownerPubkey: string};
 
 /** The four notification-center sources (design filter chips: DMs / Channels / Comments / Posts). */
 export type NotifKind = 'dm' | 'channel' | 'reply' | 'post';
@@ -107,6 +122,10 @@ export function encodeNavTarget(t: NavTarget): Record<string, string> {
       return {kind: 'group_requests', groupId: t.groupId};
     case 'event':
       return {kind: 'event', coordinate: t.coordinate};
+    case 'draft_requests':
+      return {kind: 'draft_requests', draftId: t.draftId};
+    case 'draft_reader':
+      return {kind: 'draft_reader', draftId: t.draftId, ownerPubkey: t.ownerPubkey};
   }
 }
 
@@ -139,6 +158,18 @@ export function decodeNavTarget(data: unknown): NavTarget | null {
     const coordinate = d.coordinate;
     if (typeof coordinate !== 'string' || !coordinate) return null;
     return {kind: 'event', coordinate};
+  }
+  if (d.kind === 'draft_requests') {
+    const draftId = d.draftId;
+    if (typeof draftId !== 'string' || !draftId) return null;
+    return {kind: 'draft_requests', draftId};
+  }
+  if (d.kind === 'draft_reader') {
+    const draftId = d.draftId;
+    const ownerPubkey = d.ownerPubkey;
+    if (typeof draftId !== 'string' || !draftId) return null;
+    if (typeof ownerPubkey !== 'string' || !ownerPubkey) return null;
+    return {kind: 'draft_reader', draftId, ownerPubkey};
   }
   return null;
 }
@@ -437,3 +468,11 @@ export const dmMuteId  = (peerPubkey: string): string => `dm:${peerPubkey}`;
 export const chMuteId  = (channelId:  string): string => `ch:${channelId}`;
 /** Mute ID for all comment replies. */
 export const allCommentsMuteId = 'comments';
+/**
+ * Mute ID for a shared draft's access-request notifications (Phase 5§G) — keyed on the draft's
+ * `shareId`. Nothing publishes to this key yet (no "mute requests for this draft" toggle exists in
+ * any screen today), but `AppRuntime.deriveNotifications`'s draft-access-request block already
+ * checks it — mirrors how `grp:<id>`/`dmMuteId`/`chMuteId` predate or coincide with their own UI
+ * toggles, so a future "Manage access" mute control just works the moment it calls muteSource here.
+ */
+export const draftMuteId = (draftId: string): string => `draft:${draftId}`;

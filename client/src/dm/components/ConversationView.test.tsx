@@ -8,10 +8,13 @@ import {ConversationView} from './ConversationView';
 import type {Conversation} from '../conversations';
 import type {DirectMessage} from '../dm';
 import * as displayName from '../../profile/displayName';
-import {ChatBubble, QuotedReply, SwipeToReply} from '../../channels/components/primitives';
+import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/components/primitives';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
 import {saveChannelEmbed, removeEmbed} from '../../channels/savedEmbeds';
+import {ComposerScreen} from '../../feed/components/ComposerScreen';
+import {DraftStore, inProgressDraftId, type DraftLocation} from '../../feed/drafts';
+import {InMemorySecureStorage} from '../../keys/keystore';
 
 const self = getPublicKey(generateSecretKey());
 const peer = getPublicKey(generateSecretKey());
@@ -353,5 +356,45 @@ describe('saved CHANNEL embed picker (stiq:space token, not nevent)', () => {
     const composer = tree!.root.findAllByType(TextInput).find(i => i.props.placeholder === 'Message…');
     expect(composer!.props.value as string).toContain('stiq:space:');
     expect(composer!.props.value as string).not.toContain('nevent');
+  });
+});
+
+// Phase 4 (draft-editor-overhaul): the full editor (ComposerScreen, opened by the composer's ⤢
+// expand button) is now a real DraftStore participant for this DM peer's location — it self-persists
+// (autosave/long-press/delete-on-send) into the SAME single per-peer slot the compact
+// MessageComposer's own keystrokes already write to (useInProgressDraft), keyed by the stable
+// inProgressDraftId. DMs have no edit mode, so unlike channels/groups there is no withholding case.
+describe('Phase 4 — location-tagged in-progress drafts (DM)', () => {
+  const loc: DraftLocation = {kind: 'channel', channelId: peer, channelType: 'dm', channelName: shortNpub(conversation().peerNpub)};
+
+  it('hydrates the compact composer from a persisted per-peer draft on mount (resume() end-to-end)', async () => {
+    const store = new DraftStore(new InMemorySecureStorage());
+    await store.save({id: inProgressDraftId(loc), title: '', content: 'resumed dm draft', tags: [], savedAt: Date.now(), location: loc});
+
+    let tree: renderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      tree = renderer.create(
+        <ConversationView conversation={conversation()} selfPubkey={self} onSend={() => undefined} draftStore={store} />,
+      );
+    });
+    // Let the mount-time slot.load() promise resolve.
+    // eslint-disable-next-line @typescript-eslint/require-await
+    await act(async () => undefined);
+
+    const input = tree!.root.findAllByType(TextInput).find(i => i.props.placeholder === 'Message…');
+    expect(input!.props.value).toBe('resumed dm draft');
+  });
+
+  it('passes draftStore + draftLocation into the full editor so it can self-persist', () => {
+    const store = new DraftStore(new InMemorySecureStorage());
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ConversationView conversation={conversation()} selfPubkey={self} onSend={() => undefined} draftStore={store} />,
+      );
+    });
+    const composer = tree!.root.findByType(ComposerScreen);
+    expect(composer.props.draftStore).toBe(store);
+    expect(composer.props.draftLocation).toEqual(loc);
   });
 });

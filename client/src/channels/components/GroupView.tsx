@@ -38,9 +38,9 @@ import {shortenNpub} from '../../util/npub';
 import {relTimeShort} from '../../ui/relTime';
 import type {Contact} from './NewMessageScreen';
 import {BroadcastCard} from './BroadcastCard';
-import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
+import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {EditChannelModal} from './EditChannelModal';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveMessageEmbed, removeEmbed, nostrLinkForEvent, savedEmbedUri, savedEmbedIsPrivate, toSavedEmbedRow, type SavedEmbed} from '../savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, saveMessageEmbed, removeEmbed, nostrLinkForEvent, savedEmbedUri, savedEmbedIsPrivate, toSavedEmbedRow, type SavedEmbed, type SavedEmbedRow} from '../savedEmbeds';
 import {encodeMsgEmbed} from '../msgEmbed';
 
 /** Stable empty reaction-palette — a module constant so it never changes identity across renders
@@ -194,6 +194,8 @@ export interface GroupViewProps {
   onGetPhonebook?: () => Contact[];
   /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
+  /** Open the unified Drafts list from the expanded editor's byline. */
+  onOpenDrafts?: () => void;
   /** Scroll-back pagination: fetch older messages (fires near the top/oldest end of the list). */
   onLoadOlder?: () => void;
   /** Which internal screen to open on mount (seeds the chat/manage/addpeople state). Only read at
@@ -646,7 +648,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     onGetChannelThread, onPostChannelComment, onGetReactionsByTarget, onReactWithEmoji,
     getAuthorGradient, onEditGroupMessage, onIsSpaceKeyMissing, onLookupEvent, onOpenRef, onOpenInviteLink, onEnableReplies, onOpenPromoted,
     getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
-    sendStatus, sendReasons, onRetry, onCancel, draftStore, onLoadOlder, onGetPhonebook,
+    sendStatus, sendReasons, onRetry, onCancel, draftStore, onOpenDrafts, onLoadOlder, onGetPhonebook,
     initialScreen,
   } = props;
   // Type is fixed at creation. Derive the human label, avatar shape, and join model from the flags:
@@ -795,7 +797,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   // space, event, private-space post, and draft — so a new embed kind is handled identically here and
   // in the feed/DM/comment composers. A self-contained embed carries its own token; a plain post
   // resolves its name/snippet via onLookupEvent (which keys on post ids, not coordinates/tokens).
-  const editorEmbeds: ChannelEditorEmbed[] = useMemo(
+  const editorEmbeds: SavedEmbedRow[] = useMemo(
     () =>
       savedEmbeds.map(it => {
         const selfContained =
@@ -872,6 +874,10 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
 
   // In-progress message autosave (No.7): an unsent draft persists per group/broadcast and is restored
   // on reopen. The slot holds only the NEW message — never an edit-in-progress (gated on !editingId).
+  // Phase 4: the full editor (ComposerScreen, below) now self-persists into this SAME location's
+  // slot via its own `draftStore`/`draftLocation` props — `slot` here is only still needed for what
+  // ComposerScreen can't reach: the compact `ChannelComposer`'s own keystrokes (typed without ever
+  // opening the full editor), the load-on-mount hydration, and the send-time clear.
   const draftLoc = useMemo<DraftLocation>(
     () => ({kind: 'channel', channelId: groupId, channelType: broadcast ? 'broadcast' : 'private', channelName: name}),
     [groupId, broadcast, name],
@@ -1635,20 +1641,33 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         />
       )}
 
-      {/* No.8: the ⤢ expand button opens the full WYSIWYG editor over the same draft. */}
-      <ChannelEditorModal
+      {/* No.8: the ⤢ expand button opens the full Post Editor v2 engine, message-mode, over the same
+          draft — the same rich body/Aa-blocks/insert-bar/byline the feed uses, minus title/tags/
+          label/CW/Details (a group message stays a message; see ComposerScreen's messageMode doc).
+          Phase 4: `draftStore`/`draftLocation` make the editor itself the DraftStore participant
+          (autosave, long-press "Saved ✓", delete-on-send all self-run, keyed by the SAME stable
+          `inProgressDraftId` the compact `ChannelComposer` above already writes to via `slot`) — both
+          composers converge on one row. Withheld while editing an EXISTING message (`editingId`): the
+          slot is for the next NEW message only, never an edit-in-progress (matches the compact
+          composer's own `if (!editingId)` guard on `slot.persist` above). */}
+      <ComposerScreen
         visible={editorOpen}
         onClose={() => setEditorOpen(false)}
-        title={editingId ? 'Edit message' : name}
-        editing={!!editingId}
+        messageMode
+        headerTitle={editingId ? 'Edit message' : name}
+        submitLabel={editingId ? 'Save' : 'Send'}
         value={draft}
         allowVoice={allowVoice}
         pictureRules={pictureRules}
-        picturesSpentBytes={picturesSpentBytes}
-        onChangeDraft={v => { setDraft(v); if (!editingId) slot.persist(v); }}
+        pictureSpentBytes={picturesSpentBytes}
+        onChangeDraft={v => setDraft(v)}
         onSubmit={sendText}
-        savedEmbeds={editorEmbeds}
-        onRemoveEmbed={handleRemoveEmbed}
+        savedEmbedTokens={editorEmbeds}
+        onRemoveSavedToken={handleRemoveEmbed}
+        space={{name, gradient, shape: avatarShape}}
+        onOpenDrafts={onOpenDrafts}
+        draftStore={editingId ? undefined : draftStore}
+        draftLocation={editingId ? undefined : draftLoc}
       />
 
       {/* Who reacted — long-press a reaction chip on a group-chat bubble. */}

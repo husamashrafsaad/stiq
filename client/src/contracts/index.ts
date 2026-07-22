@@ -73,6 +73,27 @@ export const Kind = {
    * (getConversationKey(orgSK, memberPK)). The relay only ever sees ciphertext.
    */
   SpaceKeyDelivery: 30079,
+  /**
+   * Draft access request — a request to view a shared `stiq:draft:` embed (feed/draftAccess.ts).
+   * Mirrors the shape of `GroupKind.JoinRequest` (9021) but is deliberately NOT that number or in
+   * its 9000–9022 NIP-29 range, since a draft is not a NIP-29 group and must never be routed through
+   * the relay's group state machine. Tags `[['d', draftId], ['p', ownerPubkey]]`; content is
+   * NIP-44-sealed to the owner (same `sealForPeer`/`openFromPeer` primitive the join-request flow
+   * uses), plaintext payload `{v:1, n?: requesterDisplayName}`. Regular kind — the relay treats it
+   * as an ordinary opaque event (no group-state enforcement applies); ships client-enforced only,
+   * same posture as kind-1111 comments.
+   */
+  DraftAccessRequest: 1987,
+  /**
+   * Draft access delivery — the owner's response to an approved {@link DraftAccessRequest}: the full
+   * frozen draft snapshot at approval time, NIP-44-sealed directly to the requester's pubkey (no
+   * symmetric-key indirection — a draft is a static snapshot, not an ongoing encrypted channel, so
+   * there's no key to re-wrap on rotation the way `SpaceKeyDelivery` needs). Parameterized-
+   * replaceable (30000-range), `d = "draft-delivery:<draftId>:<requesterPubkey>"`, tags
+   * `[['d', ...], ['p', requesterPubkey]]`. A later revoke does not retract an already-delivered
+   * event — see `feed/draftAccess.ts`'s revoke doc for the forward-secrecy-not-retroactive posture.
+   */
+  DraftDelivery: 30500,
 } as const;
 
 export type KindValue = (typeof Kind)[keyof typeof Kind];
@@ -217,6 +238,11 @@ export const FEED_KINDS: number[] = [
   Kind.Comment, //        1111  — NIP-22 comments
   Kind.Report, //         1984  — moderation reports / hides
   KIND_SPEND_WITNESS, //  1986  — P4 double-spend witness (advisory; verify-never-trust, not rendered)
+  // Draft access requests (Phase 5§D, feed/draftAccess.ts): sealed to the owner, so — exactly like
+  // KIND_SPEND_WITNESS above and kind-1111 comments — it rides the open firehose and is never
+  // rendered as a feed item; only the intended owner's client can decrypt the content. No dedicated
+  // scoped subscription is needed for it (contrast DraftDelivery below, which IS `#p`-scoped).
+  Kind.DraftAccessRequest, // 1987 — request to view a shared draft (see FEED_STORE_READ_KINDS omit)
   Kind.Article, //        30023 — titled long-form posts
   Kind.Poll, //           1068  — NIP-88 polls
   Kind.PollResponse, //   1018  — NIP-88 poll votes
@@ -323,6 +349,7 @@ export const SUBSCRIBED_KINDS: number[] = [
   Kind.GiftWrap, //       1059  — DMs (inbox rides the firehose connection)
   Kind.AppData, //        30078 — organizer moderation config
   Kind.SpaceKeyDelivery, //30079 — private-space E2E key delivery, `#p == me`
+  Kind.DraftDelivery, //  30500 — draft access delivery, `#p == me` (see subscriptionPlan.ts)
 ];
 
 export function isSubscribedKind(kind: number): boolean {

@@ -45,6 +45,14 @@ export interface DraftsScreenProps {
   onDuplicate?: (draft: Draft) => void;
   /** Save this draft to the embed picker as a self-contained `stiq:draft:` token (share it as an embed). */
   onSaveEmbed?: (draft: Draft) => void;
+  /** Owner's pending draft-access request count (Phase 5§F), keyed by the draft's stable `shareId` —
+   *  drives the "Manage access (N pending)" menu label. Sync (the runtime derives it off already-
+   *  cached local state, no relay round-trip) — matches the presentational, callback-only shape this
+   *  component keeps everywhere else (no direct runtime access). */
+  onGetPendingAccessCount?: (shareId: string) => number;
+  /** Open the owner's "Manage access" queue for this draft — offered only once `draft.shareId` is
+   *  set, i.e. the draft has actually been shared at least once (`onSaveEmbed` mints it). */
+  onManageAccess?: (draft: Draft) => void;
 }
 
 const FILTERS: {key: Filter; label: string}[] = [
@@ -74,6 +82,8 @@ export function DraftsScreen({
   onDelete,
   onDuplicate,
   onSaveEmbed,
+  onGetPendingAccessCount,
+  onManageAccess,
 }: DraftsScreenProps): React.JSX.Element {
   const labels = useMemo(() => normalizeLabels(labelsProp) ?? DEFAULT_LABELS, [labelsProp]);
   // Local, optimistic copy so delete can animate + be undone before it commits to the store.
@@ -224,6 +234,14 @@ export function DraftsScreen({
               {onSaveEmbed && (
                 <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onSaveEmbed(d); }}>
                   <Text style={s.sheetItemText}>Save to embed</Text>
+                </Pressable>
+              )}
+              {/* Only once this draft has actually been shared (has a shareId) — Phase 5§F. */}
+              {sheetFor?.shareId && onManageAccess && (
+                <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onManageAccess(d); }}>
+                  <Text style={s.sheetItemText}>
+                    Manage access ({onGetPendingAccessCount?.(sheetFor.shareId) ?? 0} pending)
+                  </Text>
                 </Pressable>
               )}
               <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) deleteDraft(d); }}>

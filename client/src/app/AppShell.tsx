@@ -183,6 +183,25 @@ export interface AppShellProps {
   onModeratorPin?: (postId: string, authorPubkey: string, pin: boolean) => void;
   /** Persistent draft store for the composer (autosave + resume). */
   draftStore?: DraftStoreApi;
+  // ── Draft access control (Phase 5§D/E) — mirror the like-named AppRuntime methods 1:1; forwarded
+  // straight through to MainScreen → EmbedReader, the sole consumer. See feed/draftAccess.ts's
+  // module doc for the request → approve → deliver model these read/drive.
+  onGetDraftAccessState?: (draftId: string) => Promise<'owner' | 'none' | 'pending' | 'approved'>;
+  onGetMyDraftDelivery?: (
+    draftId: string,
+    ownerPubkey?: string,
+  ) => Promise<import('../feed/draftAccess').DraftDeliverySnapshot | null>;
+  onRequestDraftAccess?: (draftId: string, ownerPubkey: string) => Promise<void>;
+  /** A draft's synthetic comment thread (Phase 7§A), keyed by its stable `shareId`. */
+  onGetDraftThread?: (shareId: string) => CommentNode[];
+  onGetDraftCommentCount?: (shareId: string) => number;
+  // ── Owner-side "Manage access" (Phase 5§F) — mirrors the like-named AppRuntime methods 1:1;
+  // forwarded straight through to MainScreen → DraftAccessScreen, the sole consumer.
+  onGetDraftAccessQueue?: (draftId: string) => {pubkey: string; reqId: string; at: number; name?: string}[];
+  onGetDraftAccessGranted?: (draftId: string) => {pubkey: string; at: number; name?: string}[];
+  onApproveDraftAccess?: (draftId: string, requesterPubkey: string) => Promise<void>;
+  onDenyDraftAccess?: (draftId: string, requesterPubkey: string) => Promise<void>;
+  onRevokeDraftAccess?: (draftId: string, requesterPubkey: string) => Promise<void>;
   /** Save the viewer's (relay-blind) display name. */
   onSetDisplayName?: (name: string) => void;
   /** Set or change the viewer's identity gradient. */
@@ -257,6 +276,8 @@ export interface AppShellProps {
   postRules?: PostRules;
   /** Organizer posting guidelines (composer rules banner + covenant sheet); null/absent = none. */
   postingGuidelines?: PostingGuidelines | null;
+  /** The active community's display name, for the composer byline ("Posting to <b>{name}</b>"). */
+  communityName?: string | null;
   /** Organizer-tuned Rising ranking parameters. */
   ranking?: RankingConfig;
   /** Whether the organizer allows NIP-A0 voice messages. */
@@ -477,6 +498,16 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onModeratorRetag={props.onModeratorRetag}
           onModeratorPin={props.onModeratorPin}
           draftStore={props.draftStore}
+          onGetDraftAccessState={props.onGetDraftAccessState}
+          onGetMyDraftDelivery={props.onGetMyDraftDelivery}
+          onRequestDraftAccess={props.onRequestDraftAccess}
+          onGetDraftThread={props.onGetDraftThread}
+          onGetDraftCommentCount={props.onGetDraftCommentCount}
+          onGetDraftAccessQueue={props.onGetDraftAccessQueue}
+          onGetDraftAccessGranted={props.onGetDraftAccessGranted}
+          onApproveDraftAccess={props.onApproveDraftAccess}
+          onDenyDraftAccess={props.onDenyDraftAccess}
+          onRevokeDraftAccess={props.onRevokeDraftAccess}
           onSetDisplayName={props.onSetDisplayName}
           onSetGradient={props.onSetGradient}
           pinEnabled={props.pinEnabled}
@@ -520,6 +551,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           labels={props.labels}
           postRules={props.postRules}
           postingGuidelines={props.postingGuidelines}
+          communityName={props.communityName}
           ranking={props.ranking}
           allowVoice={props.allowVoice}
           pictureRules={props.pictureRules}

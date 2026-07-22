@@ -10,7 +10,7 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {Alert, FlatList, Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {decodeNameHeader} from '../../profile/displayName';
-import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedIsPrivate, savedEmbedUri, toSavedEmbedRow, type SavedEmbed} from '../../channels/savedEmbeds';
+import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedIsPrivate, savedEmbedUri, toSavedEmbedRow, type SavedEmbed, type SavedEmbedRow} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {blockPeer, unblockPeer, useBlocklist} from '../blocklist';
 import type {Conversation} from '../conversations';
@@ -27,7 +27,7 @@ import {ChatBubble, QuotedReply, SwipeToReply, shortNpub} from '../../channels/c
 import {ReactionBar} from '../../channels/components/ReactionPicker';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {MessageComposer} from '../../feed/components/MessageComposer';
-import {FullMessageEditor, type FullMessageEditorEmbed} from '../../feed/components/FullMessageEditor';
+import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {encodeInlineVoice} from '../../feed/voice';
 import {inlineMediaSummary} from '../../feed/inlineMedia';
 import {PictureComposer} from '../../feed/components/PictureComposer';
@@ -100,6 +100,8 @@ export interface ConversationViewProps {
   picturesSpentBytes?: number;
   /** Persists the in-progress message so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
+  /** Open the unified Drafts list from the expanded editor's byline. */
+  onOpenDrafts?: () => void;
 }
 
 export function ConversationView({
@@ -123,6 +125,7 @@ export function ConversationView({
   pictureRules,
   picturesSpentBytes,
   draftStore,
+  onOpenDrafts,
 }: ConversationViewProps): React.JSX.Element {
   // Production drives the blocked state via the `blocked` prop (the effective block: local decision ⊕
   // moderator removal). The local-module read is the standalone fallback used only when no prop is
@@ -186,7 +189,7 @@ export function ConversationView({
   };
   // The saved posts, shaped for the full editor's embed picker (`+` → Expand to editor). One shared
   // row builder handles every embed kind (post, space, event, private-space post, draft) identically.
-  const editorEmbeds: FullMessageEditorEmbed[] = useMemo(
+  const editorEmbeds: SavedEmbedRow[] = useMemo(
     () =>
       saved.map(item => {
         const selfContained =
@@ -212,7 +215,10 @@ export function ConversationView({
   };
 
   // In-progress message autosave (No.7): an unsent draft persists per DM peer and is restored on
-  // reopen. DMs have no edit mode, so every keystroke persists into the slot.
+  // reopen. DMs have no edit mode, so every keystroke persists into the slot. Phase 4: the full
+  // editor (ComposerScreen, inside <Composer/>) now self-persists into this SAME location's slot via
+  // its own `draftStore`/`draftLocation` props — `slot` is only still needed for what ComposerScreen
+  // can't reach: the compact MessageComposer's own keystrokes, load-on-mount hydration, and send-clear.
   const draftLoc = useMemo<DraftLocation>(
     () => ({
       kind: 'channel',
@@ -387,7 +393,11 @@ export function ConversationView({
       ) : (
         <Composer
           slot={slot}
+          draftStore={draftStore}
+          draftLocation={draftLoc}
           peerName={name}
+          peerPubkey={conversation.peer}
+          peerGradient={peerGradient}
           replyingTo={replyingTo}
           onClearReply={() => setReplyingTo(null)}
           onSend={onSend}
@@ -398,6 +408,7 @@ export function ConversationView({
           allowVoice={allowVoice}
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
+          onOpenDrafts={onOpenDrafts}
         />
       )}
 
@@ -701,7 +712,11 @@ const DmBubble = React.memo(function DmBubble({
  */
 function Composer({
   slot,
+  draftStore,
+  draftLocation,
   peerName,
+  peerPubkey,
+  peerGradient,
   replyingTo,
   onClearReply,
   onSend,
@@ -712,17 +727,27 @@ function Composer({
   allowVoice,
   pictureRules,
   picturesSpentBytes,
+  onOpenDrafts,
 }: {
   slot: ReturnType<typeof useInProgressDraft>;
+  /** Same store + location `slot` above was built from — handed to the full editor directly so it
+   * can self-persist (autosave, long-press "Saved ✓", delete-on-send) into the SAME per-peer slot
+   * `slot` writes to for the compact composer's own keystrokes (Phase 4). */
+  draftStore?: DraftStoreApi;
+  draftLocation: DraftLocation;
   /** Peer display name — titles the full editor opened from `+` → Expand. */
   peerName: string;
+  /** Peer hex pubkey — the byline's identity seed/circle when the full editor is open. */
+  peerPubkey: string;
+  peerGradient?: GradientSpec;
   replyingTo: {id: string; name: string; text: string} | null;
   onClearReply: () => void;
   onSend: (text: string, replyTo?: string) => void;
   onOpenSavedPicker: () => void;
   pendingEmbed: string | null;
   onEmbedConsumed: () => void;
-  editorEmbeds: FullMessageEditorEmbed[];
+  editorEmbeds: SavedEmbedRow[];
+  onOpenDrafts?: () => void;
   allowVoice?: boolean;
   pictureRules?: PictureRules;
   picturesSpentBytes?: number;
@@ -801,17 +826,31 @@ function Composer({
           onAdd={token => setDraft(d => `${d}${d && !/\s$/.test(d) ? ' ' : ''}${token} `)}
         />
       )}
-      <FullMessageEditor
+      {/* `+` → Expand: the same Post Editor v2 engine, message-mode, over the same draft — the byline
+          shows the PEER's identity (a circle, not a space shape — a DM is 1:1, not a shaped space).
+          Phase 4: `draftStore`/`draftLocation` make the editor itself the DraftStore participant
+          (autosave, long-press "Saved ✓", delete-on-send all self-run, keyed by the SAME stable
+          `inProgressDraftId` the compact MessageComposer above already writes to via `slot`). */}
+      <ComposerScreen
         visible={editorOpen}
         onClose={() => setEditorOpen(false)}
-        title={peerName}
+        messageMode
+        headerTitle={peerName}
+        submitLabel="Send"
         value={draft}
         allowVoice={allowVoice}
         pictureRules={pictureRules}
-        picturesSpentBytes={picturesSpentBytes}
-        onChangeDraft={v => { setDraft(v); slot.persist(v); }}
+        pictureSpentBytes={picturesSpentBytes}
+        onChangeDraft={v => setDraft(v)}
         onSubmit={text => { onSend(text, replyingTo?.id); onClearReply(); slot.clear(); setDraft(''); }}
-        savedEmbeds={editorEmbeds}
+        savedEmbedTokens={editorEmbeds}
+        myGradient={peerGradient}
+        myPubkey={peerPubkey}
+        bylineVerb="Message to"
+        communityName={peerName}
+        onOpenDrafts={onOpenDrafts}
+        draftStore={draftStore}
+        draftLocation={draftLocation}
       />
     </View>
   );

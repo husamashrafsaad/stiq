@@ -1,4 +1,4 @@
-import {DraftStore, newDraftId, draftLocationLabel, inProgressDraftId} from './drafts';
+import {DraftStore, newDraftId, newShareId, draftLocationLabel, inProgressDraftId} from './drafts';
 import {InMemorySecureStorage} from '../keys/keystore';
 
 describe('DraftStore', () => {
@@ -52,6 +52,50 @@ describe('DraftStore', () => {
       channelType: 'public',
       channelName: '#general',
     });
+  });
+});
+
+describe('newShareId (Phase 5§B — stable shareId)', () => {
+  const author = 'a'.repeat(64);
+
+  it('produces a high-entropy hex id, not the coarse newDraftId shape', () => {
+    const id = newShareId(author, 'the body of a draft');
+    expect(id).toMatch(/^[0-9a-f]{64}$/); // sha256Hex output — nothing like newDraftId's `<ts>-<4chars>`
+  });
+
+  it('is NOT deterministic on (author, body) alone — a random salt means no one can precompute it', () => {
+    const id1 = newShareId(author, 'same body');
+    const id2 = newShareId(author, 'same body');
+    expect(id1).not.toBe(id2);
+  });
+
+  it('differs across authors for byte-identical content', () => {
+    const other = 'b'.repeat(64);
+    // Vanishingly unlikely to collide (different hash input + independent random salts); this pins
+    // that the author is actually part of the hash input, not merely a documentation claim.
+    expect(newShareId(author, 'same body')).not.toBe(newShareId(other, 'same body'));
+  });
+
+  it('persists on the Draft and survives a save/reload round-trip — stable across edits/re-shares', async () => {
+    const store = new DraftStore(new InMemorySecureStorage());
+    const id = newDraftId();
+    const shareId = newShareId(author, 'first shared version');
+    await store.save({id, title: 't', content: 'first shared version', tags: [], savedAt: 1, shareId});
+
+    // An EDIT after sharing re-saves under the same draft id, keeping the SAME shareId (the whole
+    // point — a re-share must not fork the access-control doc or the comment thread).
+    await store.save({id, title: 't', content: 'edited after sharing', tags: [], savedAt: 2, shareId});
+
+    const all = await store.all();
+    expect(all).toHaveLength(1);
+    expect(all[0]!.shareId).toBe(shareId);
+    expect(all[0]!.content).toBe('edited after sharing');
+  });
+
+  it('an unshared draft has no shareId (back-compat: absent, not empty string)', async () => {
+    const store = new DraftStore(new InMemorySecureStorage());
+    await store.save({id: newDraftId(), title: '', content: 'never shared', tags: [], savedAt: 1});
+    expect((await store.all())[0]!.shareId).toBeUndefined();
   });
 });
 

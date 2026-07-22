@@ -2,9 +2,10 @@ import 'react-native';
 import React from 'react';
 import {Text} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
-import {embedFromSpaceRef, embedFromSummary, RefEmbed} from './RefEmbed';
+import {embedFromSpaceRef, embedFromSummary, embedFromDraftRef, RefEmbed} from './RefEmbed';
 import type {SpaceRef} from '../../channels/spaceEmbed';
 import type {NostrEventSummary} from '../../ui/NostrLinkPreview';
+import type {DraftRef} from '../draftEmbed';
 
 /**
  * Chunk 2 — embedFromSpaceRef (fully-offline `stiq:space:…` card mapping) and the SPACE_KINDS
@@ -93,5 +94,59 @@ describe('RefEmbed rendering (spoof-hardening: owner npub + title clamp)', () =>
     });
     const titleNode = tree.root.findAll(n => n.type === Text && n.props.children === view.title)[0];
     expect(titleNode!.props.numberOfLines).toBe(2);
+  });
+});
+
+/**
+ * Phase 6 — embedFromDraftRef's `'identityForward'` variant: an identified draft leads with
+ * `[GradientAvatar] · {name} · Draft` at the TOP instead of the generic eyebrow-first / author-last
+ * layout every other embed kind (and an author-less draft) keeps.
+ */
+describe('embedFromDraftRef — identity-forward variant (Phase 6)', () => {
+  it('sets the identityForward variant when the token carries an author', () => {
+    const ref: DraftRef = {id: 'd1', title: 'My Piece', excerpt: 'a teaser', author: 'a'.repeat(64), authorName: 'Alice'};
+    const view = embedFromDraftRef(ref);
+    expect(view.variant).toBe('identityForward');
+    expect(view.name).toBe('Alice');
+  });
+
+  it('falls back to the generic layout (no variant) when the token carries no author', () => {
+    const ref: DraftRef = {id: 'd2', title: 'Anonymous piece', excerpt: 'a teaser'};
+    const view = embedFromDraftRef(ref);
+    expect(view.variant).toBeUndefined();
+    expect(view.name).toBe('Read draft');
+  });
+
+  it('a legacy token never gets the identity-forward variant', () => {
+    const view = embedFromDraftRef('legacy');
+    expect(view.variant).toBeUndefined();
+  });
+
+  it('renders the identity row (avatar · name · "· Draft") ABOVE the title for the identity-forward variant', () => {
+    const ref: DraftRef = {id: 'd3', title: 'My Piece', excerpt: 'a teaser', author: 'b'.repeat(64), authorName: 'Bob'};
+    const view = embedFromDraftRef(ref);
+    let tree!: renderer.ReactTestRenderer;
+    act(() => { tree = renderer.create(<RefEmbed view={view} />); });
+
+    const texts = tree.root.findAll(n => n.type === Text).map(n => n.props.children).flat();
+    const nameIdx = texts.indexOf('Bob');
+    const dotIdx = texts.indexOf(' · Draft');
+    const titleIdx = texts.indexOf('My Piece');
+    expect(nameIdx).toBeGreaterThanOrEqual(0);
+    expect(dotIdx).toBeGreaterThan(nameIdx);
+    expect(titleIdx).toBeGreaterThan(dotIdx);
+    // The generic layout's eyebrow ("DRAFT" kind label) is NOT rendered for this variant.
+    expect(texts).not.toContain('DRAFT');
+  });
+
+  it('an author-less draft keeps the generic bottom "by" row layout (no identity-forward row)', () => {
+    const ref: DraftRef = {id: 'd4', title: 'Anonymous piece', excerpt: 'a teaser'};
+    const view = embedFromDraftRef(ref);
+    let tree!: renderer.ReactTestRenderer;
+    act(() => { tree = renderer.create(<RefEmbed view={view} />); });
+
+    const texts = tree.root.findAll(n => n.type === Text).map(n => n.props.children).flat();
+    expect(texts).toContain('DRAFT'); // generic eyebrow (view.kind.toUpperCase())
+    expect(texts).toContain('Read draft');
   });
 });

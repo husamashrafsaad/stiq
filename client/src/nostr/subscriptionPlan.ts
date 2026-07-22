@@ -811,6 +811,34 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       if (cover) keyFilter['#p'] = cover;
       subs.push({subId: 'space-keys', filter: keyFilter});
 
+      // 3b2. Draft access deliveries (kind 30500, feed/draftAccess.ts — Phase 5§D) addressed to me,
+      //      `#p == me`. Shaped IDENTICALLY to the space-keys sub just above, for the same reason: a
+      //      bare `#p:[me]` REQ on this same connection would reveal the real npub behind it, exactly
+      //      like an unmixed space-key or DM sub would. Mixed with the SAME decoy cover set when warm
+      //      (a delivery addressed to a decoy is NIP-44-sealed to THEIR pubkey and simply fails to
+      //      decrypt here); an unscoped, since-bounded firehose fallback when cold, so a fresh device
+      //      never misses an approval and `me` is never revealed either way. Per
+      //      [[stiq-8point-round2-2026-07-19]]: this — like every scoped sub — must only (re)open from
+      //      here, on every plan send (i.e. from RelayClient's onSubscribed), never pre-opened once and
+      //      left stale across a reconnect.
+      const draftDeliveryFilter: Subscription['filter'] = {kinds: [Kind.DraftDelivery]};
+      const draftDeliverySince = highWaterSince(
+        opts.store,
+        [Kind.DraftDelivery],
+        overlap,
+        opts.snapshotHighWater,
+      );
+      if (draftDeliverySince !== undefined) {
+        draftDeliveryFilter.since = draftDeliverySince;
+      } else if (!cover) {
+        // Same cold-start bound as the space-keys sub above (heaviness-audit #4/#6): no prior delivery
+        // cached (no `since`) and no decoy cover yet (no `#p`) would otherwise leave this as the one
+        // genuinely unbounded cold REQ of the pair.
+        draftDeliveryFilter.limit = feedLimit;
+      }
+      if (cover) draftDeliveryFilter['#p'] = cover;
+      subs.push({subId: 'draft-deliveries', filter: draftDeliveryFilter});
+
       // 3c. Self identity-enc profile (kind-30078, `d="identity-enc"`) — multi-device convergence.
       //     Our OWN NIP-44 self-encrypted profile, published by another device of the SAME identity,
       //     is adopted here (adoptEncryptedProfile decrypts + converges local name/gradient). Nothing

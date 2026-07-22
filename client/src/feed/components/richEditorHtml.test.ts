@@ -190,9 +190,9 @@ describe('richEditorHtml', () => {
     //   - inlineMd()'s markdown→HTML link regex — re-parses a link every time markdown is pushed
     //     back into the editor (setMarkdown), e.g. reopening a draft or an echoed `onChange`.
     // Before the fix this literal was `/^(https?:|nostr:)/i`, which silently dropped `stiq:` at
-    // both sites (see the composer's insertLink() drop point in FullMessageEditor.tsx/
-    // ComposerScreen.tsx and RichEditor.tsx's postMessage bridge that carries the URL in). Asserting
-    // the exact source text appears exactly twice ties this test to both real call sites, not a copy.
+    // both sites (see the composer's insertLink() drop point in ComposerScreen.tsx and
+    // RichEditor.tsx's postMessage bridge that carries the URL in). Asserting the exact source text
+    // appears exactly twice ties this test to both real call sites, not a copy.
     const GUARD_SRC = '/^(https?:|nostr:|stiq:)/i';
     const occurrences = html.split(GUARD_SRC).length - 1;
     expect(occurrences).toBe(2);
