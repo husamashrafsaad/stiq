@@ -89,14 +89,14 @@ describe('MainScreen stale-first (Phase 5): opened-space empty states wait for h
     const tree = mount(false);
     pressByText(tree, 'Spaces');
     pressByText(tree, 'General');
-    expect(allText(tree)).not.toContain('No broadcasts yet.');
+    expect(allText(tree)).not.toContain('No broadcasts yet');
   });
 
   it('…and shows the genuine "No broadcasts yet." once the sub has settled', () => {
     const tree = mount(true);
     pressByText(tree, 'Spaces');
     pressByText(tree, 'General');
-    expect(allText(tree)).toContain('No broadcasts yet.');
+    expect(allText(tree)).toContain('No broadcasts yet');
   });
 
   it('an opened group with no local messages shows NO empty claim while its sub is unsettled', () => {
@@ -128,6 +128,6 @@ describe('MainScreen stale-first (Phase 5): opened-space empty states wait for h
     });
     pressByText(tree, 'Spaces');
     pressByText(tree, 'General');
-    expect(allText(tree)).toContain('No broadcasts yet.');
+    expect(allText(tree)).toContain('No broadcasts yet');
   });
 });
