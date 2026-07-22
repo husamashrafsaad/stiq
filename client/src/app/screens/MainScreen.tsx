@@ -58,6 +58,7 @@ import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfi
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {EmptyState} from '../../ui/EmptyState';
+import {ProgressBar} from '../../ui/ProgressBar';
 import {useTabSwipe} from '../../ui/useTabSwipe';
 import {dockDefaultTab, setDockDefaultTab} from '../dockPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
@@ -2907,6 +2908,9 @@ export function MainScreen({
           style={[styles.banner, styles.bannerOff]}
           onPress={() => setSettingsOpen(true)}>
           <Text style={styles.bannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
+          {/* Determinate Tor-bootstrap line under the label: forward motion during the 30–90s cold
+              connect. Renders null once the percent clears on a dead circuit, so it never looks hung. */}
+          <ProgressBar percent={torBootstrap?.percent} style={styles.bannerProgress} />
         </Press>
       )}
       {/* Primary Current/Spaces/Updates navigation now lives in the floating <BottomDock> (rendered near the
@@ -4723,6 +4727,9 @@ const styles = StyleSheet.create({
   banner: {paddingVertical: 4, alignItems: 'center'},
   bannerOff: {backgroundColor: colors.dangerBg},
   bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf', fontWeight: '400'},
+  // Determinate Tor line under the label — a slim rounded pill, inset from the edges and centred by
+  // the banner's own alignItems, so it reads as a progress meter rather than a raw edge rule.
+  bannerProgress: {marginTop: 5, width: '72%', borderRadius: 999},
   dmOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 15},
 
   // Log full-post modal (Overlay B) — fills the window; LogPostView's absolute fill sits inside.
