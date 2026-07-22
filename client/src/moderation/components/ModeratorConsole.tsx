@@ -22,7 +22,8 @@
  *     rule (restore returns them to the feed) plus any legacy hard-bans (one-tap lift).
  */
 import React, {useEffect, useMemo, useState} from 'react';
-import {Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Modal, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {GradientDot} from '../../ui/GradientDot';
@@ -210,9 +211,9 @@ export function ModeratorConsole({
         <View style={s.topbar}>
           <Text style={s.topTitle}>Moderator</Text>
           <View style={s.flex1} />
-          <Pressable onPress={onClose} hitSlop={10} accessibilityLabel="Close moderator console">
+          <Press onPress={onClose} hitSlop={10} accessibilityLabel="Close moderator console">
             <Text style={s.done}>Done</Text>
-          </Pressable>
+          </Press>
         </View>
 
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.scroll}>
@@ -240,22 +241,22 @@ export function ModeratorConsole({
 
           {/* segmented tabs */}
           <View style={s.segment}>
-            <Pressable
+            <Press
               onPress={() => setTab('reports')}
               style={[s.segBtn, tab === 'reports' ? s.segActive : s.segInactive]}
               accessibilityState={{selected: tab === 'reports'}}>
               <Text style={[s.segText, tab === 'reports' ? s.segTextActive : s.segTextInactive]}>
                 Reports{visibleReports.length ? ` · ${visibleReports.length}` : ''}
               </Text>
-            </Pressable>
-            <Pressable
+            </Press>
+            <Press
               onPress={() => setTab('logged')}
               style={[s.segBtn, tab === 'logged' ? s.segActive : s.segInactive]}
               accessibilityState={{selected: tab === 'logged'}}>
               <Text style={[s.segText, tab === 'logged' ? s.segTextActive : s.segTextInactive]}>
                 Logged{loggedRows.length ? ` · ${loggedRows.length}` : ''}
               </Text>
-            </Pressable>
+            </Press>
           </View>
 
           {tab === 'reports' ? (
@@ -312,7 +313,7 @@ export function ModeratorConsole({
 
                       {/* "＋ their past posts" — only meaningful with the standing-rule action. */}
                       {canLogAuthor && (
-                        <Pressable
+                        <Press
                           style={s.checkRow}
                           onPress={() => togglePast(r.targetId)}
                           accessibilityRole="checkbox"
@@ -321,34 +322,34 @@ export function ModeratorConsole({
                             {pastOn && <Text style={s.checkMark}>✓</Text>}
                           </View>
                           <Text style={s.checkLabel}>Also move their past posts to the log</Text>
-                        </Pressable>
+                        </Press>
                       )}
 
                       <View style={s.actionRow}>
                         {!!r.snippet && onViewPost && (
-                          <Pressable style={s.ghostBtn} onPress={() => onViewPost(r.targetId)}>
+                          <Press style={s.ghostBtn} onPress={() => onViewPost(r.targetId)}>
                             <Text style={s.ghostText}>View</Text>
-                          </Pressable>
+                          </Press>
                         )}
-                        <Pressable style={s.ghostBtn} onPress={() => dismiss(r.targetId)}>
+                        <Press style={s.ghostBtn} onPress={() => dismiss(r.targetId)}>
                           <Text style={s.ghostText}>Dismiss</Text>
-                        </Pressable>
+                        </Press>
                         <View style={s.flex1} />
                         {canLogPost && (
-                          <Pressable
-                            style={[s.warnBtn, logPostLimit && s.btnDisabled]}
+                          <Press
+                            style={s.warnBtn}
                             disabled={!!logPostLimit}
                             onPress={() => logPost(r)}>
                             <Text style={s.warnText}>Log post</Text>
-                          </Pressable>
+                          </Press>
                         )}
                         {canLogAuthor && (
-                          <Pressable
-                            style={[s.dangerBtn, logAuthorLimit && s.btnDisabled]}
+                          <Press
+                            style={s.dangerBtn}
                             disabled={!!logAuthorLimit}
                             onPress={() => logAuthor(r.authorPubkey as string, r.targetId)}>
                             <Text style={s.dangerText}>Send to log</Text>
-                          </Pressable>
+                          </Press>
                         )}
                       </View>
                       {(logPostLimit || logAuthorLimit) && (
@@ -396,12 +397,12 @@ export function ModeratorConsole({
                     <View style={s.actionRow}>
                       <View style={s.flex1} />
                       {can('ban') ? (
-                        <Pressable
-                          style={[s.ghostBtn, restoreLimit && s.btnDisabled]}
+                        <Press
+                          style={s.ghostBtn}
                           disabled={!!restoreLimit}
                           onPress={() => restoreRow(row)}>
                           <Text style={s.ghostText}>Restore to feed</Text>
-                        </Pressable>
+                        </Press>
                       ) : (
                         <Text style={s.limitNote}>Restoring isn’t in your permissions.</Text>
                       )}
