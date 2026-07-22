@@ -346,3 +346,159 @@ describe('invisible auto-unlock (noteLockedEpochs / sealedItem gate)', () => {
     runtime.dispose();
   });
 });
+
+// 2026-07-22 termination + revival fix (prod: 11 sealed posts, 4 organizer answers ever — permanent
+// gray bars). Pending must TERMINATE on its own (no organizer refusal required), a tap must retry,
+// and a reconnect/foreground must revive a stuck epoch WITHOUT any further caller ever noticing.
+describe('unlock termination + revival (pending -> unlockUnavailable, tap-to-retry, reconnect/foreground revival)', () => {
+  const waitFor = async (cond: () => boolean, timeoutMs = 3_000): Promise<void> => {
+    const start = Date.now();
+    while (!cond()) {
+      if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out');
+      await new Promise<void>(r => setTimeout(r, 10));
+    }
+  };
+
+  type EpochUnlockState = {inFlight: boolean; attempts: number; nextAt: number; lastFatal: boolean};
+  const epochMap = (runtime: AppRuntime) =>
+    (runtime as unknown as {_epochUnlock: Map<number, EpochUnlockState>})._epochUnlock;
+
+  afterEach(() => {
+    clearEpochUnlockDisplay();
+  });
+
+  it('a purely transient epoch (never refused, never answered) terminates after N attempts — pending -> unavailable', async () => {
+    const {runtime, secure} = await enrolled(() => ({}));
+    (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () =>
+      ({}) as never;
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure, 10);
+    jest.spyOn(readUnlockMod, 'runReadUnlock').mockResolvedValue({
+      ok: false,
+      error: 'the organizer did not respond in time',
+      timedOut: true,
+    });
+
+    const epoch = 21;
+    // Drive the ladder manually (bypass real backoff sleeps — attempt COUNT is what's under test):
+    // each iteration kicks one attempt, waits for it to settle, then clears nextAt so the next
+    // noteLockedEpochs call isn't gated by the (multi-second) real backoff.
+    for (let i = 1; i <= 4; i++) {
+      runtime.noteLockedEpochs([epoch]);
+      await waitFor(() => epochMap(runtime).get(epoch)?.inFlight === false && epochMap(runtime).get(epoch)?.attempts === i);
+      epochMap(runtime).get(epoch)!.nextAt = 0;
+    }
+
+    expect(runtime.epochAccessState(epoch)).toBe('unavailable'); // terminated WITHOUT any organizer refusal
+    expect(isEpochUnlockUnavailable(epoch)).toBe(true);
+    runtime.dispose();
+  });
+
+  it('tap-to-retry (retryEpochUnlock) resets a terminal epoch\'s attempts and unlocks once the organizer answers', async () => {
+    const {runtime, secure} = await enrolled(() => ({}));
+    (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () =>
+      ({}) as never;
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure, 10);
+    const unlockSpy = jest
+      .spyOn(readUnlockMod, 'runReadUnlock')
+      .mockResolvedValue({ok: false, error: 'read access revoked for this member'});
+
+    const epoch = 22;
+    runtime.noteLockedEpochs([epoch]);
+    await waitFor(() => runtime.epochAccessState(epoch) === 'unavailable'); // organizer refusal → terminal
+    expect(isEpochUnlockUnavailable(epoch)).toBe(true);
+
+    const key = mintContentKey();
+    unlockSpy.mockResolvedValue({ok: true, epoch, key}); // the organizer would now answer (lifted revocation)
+
+    runtime.retryEpochUnlock(epoch);
+    expect(epochMap(runtime).get(epoch)?.attempts).toBe(0); // reset immediately, synchronously
+    await waitFor(() => hasContentEpochKey(epoch));
+
+    expect(isEpochUnlockUnavailable(epoch)).toBe(false);
+    expect(getContentEpochKey(epoch)).toEqual(key);
+    runtime.dispose();
+  });
+
+  it('onRelayConnected (reconnect) revives a backed-off epoch with NO further caller — the prod gap', async () => {
+    const {runtime, secure} = await enrolled(() => ({}));
+    (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () =>
+      ({}) as never;
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure, 10);
+    const unlockSpy = jest.spyOn(readUnlockMod, 'runReadUnlock').mockResolvedValue({
+      ok: false,
+      error: 'the organizer did not respond in time',
+      timedOut: true,
+    });
+
+    const epoch = 23;
+    runtime.noteLockedEpochs([epoch]);
+    await waitFor(() => epochMap(runtime).get(epoch)?.inFlight === false);
+    // Backed off well into the future — in production, with a quiet feed, NOTHING would call
+    // noteLockedEpochs again and this epoch would sit pending forever (the prod bug under review).
+    expect(epochMap(runtime).get(epoch)!.nextAt).toBeGreaterThan(Date.now());
+    expect(runtime.epochAccessState(epoch)).toBe('pending');
+
+    const key = mintContentKey();
+    unlockSpy.mockResolvedValue({ok: true, epoch, key}); // the next attempt would now succeed
+
+    await runtime.onRelayConnected(); // the ONLY trigger from here — no manual noteLockedEpochs call
+    await waitFor(() => hasContentEpochKey(epoch));
+
+    expect(getContentEpochKey(epoch)).toEqual(key);
+    runtime.dispose();
+  });
+
+  it('setAppBackgrounded(false) (app foreground) revives a TERMINAL epoch with no tap and no reconnect', async () => {
+    const {runtime, secure} = await enrolled(() => ({}));
+    (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () =>
+      ({}) as never;
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure, 10);
+    const unlockSpy = jest
+      .spyOn(readUnlockMod, 'runReadUnlock')
+      .mockResolvedValue({ok: false, error: 'read access revoked for this member'});
+
+    const epoch = 24;
+    runtime.noteLockedEpochs([epoch]);
+    await waitFor(() => runtime.epochAccessState(epoch) === 'unavailable');
+
+    const key = mintContentKey();
+    unlockSpy.mockResolvedValue({ok: true, epoch, key});
+
+    runtime.setAppBackgrounded(true);
+    runtime.setAppBackgrounded(false); // foreground — the ONLY trigger from here
+    await waitFor(() => hasContentEpochKey(epoch));
+
+    expect(isEpochUnlockUnavailable(epoch)).toBe(false);
+    expect(getContentEpochKey(epoch)).toEqual(key);
+    runtime.dispose();
+  });
+
+  it('a request that cannot reach the wire while offline is retried (queued), never dropped: attempts still accumulate', async () => {
+    // connectForDraw itself throws synchronously, exactly like App.tsx's late-bound wrapper before
+    // startRelay assigns it (relay socket not live yet) — runReadUnlock is the REAL implementation
+    // here (not mocked, unlike every other test in this file), proving the whole stack (not just a
+    // mock) treats this as transient. runReadUnlock's OWN default ladder (4 sub-attempts, 3s apart)
+    // runs to exhaustion before this outer call settles, hence the generous timeout.
+    const {runtime, secure} = await enrolled(() => ({}));
+    let connectCalls = 0;
+    (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () => {
+      connectCalls++;
+      throw new Error('draw socket unavailable (relay not connected)');
+    };
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure, 10);
+
+    const epoch = 25;
+    runtime.noteLockedEpochs([epoch]);
+    await waitFor(() => epochMap(runtime).get(epoch)?.inFlight === false, 15_000);
+
+    expect(connectCalls).toBeGreaterThan(0); // the request DID try to reach the wire, not skipped
+    expect(epochMap(runtime).get(epoch)?.attempts).toBe(1); // counted — not silently discarded
+    expect(runtime.epochAccessState(epoch)).toBe('pending'); // one failure alone isn't terminal yet
+    runtime.dispose();
+  }, 20_000);
+});

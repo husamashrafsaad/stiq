@@ -70,8 +70,10 @@ import {
 import {fetchOrgConfigDocs} from '../blind/orgConfigFetch';
 import {
   setEpochUnlockUnavailable,
+  isEpochUnlockUnavailable,
   clearEpochUnlockDisplay,
   registerEpochUnlockRequester,
+  registerEpochUnlockRetryRequester,
   requestEpochUnlock,
 } from '../blind/unlockState';
 import {saveDrawMarker, loadDrawMarker, clearDrawMarker} from '../blind/drawStaging';
@@ -1893,6 +1895,10 @@ export class AppRuntime {
     // unlockState module instead of a prop chain; all requests land in the ONE deduped/backoff
     // state machine. Latest runtime wins the registration (community switch rebuilds runtimes).
     registerEpochUnlockRequester(epoch => this.noteLockedEpochs([epoch]));
+    // Tap-to-retry seam (the terminal `unlockUnavailable` card): a SEPARATE registration from the
+    // silent one above, so an explicit tap can reset a backed-off epoch's attempt count while the
+    // silent per-render kick above never disturbs a slow organizer-refusal backoff on its own.
+    registerEpochUnlockRetryRequester(epoch => this.retryEpochUnlock(epoch));
     this.autolock = new AutoLock(deps.autoLockMs);
     this.autolock.onChange(state => {
       // Unlock lifts the heavy-build gate: the user is now in, so this very emit must render the real
@@ -3455,10 +3461,16 @@ export class AppRuntime {
     return runTokenDraw(retry);
   }
 
-  /** Backoff ladder for transient auto-unlock failures (Tor flakiness): quick early retries, then
-   *  settling to hourly so a dead mailbox never spins. A FATAL organizer refusal (read-revoked
-   *  member, spent token) retries far more slowly — the quiet members-only card stands meanwhile. */
-  private static readonly UNLOCK_RETRY_BACKOFF_MS = [30_000, 120_000, 300_000, 900_000, 3_600_000];
+  /** Backoff ladder for transient auto-unlock failures (Tor flakiness): quick early retries. Once
+   *  {@link UNLOCK_MAX_TRANSIENT_ATTEMPTS} are exhausted with no answer at all, the epoch stops
+   *  pretending "any moment now" and flips to the SAME terminal `unlockUnavailable` state a real
+   *  organizer refusal gets (2026-07-22: prod's permanent gray bars — pending never used to
+   *  terminate, so a dead mailbox or a device that never got a live Tor circuit sat locked forever).
+   *  A FATAL state (refusal OR exhausted) then retries only every {@link UNLOCK_FATAL_BACKOFF_MS} —
+   *  the quiet members-only card stands meanwhile — UNLESS a reconnect/foreground/tap revives it
+   *  sooner (see {@link reviveStuckEpochUnlocks}, {@link retryEpochUnlock}). */
+  private static readonly UNLOCK_RETRY_BACKOFF_MS = [15_000, 30_000, 45_000];
+  private static readonly UNLOCK_MAX_TRANSIENT_ATTEMPTS = 4;
   private static readonly UNLOCK_FATAL_BACKOFF_MS = 30 * 60_000;
 
   /**
@@ -3467,9 +3479,23 @@ export class AppRuntime {
    * read-token unlock — no tap, no prompt. When the key lands, emit() re-renders the items decrypted
    * (their cache key carries contentLockState, so L→u rebuilds). Members in good standing therefore
    * never SEE the feature: at worst a brief neutral placeholder on the very first sealed item per
-   * epoch. Only a member whose unlocks are REFUSED (read-revoked) keeps a persistent members-only
-   * card — see {@link epochAccessState}. Deduped per epoch, backoff on failure, cleared on
-   * community/account switch. Safe to call on every feed build (cheap no-op for unlocked epochs).
+   * epoch. Once an epoch's unlocks keep failing — either an outright organizer REFUSAL, or
+   * {@link UNLOCK_MAX_TRANSIENT_ATTEMPTS} transient (Tor/timeout) failures with no answer at all —
+   * it flips to the one user-visible state: the quiet members-only card (see
+   * {@link epochAccessState}). Deduped per epoch, backoff on failure, cleared on community/account
+   * switch. Safe to call on every feed build (cheap no-op for unlocked epochs).
+   *
+   * NOTE on `deps.connectForDraw` while Tor/WS is still connecting: the host (App.tsx) wires this as
+   * a wrapper that THROWS synchronously until the relay socket factory is late-bound (i.e. before the
+   * first connect), not as `undefined` — so the `!connect` guard below essentially never fires in
+   * production. The actual failure when offline happens one level down (unlockContentEpoch /
+   * runReadUnlock / runTokenDraw all catch a throwing `connect()` and report it as a TRANSIENT
+   * result), so a request that can't reach the wire is never silently dropped mid-attempt — it comes
+   * back here as `res.transient` and re-enters the ladder below. The part that WAS silently dropped
+   * (see the 2026-07-22 investigation) is what happens to `st.nextAt` once it's set: nothing but
+   * another call to `noteLockedEpochs` ever re-checks it, and a quiet feed (no new relay events, so
+   * the feed-cache hit path never calls {@link noteFeedLocks} again) means that call may never come.
+   * {@link reviveStuckEpochUnlocks} closes that gap by actively re-kicking on reconnect/foreground.
    */
   noteLockedEpochs(epochs: Iterable<number>): void {
     const connect = this.deps.connectForDraw;
@@ -3480,6 +3506,7 @@ export class AppRuntime {
       if (st.inFlight || Date.now() < st.nextAt) continue;
       st.inFlight = true;
       this._epochUnlock.set(epoch, st);
+      log.info('unlock', `epoch ${epoch} requested (attempt ${st.attempts + 1})`);
       // SEQUENTIAL, never parallel: each unlock spends from the ONE read wallet, and concurrent
       // spend()s on the same EpochWallet race its read-modify-write persistence (observed to strand
       // the whole balance). One Tor round-trip at a time also mirrors stockAuxiliaryWallets'
@@ -3489,29 +3516,136 @@ export class AppRuntime {
         .then(res => {
           st.inFlight = false;
           if (res.ok) {
+            const decrypted = this.countSealedPostsForEpoch(epoch);
+            log.info('unlock', `epoch ${epoch} K_E applied — ${decrypted} cached post(s) now decrypt`);
             this._epochUnlock.delete(epoch);
             return;
           }
           st.attempts++;
           if (res.transient) {
-            const ladder = AppRuntime.UNLOCK_RETRY_BACKOFF_MS;
-            st.nextAt = Date.now() + ladder[Math.min(st.attempts - 1, ladder.length - 1)]!;
+            if (st.attempts >= AppRuntime.UNLOCK_MAX_TRANSIENT_ATTEMPTS) {
+              // Exhausted the ladder with no answer at all (dead mailbox, no Tor circuit ever landed,
+              // …) — stop pretending "any moment now" and give the quiet card, same as a refusal.
+              log.warn(
+                'unlock',
+                `epoch ${epoch} exhausted ${st.attempts} attempts with no answer (${res.error}) — terminal (unlockUnavailable)`,
+              );
+              this.markEpochTerminal(epoch, st);
+            } else {
+              const ladder = AppRuntime.UNLOCK_RETRY_BACKOFF_MS;
+              const wait = ladder[Math.min(st.attempts - 1, ladder.length - 1)]!;
+              log.info(
+                'unlock',
+                `epoch ${epoch} transient failure (attempt ${st.attempts}/${AppRuntime.UNLOCK_MAX_TRANSIENT_ATTEMPTS}): ${res.error} — retrying in ${wait}ms`,
+              );
+              st.nextAt = Date.now() + wait;
+            }
           } else {
-            // Organizer refused (revoked reader / allowance spent / spent token). The members-only
-            // card stays; retry slowly so a lifted revocation still heals without a reinstall.
-            st.lastFatal = true;
-            st.nextAt = Date.now() + AppRuntime.UNLOCK_FATAL_BACKOFF_MS;
-            setEpochUnlockUnavailable(epoch, true);
-            this._feedCache = undefined; // same array identity would keep memoized rows on 'pending'
-            this.emit(); // flip the card from pending → unavailable
+            // Organizer refused (revoked reader / allowance spent / spent token) — immediately
+            // terminal regardless of attempt count; retrying wouldn't change an explicit refusal.
+            log.warn('unlock', `epoch ${epoch} refused by organizer: ${res.error} — terminal (unlockUnavailable)`);
+            this.markEpochTerminal(epoch, st);
           }
         })
-        .catch(() => {
+        .catch(err => {
           st.inFlight = false;
           st.attempts++;
-          st.nextAt = Date.now() + 60_000;
+          log.warn(
+            'unlock',
+            `epoch ${epoch} unlock threw unexpectedly (attempt ${st.attempts}): ${(err as Error)?.message ?? err}`,
+          );
+          if (st.attempts >= AppRuntime.UNLOCK_MAX_TRANSIENT_ATTEMPTS) {
+            this.markEpochTerminal(epoch, st);
+          } else {
+            st.nextAt = Date.now() + 60_000;
+          }
         });
     }
+  }
+
+  /** Flip `epoch` to the terminal `unlockUnavailable` state (shared by refusal + exhausted-ladder
+   *  paths): slow backoff, the quiet members-only card, item-cache key bump so PostCard's memo
+   *  actually repaints off it (see feed.ts's 'L' vs 'Lx' key). */
+  private markEpochTerminal(epoch: number, st: {lastFatal: boolean; nextAt: number}): void {
+    st.lastFatal = true;
+    st.nextAt = Date.now() + AppRuntime.UNLOCK_FATAL_BACKOFF_MS;
+    setEpochUnlockUnavailable(epoch, true);
+    this._feedCache = undefined; // same array identity would keep memoized rows on 'pending'
+    this.emit(); // flip the card from pending → unavailable
+  }
+
+  /** How many cached sealed posts of `epoch` exist — telemetry only (logged once K_E lands so a
+   *  logcat grep for 'unlock' shows how many cards a single answer actually repaints). Best-effort:
+   *  a query failure (e.g. a test double store) never blocks the unlock itself. */
+  private countSealedPostsForEpoch(epoch: number): number {
+    try {
+      return this.deps.store
+        .query({unordered: true})
+        .filter(e => isSealedContent(e) && contentEpochOf(e) === epoch).length;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Tap-to-retry (the terminal `unlockUnavailable` card, PostCard's members-only banner): a member
+   * manually retrying resets the epoch's attempt counter/backoff and kicks ONE fresh attempt right
+   * away. Safe to call for an epoch `noteLockedEpochs` never saw yet (registers a fresh slot). A
+   * still-revoked member simply flips straight back to unavailable once the retry's answer lands —
+   * this can't manufacture access that was genuinely refused.
+   */
+  retryEpochUnlock(epoch: number): void {
+    if (!Number.isInteger(epoch) || epoch < 0 || hasContentEpochKey(epoch)) return;
+    const st = this._epochUnlock.get(epoch);
+    if (st?.inFlight) return; // already mid-attempt — nothing to reset
+    log.info(
+      'unlock',
+      `epoch ${epoch} manual retry (tap) — resetting attempts (was ${isEpochUnlockUnavailable(epoch) ? 'unavailable' : 'pending'})`,
+    );
+    if (st) {
+      st.attempts = 0;
+      st.lastFatal = false;
+      st.nextAt = 0;
+    }
+    setEpochUnlockUnavailable(epoch, false);
+    this._feedCache = undefined;
+    this.emit();
+    this.noteLockedEpochs([epoch]);
+  }
+
+  /**
+   * Reconnect / foreground revival: a fresh Tor circuit or the app returning to the foreground is
+   * exactly the moment a stuck unlock deserves ONE new attempt — a member should never have to know
+   * to tap. Resets EVERY non-in-flight epoch's backoff/attempt count (including a TERMINAL one) and
+   * actively RE-KICKS `noteLockedEpochs` — merely clearing the gate and hoping some future feed
+   * rebuild calls back in is not enough: `noteFeedLocks` only runs on an actual feed-cache MISS (a
+   * new event/reaction/comment bumping `feedVer`), so on a quiet feed nothing would ever re-check
+   * `nextAt` again. That reactive-only design is the likely 2026-07-22 prod gap: a device whose very
+   * first attempt fires before the relay socket is live (`deps.connectForDraw` still throwing) fails
+   * once, schedules a retry 15-45s out, and then — if the feed never changes again — NOTHING ever
+   * calls back in to honor it. A still-revoked member flips straight back to unavailable once this
+   * retry's answer lands, so this can't undo a real refusal.
+   */
+  private reviveStuckEpochUnlocks(reason: string): void {
+    const toKick: number[] = [];
+    for (const [epoch, st] of this._epochUnlock) {
+      if (st.inFlight) continue;
+      if (st.attempts > 0 || st.lastFatal) {
+        log.info(
+          'unlock',
+          `epoch ${epoch} revived on ${reason} (was ${st.lastFatal ? 'unavailable' : 'pending'}, ${st.attempts} prior attempt(s))`,
+        );
+      }
+      st.attempts = 0;
+      st.lastFatal = false;
+      st.nextAt = 0;
+      setEpochUnlockUnavailable(epoch, false);
+      toKick.push(epoch);
+    }
+    if (toKick.length === 0) return;
+    this._feedCache = undefined; // drop any 'Lx' terminal card before the render loop sees the reset
+    this.emit();
+    this.noteLockedEpochs(toKick);
   }
 
   /** Serializes every auto-unlock (see noteLockedEpochs) — settled links only, never rejects. */
@@ -4095,12 +4229,11 @@ export class AppRuntime {
     // (drainPendingPosts is a no-op without an identity).
     void this.drainPendingPosts();
 
-    // A fresh connect is also the natural moment to retry TRANSIENTLY-failed auto-unlocks (the
-    // backoff was waiting out a dead circuit that just got replaced). Refused (fatal) epochs keep
-    // their slow schedule — reconnecting doesn't lift a revocation.
-    for (const st of this._epochUnlock.values()) {
-      if (!st.inFlight && !st.lastFatal) st.nextAt = 0;
-    }
+    // A fresh connect is also the natural moment to retry a stuck auto-unlock (the backoff was
+    // waiting out a dead circuit that just got replaced) — including a TERMINAL one, since the
+    // circuit that just came up may be the very thing the earlier attempts never had. See
+    // {@link reviveStuckEpochUnlocks}.
+    this.reviveStuckEpochUnlocks('relay reconnect');
 
     const storage = this.deps.secureStorage;
     if (!storage || !this.enrolled) return;
@@ -11234,12 +11367,19 @@ export class AppRuntime {
    * park (nothing is on screen — a full snapshot build + tree render is pure wasted battery); the
    * first foreground transition flushes at most ONE coalesced deferred emit so the UI catches up.
    * Urgent emits (user actions) still run — they can't happen while backgrounded anyway.
+   *
+   * Foreground is also a retry trigger for a stuck auto-unlock (see {@link reviveStuckEpochUnlocks}):
+   * the member just looked at the app again, which is exactly when a permanent gray bar should heal
+   * itself rather than wait for the next incidental feed rebuild.
    */
   setAppBackgrounded(backgrounded: boolean): void {
     this._appBackgrounded = backgrounded;
-    if (!backgrounded && this._emitPendingWhileBackgrounded) {
-      this._emitPendingWhileBackgrounded = false;
-      this.emitDeferred();
+    if (!backgrounded) {
+      this.reviveStuckEpochUnlocks('app foreground');
+      if (this._emitPendingWhileBackgrounded) {
+        this._emitPendingWhileBackgrounded = false;
+        this.emitDeferred();
+      }
     }
   }
 

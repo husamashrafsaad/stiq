@@ -29,7 +29,7 @@ import {relTimeShort} from '../../ui/relTime';
 import {shortenNpub} from '../../util/npub';
 import {paragraphAlign, rtlVerticalFix} from '../../ui/textDirection';
 import {withNostrScheme} from '../../channels/savedEmbeds';
-import {isEpochUnlockUnavailable} from '../../blind/unlockState';
+import {isEpochUnlockUnavailable, requestEpochUnlockRetry} from '../../blind/unlockState';
 
 function shortNpub(npub: string): string {
   return shortenNpub(npub, {lead: 8, tail: 4, minLen: 16});
@@ -155,9 +155,12 @@ export const PostCard = React.memo(function PostCard({
     // read-token unlock under way for this epoch (noteLockedEpochs fires on every feed build; the
     // mount effect below re-kicks it as belt-and-braces), so a member in good standing sees only a
     // brief neutral loading placeholder — never a lock, never a prompt — and the card re-renders
-    // decrypted the moment the key lands. The quiet members-only card renders ONLY when the
-    // organizer REFUSED the unlock (a read-revoked member — deliberately the one user-visible
-    // state) or the seal is unresolvable (no `ke` epoch to unlock).
+    // decrypted the moment the key lands. The quiet members-only card renders ONLY once that epoch
+    // reaches a TERMINAL state — the organizer REFUSED the unlock (a read-revoked member) or the
+    // transient retry ladder exhausted with no answer at all (dead mailbox, never got a live Tor
+    // circuit) — or the seal is unresolvable (no `ke` epoch to unlock). A reconnect, app foreground,
+    // or a tap on the card all give it one fresh attempt (see AppRuntime.reviveStuckEpochUnlocks /
+    // retryEpochUnlock).
     if (item.locked) {
       const unavailable = item.lockedEpoch === undefined || isEpochUnlockUnavailable(item.lockedEpoch);
       if (!unavailable) {
@@ -168,13 +171,24 @@ export const PostCard = React.memo(function PostCard({
           </View>
         );
       }
+      // Terminal (organizer refusal OR the transient retry ladder exhausted with no answer at all —
+      // see AppRuntime.noteLockedEpochs) — the one deliberately user-visible state. Tap-to-retry:
+      // resets that epoch's attempt counter/backoff and kicks one fresh attempt, so a member doesn't
+      // have to wait for the next reconnect/foreground revival or reinstall the app.
       return (
-        <View style={s.lockedBanner}>
+        <Pressable
+          style={s.lockedBanner}
+          onPress={() => {
+            if (item.lockedEpoch !== undefined) requestEpochUnlockRetry(item.lockedEpoch);
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Members-only content — tap to retry">
           <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
             <Icon name="🔒" size={14} />
             <Text style={s.lockedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Members-only content</Text>
           </View>
-        </View>
+          <Text style={s.cwTap} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Tap to retry</Text>
+        </Pressable>
       );
     }
     if (item.contentWarning && !cwRevealed) {
@@ -489,8 +503,9 @@ const s = StyleSheet.create({
   cwTap: {fontSize: 11.5, color: colors.textMuted, marginTop: 2, fontWeight: '400'},
 
   // ── Members-only sealed body (invisible auto-unlock) ──
-  // The banner renders ONLY for a refused (read-revoked) unlock; a pending one shows the neutral
-  // placeholder bars below instead — deliberately free of lock iconography.
+  // The banner renders ONLY for a TERMINAL unlock (organizer refusal OR the transient retry ladder
+  // exhausted with no answer — see AppRuntime.epochAccessState); a pending one shows the neutral
+  // placeholder bars below instead — deliberately free of lock iconography. Tappable: retries.
   lockedBanner: {
     paddingVertical: 8,
     paddingHorizontal: 10,
