@@ -4229,6 +4229,11 @@ export class AppRuntime {
     // (drainPendingPosts is a no-op without an identity).
     void this.drainPendingPosts();
 
+    // 0b. Republish MY event docs (2026-07-21 incident fix — see republishMyEventDocs): addressable
+    // 31923 writes have no outbox-retry path of their own, so a reconnect is also the moment to
+    // resweep them. Throttled internally to once per connect cycle.
+    void this.republishMyEventDocs();
+
     // A fresh connect is also the natural moment to retry a stuck auto-unlock (the backoff was
     // waiting out a dead circuit that just got replaced) — including a TERMINAL one, since the
     // circuit that just came up may be the very thing the earlier attempts never had. See
@@ -11402,6 +11407,8 @@ export class AppRuntime {
   private _eventDocsCache?: {ver: number; docs: Map<string, EventDocView>};
   private _eventTallyCache?: {ver: number; tallies: Map<string, InterestedTally>};
   private readonly requestedEventCoords = new Set<string>();
+  /** Throttle for {@link republishMyEventDocs} — once per (re)connect cycle, not once per call. */
+  private _lastEventSweepAt = 0;
 
   private applyEventState(raw: string | null): void {
     this.myEventRsvps.clear();
@@ -11529,6 +11536,7 @@ export class AppRuntime {
     return encodeEventEmbed({
       addr: doc.addr,
       title: p.title || undefined,
+      description: p.description,
       type: p.type,
       startsAt: p.startsAt,
       endsAt: p.endsAt,
@@ -11561,6 +11569,7 @@ export class AppRuntime {
     return encodeEventEmbed({
       addr: {pubkey: this.myPubkey, d: draft.id},
       title: p.title || undefined,
+      description: p.description,
       type: p.type,
       startsAt: p.startsAt,
       endsAt: p.endsAt,
@@ -12062,6 +12071,33 @@ export class AppRuntime {
       // next decision republishes with fresh counts
     }
     this.emit();
+  }
+
+  /**
+   * Host republish sweep (the 2026-07-21 incident fix): kind-31923 docs are addressable, so
+   * `publishOptimistic`'s normal outbox-retry-on-reconnect path does not cover them the way it
+   * covers a regular post — a doc rejected before the relay allowed kind 31923 (or dropped for any
+   * other reason) just silently never existed on the relay, with nothing re-sending it. Republishing
+   * every event I HOST that is no longer a draft is safe to repeat (addressable ⇒ idempotent), so a
+   * plain sweep on every relay (re)connect — throttled to once per connect cycle — plus one fired
+   * when the host opens the events management surface is enough; no "does the relay already have
+   * it" check is worth building. Same signing path as {@link publishEvent} (npub, never blind).
+   */
+  async republishMyEventDocs(force = false): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const now = Date.now();
+    if (!force && now - this._lastEventSweepAt < 60_000) return;
+    this._lastEventSweepAt = now;
+    try {
+      const entries = await this.eventDrafts.list();
+      const mine = entries.filter(e => e.draft.isDraft === false && e.id);
+      for (const entry of mine) {
+        const coordinate = eventCoordinate({pubkey: this.myPubkey, d: entry.id});
+        await this.republishEventDoc(coordinate);
+      }
+    } catch {
+      // best-effort — the next reconnect or surface-open retries
+    }
   }
 
   private async fanoutToEventGuests(coordinate: string, text: string): Promise<number> {

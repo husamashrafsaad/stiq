@@ -35,6 +35,9 @@ export interface EventRef {
   addr: EventAddr;
   coordinate: string;
   title?: string;
+  /** Description SNIPPET (clamped ~400 chars, MAX_DESC_LEN) — a teaser only; EventDetailHost
+   * upgrades to the full doc description once that lands. Absent on older tokens (pre-2026-07-22). */
+  description?: string;
   type: EventType;
   startsAt?: string; // ISO
   endsAt?: string; // ISO
@@ -62,6 +65,7 @@ interface EventEmbedWire {
   p: string; // host pubkey (hex)
   d: string; // event id (d tag)
   t?: string; // title
+  de?: string; // description snippet (clamped ~400 chars, MAX_DESC_LEN) — absent on older tokens
   y?: string; // type
   s?: string; // startsAt ISO
   e?: string; // endsAt ISO
@@ -84,8 +88,9 @@ interface EventEmbedWire {
 }
 
 /** Payload cap — an event token (short keys, clamped strings) sits well under this; anything
- * larger is corrupt or adversarial and is rejected before base64/JSON work. */
-const MAX_PAYLOAD_LEN = 2048;
+ * larger is corrupt or adversarial and is rejected before base64/JSON work. Sized to leave room
+ * for the `de` description snippet (MAX_DESC_LEN) on top of every other field maxed out at once. */
+const MAX_PAYLOAD_LEN = 2600;
 
 const MAX_TITLE_LEN = 120;
 const MAX_AREA_LEN = 120;
@@ -97,6 +102,10 @@ const MAX_LABEL_LEN = 60;
 const MAX_PIC_LEN = 500;
 const MAX_ISO_LEN = 40;
 const MAX_CAPACITY = 100000;
+/** Description SNIPPET cap — deliberately far short of eventsStore's full-doc MAX_DESC (24000):
+ * this rides in every share of the card (post/comment/DM body), not just the detail screen, so it
+ * stays a teaser. EventDetailHost swaps it for the full doc description the moment that lands. */
+const MAX_DESC_LEN = 400;
 
 function toBase64Url(bytes: Uint8Array): string {
   return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -116,6 +125,20 @@ function cleanStr(v: unknown, max: number): string | undefined {
   return s || undefined;
 }
 
+/** Multi-line clamp for the description snippet — mirrors eventsStore's clampBlock exactly (strip
+ * control chars except newline, cap length, trim) so a description reads as short prose rather
+ * than being flattened to one line like every other `cleanStr` field. */
+function cleanBlock(v: unknown, max: number): string | undefined {
+  if (typeof v !== 'string' || !v) return undefined;
+  let out = '';
+  for (const ch of v.slice(0, max)) {
+    const c = ch.charCodeAt(0);
+    if (c >= 32 || c === 10) out += ch;
+  }
+  const s = out.trim();
+  return s || undefined;
+}
+
 const EVENT_TYPES: EventType[] = ['inperson', 'online', 'hybrid', 'ama'];
 
 /**
@@ -125,6 +148,7 @@ const EVENT_TYPES: EventType[] = ['inperson', 'online', 'hybrid', 'ama'];
 export function encodeEventEmbed(ref: {
   addr: EventAddr;
   title?: string;
+  description?: string;
   type: EventType;
   startsAt?: string;
   endsAt?: string;
@@ -145,6 +169,8 @@ export function encodeEventEmbed(ref: {
 }): string {
   const wire: EventEmbedWire = {v: 1, p: ref.addr.pubkey, d: ref.addr.d};
   if (ref.title) wire.t = ref.title.slice(0, MAX_TITLE_LEN);
+  const de = cleanBlock(ref.description, MAX_DESC_LEN);
+  if (de) wire.de = de;
   if (ref.type !== 'inperson') wire.y = ref.type;
   if (ref.startsAt) wire.s = ref.startsAt.slice(0, MAX_ISO_LEN);
   if (ref.endsAt) wire.e = ref.endsAt.slice(0, MAX_ISO_LEN);
@@ -209,6 +235,7 @@ export function parseEventEmbed(token: string): EventRef | null {
       external: wire.x === 1,
     };
     ref.title = cleanStr(wire.t, MAX_TITLE_LEN);
+    ref.description = cleanBlock(wire.de, MAX_DESC_LEN);
     if (typeof wire.s === 'string' && wire.s) ref.startsAt = wire.s.slice(0, MAX_ISO_LEN);
     if (typeof wire.e === 'string' && wire.e) ref.endsAt = wire.e.slice(0, MAX_ISO_LEN);
     ref.tz = cleanStr(wire.z, MAX_LABEL_LEN);
