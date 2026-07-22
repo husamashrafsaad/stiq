@@ -13,7 +13,8 @@
  * subscribeSyncStats / clearSyncStats returning/consuming ReconcileStats). See the T10-S3 signatures.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Modal, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {clearSyncStats, getSyncStats, subscribeSyncStats} from '../../nostr/syncStats';
 
@@ -54,11 +55,11 @@ export function SyncDebugScreen({visible, onClose, c}: SyncDebugScreenProps): Re
           re-applies the top inset — otherwise the header flanks the Dynamic Island. */}
       <SafeAreaView style={[s.root, {backgroundColor: c.bg}]}>
         <View style={[s.header, {borderBottomColor: c.border}]}>
-          <Pressable onPress={onClose} hitSlop={10} style={s.back}>
+          <Press onPress={onClose} hitSlop={10} style={s.back}>
             <Text style={[s.backText, {color: c.textSecondary}]}>‹</Text>
-          </Pressable>
+          </Press>
           <Text style={[s.title, {color: c.textPrimary}]}>Sync diagnostics</Text>
-          <Pressable
+          <Press
             onPress={() => {
               clearSyncStats();
               setTick(t => t + 1);
@@ -66,7 +67,7 @@ export function SyncDebugScreen({visible, onClose, c}: SyncDebugScreenProps): Re
             hitSlop={10}
             style={s.clearBtn}>
             <Text style={[s.clearText, {color: c.accent}]}>Clear</Text>
-          </Pressable>
+          </Press>
         </View>
 
         {rows.length === 0 ? (

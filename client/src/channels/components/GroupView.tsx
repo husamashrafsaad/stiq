@@ -11,7 +11,6 @@ import {
   Alert,
   FlatList,
   Modal,
-  Pressable,
   ScrollView,
   StyleSheet,
   Switch,
@@ -19,6 +18,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import {Press} from '../../ui/Press';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {copySensitive} from '../../util/clipboard';
 import type {Event} from 'nostr-tools/pure';
@@ -201,6 +201,13 @@ export interface GroupViewProps {
    *  A join-request notification tap passes 'manage' to land straight on the review queue. */
   initialScreen?: 'chat' | 'manage';
   onBack: () => void;
+  /**
+   * Stable React list key for an event id (AppRuntime.stableListKey). Our own optimistic
+   * post/reply's `local-…` placeholder id is swapped for the real event id when it signs — keying
+   * rows through this keeps ONE key across that swap so the just-sent message never
+   * unmounts/remounts (FeedList.feedItemKey's cure, applied here). Omitted → raw id.
+   */
+  listKeyFor?: (id: string) => string;
 }
 
 function short(pubkey: string): string {
@@ -247,9 +254,9 @@ function AddPeopleScreen({
   return (
     <View style={s.root}>
       <View style={s.apHeaderRow}>
-        <Pressable onPress={onBack} hitSlop={8} accessibilityLabel="addpeople-back">
+        <Press onPress={onBack} accessibilityLabel="addpeople-back">
           <Text style={s.apBack}>‹ Manage</Text>
-        </Pressable>
+        </Press>
       </View>
       <View style={s.apIntro}>
         <Text style={s.apTitle}>Add people</Text>
@@ -293,7 +300,8 @@ function AddPeopleScreen({
           }
           const isSel = !!selected[item.pubkey];
           return (
-            <Pressable
+            <Press
+              variant="row"
               style={s.apRow}
               onPress={() => setSelected(sel => ({...sel, [item.pubkey]: !sel[item.pubkey]}))}
               accessibilityLabel={`invite-pick-${item.pubkey}`}>
@@ -307,20 +315,20 @@ function AddPeopleScreen({
                 <Text style={s.pickName} numberOfLines={1}>{item.name?.trim() || shortNpub(item.npub)}</Text>
                 <Text style={s.pickNpub} numberOfLines={1}>{shortNpub(item.npub)}</Text>
               </View>
-            </Pressable>
+            </Press>
           );
         }}
       />
       <View style={s.apFooter}>
         {picked.length > 0 ? (
-          <Pressable
+          <Press
             style={s.apSendBtn}
             onPress={() => { onSend(picked); onBack(); }}
             accessibilityLabel="send-invites">
             <Text style={s.apSendBtnText}>
               {`Send ${picked.length} ${picked.length === 1 ? 'invite' : 'invites'}`}
             </Text>
-          </Pressable>
+          </Press>
         ) : (
           <View style={s.apSendDisabled}>
             <Text style={s.apSendDisabledText}>Select people to invite</Text>
@@ -545,14 +553,14 @@ const MessageItem = React.memo(function MessageItem({
           <View style={s.failedRow}>
             <Text style={s.msgStatusFailed} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕ failed</Text>
             {status === 'failed' && onRetry ? (
-              <Pressable onPress={onRetry} hitSlop={8} accessibilityRole="button" accessibilityLabel="retry-message">
+              <Press onPress={onRetry} accessibilityLabel="retry-message">
                 <Text style={s.retryLink} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Retry</Text>
-              </Pressable>
+              </Press>
             ) : null}
             {onCancel ? (
-              <Pressable onPress={onCancel} hitSlop={8} accessibilityRole="button" accessibilityLabel="cancel-message">
+              <Press onPress={onCancel} accessibilityLabel="cancel-message">
                 <Text style={s.cancelLink} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-              </Pressable>
+              </Press>
             ) : null}
           </View>
           {failReason ? (
@@ -563,7 +571,8 @@ const MessageItem = React.memo(function MessageItem({
         <Text style={s.msgStatus}>{statusIcon}</Text>
       ) : null}
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={s.actionBackdrop} onPress={() => setMenuOpen(false)} />
+        {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
+        <Press variant="bare" style={s.actionBackdrop} onPress={() => setMenuOpen(false)} accessibilityRole="none" />
         <View style={s.actionWrap}>
           {onReactEmoji && (
             <View style={s.reactBarCard}>
@@ -571,14 +580,14 @@ const MessageItem = React.memo(function MessageItem({
             </View>
           )}
           <View style={s.actionCard}>
-            <Pressable style={[s.actionRow, s.actionRowLast]} onPress={copyLink} accessibilityLabel={`copy-link-${item.id}`}>
+            <Press variant="row" style={[s.actionRow, s.actionRowLast]} onPress={copyLink} accessibilityLabel={`copy-link-${item.id}`}>
               <Text style={s.actionIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔗</Text>
               <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Copy link</Text>
-            </Pressable>
+            </Press>
           </View>
-          <Pressable style={s.actionCancel} onPress={() => setMenuOpen(false)}>
+          <Press style={s.actionCancel} onPress={() => setMenuOpen(false)}>
             <Text style={s.actionCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-          </Pressable>
+          </Press>
         </View>
       </Modal>
     </View>
@@ -647,7 +656,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     getAuthorGradient, onEditGroupMessage, onIsSpaceKeyMissing, onLookupEvent, onOpenRef, onOpenInviteLink, onEnableReplies, onOpenPromoted,
     getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
     sendStatus, sendReasons, onRetry, onCancel, draftStore, onLoadOlder, onGetPhonebook,
-    initialScreen,
+    initialScreen, listKeyFor,
   } = props;
   // Type is fixed at creation. Derive the human label, avatar shape, and join model from the flags:
   //   private + broadcast  = Private channel (members read, admins post; join by invite OR request)
@@ -1150,12 +1159,12 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
       {rq.note ? <Text style={s.reqNote}>{rq.note}</Text> : null}
       {!resolved ? (
         <View style={s.reqActions}>
-          <Pressable style={s.reqApprove} onPress={() => resolveReq(rq, 'approved')} accessibilityLabel={`approve-${rq.pubkey}`}>
+          <Press style={s.reqApprove} onPress={() => resolveReq(rq, 'approved')} accessibilityLabel={`approve-${rq.pubkey}`}>
             <Text style={s.reqApproveText}>Approve</Text>
-          </Pressable>
-          <Pressable style={s.reqDecline} onPress={() => resolveReq(rq, 'declined')} accessibilityLabel={`deny-${rq.pubkey}`}>
+          </Press>
+          <Press style={s.reqDecline} onPress={() => resolveReq(rq, 'declined')} accessibilityLabel={`deny-${rq.pubkey}`}>
             <Text style={s.reqDeclineText}>Decline</Text>
-          </Pressable>
+          </Press>
         </View>
       ) : resolved === 'approved' ? (
         <Text style={s.reqApproved}>✓ Approved — added to members</Text>
@@ -1200,9 +1209,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     return (
       <View style={s.root}>
         <View style={s.apHeaderRow}>
-          <Pressable onPress={() => setScreen('chat')} hitSlop={8} accessibilityLabel="manage-back">
+          <Press onPress={() => setScreen('chat')} accessibilityLabel="manage-back">
             <Text style={s.apBack}>‹ {name}</Text>
-          </Pressable>
+          </Press>
         </View>
         <ScrollView contentContainerStyle={s.mgScroll} keyboardShouldPersistTaps="handled">
           <View style={s.mgHead}>
@@ -1239,9 +1248,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             <Text style={s.mgLabel}>MEMBERS · {members.length}</Text>
             <View style={s.mgLabelSpacer} />
             {canAdd && (
-              <Pressable style={s.addPeopleChip} onPress={() => setScreen('addpeople')} accessibilityLabel="add-people">
+              <Press style={s.addPeopleChip} onPress={() => setScreen('addpeople')} accessibilityLabel="add-people">
                 <Text style={s.addPeopleChipText}>+ Add people</Text>
-              </Pressable>
+              </Press>
             )}
           </View>
           <View style={s.memberCard}>
@@ -1258,9 +1267,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                     </View>
                     <Text style={s.invitedTag}>INVITED</Text>
                     {onRevokeInvite && (
-                      <Pressable onPress={() => onRevokeInvite(iv.p)} hitSlop={8} accessibilityLabel={`revoke-invite-${iv.p}`}>
+                      <Press onPress={() => onRevokeInvite(iv.p)} accessibilityLabel={`revoke-invite-${iv.p}`}>
                         <Text style={s.invitedRevoke}>✕</Text>
-                      </Pressable>
+                      </Press>
                     )}
                   </View>
                 ))}
@@ -1272,7 +1281,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               const isThisOwner = false; // owner pk isn't threaded today; ADMIN covers the tag
               const isMe = pk === currentUserPubkey;
               return (
-                <Pressable
+                <Press
+                  variant="row"
                   key={pk}
                   style={s.memberRow2}
                   disabled={!onOpenMember || isMe}
@@ -1287,25 +1297,25 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                   {approvedNow.has(pk) && <Text style={s.memberNew}>NEW</Text>}
                   {(isThisAdmin || isThisOwner) && <Text style={s.memberAdmin}>ADMIN</Text>}
                   {isAdmin && !isMe && (
-                    <Pressable hitSlop={8} onPress={() => setMemberMenuFor(pk)} accessibilityLabel={`member-menu-${pk}`}>
+                    <Press onPress={() => setMemberMenuFor(pk)} accessibilityLabel={`member-menu-${pk}`}>
                       <Text style={s.memberMenuDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-                    </Pressable>
+                    </Press>
                   )}
-                </Pressable>
+                </Press>
               );
             })}
             {members.length === 0 && <Text style={s.empty}>No members loaded yet.</Text>}
             {hiddenMemberCount > 0 && (
-              <Pressable style={s.moreMembers} onPress={() => setMembersExpanded(true)} accessibilityLabel="more-members">
+              <Press style={s.moreMembers} onPress={() => setMembersExpanded(true)} accessibilityLabel="more-members">
                 <Text style={s.moreMembersText}>+ {hiddenMemberCount} more member{hiddenMemberCount === 1 ? '' : 's'}</Text>
-              </Pressable>
+              </Press>
             )}
           </View>
 
           {isAdmin && onEditGroup && (
-            <Pressable style={s.sheetEditBtn} onPress={() => setEditOpen(true)} accessibilityLabel="edit-group">
+            <Press variant="row" style={s.sheetEditBtn} onPress={() => setEditOpen(true)} accessibilityLabel="edit-group">
               <Text style={s.sheetEditText}>Edit {broadcast ? 'channel' : 'group'}</Text>
-            </Pressable>
+            </Press>
           )}
           {isOwner && isPrivate && onSetLogOffer && (
             <View style={s.logOfferBlock}>
@@ -1323,13 +1333,13 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             </View>
           )}
           {isOwner && onDelete ? (
-            <Pressable style={s.leaveBtn} onPress={onDelete}>
+            <Press variant="row" style={s.leaveBtn} onPress={onDelete}>
               <Text style={s.leaveBtnText}>Delete {broadcast ? 'channel' : 'group'}</Text>
-            </Pressable>
+            </Press>
           ) : isMember ? (
-            <Pressable style={s.leaveBtn} onPress={() => { setScreen('chat'); onLeave(); }}>
+            <Press variant="row" style={s.leaveBtn} onPress={() => { setScreen('chat'); onLeave(); }}>
               <Text style={s.leaveBtnText}>Leave {broadcast ? 'channel' : 'group'}</Text>
-            </Pressable>
+            </Press>
           ) : null}
         </ScrollView>
 
@@ -1338,48 +1348,53 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             today's optimistic+revertable behavior) and Transfer is owner-only + confirmed (irreversible,
             not optimistic). */}
         <Modal transparent animationType="fade" visible={!!memberMenuFor} onRequestClose={() => setMemberMenuFor(null)}>
-          <Pressable style={s.actionBackdrop} onPress={() => setMemberMenuFor(null)} />
+          {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
+          <Press variant="bare" style={s.actionBackdrop} onPress={() => setMemberMenuFor(null)} accessibilityRole="none" />
           <View style={s.actionWrap}>
             <View style={s.actionCard}>
               <Text style={s.memberMenuTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 {memberMenuFor ? memberName(memberMenuFor) : ''}
               </Text>
               {memberMenuFor && !adminSet.has(memberMenuFor) && onAddMember && (
-                <Pressable
+                <Press
+                  variant="row"
                   style={s.actionRow}
                   onPress={closeMemberMenu(() => onAddMember(memberMenuFor, true))}
                   accessibilityLabel={`promote-${memberMenuFor}`}>
                   <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Promote to admin</Text>
-                </Pressable>
+                </Press>
               )}
               {memberMenuFor && adminSet.has(memberMenuFor) && onAddMember && (
-                <Pressable
+                <Press
+                  variant="row"
                   style={s.actionRow}
                   onPress={closeMemberMenu(() => onAddMember(memberMenuFor, false))}
                   accessibilityLabel={`demote-${memberMenuFor}`}>
                   <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Demote to member</Text>
-                </Pressable>
+                </Press>
               )}
               {memberMenuFor && isOwner && onTransfer && (
-                <Pressable
+                <Press
+                  variant="row"
                   style={s.actionRow}
                   onPress={closeMemberMenu(() => confirmTransfer(memberMenuFor))}
                   accessibilityLabel={`transfer-${memberMenuFor}`}>
                   <Text style={s.actionLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Transfer ownership</Text>
-                </Pressable>
+                </Press>
               )}
               {memberMenuFor && (
-                <Pressable
+                <Press
+                  variant="row"
                   style={[s.actionRow, s.actionRowLast]}
                   onPress={closeMemberMenu(() => onKick(memberMenuFor))}
                   accessibilityLabel={`kick-${memberMenuFor}`}>
                   <Text style={[s.actionLabel, s.actionLabelDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Kick</Text>
-                </Pressable>
+                </Press>
               )}
             </View>
-            <Pressable style={s.actionCancel} onPress={() => setMemberMenuFor(null)} accessibilityLabel="member-menu-cancel">
+            <Press style={s.actionCancel} onPress={() => setMemberMenuFor(null)} accessibilityLabel="member-menu-cancel">
               <Text style={s.actionCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-            </Pressable>
+            </Press>
           </View>
         </Modal>
 
@@ -1431,9 +1446,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           ) : inviteOnly ? (
             <StatusPill label="Invite only" />
           ) : (
-            <Pressable style={[s.pill, s.join]} onPress={onJoin} accessibilityLabel="join-group">
+            <Press style={[s.pill, s.join]} onPress={onJoin} accessibilityLabel="join-group">
               <Text style={s.pillText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{closed ? 'Request' : 'Join'}</Text>
-            </Pressable>
+            </Press>
           )
         }
       />
@@ -1445,7 +1460,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           requests, invites and editing all live on the full Manage page (⚙️ row below, which
           carries the pending-request count badge). */}
       <Modal visible={infoOpen} transparent animationType="slide" onRequestClose={() => setInfoOpen(false)}>
-        <Pressable style={s.sheetBackdrop} onPress={() => setInfoOpen(false)} />
+        {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
+        <Press variant="bare" style={s.sheetBackdrop} onPress={() => setInfoOpen(false)} accessibilityRole="none" />
         <View style={s.infoSheet}>
           <View style={s.sheetHandle} />
           <ScrollView contentContainerStyle={s.sheetContent}>
@@ -1459,7 +1475,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
             </View>
 
             {canManage && (
-              <Pressable
+              <Press
+                variant="row"
                 style={s.quickRow}
                 onPress={() => { setInfoOpen(false); setScreen('manage'); }}
                 accessibilityLabel="open-manage">
@@ -1471,10 +1488,11 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                   </View>
                 )}
                 <Text style={s.quickRowChevron}>›</Text>
-              </Pressable>
+              </Press>
             )}
             {shareToken ? (
-              <Pressable
+              <Press
+                variant="row"
                 style={s.quickRow}
                 onPress={() => {
                   // Invite secret — local-only + 2-min expiring pasteboard on iOS (see util/clipboard).
@@ -1486,20 +1504,20 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                 <Text style={s.quickRowText}>
                   {shareCopied ? '✓ Link copied — paste it in any chat or post' : `🔗 Share ${broadcast ? 'channel' : 'group'}`}
                 </Text>
-              </Pressable>
+              </Press>
             ) : null}
-            <Pressable style={s.muteRow} onPress={handleMuteToggle}>
+            <Press variant="row" style={s.muteRow} onPress={handleMuteToggle}>
               <Text style={s.muteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔕 Mute notifications</Text>
               <Switch value={muted} onValueChange={handleMuteToggle} trackColor={{true: colors.accent, false: colors.borderLight}} thumbColor={colors.onAccent} />
-            </Pressable>
+            </Press>
             {isOwner && onDelete ? (
-              <Pressable style={s.leaveBtn} onPress={() => { setInfoOpen(false); onDelete(); }}>
+              <Press variant="row" style={s.leaveBtn} onPress={() => { setInfoOpen(false); onDelete(); }}>
                 <Text style={s.leaveBtnText}>Delete {broadcast ? 'channel' : 'group'}</Text>
-              </Pressable>
+              </Press>
             ) : isMember ? (
-              <Pressable style={s.leaveBtn} onPress={() => { setInfoOpen(false); onLeave(); }}>
+              <Press variant="row" style={s.leaveBtn} onPress={() => { setInfoOpen(false); onLeave(); }}>
                 <Text style={s.leaveBtnText}>Leave {broadcast ? 'channel' : 'group'}</Text>
-              </Pressable>
+              </Press>
             ) : null}
           </ScrollView>
         </View>
@@ -1511,7 +1529,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         ref={listRef}
         style={s.chat}
         data={orderedMessages}
-        keyExtractor={m => m.id}
+        keyExtractor={m => (listKeyFor ? listKeyFor(m.id) : m.id)}
         onScroll={jump.onScroll}
         onMomentumScrollEnd={jump.onScroll}
         onScrollEndDrag={jump.onScroll}
@@ -1547,9 +1565,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           {editingId && (
             <View style={s.editingBar}>
               <Text style={s.editingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️ Editing message</Text>
-              <Pressable onPress={cancelEdit} hitSlop={8}>
+              <Press onPress={cancelEdit}>
                 <Text style={s.editingCancel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-              </Pressable>
+              </Press>
             </View>
           )}
           {replyingTo && !editingId && (
@@ -1653,7 +1671,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
 
       {/* Who reacted — long-press a reaction chip on a group-chat bubble. */}
       <Modal visible={!!reactorsSheet} transparent animationType="fade" onRequestClose={() => setReactorsSheet(null)}>
-        <Pressable style={s.sheetBackdrop} onPress={() => setReactorsSheet(null)} />
+        {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
+        <Press variant="bare" style={s.sheetBackdrop} onPress={() => setReactorsSheet(null)} accessibilityRole="none" />
         <View style={s.savedSheetWrap}>
           <View style={s.savedCard}>
             <View style={s.savedHeader}>
@@ -1672,15 +1691,16 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
               )}
             </ScrollView>
           </View>
-          <Pressable style={s.savedDoneBtn} onPress={() => setReactorsSheet(null)}>
+          <Press style={s.savedDoneBtn} onPress={() => setReactorsSheet(null)}>
             <Text style={s.savedDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
-          </Pressable>
+          </Press>
         </View>
       </Modal>
 
       {/* SAVED · TAP TO EMBED sheet — the composer's 🔖 embed picker (parity with channels). */}
       <Modal visible={savedSheetOpen} transparent animationType="slide" onRequestClose={() => setSavedSheetOpen(false)}>
-        <Pressable style={s.sheetBackdrop} onPress={() => setSavedSheetOpen(false)} />
+        {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
+        <Press variant="bare" style={s.sheetBackdrop} onPress={() => setSavedSheetOpen(false)} accessibilityRole="none" />
         <View style={s.savedSheetWrap}>
           <View style={s.savedCard}>
             <View style={s.savedHeader}>
@@ -1697,23 +1717,23 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                   const row = toSavedEmbedRow(it, selfContained ? undefined : onLookupEvent?.(it.id));
                   return (
                     <View key={it.id} style={s.savedRow}>
-                      <Pressable style={s.savedRowBody} onPress={() => embedSaved(it)}>
+                      <Press variant="row" style={s.savedRowBody} onPress={() => embedSaved(it)}>
                         <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.label}</Text>
                         <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.title}</Text>
                         {row.snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{row.snippet}</Text> : null}
-                      </Pressable>
-                      <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(it.id)}>
+                      </Press>
+                      <Press onPress={() => handleRemoveEmbed(it.id)}>
                         <Text style={s.savedRemove} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>
-                      </Pressable>
+                      </Press>
                     </View>
                   );
                 })}
               </ScrollView>
             )}
           </View>
-          <Pressable style={s.savedDoneBtn} onPress={() => setSavedSheetOpen(false)}>
+          <Press style={s.savedDoneBtn} onPress={() => setSavedSheetOpen(false)}>
             <Text style={s.savedDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
-          </Pressable>
+          </Press>
         </View>
       </Modal>
     </View>

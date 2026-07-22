@@ -143,6 +143,8 @@ export interface AppShellProps {
   onSubscribeChannel?: (channelId: string) => void;
   onUnsubscribeChannel?: (channelId: string) => void;
   onGetThread: (postId: string) => CommentNode[];
+  /** Stable list key across the optimistic placeholder→real-id swap (AppRuntime.stableListKey). */
+  listKeyFor?: (id: string) => string;
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
@@ -457,6 +459,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onGetReactionsByTarget={props.onGetReactionsByTarget}
           getChannelMessageInteractions={props.getChannelMessageInteractions}
           onGetThread={props.onGetThread}
+          listKeyFor={props.listKeyFor}
           onGetChannelMessages={props.onGetChannelMessages}
           onComment={props.onComment}
           onSetPinnedComment={props.onSetPinnedComment}

@@ -17,8 +17,9 @@
  * is built to spec here instead of embedding PictureChip's chip-expansion UI inside it.
  */
 import React, {useEffect, useId, useMemo, useRef} from 'react';
-import {Animated, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Animated, StyleSheet, Text, View} from 'react-native';
 import Svg, {Defs, LinearGradient, RadialGradient, Rect, Stop} from 'react-native-svg';
+import {Press} from '../../ui/Press';
 import {colors, radius, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {GradientDot} from '../../ui/GradientDot';
@@ -290,11 +291,12 @@ export function EventCard(props: EventCardProps): React.JSX.Element {
 
   if (isCompact) {
     return (
-      <Pressable
+      <Press
+        variant="row"
         onPress={onPress}
         disabled={!onPress}
-        style={({pressed}) => [styles.compactCard, pressed && styles.compactCardPressed]}
-        accessibilityRole="button"
+        style={styles.compactCard}
+        pressedStyle={styles.compactCardPressed}
         accessibilityLabel={title}>
         <DateTile month={month} day={day} empty={dateEmpty} size="compact" dim={dim} />
         <View style={[styles.compactBody, {opacity: dimOpacity}]}>
@@ -314,16 +316,17 @@ export function EventCard(props: EventCardProps): React.JSX.Element {
             ›
           </Text>
         )}
-      </Pressable>
+      </Press>
     );
   }
 
   return (
-    <Pressable
+    <Press
+      variant="row"
       onPress={onPress}
       disabled={!onPress}
-      style={({pressed}) => [styles.feedCard, pressed && styles.feedCardPressed]}
-      accessibilityRole="button"
+      style={styles.feedCard}
+      pressedStyle={styles.feedCardPressed}
       accessibilityLabel={title}>
       {external && (
         <View style={styles.externalBanner}>
@@ -345,10 +348,9 @@ export function EventCard(props: EventCardProps): React.JSX.Element {
             />
           )}
           {imgHidden && (
-            <Pressable
+            <Press
               style={styles.loadOverlay}
               onPress={loadPicture}
-              accessibilityRole="button"
               accessibilityLabel="Load cover image (image is hidden until you tap, for privacy)">
               <LoadScrim />
               <View style={styles.loadPill}>
@@ -359,7 +361,7 @@ export function EventCard(props: EventCardProps): React.JSX.Element {
               <Text style={styles.loadSub} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 Hidden until you tap · privacy-safe
               </Text>
-            </Pressable>
+            </Press>
           )}
           <View style={styles.coverChipsRow} pointerEvents="none">
             <View style={styles.coverChip}>
@@ -468,7 +470,7 @@ export function EventCard(props: EventCardProps): React.JSX.Element {
           )}
         </View>
       </View>
-    </Pressable>
+    </Press>
   );
 }
 

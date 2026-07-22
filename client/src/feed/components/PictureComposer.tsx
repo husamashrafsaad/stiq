@@ -21,7 +21,6 @@ import {
   Image,
   Modal,
   PanResponder,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -31,6 +30,7 @@ import {
 } from 'react-native';
 import {launchCamera, launchImageLibrary} from 'react-native-image-picker';
 import Svg, {Circle} from 'react-native-svg';
+import {Press} from '../../ui/Press';
 import {colors, radius, space, weight as fweight} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
 import {getMediaService, type RgbaImage} from '../../media/mediaService';
@@ -389,19 +389,19 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <SafeAreaView style={s.page}>
         <View style={s.header}>
-          <Pressable onPress={onClose} hitSlop={8}>
+          <Press onPress={onClose}>
             <Text style={s.cancel}>Cancel</Text>
-          </Pressable>
+          </Press>
           <Text style={s.headerTitle}>{!picked ? 'Add picture' : stage === 'frame' ? 'Crop & zoom' : 'Pixelate'}</Text>
           {picked ? (
             stage === 'frame' ? (
-              <Pressable style={s.addPill} onPress={goPixelate} hitSlop={8}>
+              <Press style={s.addPill} onPress={goPixelate}>
                 <Text style={s.addPillText}>Pixelate</Text>
-              </Pressable>
+              </Press>
             ) : (
-              <Pressable style={[s.addPill, over && s.addPillDisabled]} onPress={add} disabled={over} hitSlop={8}>
+              <Press style={[s.addPill, over && s.addPillDisabled]} onPress={add} disabled={over}>
                 <Text style={s.addPillText}>Add</Text>
-              </Pressable>
+              </Press>
             )
           ) : (
             <View style={s.headerSpacer} />
@@ -418,14 +418,14 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
               Your photo never leaves this device. Stiq attaches a tiny, private version that only loads when someone taps it.
             </Text>
             <View style={s.srcRow}>
-              <Pressable style={s.srcBtn} onPress={() => void pickFrom(true)} disabled={busy}>
+              <Press style={s.srcBtn} onPress={() => void pickFrom(true)} disabled={busy}>
                 <Text style={s.srcGlyph}>📷</Text>
                 <Text style={s.srcLabel}>Camera</Text>
-              </Pressable>
-              <Pressable style={s.srcBtn} onPress={() => void pickFrom(false)} disabled={busy}>
+              </Press>
+              <Press style={s.srcBtn} onPress={() => void pickFrom(false)} disabled={busy}>
                 <Text style={s.srcGlyph}>🖼️</Text>
                 <Text style={s.srcLabel}>Library</Text>
-              </Pressable>
+              </Press>
             </View>
             {busy && <ActivityIndicator style={{marginTop: space.xl}} color={colors.accent} />}
             {!rules.allow && <Text style={s.error}>Pictures are turned off in this community.</Text>}
@@ -486,16 +486,16 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
                 // ── Level 1: crop & zoom (smooth, no pixelation) ──
                 <>
                   <View style={s.tools}>
-                    <Pressable onPress={() => setZoom(transform.zoom - 0.25)} hitSlop={8}>
+                    <Press onPress={() => setZoom(transform.zoom - 0.25)}>
                       <Text style={s.toolGlyph}>⊖</Text>
-                    </Pressable>
+                    </Press>
                     <ZoomSlider value={transform.zoom} onChange={setZoom} />
-                    <Pressable onPress={() => setZoom(transform.zoom + 0.25)} hitSlop={8}>
+                    <Press onPress={() => setZoom(transform.zoom + 0.25)}>
                       <Text style={s.toolGlyph}>⊕</Text>
-                    </Pressable>
-                    <Pressable style={s.rotateBtn} onPress={rotate} hitSlop={8}>
+                    </Press>
+                    <Press style={s.rotateBtn} onPress={rotate}>
                       <Text style={s.rotateGlyph}>↻</Text>
-                    </Pressable>
+                    </Press>
                   </View>
 
                   <Text style={s.stageNote}>
@@ -503,16 +503,16 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
                     turn it into a tiny pixel-art picture.
                   </Text>
 
-                  <Pressable style={s.changeBtn} onPress={() => void pickFrom(false)}>
+                  <Press style={s.changeBtn} onPress={() => void pickFrom(false)}>
                     <Text style={s.changeText}>Change picture</Text>
-                  </Pressable>
+                  </Press>
                 </>
               ) : (
                 // ── Level 2: pixelate (params; framing is frozen) ──
                 <>
-                  <Pressable style={s.recropBtn} onPress={backToCrop}>
+                  <Press style={s.recropBtn} onPress={backToCrop}>
                     <Text style={s.recropText}>‹ Re-crop</Text>
-                  </Pressable>
+                  </Press>
 
                   {/* Label */}
                   <View style={s.labelBlock}>
@@ -531,13 +531,13 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
                   </View>
 
                   {/* Progressive disclosure: Size & quality */}
-                  <Pressable style={s.adjustHead} onPress={() => setAdjustOpen(o => !o)}>
+                  <Press style={s.adjustHead} onPress={() => setAdjustOpen(o => !o)}>
                     <View>
                       <Text style={s.adjustTitle}>Size &amp; quality</Text>
                       <Text style={s.adjustSum}>{sizeLabel(res)} · ≈{fmtKB(framedWeight)}</Text>
                     </View>
                     <Text style={s.chev}>{adjustOpen ? '⌃' : '⌄'}</Text>
-                  </Pressable>
+                  </Press>
                   {adjustOpen && (
                     <View style={s.adjustBody}>
                       <Text style={s.adjustNote}>
@@ -570,13 +570,13 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
 
             <View style={s.postbar}>
               {stage === 'frame' ? (
-                <Pressable style={s.addBtn} onPress={goPixelate}>
+                <Press style={s.addBtn} onPress={goPixelate}>
                   <Text style={s.addBtnText}>Pixelate →</Text>
-                </Pressable>
+                </Press>
               ) : (
-                <Pressable style={[s.addBtn, over && s.addBtnDisabled]} onPress={add} disabled={over}>
+                <Press style={[s.addBtn, over && s.addBtnDisabled]} onPress={add} disabled={over}>
                   <Text style={s.addBtnText}>Add picture</Text>
-                </Pressable>
+                </Press>
               )}
             </View>
           </>
@@ -606,12 +606,12 @@ export function PictureComposer({visible, onClose, onAdd, rules, spentBytes}: Pi
             </View>
             <Text style={s.doneCopy}>It's added to what you're writing — a quiet chip that stays hidden until someone taps to load it.</Text>
             <View style={s.doneActions}>
-              <Pressable style={s.doneAgain} onPress={addAnother}>
+              <Press style={s.doneAgain} onPress={addAnother}>
                 <Text style={s.doneAgainText}>Add another</Text>
-              </Pressable>
-              <Pressable style={s.doneDone} onPress={onClose}>
+              </Press>
+              <Press style={s.doneDone} onPress={onClose}>
                 <Text style={s.doneDoneText}>Done</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
         )}
@@ -647,9 +647,9 @@ function Segmented<T extends string | number>({
       {options.map(o => {
         const on = o.key === value;
         return (
-          <Pressable key={String(o.key)} style={[s.segBtn, on && s.segBtnOn]} onPress={() => onChange(o.key)}>
+          <Press key={String(o.key)} style={[s.segBtn, on && s.segBtnOn]} onPress={() => onChange(o.key)}>
             <Text style={[s.segText, on && s.segTextOn]}>{o.label}</Text>
-          </Pressable>
+          </Press>
         );
       })}
     </View>

@@ -9,8 +9,9 @@
  * MainScreen owns `coordinate` (which event is open); everything else is host-internal.
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {Linking, Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Linking, Modal, ScrollView, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
+import {Press} from '../../ui/Press';
 import {colors, radius, weight} from '../../ui/theme';
 import {GradientDot} from '../../ui/GradientDot';
 import type {GradientSpec} from '../../media/gradient';
@@ -215,9 +216,9 @@ export function EventDetailHost({
             // The doc hasn't resolved yet (opened from a bare embed) — api.doc() already issued the
             // lazy by-coordinate fetch; render the skeleton until the store snapshot lands.
             <View style={s.loading}>
-              <Pressable onPress={onClose} hitSlop={10} accessibilityRole="button" accessibilityLabel="Back">
+              <Press onPress={onClose} hitSlop={10} accessibilityLabel="Back">
                 <Text style={s.loadingBack}>‹</Text>
-              </Pressable>
+              </Press>
               <View style={s.loadingBody}>
                 <Text style={s.loadingGlyph}>📅</Text>
                 <Text style={s.loadingText}>Fetching event…</Text>
@@ -247,51 +248,51 @@ export function EventDetailHost({
 
           {/* Forward — a REAL send: one tap posts the card into a channel or DM (inline ✓). */}
           <Modal visible={forwardOpen} transparent animationType="fade" onRequestClose={() => setForwardOpen(false)}>
-            <Pressable style={s.scrim} onPress={() => setForwardOpen(false)}>
-              <Pressable style={s.fwdCard} onPress={() => {}}>
+            <Press variant="bare" style={s.scrim} onPress={() => setForwardOpen(false)} accessibilityRole="none">
+              <Press variant="bare" style={s.fwdCard} onPress={() => {}} accessibilityRole="none">
                 <View style={s.grab} />
                 <Text style={s.fwdTitle}>Forward event</Text>
                 <Text style={s.fwdSub}>Sends the public card — never the guest list or exact address.</Text>
                 <ScrollView style={s.fwdList}>
                   {targets.channels.length > 0 && <Text style={s.fwdEyebrow}>CHANNELS</Text>}
                   {targets.channels.map(c => (
-                    <Pressable key={c.id} style={s.fwdRow} onPress={() => void forward({kind: 'channel', id: c.id})}>
+                    <Press key={c.id} variant="row" style={s.fwdRow} onPress={() => void forward({kind: 'channel', id: c.id})}>
                       <Text style={s.fwdRowGlyph}>#</Text>
                       <Text style={s.fwdRowLabel} numberOfLines={1}>
                         {c.label}
                       </Text>
                       {sentTo === c.id ? <Text style={s.fwdSent}>✓ Sent</Text> : <Text style={s.fwdGo}>➦</Text>}
-                    </Pressable>
+                    </Press>
                   ))}
                   {targets.groups.length > 0 && <Text style={s.fwdEyebrow}>GROUPS</Text>}
                   {targets.groups.map(g => (
-                    <Pressable key={g.id} style={s.fwdRow} onPress={() => void forward({kind: 'group', id: g.id})}>
+                    <Press key={g.id} variant="row" style={s.fwdRow} onPress={() => void forward({kind: 'group', id: g.id})}>
                       <Text style={s.fwdRowGlyph}>⬡</Text>
                       <Text style={s.fwdRowLabel} numberOfLines={1}>
                         {g.label}
                       </Text>
                       {sentTo === g.id ? <Text style={s.fwdSent}>✓ Sent</Text> : <Text style={s.fwdGo}>➦</Text>}
-                    </Pressable>
+                    </Press>
                   ))}
                   {targets.peers.length > 0 && <Text style={s.fwdEyebrow}>MESSAGES</Text>}
                   {targets.peers.map(p => (
-                    <Pressable key={p.pubkey} style={s.fwdRow} onPress={() => void forward({kind: 'dm', pubkey: p.pubkey})}>
+                    <Press key={p.pubkey} variant="row" style={s.fwdRow} onPress={() => void forward({kind: 'dm', pubkey: p.pubkey})}>
                       <GradientDot gradient={p.grad as GradientSpec | undefined} seed={p.pubkey} size={22} />
                       <Text style={s.fwdRowLabel} numberOfLines={1}>
                         {p.name}
                       </Text>
                       {sentTo === p.pubkey ? <Text style={s.fwdSent}>✓ Sent</Text> : <Text style={s.fwdGo}>➦</Text>}
-                    </Pressable>
+                    </Press>
                   ))}
                   {targets.channels.length === 0 && targets.groups.length === 0 && targets.peers.length === 0 && (
                     <Text style={s.fwdEmpty}>No channels or conversations yet.</Text>
                   )}
                 </ScrollView>
-                <Pressable style={s.fwdDone} onPress={() => setForwardOpen(false)}>
+                <Press style={s.fwdDone} onPress={() => setForwardOpen(false)}>
                   <Text style={s.fwdDoneText}>Done</Text>
-                </Pressable>
-              </Pressable>
-            </Pressable>
+                </Press>
+              </Press>
+            </Press>
           </Modal>
         </View>
       )}

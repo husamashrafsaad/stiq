@@ -11,7 +11,8 @@
  * Tokens from ui/theme; icons are emoji; confirmations are inline swaps; copy is verbatim COPY.md.
  */
 import React, {useState} from 'react';
-import {Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors} from '../../ui/theme';
 import {GradientDot} from '../../ui/GradientDot';
 import {decodeGradient, type GradientSpec} from '../../media/gradient';
@@ -90,33 +91,31 @@ export function ManageScreen({vm, cb}: {vm: ManageVM; cb: ManageCallbacks}): Rea
             <Text style={s.approvedText}>
               {groupLabel ? `Approved · address sent · added to ${groupLabel}` : 'Approved · address sent'}
             </Text>
-            <Pressable onPress={() => cb.onUndo(a.id)} hitSlop={8} accessibilityRole="button" accessibilityLabel="Undo">
+            <Press onPress={() => cb.onUndo(a.id)} accessibilityLabel="Undo">
               <Text style={s.undo}>Undo</Text>
-            </Pressable>
+            </Press>
           </View>
         ) : declined ? (
           <View style={s.declinedRow}>
             <Text style={s.declinedText}>Declined · notified without details</Text>
-            <Pressable onPress={() => cb.onUndo(a.id)} hitSlop={8} accessibilityRole="button" accessibilityLabel="Undo">
+            <Press onPress={() => cb.onUndo(a.id)} accessibilityLabel="Undo">
               <Text style={s.undo}>Undo</Text>
-            </Pressable>
+            </Press>
           </View>
         ) : (
           <View style={s.appActions}>
-            <Pressable
+            <Press
               style={s.approveBtn}
               onPress={() => cb.onApprove(a.id)}
-              accessibilityRole="button"
               accessibilityLabel={`Approve ${a.applicant.name}`}>
               <Text style={s.approveText}>Approve</Text>
-            </Pressable>
-            <Pressable
+            </Press>
+            <Press
               style={s.declineBtn}
               onPress={() => cb.onDecline(a.id)}
-              accessibilityRole="button"
               accessibilityLabel={`Decline ${a.applicant.name}`}>
               <Text style={s.declineText}>Decline</Text>
-            </Pressable>
+            </Press>
           </View>
         )}
       </View>
@@ -141,13 +140,12 @@ export function ManageScreen({vm, cb}: {vm: ManageVM; cb: ManageCallbacks}): Rea
         <Text style={s.guestName} numberOfLines={1}>{w.who.name}</Text>
         <Text style={s.guestNpub} numberOfLines={1}>{shortN(w.who.npub)}</Text>
       </View>
-      <Pressable
+      <Press
         style={s.offerBtn}
         onPress={() => cb.onOfferSpot(w.who.npub)}
-        accessibilityRole="button"
         accessibilityLabel={`Offer a spot to ${w.who.name}`}>
         <Text style={s.offerText}>Offer spot</Text>
-      </Pressable>
+      </Press>
     </View>
   );
 
@@ -155,17 +153,15 @@ export function ManageScreen({vm, cb}: {vm: ManageVM; cb: ManageCallbacks}): Rea
     <View style={s.root}>
       {/* Header: back → Your events, Preview ↗ = open the detail screen as a guest would see it. */}
       <View style={s.header}>
-        <Pressable onPress={cb.onBack} hitSlop={8} accessibilityRole="button" accessibilityLabel="Back">
+        <Press onPress={cb.onBack} accessibilityLabel="Back">
           <Text style={s.back}>‹ Your events</Text>
-        </Pressable>
-        <Pressable
+        </Press>
+        <Press
           onPress={cb.onPreview}
           disabled={!cb.onPreview}
-          hitSlop={8}
-          accessibilityRole="button"
           accessibilityLabel="Preview as guest">
           <Text style={s.preview}>Preview ↗</Text>
-        </Pressable>
+        </Press>
       </View>
 
       <ScrollView style={s.scroll} contentContainerStyle={s.scrollBody} showsVerticalScrollIndicator={false}>
@@ -208,14 +204,14 @@ export function ManageScreen({vm, cb}: {vm: ManageVM; cb: ManageCallbacks}): Rea
           {(Object.keys(TAB_LABELS) as ManageTab[]).map(t => {
             const active = activeTab === t;
             return (
-              <Pressable
+              <Press
                 key={t}
                 onPress={() => setActiveTab(t)}
                 style={[s.tab, active ? s.tabActive : s.tabInactive]}
                 accessibilityRole="tab"
                 accessibilityState={{selected: active}}>
                 <Text style={[s.tabText, active ? s.tabTextActive : s.tabTextInactive]}>{TAB_LABELS[t]}</Text>
-              </Pressable>
+              </Press>
             );
           })}
         </View>
@@ -270,29 +266,29 @@ export function ManageScreen({vm, cb}: {vm: ManageVM; cb: ManageCallbacks}): Rea
               </View>
             ) : null}
             <View style={s.settingsList}>
-              <Pressable style={s.setRow} onPress={cb.onEdit} accessibilityRole="button" accessibilityLabel="Edit event">
+              <Press variant="row" style={s.setRow} onPress={cb.onEdit} accessibilityLabel="Edit event">
                 <Text style={s.setGlyph}>✎</Text>
                 <View style={s.flex1}>
                   <Text style={s.setTitle}>Edit event</Text>
                   <Text style={s.setSub}>Everyone going is notified of changes</Text>
                 </View>
                 <Text style={s.setChevron}>›</Text>
-              </Pressable>
+              </Press>
 
-              <Pressable style={s.setRow} onPress={() => setMsgOpen(true)} accessibilityRole="button" accessibilityLabel="Message everyone going">
+              <Press variant="row" style={s.setRow} onPress={() => setMsgOpen(true)} accessibilityLabel="Message everyone going">
                 <Text style={s.setGlyph}>📣</Text>
                 <View style={s.flex1}>
                   <Text style={s.setTitle}>Message everyone going</Text>
                   <Text style={s.setSub}>One update to all {vm.messageRecipients} guests</Text>
                 </View>
                 <Text style={s.setChevron}>›</Text>
-              </Pressable>
+              </Press>
 
-              <Pressable
+              <Press
+                variant="row"
                 style={s.setRow}
                 onPress={() => { void onExport(); }}
                 disabled={csvBusy}
-                accessibilityRole="button"
                 accessibilityLabel="Export guest list as CSV (only you can do this)">
                 <Text style={s.setGlyph}>⤓</Text>
                 <View style={s.flex1}>
@@ -304,20 +300,20 @@ export function ManageScreen({vm, cb}: {vm: ManageVM; cb: ManageCallbacks}): Rea
                   )}
                 </View>
                 <Text style={s.setChevron}>›</Text>
-              </Pressable>
+              </Press>
 
-              <Pressable
-                style={[s.setRow, s.cancelRow, vm.cancelled && s.rowDisabled]}
+              <Press
+                variant="row"
+                style={[s.setRow, s.cancelRow]}
                 onPress={vm.cancelled ? undefined : () => setCancelOpen(true)}
                 disabled={vm.cancelled}
-                accessibilityRole="button"
                 accessibilityLabel="Cancel event">
                 <Text style={s.setGlyph}>⚠️</Text>
                 <View style={s.flex1}>
                   <Text style={s.cancelTitle}>Cancel event</Text>
                   <Text style={s.cancelSub}>Notifies everyone · can’t be undone</Text>
                 </View>
-              </Pressable>
+              </Press>
             </View>
           </View>
         ) : null}

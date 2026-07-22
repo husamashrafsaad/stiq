@@ -4,7 +4,8 @@
  * owner "Hide" moderation action and recursive children.
  */
 import React from 'react';
-import {Alert, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Alert, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../../ui/Press';
 import type {CommentNode} from '../../../feed/thread';
 import {decodeGradient, type GradientSpec} from '../../../media/gradient';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
@@ -58,7 +59,7 @@ export function CommentThread({
             </View>
             {canModerate && onModerate && (
               <View style={s.modRow}>
-                <Pressable
+                <Press
                   onPress={() =>
                     Alert.alert('Hide this comment?', 'It will be removed from your channel and logged.', [
                       {text: 'Cancel', style: 'cancel'},
@@ -66,7 +67,7 @@ export function CommentThread({
                     ])
                   }>
                   <Text style={s.modAction} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Hide</Text>
-                </Pressable>
+                </Press>
               </View>
             )}
             {node.children.length > 0 && (

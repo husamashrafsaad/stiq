@@ -3,7 +3,8 @@
  * Includes a "Start new conversation" affordance (UI only; no DM backend changes).
  */
 import React, {useState} from 'react';
-import {FlatList, Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {FlatList, Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -43,9 +44,9 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
       <View style={s.header}>
         <Text style={s.heading} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Messages</Text>
         {onNewConversation && (
-          <Pressable style={s.newBtn} onPress={() => setNewPeerModal(true)}>
+          <Press style={s.newBtn} onPress={() => setNewPeerModal(true)}>
             <Text style={s.newBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️ New</Text>
-          </Pressable>
+          </Press>
         )}
       </View>
 
@@ -63,7 +64,7 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
           renderItem={({item}) => {
             const name = getPeerName?.(item.peer)?.trim();
             return (
-              <Pressable style={s.row} onPress={() => onOpen(item.peer)}>
+              <Press variant="row" style={s.row} onPress={() => onOpen(item.peer)}>
                 <GradientAvatar gradient={getPeerGradient?.(item.peer)} seed={item.peerNpub} size={42} />
                 <View style={s.rowText}>
                   {name ? (
@@ -76,7 +77,7 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
                   )}
                   <Text style={s.preview} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{item.preview}</Text>
                 </View>
-              </Pressable>
+              </Press>
             );
           }}
         />
@@ -97,12 +98,12 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
               autoCorrect={false}
             />
             <View style={s.modalActions}>
-              <Pressable style={s.modalCancel} onPress={() => setNewPeerModal(false)}>
+              <Press style={s.modalCancel} onPress={() => setNewPeerModal(false)}>
                 <Text style={s.modalCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-              </Pressable>
-              <Pressable style={s.modalConfirm} onPress={startNew}>
+              </Press>
+              <Press style={s.modalConfirm} onPress={startNew}>
                 <Text style={s.modalConfirmText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Start</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
         </View>

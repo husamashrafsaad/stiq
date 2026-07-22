@@ -43,7 +43,8 @@
  * and is never made to look slow.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, Image, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Animated, Easing, Image, Modal, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius, space, weight as fweight} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
 import {getMediaService} from '../../media/mediaService';
@@ -348,11 +349,11 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
           pointerEvents={chipInert ? 'none' : 'auto'}
           accessibilityElementsHidden={chipInert}
           importantForAccessibility={chipInert ? 'no-hide-descendants' : 'auto'}>
-          <Pressable
-            // Function form, not a bare style object: without a pressed state this had NO feedback
-            // between touch-down and release. The load itself can take a Tor round-trip, and the
-            // expand tween only starts on release, so the tap read as ignored until it wasn't.
-            style={({pressed}) => [s.chip, pressed && !dead && s.chipPressed]}
+          <Press
+            // Press supplies the pressed-state feedback itself (scale+dim); this custom
+            // background-tint pressedStyle layers the chip's own highlight on top of it.
+            style={s.chip}
+            pressedStyle={dead ? undefined : s.chipPressed}
             onPress={dead ? undefined : load}
             onLayout={e => {
               const {width: w, height: h} = e.nativeEvent.layout;
@@ -377,7 +378,7 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
             <View style={s.go}>
               <Text style={s.goIcon}>{failed ? (retryable ? '↻' : '⚠') : '↓'}</Text>
             </View>
-          </Pressable>
+          </Press>
         </Animated.View>
 
         {/* The stage's contents, fading up into the space the expansion is making. */}
@@ -387,9 +388,12 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
             pointerEvents={state === 'loaded' ? 'auto' : 'none'}
             accessibilityLabel="picture-stage">
             {state === 'loaded' && thumbUri && (
-              <Pressable style={s.stageFill} onPressIn={markTap}>
+              // bare: a double-tap-to-open gesture surface over the loaded photo — scale/dim feedback
+              // here would fight the photo itself, and the tap outcome is the fullscreen viewer, not a
+              // button press.
+              <Press variant="bare" style={s.stageFill} onPressIn={markTap}>
                 <Image source={{uri: thumbUri}} style={s.stageImg} resizeMode="cover" accessibilityLabel="picture-image" />
-              </Pressable>
+              </Press>
             )}
             {/* The loading circle the card expands into. Indefinite by design: it is bound to a real
                 Tor round-trip whose duration nobody can predict, so it is never given a duration and
@@ -423,14 +427,14 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
       <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
         <View style={s.viewer}>
           <View style={s.viewerTop}>
-            <Pressable
-              style={({pressed}) => [s.viewerX, pressed && s.viewerXPressed]}
+            <Press
+              style={s.viewerX}
+              pressedStyle={s.viewerXPressed}
               onPress={() => setOpen(false)}
               hitSlop={10}
-              accessibilityRole="button"
               accessibilityLabel="Close picture">
               <Text style={s.viewerXIcon}>✕</Text>
-            </Pressable>
+            </Press>
             <Text style={s.viewerTitle} numberOfLines={1}>{label}</Text>
             <View style={{width: 38}} />
           </View>
@@ -447,24 +451,24 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
               </Text>
             )}
             <View style={s.viewerActs}>
-              <Pressable
-                style={({pressed}) => [s.saveBtn, pressed && s.saveBtnPressed, saving && s.saveBtnBusy]}
+              <Press
+                style={s.saveBtn}
+                pressedStyle={s.saveBtnPressed}
                 onPress={savePng}
                 disabled={saving}
-                accessibilityRole="button"
                 accessibilityState={{busy: saving, disabled: saving}}
                 accessibilityLabel="Save picture as PNG">
                 <Text style={s.saveText}>{saving ? '⤓ Saving…' : '⤓ Save PNG'}</Text>
-              </Pressable>
+              </Press>
               {onReport && (
-                <Pressable
+                <Press
                   style={s.reportBtn}
                   onPress={() => {
                     onReport();
                     flashToast('Report sent to admins');
                   }}>
                   <Text style={s.reportIcon}>⚑</Text>
-                </Pressable>
+                </Press>
               )}
             </View>
           </View>

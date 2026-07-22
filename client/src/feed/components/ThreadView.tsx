@@ -54,6 +54,20 @@ export interface ThreadViewProps {
   onRetryComment?: (id: string) => void;
   /** Cancel / dismiss a failed comment send. */
   onCancelComment?: (id: string) => void;
+  /**
+   * Stable React list key for an event id (AppRuntime.stableListKey). When our own optimistic
+   * comment finishes signing, its `local-…` placeholder id is swapped for the real event id —
+   * keying rows through this keeps ONE key across that swap so the just-sent comment never
+   * unmounts/remounts (the same cure FeedList.feedItemKey applies to the feed). Omitted → raw id.
+   */
+  listKeyFor?: (id: string) => string;
+  /**
+   * True while the thread hasn't been computed yet (the deferred InteractionManager pass after a
+   * post opens). Suppresses the "No comments yet." empty state so a post with comments never
+   * FLASHES it during the compute gap — `[]`-when-pending is indistinguishable from genuinely
+   * empty, which was exactly the flicker (stale-first rule, Phase 3.1/5).
+   */
+  pending?: boolean;
 }
 
 export function ThreadView({
@@ -81,6 +95,8 @@ export function ThreadView({
   sendQueuedOffline,
   onRetryComment,
   onCancelComment,
+  listKeyFor,
+  pending,
 }: ThreadViewProps): React.JSX.Element {
   // Every node that has replies starts collapsed (walk the WHOLE tree, not just roots) so that
   // expanding a node reveals only its DIRECT children — deeper descendants stay collapsed until
@@ -147,7 +163,7 @@ export function ThreadView({
     <FlatList
       ref={listRef}
       data={visible}
-      keyExtractor={node => node.event.id}
+      keyExtractor={node => (listKeyFor ? listKeyFor(node.event.id) : node.event.id)}
       ListHeaderComponent={listHeader}
       removeClippedSubviews
       maxToRenderPerBatch={8}
@@ -159,9 +175,11 @@ export function ThreadView({
         setTimeout(() => list?.scrollToIndex({index: info.index, animated: true, viewPosition: 0}), 60);
       }}
       ListEmptyComponent={
-        <View style={styles.empty}>
-          <Text style={styles.emptyText}>No comments yet.</Text>
-        </View>
+        pending ? null : (
+          <View style={styles.empty}>
+            <Text style={styles.emptyText}>No comments yet.</Text>
+          </View>
+        )
       }
       renderItem={renderItem}
     />

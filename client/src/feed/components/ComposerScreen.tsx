@@ -25,7 +25,6 @@ import {
   KeyboardAvoidingView,
   Modal,
   Platform,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -35,6 +34,7 @@ import {
   View,
 } from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
+import {Press} from '../../ui/Press';
 import {withNostrScheme} from '../../channels/savedEmbeds';
 import {EVENT_EMBED_RE} from '../../events/eventEmbed';
 import {colors, radius} from '../../ui/theme';
@@ -350,7 +350,11 @@ export function ComposerScreen({
   const labels = useMemo(() => normalizeLabels(labelsProp) ?? DEFAULT_LABELS, [labelsProp]);
   const limits = useMemo(() => limitsFromRules(postRules), [postRules]);
 
-  // Reset the whole form whenever the composer opens (fresh post, or a resumed draft).
+  // Reset the whole form whenever the composer opens (fresh post, or a resumed draft) — and also
+  // when a DIFFERENT draft is resumed while the composer is already open (Drafts opened from inside
+  // the composer): the host used to force that case with `key={draft.id}` remounts, which rebuilt
+  // the entire WebView editor on every resume (Phase 3.5); keying the reset on the draft id here
+  // replaces the remount with a plain state re-seed.
   useEffect(() => {
     if (!visible) return;
     setStep(1);
@@ -388,7 +392,7 @@ export function ComposerScreen({
     setCovenantOpen(false);
     setRulesOpen(false);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible]);
+  }, [visible, initialDraft?.id]);
 
   // Auto-open the rules banner exactly once per covenant version (first visit to the space, or the
   // organizer bumped the version) — thereafter it lives behind the byline's ⓘ button.
@@ -836,12 +840,12 @@ export function ComposerScreen({
   const renderBlockRow = (row: BlockRowDef): React.JSX.Element => {
     const current = curBlock === row.block;
     return (
-      <Pressable key={row.block} style={s.blockRow} onPress={() => pickBlock(row.cmd)} accessibilityLabel={row.label}>
+      <Press key={row.block} variant="row" style={s.blockRow} onPress={() => pickBlock(row.cmd)} accessibilityLabel={row.label}>
         <Text style={[s.blockGlyph, row.serifGlyph && s.blockGlyphSerif, current && s.blockGlyphOn]}>{row.glyph}</Text>
         <Text style={[s.blockLabel, current && s.blockLabelOn]}>{row.label}</Text>
         {row.note ? <Text style={s.blockNote}>{row.note}</Text> : null}
         {current ? <Text style={s.blockCheck}>✓</Text> : null}
-      </Pressable>
+      </Press>
     );
   };
 
@@ -853,20 +857,20 @@ export function ComposerScreen({
       <SafeAreaView style={s.page}>
         {/* ── Nav bar: one left button, a centered title, one right pill ── */}
         <View style={s.header}>
-          <Pressable onPress={step === 1 ? handleCancel : handleBack} hitSlop={10} style={s.headerSide}>
+          <Press onPress={step === 1 ? handleCancel : handleBack} hitSlop={10} style={s.headerSide}>
             <Text style={s.headerLeft}>{step === 1 ? 'Cancel' : '‹ Back'}</Text>
-          </Pressable>
+          </Press>
           <Text style={s.headerTitle}>
             {bodyOnly ? headerTitle ?? 'Write' : step === 2 ? 'Post details' : postKind === 'article' ? 'New article' : 'New post'}
           </Text>
           <View style={[s.headerSide, s.headerRight]}>
-            <Pressable
+            <Press
               style={[s.pill, !rightEnabled && s.pillDisabled]}
               onPress={bodyOnly ? handleDone : step === 1 ? handleNext : handlePublish}
               disabled={!rightEnabled}
               hitSlop={10}>
               <Text style={s.pillText}>{bodyOnly ? 'Done' : step === 1 ? 'Next' : 'Publish'}</Text>
-            </Pressable>
+            </Press>
           </View>
         </View>
 
@@ -878,19 +882,18 @@ export function ComposerScreen({
           </Text>
           <View style={s.flex} />
           {postingGuidelines && (
-            <Pressable
+            <Press
               onPress={toggleRules}
               hitSlop={12}
               accessibilityLabel="Community rules"
-              accessibilityRole="button"
               style={[s.rulesInfo, rulesOpen && s.rulesInfoOn]}>
               <Text style={[s.rulesInfoGlyph, rulesOpen && s.rulesInfoGlyphOn]}>i</Text>
-            </Pressable>
+            </Press>
           )}
           {onOpenDrafts && draftStore && (
-            <Pressable onPress={onOpenDrafts} hitSlop={8} accessibilityLabel="view drafts">
+            <Press onPress={onOpenDrafts} accessibilityLabel="view drafts">
               <Text style={s.draftsLink}>Drafts</Text>
-            </Pressable>
+            </Press>
           )}
         </View>}
 
@@ -937,9 +940,9 @@ export function ComposerScreen({
                       ))}
                       <View style={s.rulesFoot}>
                         {postingGuidelines.sections.length > 0 ? (
-                          <Pressable onPress={() => setCovenantOpen(true)} hitSlop={8} accessibilityLabel="Read the full covenant">
+                          <Press onPress={() => setCovenantOpen(true)} accessibilityLabel="Read the full covenant">
                             <Text style={s.rulesLink}>Read the full covenant ›</Text>
-                          </Pressable>
+                          </Press>
                         ) : (
                           <View />
                         )}
@@ -1016,47 +1019,47 @@ export function ComposerScreen({
                     showsHorizontalScrollIndicator={false}
                     keyboardShouldPersistTaps="always"
                     contentContainerStyle={s.insertScroll}>
-                    <Pressable style={s.insertChip} accessibilityLabel="Text style" onPress={() => setBlockSheetOpen(true)}>
+                    <Press style={s.insertChip} accessibilityLabel="Text style" onPress={() => setBlockSheetOpen(true)}>
                       <Text style={s.insertAa}>Aa</Text>
-                    </Pressable>
-                    <Pressable style={s.insertChip} accessibilityLabel="Insert link" onPress={openLinkDialog}>
+                    </Press>
+                    <Press style={s.insertChip} accessibilityLabel="Insert link" onPress={openLinkDialog}>
                       <Icon name="🔗" size={19} />
-                    </Pressable>
-                    <Pressable style={s.insertChip} accessibilityLabel="Embed a saved post" onPress={() => setSavedPickerOpen(true)}>
+                    </Press>
+                    <Press style={s.insertChip} accessibilityLabel="Embed a saved post" onPress={() => setSavedPickerOpen(true)}>
                       <Icon name="🔖" size={19} />
-                    </Pressable>
+                    </Press>
                     {pictureRules.allow && (
-                      <Pressable
-                        style={[s.insertChip, atMediaCap && s.insertChipDisabled]}
+                      <Press
+                        style={s.insertChip}
                         accessibilityLabel="Add picture"
                         disabled={atMediaCap}
                         onPress={() => setPictureOpen(true)}>
                         <Icon name="🖼️" size={19} />
-                      </Pressable>
+                      </Press>
                     )}
                     {allowVoice && (
-                      <Pressable
-                        style={[s.insertChip, atMediaCap && s.insertChipDisabled]}
+                      <Press
+                        style={s.insertChip}
                         accessibilityLabel="Record audio"
                         disabled={atMediaCap}
                         onPress={() => setVoiceOpen(true)}>
                         <Icon name="🎙️" size={19} />
-                      </Pressable>
+                      </Press>
                     )}
-                    <Pressable style={s.insertChip} accessibilityLabel="Insert table" onPress={() => edRef.current?.cmd('table')}>
+                    <Press style={s.insertChip} accessibilityLabel="Insert table" onPress={() => edRef.current?.cmd('table')}>
                       <Text style={s.insertGlyph}>▦</Text>
-                    </Pressable>
-                    <Pressable style={s.insertChip} accessibilityLabel="Paste from clipboard" onPress={() => edRef.current?.paste()}>
+                    </Press>
+                    <Press style={s.insertChip} accessibilityLabel="Paste from clipboard" onPress={() => edRef.current?.paste()}>
                       <Icon name="📋" size={19} />
-                    </Pressable>
+                    </Press>
                   </ScrollView>
                   <View style={s.insertHist}>
-                    <Pressable style={s.insertChip} accessibilityLabel="Undo" onPress={() => edRef.current?.cmd('undo')}>
+                    <Press style={s.insertChip} accessibilityLabel="Undo" onPress={() => edRef.current?.cmd('undo')}>
                       <Text style={s.histGlyph}>↺</Text>
-                    </Pressable>
-                    <Pressable style={s.insertChip} accessibilityLabel="Redo" onPress={() => edRef.current?.cmd('redo')}>
+                    </Press>
+                    <Press style={s.insertChip} accessibilityLabel="Redo" onPress={() => edRef.current?.cmd('redo')}>
                       <Text style={s.histGlyph}>↻</Text>
-                    </Pressable>
+                    </Press>
                   </View>
                 </View>
                 {/* Media-cap hint: pictures/voice don't count toward the length meter, but a post
@@ -1101,7 +1104,7 @@ export function ComposerScreen({
                         const active = label === l.id;
                         const dim = !!label && !active;
                         return (
-                          <Pressable
+                          <Press
                             key={l.id}
                             onPress={() => setLabelChoice(l.id)}
                             style={[
@@ -1111,7 +1114,7 @@ export function ComposerScreen({
                               dim && s.chipDim,
                             ]}>
                             <Text style={[s.labelChipText, {color: meta.color}]}>{meta.text}</Text>
-                          </Pressable>
+                          </Press>
                         );
                       })}
                     </View>
@@ -1136,10 +1139,10 @@ export function ComposerScreen({
                   {tags.length > 0 && (
                     <View style={s.chipWrap}>
                       {tags.map(tag => (
-                        <Pressable key={tag} style={s.tagChip} onPress={() => removeTag(tag)} accessibilityLabel={`remove ${tag}`}>
+                        <Press key={tag} style={s.tagChip} onPress={() => removeTag(tag)} accessibilityLabel={`remove ${tag}`}>
                           <Text style={s.tagChipText}>#{tag}</Text>
                           <Text style={s.tagChipX}>✕</Text>
-                        </Pressable>
+                        </Press>
                       ))}
                     </View>
                   )}
@@ -1158,13 +1161,13 @@ export function ComposerScreen({
                         autoCorrect={false}
                         returnKeyType="done"
                       />
-                      <Pressable
+                      <Press
                         style={[s.tagAdd, (!tagPolicy.allowMemberTags || atTagLimit) && s.pillDisabled]}
                         onPress={addTagFromInput}
                         disabled={!tagPolicy.allowMemberTags || atTagLimit}
                         accessibilityLabel="add tag">
                         <Text style={s.tagAddText}>+</Text>
-                      </Pressable>
+                      </Press>
                     </View>
                   )}
                   {suggestions.length > 0 && (
@@ -1172,9 +1175,9 @@ export function ComposerScreen({
                       <Text style={s.suggestLabel}>SUGGESTED</Text>
                       <View style={s.chipWrap}>
                         {suggestions.map(tag => (
-                          <Pressable key={tag} style={s.suggestChip} onPress={() => addTagValue(tag)} disabled={atTagLimit}>
+                          <Press key={tag} style={s.suggestChip} onPress={() => addTagValue(tag)} disabled={atTagLimit}>
                             <Text style={s.suggestChipText}>+ {tag}</Text>
-                          </Pressable>
+                          </Press>
                         ))}
                       </View>
                     </>
@@ -1245,26 +1248,26 @@ export function ComposerScreen({
             TEXT: Body / Heading(H2) / Subheading(H3) / Blockquote / Pullquote / Footer;
             LISTS: Bullet / Numbered / Task / Details. The caret's block carries a ✓. ── */}
         <Modal visible={blockSheetOpen} transparent animationType="fade" onRequestClose={() => setBlockSheetOpen(false)}>
-          <Pressable style={s.savedBack} onPress={() => setBlockSheetOpen(false)}>
-            <Pressable style={s.blockSheet} onPress={() => {}}>
+          <Press variant="bare" style={s.savedBack} onPress={() => setBlockSheetOpen(false)} accessibilityRole="none">
+            <Press variant="bare" style={s.blockSheet} onPress={() => {}} accessibilityRole="none">
               <View style={s.blockGrab} />
               <Text style={s.blockSheetTitle}>Block style</Text>
               <Text style={s.blockGroup}>TEXT</Text>
               {BLOCK_ROWS_TEXT.map(renderBlockRow)}
               <Text style={s.blockGroup}>LISTS</Text>
               {BLOCK_ROWS_LIST.map(renderBlockRow)}
-              <Pressable style={s.blockCancel} onPress={() => setBlockSheetOpen(false)}>
+              <Press style={s.blockCancel} onPress={() => setBlockSheetOpen(false)}>
                 <Text style={s.blockCancelText}>Cancel</Text>
-              </Pressable>
-            </Pressable>
-          </Pressable>
+              </Press>
+            </Press>
+          </Press>
         </Modal>
 
         {/* ── Community covenant sheet — versioned, human-readable, with the last-change diff. ── */}
         {postingGuidelines && (
           <Modal visible={covenantOpen} transparent animationType="slide" onRequestClose={() => setCovenantOpen(false)}>
-            <Pressable style={s.savedBack} onPress={() => setCovenantOpen(false)}>
-              <Pressable style={s.covSheet} onPress={() => {}}>
+            <Press variant="bare" style={s.savedBack} onPress={() => setCovenantOpen(false)} accessibilityRole="none">
+              <Press variant="bare" style={s.covSheet} onPress={() => {}} accessibilityRole="none">
                 <View style={s.blockGrab} />
                 <Text style={s.blockSheetTitle}>Community covenant</Text>
                 <View style={s.covMeta}>
@@ -1300,18 +1303,18 @@ export function ComposerScreen({
                     </View>
                   )}
                 </ScrollView>
-                <Pressable style={s.blockCancel} onPress={() => setCovenantOpen(false)}>
+                <Press style={s.blockCancel} onPress={() => setCovenantOpen(false)}>
                   <Text style={s.blockCancelText}>Close</Text>
-                </Pressable>
-              </Pressable>
-            </Pressable>
+                </Press>
+              </Press>
+            </Press>
           </Modal>
         )}
 
         {/* ── Embed picker — tap a saved post to insert it as a reference ── */}
         <Modal visible={savedPickerOpen} transparent animationType="fade" onRequestClose={() => setSavedPickerOpen(false)}>
-          <Pressable style={s.savedBack} onPress={() => setSavedPickerOpen(false)}>
-            <Pressable style={s.savedSheet} onPress={() => {}}>
+          <Press variant="bare" style={s.savedBack} onPress={() => setSavedPickerOpen(false)} accessibilityRole="none">
+            <Press variant="bare" style={s.savedSheet} onPress={() => {}} accessibilityRole="none">
               <View style={s.savedHead}>
                 <Text style={s.savedHeadTitle}>EMBED · TAP TO INSERT</Text>
                 <Text style={s.savedHeadNum}>
@@ -1321,16 +1324,17 @@ export function ComposerScreen({
               <ScrollView style={s.savedList}>
                 {savedEmbedTokens.map(se => (
                   <View key={se.id} style={s.savedRow}>
-                    <Pressable
+                    <Press
+                      variant="row"
                       style={s.savedRowMain}
                       onPress={() => insertEmbedToken(se.uri, se.private)}>
                       <Text style={s.savedKind}>{se.label}</Text>
                       <Text style={s.savedTitle} numberOfLines={1}>{se.title}</Text>
-                    </Pressable>
+                    </Press>
                     {onRemoveSavedToken && (
-                      <Pressable style={s.savedRemove} hitSlop={8} onPress={() => onRemoveSavedToken(se.id)} accessibilityLabel="remove-saved-embed">
+                      <Press style={s.savedRemove} onPress={() => onRemoveSavedToken(se.id)} accessibilityLabel="remove-saved-embed">
                         <Text style={s.savedRemoveText}>✕</Text>
-                      </Pressable>
+                      </Press>
                     )}
                   </View>
                 ))}
@@ -1339,31 +1343,31 @@ export function ComposerScreen({
                 ) : (
                   savedPosts.map(sp => (
                     <View key={sp.id} style={s.savedRow}>
-                      <Pressable style={s.savedRowMain} onPress={() => insertSavedEmbed(sp.id)}>
+                      <Press variant="row" style={s.savedRowMain} onPress={() => insertSavedEmbed(sp.id)}>
                         <Text style={s.savedKind}>Referenced post <Text style={s.savedWhere}>· in the community</Text></Text>
                         <Text style={s.savedTitle} numberOfLines={1}>{sp.title}</Text>
                         <Text style={s.savedSnip} numberOfLines={1}>{sp.snippet}</Text>
-                      </Pressable>
+                      </Press>
                       {onRemoveSaved && (
-                        <Pressable style={s.savedRemove} hitSlop={8} onPress={() => onRemoveSaved(sp.id)} accessibilityLabel="remove-saved">
+                        <Press style={s.savedRemove} onPress={() => onRemoveSaved(sp.id)} accessibilityLabel="remove-saved">
                           <Text style={s.savedRemoveText}>✕</Text>
-                        </Pressable>
+                        </Press>
                       )}
                     </View>
                   ))
                 )}
               </ScrollView>
-              <Pressable style={s.savedDone} onPress={() => setSavedPickerOpen(false)}>
+              <Press style={s.savedDone} onPress={() => setSavedPickerOpen(false)}>
                 <Text style={s.savedDoneText}>Done</Text>
-              </Pressable>
-            </Pressable>
-          </Pressable>
+              </Press>
+            </Press>
+          </Press>
         </Modal>
 
         {/* ── Link dialog: URL + optional text ── */}
         <Modal visible={linkDialogOpen} transparent animationType="fade" onRequestClose={() => setLinkDialogOpen(false)}>
-          <Pressable style={s.linkOverlay} onPress={() => setLinkDialogOpen(false)}>
-            <Pressable style={s.linkDialog} onPress={() => {}}>
+          <Press variant="bare" style={s.linkOverlay} onPress={() => setLinkDialogOpen(false)} accessibilityRole="none">
+            <Press variant="bare" style={s.linkDialog} onPress={() => {}} accessibilityRole="none">
               <Text style={s.linkDialogTitle}>Add link</Text>
               <TextInput
                 style={s.linkDialogInput}
@@ -1384,15 +1388,15 @@ export function ComposerScreen({
                 onChangeText={setLinkTitle}
               />
               <View style={s.linkActions}>
-                <Pressable style={[s.linkBtn, s.linkCancel]} onPress={() => setLinkDialogOpen(false)}>
+                <Press style={[s.linkBtn, s.linkCancel]} onPress={() => setLinkDialogOpen(false)}>
                   <Text style={s.linkCancelText}>Cancel</Text>
-                </Pressable>
-                <Pressable style={[s.linkBtn, s.linkAdd, !linkUrl.trim() && s.pillDisabled]} disabled={!linkUrl.trim()} onPress={insertLink}>
+                </Press>
+                <Press style={[s.linkBtn, s.linkAdd, !linkUrl.trim() && s.pillDisabled]} disabled={!linkUrl.trim()} onPress={insertLink}>
                   <Text style={s.linkAddText}>Add link</Text>
-                </Pressable>
+                </Press>
               </View>
-            </Pressable>
-          </Pressable>
+            </Press>
+          </Press>
         </Modal>
       </SafeAreaView>
     </Modal>

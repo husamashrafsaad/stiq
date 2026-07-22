@@ -11,6 +11,10 @@ module.exports = {
     // time whenever the setupFiles jest.mock loses the registry race under parallel
     // workers (RichEditor imports it at module scope, so App/MainScreen chains hit it).
     '^@react-native-clipboard/clipboard$': '<rootDir>/__mocks__/react-native-clipboard.js',
+    // reanimated: resolve to its official jest mock deterministically (same race
+    // rationale as above). The mock keeps shared-value/hook semantics but renders
+    // plain RN views, so component tests assert structure without a worklet runtime.
+    '^react-native-reanimated$': 'react-native-reanimated/mock',
   },
   // nostr-tools and its @noble/@scure crypto deps ship ESM that Jest must transform.
   // (Verified: although nostr-tools/pure itself resolves to a prebuilt CJS bundle, it `require`s
@@ -18,6 +22,6 @@ module.exports = {
   // syntax) that Node/Jest cannot parse natively — so nostr-tools must stay un-ignored to reach
   // and transform them. Dropping it from this list breaks 69 suites. Left as-is deliberately.)
   transformIgnorePatterns: [
-    'node_modules/(?!(?:jest-)?(@react-native|react-native|react-native-camera-kit|@react-native-community|react-native-image-picker|nostr-tools|@noble|@scure|@cloudflare)/)',
+    'node_modules/(?!(?:jest-)?(@react-native|react-native|react-native-camera-kit|@react-native-community|react-native-image-picker|react-native-reanimated|nostr-tools|@noble|@scure|@cloudflare)/)',
   ],
 };

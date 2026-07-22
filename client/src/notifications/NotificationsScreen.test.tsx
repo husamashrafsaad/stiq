@@ -178,11 +178,13 @@ describe('NotificationsScreen (redesigned center)', () => {
     expect(all).not.toContain('#announcements');
   });
 
-  /** The row's actual Pressable (the memoized NotifRow component node also exposes an onPress
-   *  prop, but it expects the item argument — filter to the ripple-carrying native pressable). */
+  /** The row's actual native pressable (the memoized NotifRow component node also exposes an
+   *  onPress prop, but it expects the item argument — filter to the host Press, which (row
+   *  variant) still carries Press's default accessibilityRole="button", unlike the NotifRow
+   *  wrapper element itself). */
   function rowPressable(tree: renderer.ReactTestRenderer, text: string): renderer.ReactTestInstance {
     const matches = tree.root.findAll(
-      n => typeof n.props?.onPress === 'function' && n.props?.android_ripple && textOf(n).includes(text),
+      n => typeof n.props?.onPress === 'function' && n.props?.accessibilityRole === 'button' && textOf(n).includes(text),
     );
     if (matches.length === 0) throw new Error(`no row containing "${text}"`);
     return matches[0]!;

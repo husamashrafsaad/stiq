@@ -18,11 +18,11 @@ import {
   type AlertButton,
   type AlertOptions,
   Modal,
-  Pressable,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import {Press} from './Press';
 import {colors, radius, space, type as typeScale, weight} from './theme';
 
 interface AlertRequest {
@@ -119,7 +119,7 @@ export function StiqAlertHost(): React.JSX.Element {
       onRequestClose={onDismiss}>
       {shown && (
         <View style={s.backdrop}>
-          <Pressable style={StyleSheet.absoluteFill} onPress={onDismiss} accessibilityLabel="dismiss-dialog" />
+          <Press variant="bare" style={StyleSheet.absoluteFill} onPress={onDismiss} accessibilityLabel="dismiss-dialog" accessibilityRole="none" />
           <View style={s.card}>
             <Text style={s.title}>{shown.title}</Text>
             {shown.message ? <Text style={s.message}>{shown.message}</Text> : null}
@@ -127,11 +127,9 @@ export function StiqAlertHost(): React.JSX.Element {
               {shown.buttons.map((b, i) => {
                 const isPrimary = b.style !== 'cancel' && b.style !== 'destructive';
                 return (
-                  <Pressable
+                  <Press
                     key={`${b.text ?? 'ok'}-${i}`}
                     style={[s.btn, stack ? s.btnStack : s.btnRow, isPrimary && s.btnPrimary]}
-                    hitSlop={4}
-                    accessibilityRole="button"
                     onPress={() => choose(b)}>
                     <Text
                       style={[
@@ -142,7 +140,7 @@ export function StiqAlertHost(): React.JSX.Element {
                       ]}>
                       {b.text ?? 'OK'}
                     </Text>
-                  </Pressable>
+                  </Press>
                 );
               })}
             </View>

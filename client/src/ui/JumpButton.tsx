@@ -4,7 +4,8 @@
  * at the bottom), so the chevron direction is configurable.
  */
 import React from 'react';
-import {Pressable, StyleSheet, Text} from 'react-native';
+import {StyleSheet, Text} from 'react-native';
+import {Press} from './Press';
 import {colors, radius, DENSE_MAX_FONT_SCALE} from './theme';
 
 const BTN_SIZE = 42;
@@ -21,9 +22,9 @@ export interface JumpButtonProps {
 export function JumpButton({visible, direction, onPress, bottom}: JumpButtonProps): React.JSX.Element | null {
   if (!visible) return null;
   return (
-    <Pressable style={[s.btn, bottom !== undefined && {bottom}]} onPress={onPress} hitSlop={8} accessibilityRole="button" accessibilityLabel={direction === 'up' ? 'scroll to top' : 'scroll to latest'}>
+    <Press style={[s.btn, bottom !== undefined && {bottom}]} onPress={onPress} accessibilityLabel={direction === 'up' ? 'scroll to top' : 'scroll to latest'}>
       <Text style={[s.chevron, direction === 'up' ? s.up : s.down]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⌄</Text>
-    </Pressable>
+    </Press>
   );
 }
 

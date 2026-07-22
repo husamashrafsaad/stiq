@@ -15,7 +15,6 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   PanResponder,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -35,6 +34,7 @@ import {
   type HSV,
 } from '../media/gradient';
 import {GradientAvatar} from './GradientAvatar';
+import {Press} from './Press';
 import {colors, radius, space, type as typeScale, weight} from './theme';
 
 /** A large, hue-spanning palette: fine hue steps across three value bands, plus neutrals. */
@@ -254,9 +254,9 @@ export function GradientMaker({value, onChange, previewSize = 120}: GradientMake
       {/* Live preview + shuffle */}
       <View style={s.previewCol}>
         <GradientAvatar gradient={value} size={previewSize} ring />
-        <Pressable style={s.shuffle} onPress={() => onChange(randomGradient())} accessibilityLabel="shuffle gradient">
+        <Press style={s.shuffle} onPress={() => onChange(randomGradient())} accessibilityLabel="shuffle gradient">
           <Text style={s.shuffleText}>🎲  Shuffle</Text>
-        </Pressable>
+        </Press>
       </View>
 
       {/* Stops */}
@@ -264,22 +264,22 @@ export function GradientMaker({value, onChange, previewSize = 120}: GradientMake
       <View style={s.stopRow}>
         {stops.map((c, i) => (
           <View key={i} style={s.stopWrap}>
-            <Pressable
+            <Press
               onPress={() => setActiveStop(i)}
               style={[s.stop, {backgroundColor: c}, i === activeStop && s.stopActive]}
               accessibilityLabel={`color stop ${i + 1}`}
             />
             {value.stops.length > 2 && (
-              <Pressable style={s.stopRemove} onPress={() => removeStop(i)} hitSlop={6} accessibilityLabel="remove color">
+              <Press style={s.stopRemove} onPress={() => removeStop(i)} accessibilityLabel="remove color">
                 <Text style={s.stopRemoveText}>×</Text>
-              </Pressable>
+              </Press>
             )}
           </View>
         ))}
         {value.stops.length < 3 && (
-          <Pressable style={s.stopAdd} onPress={addStop} accessibilityLabel="add color">
+          <Press style={s.stopAdd} onPress={addStop} accessibilityLabel="add color">
             <Text style={s.stopAddText}>+</Text>
-          </Pressable>
+          </Press>
         )}
       </View>
 
@@ -306,7 +306,7 @@ export function GradientMaker({value, onChange, previewSize = 120}: GradientMake
       {/* Swatch palette */}
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.palette}>
         {PALETTE.map(c => (
-          <Pressable
+          <Press
             key={c}
             onPress={() => setActive(c)}
             style={[s.swatch, {backgroundColor: c}, c === activeColor && s.swatchActive]}
@@ -319,14 +319,14 @@ export function GradientMaker({value, onChange, previewSize = 120}: GradientMake
       <Text style={s.sectionLabel}>STYLE</Text>
       <View style={s.segment}>
         {(['linear', 'radial'] as const).map(t => (
-          <Pressable
+          <Press
             key={t}
             style={[s.segmentBtn, value.type === t && s.segmentBtnActive]}
             onPress={() => update({type: t})}>
             <Text style={[s.segmentText, value.type === t && s.segmentTextActive]}>
               {t === 'linear' ? 'Linear' : 'Radial'}
             </Text>
-          </Pressable>
+          </Press>
         ))}
       </View>
 

@@ -25,7 +25,7 @@
  */
 
 import React, {useMemo} from 'react';
-import {StyleSheet, Text, Pressable, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 
 import type {CommentNode} from '../../feed/thread';
@@ -34,6 +34,7 @@ import type {PictureRules} from '../../feed/pictureRules';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 
 import {GradientDot} from '../../ui/GradientDot';
+import {Press} from '../../ui/Press';
 import {colors} from '../../ui/theme';
 import {ThreadView} from '../../feed/components/ThreadView';
 import {CommentComposer} from '../../feed/components/CommentComposer';
@@ -230,9 +231,9 @@ export function LogPostView({
       {/* ── Header bar ────────────────────────────────────────────────────── */}
       <View style={s.header}>
         {/* ‹ back button — accent, 24px */}
-        <Pressable onPress={onClose} hitSlop={8} style={s.backBtn} accessibilityLabel="Back">
+        <Press onPress={onClose} style={s.backBtn} accessibilityLabel="Back">
           <Text style={s.backChevron}>‹</Text>
-        </Pressable>
+        </Press>
         {/* Centred kindLabel */}
         <Text style={s.headerTitle} numberOfLines={1}>
           {kindLabel}
@@ -240,14 +241,13 @@ export function LogPostView({
         {/* Save toggle — a saved log post can be inserted as an embed like any other post. Falls
             back to a 34px spacer (to keep the title centred) when saving isn't available. */}
         {onToggleSave ? (
-          <Pressable
+          <Press
             onPress={onToggleSave}
-            hitSlop={8}
             style={s.saveBtn}
             accessibilityLabel={saved ? 'Remove from saved' : 'Save post to embed later'}
             accessibilityState={{selected: !!saved}}>
             <Text style={[s.saveIcon, saved && s.saveIconOn]}>{saved ? '🔖' : '📑'}</Text>
-          </Pressable>
+          </Press>
         ) : (
           <View style={s.headerSpacer} />
         )}

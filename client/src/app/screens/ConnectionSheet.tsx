@@ -10,7 +10,8 @@
  * The app stays Tor-only — there is no "off" option here; "Direct" is direct *Tor*.
  */
 import React, {useEffect, useState} from 'react';
-import {Linking, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Linking, Modal, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {DENSE_MAX_FONT_SCALE, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {describeConnection, type ConnectionState} from '../../connection';
@@ -167,7 +168,8 @@ export function ConnectionSheet({
   const presetList = CONNECTION_MODES.map(m => {
     const active = mode === m;
     return (
-      <Pressable
+      <Press
+        variant="row"
         key={m}
         style={[
           s.presetRow,
@@ -176,8 +178,7 @@ export function ConnectionSheet({
             backgroundColor: active ? c.accent : 'transparent',
           },
         ]}
-        onPress={() => selectPreset(m)}
-        android_ripple={{color: '#ffffff10'}}>
+        onPress={() => selectPreset(m)}>
         <View style={s.presetBody}>
           <Text
             style={[s.presetLabel, {color: active ? c.onAccent : c.textPrimary}]}
@@ -195,7 +196,7 @@ export function ConnectionSheet({
             ✓
           </Text>
         ) : null}
-      </Pressable>
+      </Press>
     );
   });
 
@@ -210,11 +211,11 @@ export function ConnectionSheet({
                 Connection
               </Text>
             </View>
-            <Pressable onPress={onClose} hitSlop={10}>
+            <Press onPress={onClose} hitSlop={10}>
               <Text style={[s.done, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 Done
               </Text>
-            </Pressable>
+            </Press>
           </View>
 
           <ScrollView style={s.list} showsVerticalScrollIndicator={false}>
@@ -245,12 +246,12 @@ export function ConnectionSheet({
               </>
             )}
 
-            <Pressable style={s.advToggle} onPress={() => setAdvancedOpen(o => !o)} hitSlop={6}>
+            <Press style={s.advToggle} onPress={() => setAdvancedOpen(o => !o)}>
               <Text style={[s.advToggleText, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 Advanced
               </Text>
               <Text style={[s.advChevron, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{advancedOpen ? '▾' : '▸'}</Text>
-            </Pressable>
+            </Press>
 
             {advancedOpen && (
               <View style={s.advBlock}>
@@ -274,7 +275,7 @@ export function ConnectionSheet({
                   {TRANSPORTS.map(t => {
                     const on = transport === t;
                     return (
-                      <Pressable
+                      <Press
                         key={t}
                         style={[
                           s.segBtn,
@@ -283,14 +284,13 @@ export function ConnectionSheet({
                             backgroundColor: on ? c.accent : 'transparent',
                           },
                         ]}
-                        onPress={() => selectTransport(t)}
-                        android_ripple={{color: '#ffffff10'}}>
+                        onPress={() => selectTransport(t)}>
                         <Text
                           style={[s.segText, {color: on ? c.onAccent : c.textSecondary}]}
                           maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                           {TRANSPORT_LABEL[t]}
                         </Text>
-                      </Pressable>
+                      </Press>
                     );
                   })}
                 </View>
@@ -339,15 +339,15 @@ export function ConnectionSheet({
                   outside Stiq.
                 </Text>
                 {BRIDGE_SOURCES.map(src => (
-                  <Pressable
+                  <Press
+                    variant="row"
                     key={src.url}
                     style={s.linkRow}
-                    onPress={() => openBridgeSource(src.url)}
-                    android_ripple={{color: '#ffffff10'}}>
+                    onPress={() => openBridgeSource(src.url)}>
                     <Text style={[s.link, {color: c.link}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       ↗ {src.label}
                     </Text>
-                  </Pressable>
+                  </Press>
                 ))}
 
                 <Text style={[s.advLabel, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
@@ -368,21 +368,16 @@ export function ConnectionSheet({
                   maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                 />
 
-                <Pressable
-                  style={[
-                    s.applyBtn,
-                    {backgroundColor: bv.valid ? c.accent : c.surface},
-                    !bv.valid && s.disabled,
-                  ]}
+                <Press
+                  style={[s.applyBtn, {backgroundColor: bv.valid ? c.accent : c.surface}]}
                   onPress={() => onApply(buildPrefs('custom'))}
-                  disabled={!bv.valid}
-                  android_ripple={{color: '#ffffff20'}}>
+                  disabled={!bv.valid}>
                   <Text
                     style={[s.applyText, {color: bv.valid ? c.onAccent : c.textMuted}]}
                     maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Apply custom
                   </Text>
-                </Pressable>
+                </Press>
               </View>
             )}
 

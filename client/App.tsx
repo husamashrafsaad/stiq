@@ -3531,6 +3531,7 @@ function App(): React.JSX.Element {
         void runtimeRef.current?.unsubscribeChannel(channelId);
       }}
       onGetThread={postId => runtimeRef.current?.getThread(postId) ?? []}
+      listKeyFor={id => runtimeRef.current?.stableListKey(id) ?? id}
       onGetChannelMessages={channelId =>
         runtimeRef.current?.getChannelMessages(channelId) ?? []
       }

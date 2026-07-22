@@ -26,7 +26,6 @@ import {
   FlatList,
   type ListRenderItem,
   Modal,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -35,6 +34,7 @@ import {
   View,
 } from 'react-native';
 import Svg, {Defs, LinearGradient, RadialGradient, Rect, Stop} from 'react-native-svg';
+import {Press} from '../../ui/Press';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {
   type ModLogEntry,
@@ -502,31 +502,29 @@ function OwnerNoteCard({
           {/* action row */}
           <View style={s.noteActions}>
             {hearth.rules ? (
-              <Pressable
+              <Press
                 onPress={onToggleRules}
                 hitSlop={12}
-                accessibilityRole="button"
                 accessibilityState={{expanded: rulesOpen}}
                 accessibilityLabel={rulesOpen ? copy.rulesHideLabel : copy.rulesShowLabel}>
                 <Text style={s.rulesToggleText}>
                   {rulesOpen ? copy.rulesHideLabel : copy.rulesShowLabel}
                   <Text style={s.rulesToggleChevron}>{rulesOpen ? '  ⌃' : '  ⌄'}</Text>
                 </Text>
-              </Pressable>
+              </Press>
             ) : (
               <View />
             )}
             <View style={s.flex1} />
-            <Pressable
+            <Press
               onPress={onTuck}
               hitSlop={12}
-              accessibilityRole="button"
               accessibilityLabel="Tuck this note away">
               <Text style={s.tuckText}>
                 {copy.tuckLabel}
                 <Text style={s.tuckChevron}>  ⌃</Text>
               </Text>
-            </Pressable>
+            </Press>
           </View>
 
           {/* standing rules, tucked inside the note */}
@@ -549,16 +547,16 @@ function CollapsedNoteStrip({hearth, onReopen}: {hearth: LogHearthData; onReopen
   if (!note) return null;
   return (
     <View style={s.noteWrap}>
-      <Pressable
+      <Press
+        variant="row"
         style={s.noteStrip}
         onPress={onReopen}
-        accessibilityRole="button"
         accessibilityState={{expanded: false}}
         accessibilityLabel={`${note.title} — collapsed. Reopen`}>
         <GradientAvatar gradient={note.gradient} seed={note.seed} size={26} shape="circle" />
         <Text style={s.noteStripLabel} numberOfLines={1}>{note.title}</Text>
         <Text style={s.noteStripReopen}>{`${hearth.copy.reopenLabel} ⌄`}</Text>
-      </Pressable>
+      </Press>
     </View>
   );
 }
@@ -569,10 +567,10 @@ function PickCard({pick, onOpen}: {pick: LogPickRow; onOpen?: () => void}): Reac
   // Never disabled: an unresolved (e.g. private, not-yet-joined) group routes to the
   // join-request dialog instead of dead-tapping — the integrator decides per membership.
   return (
-    <Pressable
+    <Press
+      variant="row"
       style={s.pickCard}
       onPress={onOpen}
-      accessibilityRole="button"
       accessibilityLabel={`${pick.name}, ${pick.chip} channel${pick.membersLabel ? `, ${pick.membersLabel}` : ''}`}>
       <GradientAvatar gradient={pick.gradient} seed={pick.seed} size={40} shape={pick.shape} />
       <View style={s.pickBody}>
@@ -589,7 +587,7 @@ function PickCard({pick, onOpen}: {pick: LogPickRow; onOpen?: () => void}): Reac
         {!!pick.membersLabel && <Text style={s.pickMembers}>{pick.membersLabel}</Text>}
       </View>
       <Text style={s.pickChevron}>›</Text>
-    </Pressable>
+    </Press>
   );
 }
 
@@ -600,16 +598,16 @@ function PeopleRail({people, onOpen}: {people: LogPersonRow[]; onOpen?: (pubkey:
       showsHorizontalScrollIndicator={false}
       contentContainerStyle={s.peopleRail}>
       {people.map(p => (
-        <Pressable
+        <Press
+          variant="row"
           key={p.pubkey}
           style={s.personCard}
           onPress={onOpen ? () => onOpen(p.pubkey) : undefined}
-          accessibilityRole="button"
           accessibilityLabel={p.role ? `${p.name}, ${p.role}` : p.name}>
           <GradientAvatar gradient={p.gradient} seed={p.seed} size={46} shape="circle" />
           <Text style={s.personName} numberOfLines={1}>{p.name}</Text>
           {!!p.role && <Text style={s.personRole} numberOfLines={2}>{p.role}</Text>}
-        </Pressable>
+        </Press>
       ))}
     </ScrollView>
   );
@@ -650,7 +648,8 @@ function EntryCardContent({row}: {row: Row}): React.JSX.Element {
 
 function EntryCard({row, onOpen}: {row: Row; onOpen: () => void}): React.JSX.Element {
   return (
-    <Pressable
+    <Press
+      variant="row"
       onPress={onOpen}
       style={s.entryCard}
       accessibilityLabel={`${row.actionLabel} by ${row.modName}, ${row.at} ago. Tap to view details.`}>
@@ -660,7 +659,7 @@ function EntryCard({row, onOpen}: {row: Row; onOpen: () => void}): React.JSX.Ele
       <View style={s.entryBody}>
         <EntryCardContent row={row} />
       </View>
-    </Pressable>
+    </Press>
   );
 }
 
@@ -681,12 +680,13 @@ function TimelineEntry({row, onOpen}: {row: Row; onOpen: () => void}): React.JSX
         </View>
       </View>
       {/* entry card to the right */}
-      <Pressable
+      <Press
+        variant="row"
         onPress={onOpen}
         style={s.timelineCard}
         accessibilityLabel={`${row.actionLabel} by ${row.modName}, ${row.at} ago. Tap to view details.`}>
         <EntryCardContent row={row} />
-      </Pressable>
+      </Press>
     </View>
   );
 }
@@ -800,7 +800,7 @@ function DetailSheetBody({
 
   return (
     <View style={s.sheetRoot}>
-      <Pressable style={s.scrim} onPress={onClose} accessibilityLabel="Close details" />
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close details" />
       <View style={s.sheet}>
         <View style={s.sheetHandleWrap}>
           <View style={s.sheetHandle} />
@@ -829,7 +829,8 @@ function DetailSheetBody({
 
           {/* removed content */}
           <Text style={s.sheetEyebrow}>REMOVED CONTENT</Text>
-          <Pressable
+          <Press
+            variant="row"
             style={s.removedCard}
             onPress={canOpenPost ? handleOpenPost : undefined}
             accessibilityLabel={canOpenPost ? row.viewLabel : 'Removed content'}>
@@ -847,7 +848,7 @@ function DetailSheetBody({
                 <Text style={s.removedViewText}>{`${row.viewLabel} ›`}</Text>
               </View>
             )}
-          </Pressable>
+          </Press>
 
           {/* reason */}
           <Text style={s.sheetEyebrow}>REASON</Text>
@@ -861,14 +862,13 @@ function DetailSheetBody({
               <Text style={s.modCardSub}>{`Moderator · ${row.at} ago`}</Text>
             </View>
             {isModerator && onRestore && row.action === 'hide' && !row.unattributable && (
-              <Pressable
-                hitSlop={8}
+              <Press
                 onPress={() => onRestore(row.target, row.targetType, row.targetAuthorPubkey)}
                 accessibilityLabel={row.targetType === 'user' ? 'Unhide this member' : 'Restore this content'}>
                 <Text style={s.restoreBtn}>
                   {row.targetType === 'user' ? 'Unhide' : 'Restore'}
                 </Text>
-              </Pressable>
+              </Press>
             )}
           </View>
 
@@ -902,7 +902,7 @@ function LayoutToggle({
 }): React.JSX.Element {
   return (
     <View style={s.layoutToggle}>
-      <Pressable
+      <Press
         onPress={() => onChange('grouped')}
         style={[s.layoutBtn, layout === 'grouped' ? s.layoutBtnActive : s.layoutBtnInactive]}
         accessibilityLabel="Grouped layout"
@@ -910,8 +910,8 @@ function LayoutToggle({
         <Text style={[s.layoutBtnText, layout === 'grouped' ? s.layoutBtnTextActive : s.layoutBtnTextInactive]}>
           Grouped
         </Text>
-      </Pressable>
-      <Pressable
+      </Press>
+      <Press
         onPress={() => onChange('timeline')}
         style={[s.layoutBtn, layout === 'timeline' ? s.layoutBtnActive : s.layoutBtnInactive]}
         accessibilityLabel="Timeline layout"
@@ -919,7 +919,7 @@ function LayoutToggle({
         <Text style={[s.layoutBtnText, layout === 'timeline' ? s.layoutBtnTextActive : s.layoutBtnTextInactive]}>
           Timeline
         </Text>
-      </Pressable>
+      </Press>
     </View>
   );
 }
@@ -1191,10 +1191,10 @@ export function LogScreen({
 
       {/* the doorway into the record + the motto */}
       <View style={s.doorwayWrap}>
-        <Pressable
+        <Press
+          variant="row"
           style={s.doorway}
           onPress={() => onSetLogOpen(true)}
-          accessibilityRole="button"
           accessibilityLabel={`${copy.doorwayTitle} — ${fillDoorwaySub(copy.doorwaySub, total, modCount)}`}>
           <View style={s.doorwayTile}>
             <Text style={s.doorwayGlyph}>🕯️</Text>
@@ -1204,13 +1204,13 @@ export function LogScreen({
             <Text style={s.doorwaySub}>{fillDoorwaySub(copy.doorwaySub, total, modCount)}</Text>
           </View>
           <Text style={s.doorwayChevron}>›</Text>
-        </Pressable>
+        </Press>
         <Text style={s.motto}>{copy.motto}</Text>
       </View>
 
       {/* moderator-only console entry — a tool, kept quiet below the hearth's narrative */}
       {isModerator && onOpenModTools && (
-        <Pressable style={s.modToolsCard} onPress={onOpenModTools} accessibilityLabel="Open moderator tools">
+        <Press variant="row" style={s.modToolsCard} onPress={onOpenModTools} accessibilityLabel="Open moderator tools">
           <View style={s.modToolsIcon}>
             <Text style={s.modToolsGlyph}>🛡️</Text>
           </View>
@@ -1224,7 +1224,7 @@ export function LogScreen({
             </View>
           )}
           <Text style={s.modToolsChevron}>›</Text>
-        </Pressable>
+        </Press>
       )}
     </ScrollView>
   );
@@ -1240,9 +1240,9 @@ export function LogScreen({
       ]}>
       {/* header: ‹ back · centered title · right spacer */}
       <View style={s.logHeaderBar}>
-        <Pressable onPress={() => onSetLogOpen(false)} hitSlop={12} style={s.logBackBtn} accessibilityLabel="Back">
+        <Press onPress={() => onSetLogOpen(false)} hitSlop={12} style={s.logBackBtn} accessibilityLabel="Back">
           <Text style={s.logBackChevron}>‹</Text>
-        </Pressable>
+        </Press>
         <Text style={s.logViewTitle}>Community log</Text>
         <View style={s.logHeaderSpacer} />
       </View>
@@ -1286,7 +1286,7 @@ export function LogScreen({
               {CHIPS.map(c => {
                 const active = filter === c.id;
                 return (
-                  <Pressable
+                  <Press
                     key={c.id}
                     onPress={() => setFilter(c.id)}
                     style={[s.chip, active ? s.chipActive : s.chipInactive]}
@@ -1295,7 +1295,7 @@ export function LogScreen({
                     <Text style={[s.chipText, active ? s.chipTextActive : s.chipTextInactive]}>
                       {c.label}
                     </Text>
-                  </Pressable>
+                  </Press>
                 );
               })}
             </View>

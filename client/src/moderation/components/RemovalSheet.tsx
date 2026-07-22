@@ -7,7 +7,8 @@
  * element, note = content) and surface in the mod log + the "removed" banner.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius, space, type as typeScale} from '../../ui/theme';
 import {DEFAULT_REASONS, type ReasonsConfig} from '../reasons';
 
@@ -53,8 +54,8 @@ export function RemovalSheet({
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
-      <Pressable style={s.backdrop} onPress={onCancel}>
-        <Pressable style={s.sheet} onPress={() => {}}>
+      <Press variant="bare" style={s.backdrop} onPress={onCancel} accessibilityRole="none">
+        <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <Text style={s.title}>{title}</Text>
           <Text style={s.hint}>{hint}</Text>
 
@@ -62,13 +63,13 @@ export function RemovalSheet({
             {reasons.buckets.map(b => {
               const active = reasonId === b.id;
               return (
-                <Pressable
+                <Press
                   key={b.id}
                   onPress={() => setReasonId(b.id)}
                   style={[s.chip, {borderColor: b.color}, active && {backgroundColor: b.color + '26'}]}>
                   <View style={[s.dot, {backgroundColor: b.color}]} />
                   <Text style={[s.chipText, active && {color: b.color}]}>{b.name}</Text>
-                </Pressable>
+                </Press>
               );
             })}
           </View>
@@ -83,19 +84,18 @@ export function RemovalSheet({
           />
 
           <View style={s.actions}>
-            <Pressable style={s.cancelBtn} onPress={onCancel} hitSlop={6}>
+            <Press style={s.cancelBtn} onPress={onCancel}>
               <Text style={s.cancelText}>Cancel</Text>
-            </Pressable>
-            <Pressable
-              style={[s.removeBtn, !reasonId && s.removeBtnDisabled]}
+            </Press>
+            <Press
+              style={s.removeBtn}
               onPress={confirm}
-              disabled={!reasonId}
-              hitSlop={6}>
+              disabled={!reasonId}>
               <Text style={s.removeText}>{confirmLabel}</Text>
-            </Pressable>
+            </Press>
           </View>
-        </Pressable>
-      </Pressable>
+        </Press>
+      </Press>
     </Modal>
   );
 }

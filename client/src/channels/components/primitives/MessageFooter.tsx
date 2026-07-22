@@ -5,7 +5,8 @@
  * identical. Reactions ride in via `leading` so a card shows reactions/replies/time/⋯ on one line.
  */
 import React from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../../ui/Press';
 import {GradientAvatar} from '../../../ui/GradientAvatar';
 import type {GradientSpec} from '../../../media/gradient';
 import {colors, ctType, ctSpace, DENSE_MAX_FONT_SCALE} from '../../tokens';
@@ -37,9 +38,9 @@ export function MessageFooter({
       <View style={s.left}>
         {leading}
         {comment && (
-          <Pressable onPress={comment.onPress} hitSlop={8}>
+          <Press onPress={comment.onPress}>
             <Text style={s.comment} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{comment.label}</Text>
-          </Pressable>
+          </Press>
         )}
       </View>
       <View style={s.right}>
@@ -47,13 +48,11 @@ export function MessageFooter({
         {author ? (
           <View style={s.authorTimeGroup}>
             {author.onPress ? (
-              <Pressable
+              <Press
                 onPress={author.onPress}
-                hitSlop={8}
-                accessibilityRole="button"
                 accessibilityLabel="Author">
                 <GradientAvatar seed={author.seed} gradient={author.gradient} shape="circle" size={18} />
-              </Pressable>
+              </Press>
             ) : (
               <GradientAvatar seed={author.seed} gradient={author.gradient} shape="circle" size={18} />
             )}
@@ -63,9 +62,9 @@ export function MessageFooter({
           <Text style={s.time} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{time}</Text>
         )}
         {onMenu && (
-          <Pressable hitSlop={8} onPress={onMenu} accessibilityLabel="message actions">
+          <Press onPress={onMenu} accessibilityLabel="message actions">
             <Text style={s.menuDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-          </Pressable>
+          </Press>
         )}
       </View>
     </View>

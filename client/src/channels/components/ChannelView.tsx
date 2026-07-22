@@ -14,12 +14,12 @@ import {
   Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import {Press} from '../../ui/Press';
 import type {Event} from 'nostr-tools/pure';
 import type {Channel} from '../channels';
 import type {SendStatus} from '../../nostr/outbox';
@@ -136,6 +136,13 @@ export interface ChannelViewProps {
   draftStore?: DraftStoreApi;
   /** Scroll-back pagination: fetch older broadcasts (fires near the bottom/oldest end of the list). */
   onLoadOlder?: () => void;
+  /**
+   * Stable React list key for an event id (AppRuntime.stableListKey). Our own optimistic
+   * broadcast's `local-…` placeholder id is swapped for the real event id when it signs — keying
+   * rows through this keeps ONE key across that swap so the just-sent message never
+   * unmounts/remounts (FeedList.feedItemKey's cure, applied here). Omitted → raw id.
+   */
+  listKeyFor?: (id: string) => string;
 }
 
 
@@ -181,6 +188,7 @@ export function ChannelView({
   picturesSpentBytes,
   draftStore,
   onLoadOlder,
+  listKeyFor,
 }: ChannelViewProps): React.JSX.Element {
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [draft, setDraft] = useState('');
@@ -399,19 +407,17 @@ export function ChannelView({
   ) : isOpen && isAdmin ? (
     <StatusPill label="Admin" />
   ) : isOpen ? (
-    <Pressable
+    <Press
       style={[s.subBtn, subscribed && s.subBtnActive]}
-      hitSlop={6}
       onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
       <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{subscribed ? 'Joined' : 'Join'}</Text>
-    </Pressable>
+    </Press>
   ) : onSubscribe || onUnsubscribe ? (
-    <Pressable
+    <Press
       style={[s.subBtn, subscribed && s.subBtnActive]}
-      hitSlop={6}
       onPress={() => (subscribed ? onUnsubscribe?.() : onSubscribe?.())}>
       <Text style={[s.subBtnText, subscribed && s.subBtnTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{subscribed ? '✓' : '+ Sub'}</Text>
-    </Pressable>
+    </Press>
   ) : null;
 
   // Latest-event index for the per-row handler cache below: a cached closure fetches the CURRENT
@@ -615,7 +621,7 @@ export function ChannelView({
           <FlatList
             ref={listRef}
             data={ordered}
-            keyExtractor={m => m.id}
+            keyExtractor={m => (listKeyFor ? listKeyFor(m.id) : m.id)}
             contentContainerStyle={s.list}
             onScroll={handleScroll}
             // Re-evaluate on settle too — a throttled onScroll can drop the final resting frame,
@@ -640,9 +646,9 @@ export function ChannelView({
           {editingId && (
             <View style={s.editingBar}>
               <Text style={s.editingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️ Editing broadcast</Text>
-              <Pressable onPress={cancelEdit} hitSlop={8}>
+              <Press onPress={cancelEdit}>
                 <Text style={s.editingCancel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-              </Pressable>
+              </Press>
             </View>
           )}
           <ChannelComposer
@@ -687,7 +693,8 @@ export function ChannelView({
 
       {/* SAVED · TAP TO EMBED sheet — the composer's embed picker. */}
       <Modal visible={savedSheetOpen} transparent animationType="slide" onRequestClose={() => setSavedSheetOpen(false)}>
-        <Pressable style={s.sheetBackdrop} onPress={() => setSavedSheetOpen(false)} />
+        {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
+        <Press variant="bare" style={s.sheetBackdrop} onPress={() => setSavedSheetOpen(false)} accessibilityRole="none" />
         <View style={s.sheetWrap}>
           <View style={s.savedCard}>
           <View style={s.savedHeader}>
@@ -704,23 +711,23 @@ export function ChannelView({
                 const row = toSavedEmbedRow(item, selfContained ? undefined : onGetEvent?.(item.id));
                 return (
                   <View key={item.id} style={s.savedRow}>
-                    <Pressable style={s.savedRowBody} onPress={() => embedSaved(item)}>
+                    <Press variant="row" style={s.savedRowBody} onPress={() => embedSaved(item)}>
                       <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.label}</Text>
                       <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.title}</Text>
                       {row.snippet ? <Text style={s.savedRowSnippet} numberOfLines={2}>{row.snippet}</Text> : null}
-                    </Pressable>
-                    <Pressable hitSlop={8} onPress={() => handleRemoveEmbed(item.id)} accessibilityRole="button" accessibilityLabel="remove saved embed">
+                    </Press>
+                    <Press onPress={() => handleRemoveEmbed(item.id)} accessibilityLabel="remove saved embed">
                       <Text style={s.savedRemove} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>
-                    </Pressable>
+                    </Press>
                   </View>
                 );
               })}
             </ScrollView>
           )}
           </View>
-          <Pressable style={s.sheetCancel} onPress={() => setSavedSheetOpen(false)}>
+          <Press style={s.sheetCancel} onPress={() => setSavedSheetOpen(false)}>
             <Text style={s.sheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
-          </Pressable>
+          </Press>
         </View>
       </Modal>
 
