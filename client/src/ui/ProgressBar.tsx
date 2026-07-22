@@ -39,13 +39,13 @@ export function ProgressBar({
     // Only animate while the bar is actually shown. A hidden bar starting a timer is pure churn —
     // and in tests it becomes an async task that can outlive the test — so skip it, and stop any
     // in-flight animation on unmount so no callback fires after the component is gone.
-    if (!visible) return;
+    if (!visible) { return; }
     const anim = Animated.timing(w, {toValue: pct, duration: 300, useNativeDriver: false});
     anim.start();
     return () => anim.stop();
   }, [pct, visible, w]);
 
-  if (!visible) return null;
+  if (!visible) { return null; }
   return (
     <View style={[s.track, {height, backgroundColor: trackColor}, style]} pointerEvents="none">
       <Animated.View
