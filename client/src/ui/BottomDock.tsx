@@ -25,7 +25,8 @@
  * of the content: it must never become an Animated ancestor of the feed subtree (documented hang).
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {Animated, Easing, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Animated, Easing, StyleSheet, Text, View} from 'react-native';
+import {Press} from './Press';
 import Svg, {Defs, RadialGradient, Rect, Stop} from 'react-native-svg';
 import {colors, radius, weight, DENSE_MAX_FONT_SCALE} from './theme';
 import {setDockDefaultTab, type DockTab} from '../app/dockPrefs';
@@ -130,7 +131,7 @@ export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: Do
       <View style={s.dock} accessibilityRole="tablist">
         <AuroraWash idPrefix="stiqDockAu" />
         {ordered.map(it => (
-          <Pressable
+          <Press
             key={it.key}
             onPress={() => {
               it.onPress();
@@ -150,7 +151,7 @@ export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: Do
                 {it.label}
               </Text>
             )}
-          </Pressable>
+          </Press>
         ))}
       </View>
       {jump && jumpMounted && (
@@ -162,14 +163,13 @@ export function BottomDock({items, jump}: {items: readonly DockItem[]; jump?: Do
               transform: [{scale: jumpAnim.interpolate({inputRange: [0, 1], outputRange: [0.6, 1]})}],
             },
           ]}>
-          <Pressable
+          <Press
             onPress={jump.onPress}
             hitSlop={10}
-            accessibilityRole="button"
             accessibilityLabel="scroll to top"
             style={s.jumpBubble}>
             <Text style={s.jumpChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⌄</Text>
-          </Pressable>
+          </Press>
         </Animated.View>
       )}
     </View>

@@ -17,7 +17,9 @@
  *   different way — must be justified at the call site.
  *
  * Defaults baked in so migration is subtraction, not addition:
- * - `hitSlop` 8 unless the caller passes one (most small targets in the audit lacked it).
+ * - `hitSlop` 8 on `button` unless the caller passes one (most small targets in the audit
+ *   lacked it). Rows/bare get none by default — full-width rows sit flush against their
+ *   neighbours, so a default slop would make adjacent rows fight over edge touches.
  * - `disabled` → opacity 0.45 and feedback suppressed (one consistent disabled look).
  * - `accessibilityRole="button"` unless overridden.
  *
@@ -160,7 +162,7 @@ export function Press({
     <Pressable
       {...rest}
       disabled={disabled}
-      hitSlop={hitSlop ?? 8}
+      hitSlop={hitSlop}
       accessibilityRole={accessibilityRole ?? 'button'}
       accessibilityState={{disabled: !!disabled, ...rest.accessibilityState}}
       onPressIn={handlePressIn}

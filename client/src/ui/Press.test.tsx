@@ -33,6 +33,15 @@ function render(el: React.ReactElement): ReactTestRenderer {
 }
 
 describe('Press', () => {
+  it('row/bare variants get no default hitSlop (flush rows must not fight neighbours)', () => {
+    const tree = render(
+      <Press testID="r" variant="row" onPress={() => {}}>
+        <Text>Row</Text>
+      </Press>,
+    );
+    expect(findPressRoot(tree, 'r').props.hitSlop).toBeUndefined();
+  });
+
   it('defaults: hitSlop 8 and accessibilityRole button; caller overrides win', () => {
     const tree = render(
       <Press testID="p" onPress={() => {}}>
