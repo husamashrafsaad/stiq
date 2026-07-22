@@ -361,13 +361,20 @@ describe('group writes — durable placeholder + failed/Retry under space_tokens
 });
 
 /**
- * promoteChannelPost's SECOND sign (T4.3) — the in-place "promoted" edit on the source channel/group
- * message. Before this fix it was a bespoke direct `identity.sign()` with no placeholder/catch at all
- * (unlike its own step 1, the feed post, which already rides signOptimisticWrite): a space-token
- * drought here threw uncaught, leaving a published feed post whose source message never got marked
- * promoted and no way to retry just that half. It now queues on the SAME 'channelEdit'/'groupEdit'
- * PendingWrite variant a plain author edit uses (via the promotedFeedId field), so it inherits the
- * identical durable treatment these tests already pin for editChannelMessage/editGroupMessage above.
+ * promoteChannelPost's SECOND sign (T4.3/T4.4) — the in-place "promoted" edit on the source
+ * channel/group message. Before T4.3 it was a bespoke direct `identity.sign()` with no
+ * placeholder/catch at all: a space-token drought here threw uncaught, leaving a published feed post
+ * whose source message never got marked promoted and no way to retry just that half. It now queues on
+ * the SAME 'channelEdit'/'groupEdit' PendingWrite variant a plain author edit uses (via the
+ * promotedFeedId field), so it inherits the identical durable treatment these tests already pin for
+ * editChannelMessage/editGroupMessage above.
+ *
+ * Since T4.4, step 2 is derived and queued from INSIDE signPendingWrite the instant step 1 (the feed
+ * post, now itself a durable 'post' PendingWrite — see promoteSource) actually signs, and a drought on
+ * step 2 alone is swallowed there (it is durable on its own terms — placeholder, 'failed'+Retry,
+ * drainPendingPosts — so it must never fail the feed post's already-succeeded promise). So
+ * `promoteChannelPost()` now RESOLVES as soon as step 1 lands, even when step 2 is left queued on a
+ * drought — the tests below no longer expect a rejection for a step-2-only exhaustion.
  */
 describe("promoteChannelPost's in-place edit — durable on space-token exhaustion (T4.3)", () => {
   /** A minimal already-existing channel/group message to promote — the author's own prior send. */
@@ -388,7 +395,9 @@ describe("promoteChannelPost's in-place edit — durable on space-token exhausti
     await seedWallet(secure);
 
     const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
-    await expect(runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    // Resolves: step 1 (the feed post) succeeds; step 2's drought is queued+swallowed internally,
+    // never surfaced as a rejection of the overall promotion (T4.4).
+    await runtime.promoteChannelPost(source, 'promoted content');
     await flush();
 
     const feedPost = published.find(e => e.kind === Kind.Post);
@@ -412,7 +421,7 @@ describe("promoteChannelPost's in-place edit — durable on space-token exhausti
     await seedWallet(secure);
 
     const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
-    await expect(runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    await runtime.promoteChannelPost(source, 'promoted content'); // resolves — step 2's drought is internal
     await flush();
     const feedPost = published.find(e => e.kind === Kind.Post);
     expect(feedPost).toBeDefined();
@@ -435,7 +444,7 @@ describe("promoteChannelPost's in-place edit — durable on space-token exhausti
     await seedWallet(secure);
 
     const source = sourceMessage(GroupKind.Chat, GROUP_ID);
-    await expect(runtime.promoteChannelPost(source, 'promoted group content')).rejects.toThrow();
+    await runtime.promoteChannelPost(source, 'promoted group content'); // resolves — step 2's drought is internal
     await flush();
 
     const feedPost = published.find(e => e.kind === Kind.Post);
@@ -473,7 +482,7 @@ describe("promoteChannelPost's in-place edit — durable on space-token exhausti
     await seedWallet(h.secure); // step 1 (the feed post) succeeds; the space-write wallet stays empty
     const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
 
-    await expect(h.runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    await h.runtime.promoteChannelPost(source, 'promoted content'); // resolves — step 2's drought is internal
     await flush();
     const feedPost = h.published.find(e => e.kind === Kind.Post);
     expect(feedPost).toBeDefined();
@@ -499,5 +508,163 @@ describe("promoteChannelPost's in-place edit — durable on space-token exhausti
     // The regression this test pins: the promoted tag must still be there after a real restart.
     expect(edits[0]!.tags).toContainEqual(['promoted', feedPost!.id]);
     rt2.dispose();
+  });
+});
+
+/**
+ * promoteChannelPost's FIRST sign (T4.4) — the feed post itself. Before this fix it rode
+ * signOptimisticWrite, the SAME bare instant-placeholder path vote() uses — deliberately NOT queued
+ * for durable recovery there, because a vote is a cheap idempotent re-tap with nothing riding on it.
+ * Reusing it for promoteChannelPost's step 1 was wrong: a drought on THIS signature (the ordinary
+ * feed/POST wallet, not the space-write chain) threw straight out of promoteChannelPost with NOTHING
+ * durable behind it — no feed post, no queued retry, and step 2 (the in-place edit) was never even
+ * reached, so "allow replies" silently did nothing. Step 1 now queues on the ordinary 'post'
+ * PendingWrite pipeline (the exact one post() uses) with a `promoteSource` recipe for step 2, so it
+ * gets the identical placeholder/'failed'+Retry/drainPendingPosts/restart-persistence treatment as any
+ * other post, and chains step 2 the moment it actually signs (live or post-restart).
+ */
+describe("promoteChannelPost's feed post — durable on its OWN (post-wallet) exhaustion (T4.4)", () => {
+  const sourceMessage = (kind: number, coordTagValue: string): Event => ({
+    id: 'src0' + '0'.repeat(60),
+    pubkey: 'x'.repeat(64),
+    created_at: 1000,
+    kind,
+    tags: kind === Kind.LiveChat ? [['a', coordTagValue, '', 'root']] : [['h', coordTagValue]],
+    content: 'original message',
+    sig: '',
+  });
+
+  it('STEP 1 droughts (no post wallet seeded): nothing half-published — no feed post, no edit, a visible failed+Retry placeholder', async () => {
+    const {runtime, published} = await enrolled(SPACE_TOKENS_ON);
+    // Neither wallet seeded: step 1's OWN blind signature (the feed/POST wallet, distinct from the
+    // space-write chain) exhausts before step 2 is ever reached.
+    const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
+
+    await expect(runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    await flush();
+
+    expect(published).toHaveLength(0); // NOTHING published — not the feed post, not the edit
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+    const reason = snap.sendReasons.get(id!);
+    expect(reason).toBeTruthy();
+    expect(reason!.toLowerCase()).not.toMatch(/token|allowance|draw/);
+    // The failed placeholder IS the feed post's own render (not a bare uncaught throw with nothing on
+    // screen) — visible in the feed, exactly like any other durable post.
+    expect(snap.feed.items.some(i => i.content === 'promoted content')).toBe(true);
+    runtime.dispose();
+  });
+
+  it('drains once BOTH wallets arrive after a STEP 1 drought: the feed post AND the promoted edit both land', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
+
+    await expect(runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    await flush();
+    expect(published).toHaveLength(0); // neither half published yet
+
+    // Supply BOTH wallets: step 1's post wallet AND step 2's space-write wallet.
+    await seedWallet(secure);
+    await seedSpaceWallet(secure);
+    await runtime.refreshFeed(); // drainPendingPosts re-signs the queued post, which chains step 2 itself
+    // refreshFeed's drainPendingPosts is fire-and-forget (`void`), and step 2 here is chained off a
+    // NESTED signPendingWrite call (post → chain → editIntent) — one extra async hop deeper than the
+    // other tests in this file, so it needs a second flush() round to let the whole chain settle.
+    await flush();
+    await flush();
+
+    const feedPost = published.find(e => e.kind === Kind.Post);
+    expect(feedPost).toBeDefined();
+    expect(feedPost!.content).toContain('promoted content');
+    const edits = published.filter(e => e.kind === Kind.LiveChat);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.tags).toContainEqual(['e', source.id, '', 'edit']);
+    expect(edits[0]!.tags).toContainEqual(['promoted', feedPost!.id]);
+    const snap = runtime.getSnapshot();
+    expect(placeholderId(snap)).toBeUndefined(); // both placeholders swapped for real events
+    runtime.dispose();
+  });
+
+  it('a STEP 1 drought survives an app restart: the promoteSource recipe rehydrates and BOTH signatures eventually land', async () => {
+    const h = await enrolled(SPACE_TOKENS_ON);
+    const source = sourceMessage(Kind.LiveChat, CHANNEL_ID);
+    // Neither wallet seeded — step 1 itself (the feed post's own blind signature) exhausts.
+    await expect(h.runtime.promoteChannelPost(source, 'promoted content')).rejects.toThrow();
+    await flush();
+    expect(h.published).toHaveLength(0); // nothing published at all, not even the feed post
+
+    // "Restart": the instance that queued the post is gone — nothing in its JS heap (including
+    // pendingPosts) survives. Only what it persisted to SecureStorage does — which must include the
+    // `promoteSource` recipe, or step 2 would come back after restart with no way to chain.
+    h.runtime.dispose();
+    const {runtime: rt2, published: published2} = newRuntimeOn(h.secure, SPACE_TOKENS_ON);
+    await rt2.init(); // loadPendingCompose → coercePendingWrite rehydrates the 'post' intent + promoteSource
+    expect(await rt2.submitPin('1234')).toBe('unlocked');
+    await rt2.onRelayConnected();
+    await flush();
+
+    // Supply BOTH wallets and drain the rehydrated queue.
+    await seedWallet(h.secure);
+    await seedSpaceWallet(h.secure);
+    await rt2.refreshFeed();
+    // Extra flush round — step 2 chains off a NESTED signPendingWrite call one hop deeper than a plain
+    // recovered post, and refreshFeed's drainPendingPosts is fire-and-forget (`void`).
+    await flush();
+    await flush();
+
+    const feedPost = published2.find(e => e.kind === Kind.Post);
+    expect(feedPost).toBeDefined();
+    expect(feedPost!.content).toContain('promoted content');
+    const edits = published2.filter(e => e.kind === Kind.LiveChat);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.tags).toContainEqual(['e', source.id, '', 'edit']);
+    expect(edits[0]!.tags).toContainEqual(['promoted', feedPost!.id]);
+    rt2.dispose();
+  });
+
+  // A restart-across-two-runtime-instances variant (like the CHANNEL test above) would additionally
+  // need the private group's relay-synced metadata (39000-39003) to survive the "restart" — that's
+  // group-membership persistence infrastructure orthogonal to this fix, so this test stays on ONE
+  // runtime instance (mirrors AppRuntime.e2e.test.ts's own private-group promote coverage) and focuses
+  // on what IS this fix's job: step 1's OWN drought must not lose the promotion, and the eventual drain
+  // must still re-seal step 2 under the space key.
+  it('promotes a post from a PRIVATE group through a step-1 drought: the feed post lands, and the edit re-seals AND carries the promoted tag', async () => {
+    const {runtime, secure, published} = await enrolled(SPACE_TOKENS_ON);
+    await seedSpaceWallet(secure); // the group's own initial message + its later promote-edit both spend space-write tokens
+    const gid = (await runtime.createGroup({name: 'Inner', private: true, broadcast: true}))!;
+    published.length = 0; // drop createGroup's own publish(es) — not under test
+
+    await runtime.postToGroup(gid, 'internal announcement');
+    const source = runtime.getGroupMessages(gid).find(m => m.tags.some(t => t[0] === 'encrypted'))!;
+    expect(source).toBeDefined();
+    published.length = 0; // isolate the promote flow that follows
+
+    // No post wallet seeded ⇒ step 1 (the feed post) droughts before the edit is ever reached.
+    await expect(runtime.promoteChannelPost(source, 'internal announcement')).rejects.toThrow();
+    await flush();
+    expect(published).toHaveLength(0); // nothing published — not the feed post, not the edit
+    const snap = runtime.getSnapshot();
+    const id = placeholderId(snap);
+    expect(id).toBeDefined();
+    expect(snap.sendStatus.get(id!)).toBe('failed');
+
+    // Supply the post wallet the drought was missing (the space wallet still has its leftover balance
+    // from the seed above — one token already spent on the group's initial message).
+    await seedWallet(secure);
+    await runtime.refreshFeed();
+    await flush();
+    await flush(); // second round — chained step 2 is one async hop deeper (see the CHANNEL test above)
+
+    const feedPost = published.find(e => e.kind === Kind.Post);
+    expect(feedPost).toBeDefined();
+    expect(feedPost!.content).toContain('internal announcement'); // public by author choice
+    const edit = published.find(e => e.kind === GroupKind.Chat && e.tags.some(t => t[0] === 'promoted'));
+    expect(edit).toBeDefined();
+    expect(edit!.tags).toContainEqual(['promoted', feedPost!.id]);
+    expect(edit!.content).not.toContain('internal announcement'); // re-sealed, not a plaintext edit
+    expect(edit!.tags).toContainEqual(['encrypted', 'nip44']);
+    runtime.dispose();
   });
 });

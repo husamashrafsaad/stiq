@@ -915,6 +915,25 @@ interface PendingPostWrite extends PendingWriteBase {
   title?: string;
   label?: PostLabel;
   contentWarning?: string;
+  /**
+   * Set ONLY when this feed post is step 1 of {@link AppRuntime.promoteChannelPost} (T4.4) — the
+   * source channel/group message step 2 must in-place-edit once THIS post actually signs. Carrying
+   * the whole step-2 recipe on step 1's own persisted intent (rather than firing it off eagerly from
+   * promoteChannelPost, the way signOptimisticWrite used to) is what makes the pair survive a drought
+   * that outlives the app process: this feed post rides the SAME durable pipeline as any other post
+   * (placeholder, 'failed'+Retry, drainPendingPosts, per-account persistence), and the moment
+   * signPendingWrite has the real signed event id in hand — live OR after a restart rehydrates and
+   * drains this exact intent — it derives the step-2 'channelEdit'/'groupEdit' intent from this field
+   * and queues IT durably too (see signPendingWrite's promoteSource branch). Absent for every plain
+   * post/article, which is the overwhelming majority and pays nothing for this field's existence.
+   */
+  promoteSource?: {
+    kind: 'channel' | 'group';
+    channelId?: string;
+    groupId?: string;
+    originalId: string;
+    content: string;
+  };
 }
 
 /** A durably-recoverable feed COMMENT (NIP-22 kind-1111 / hybrid kind-1), addressed by root + parent. */
@@ -10397,6 +10416,27 @@ export class AppRuntime {
         ? {...base, type: 'groupReply', groupId: it.groupId, parentId: it.parentId}
         : null;
     }
+    // promoteSource must survive rehydration too, or a promoted feed post queued during a drought
+    // that outlives the app process would come back after restart as a PLAIN post — signPendingWrite
+    // would have no recipe left to chain the source channel/group edit off of once this post signs,
+    // silently dropping step 2 forever with no error anywhere (mirrors the channelEdit/groupEdit
+    // promotedFeedId reasoning right above).
+    const rawSrc = it.promoteSource && typeof it.promoteSource === 'object' ? (it.promoteSource as Record<string, unknown>) : null;
+    const promoteSource =
+      rawSrc &&
+      (rawSrc.kind === 'channel' || rawSrc.kind === 'group') &&
+      typeof rawSrc.originalId === 'string' &&
+      rawSrc.originalId &&
+      typeof rawSrc.content === 'string' &&
+      (rawSrc.kind === 'channel' ? typeof rawSrc.channelId === 'string' && rawSrc.channelId : typeof rawSrc.groupId === 'string' && rawSrc.groupId)
+        ? {
+            kind: rawSrc.kind as 'channel' | 'group',
+            channelId: typeof rawSrc.channelId === 'string' ? rawSrc.channelId : undefined,
+            groupId: typeof rawSrc.groupId === 'string' ? rawSrc.groupId : undefined,
+            originalId: rawSrc.originalId as string,
+            content: rawSrc.content as string,
+          }
+        : undefined;
     return {
       ...base,
       type: 'post',
@@ -10404,6 +10444,7 @@ export class AppRuntime {
       title: typeof it.title === 'string' ? it.title : undefined,
       label: it.label as PostLabel | undefined,
       contentWarning: typeof it.contentWarning === 'string' ? it.contentWarning : undefined,
+      ...(promoteSource ? {promoteSource} : {}),
     };
   }
 
@@ -10593,6 +10634,46 @@ export class AppRuntime {
       // extractInlinePictures' weightBytes reports the SAME bytes it reported when they rode inline
       // (see feed/mediaBlob.ts payloadWeightBytes — the whole reason `w=` exists).
       this.accountPictures(intent.content);
+      // promoteChannelPost's step 2 (T4.4): THIS feed post just signed — live, or (rehydrated via
+      // coercePendingWrite) after a restart that outlived the whole drought. Either way, `event.id` is
+      // now known, so derive and queue the source channel/group's in-place 'promoted' edit off
+      // `promoteSource` — the SAME durable 'channelEdit'/'groupEdit' variant a plain author edit uses,
+      // via its promotedFeedId field, so it gets its OWN full placeholder/failed/Retry/drainPendingPosts
+      // treatment independent of this post's. Wrapped in its own try/catch: a drought on THIS half
+      // (signPendingWrite's own recursive call already queues + persists it as 'failed' before
+      // rethrowing) must never be mistaken for a failure of the feed post that already landed above.
+      const promoteSource = (intent as PendingPostWrite).promoteSource;
+      if (promoteSource) {
+        const editIntent: PendingChannelEditWrite | PendingGroupEditWrite =
+          promoteSource.kind === 'channel'
+            ? {
+                type: 'channelEdit',
+                id: this.localComposeId(),
+                channelId: promoteSource.channelId!,
+                originalId: promoteSource.originalId,
+                content: promoteSource.content,
+                promotedFeedId: event.id,
+                cid: intent.cid,
+                slotId: intent.slotId,
+              }
+            : {
+                type: 'groupEdit',
+                id: this.localComposeId(),
+                groupId: promoteSource.groupId!,
+                originalId: promoteSource.originalId,
+                content: promoteSource.content,
+                promotedFeedId: event.id,
+                cid: intent.cid,
+                slotId: intent.slotId,
+              };
+        try {
+          await this.queuePendingWrite(editIntent);
+        } catch {
+          // Durable on its own (queued + persisted 'failed'+Retry by the recursive signPendingWrite
+          // call above) — swallow here so a drought on the EDIT half never fails the feed post's own
+          // promise, which already succeeded.
+        }
+      }
       await this.persistPendingCompose();
     } catch (e) {
       if (e instanceof BlindTokensExhausted) {
@@ -10931,16 +11012,19 @@ export class AppRuntime {
   }
 
   /**
-   * Optimistically render an unsigned feed write (vote / promote) INSTANTLY, then draw+sign AFTER and
+   * Optimistically render an unsigned feed write (vote / reaction) INSTANTLY, then draw+sign AFTER and
    * swap the placeholder for the real signed event — or, on failure, drop the placeholder and propagate.
    * Enforces the (cid, slotId) SILO GUARD across the seconds-long draw: a switch mid-draw DROPS the
    * write (never delivered into the other account) rather than leaking it. Unlike post/comment/pinned
-   * (see signPendingWrite), these writes are NOT queued for durable recovery: a vote is a cheap
-   * idempotent re-tap, and promote's main feed post recovery is handled by its own durable path — so
-   * the win here is just the instant render + the silo guard. `sign` is invoked once to produce the
-   * real signed event. Returns the delivered event, or null when the silo guard dropped it — callers
-   * with a dependent follow-up write (promoteChannelPost's source-message edit) chain off that return
-   * value; callers that don't need it (vote) simply await and ignore it.
+   * (see signPendingWrite), these writes are NOT queued for durable recovery — a vote is a cheap
+   * idempotent re-tap, so the win here is just the instant render + the silo guard. `sign` is invoked
+   * once to produce the real signed event. Returns the delivered event, or null when the silo guard
+   * dropped it.
+   *
+   * promoteChannelPost's feed post used to ride this (T4.3) — deliberately wrong, since it made the
+   * whole promotion un-recoverable on a drought (T4.4 moved it onto the durable 'post' PendingWrite
+   * pipeline instead, via the intent's `promoteSource` field — see PendingPostWrite's doc and
+   * signPendingWrite's promoteSource branch). Nothing here needs to know about that any more.
    */
   private async signOptimisticWrite(unsigned: UnsignedEvent, sign: () => Promise<Event>): Promise<Event | null> {
     const cid = this.activeCid;
@@ -10970,15 +11054,21 @@ export class AppRuntime {
    * carries the final text + a `['promoted', <feedId>]` marker — framing it as "shared to the feed"
    * and routing taps to the discussion. Author-only (the UI gates the action on isMine).
    *
-   * BOTH signatures are durable (T4.3). Step 1 (the feed post) rides signOptimisticWrite, same as
-   * vote(). Step 2 (the in-place edit) used to be a bespoke, uncaught `identity.sign()` — the one
-   * write in this method NOT covered by Phase 0's channel/group hardening, even though it is the SAME
-   * bound-npub edit signature as a plain editChannelMessage/editGroupMessage and can throw
-   * BlindTokensExhausted the same way once space_tokens_required is on. It now queues on the SAME
-   * 'channelEdit'/'groupEdit' PendingWrite variant those use (via the promotedFeedId field), so a
-   * drought here gets the identical optimistic-placeholder + 'failed'+Retry+calm-reason + drainPendingPosts
-   * treatment instead of throwing uncaught with the promotion half-done (a published feed post whose
-   * source message never got its marker, and no way to retry just that half).
+   * BOTH signatures are durable end to end (T4.4), including across an app restart mid-drought. Step
+   * 1 (the feed post) used to ride signOptimisticWrite — the SAME instant-placeholder treatment as
+   * vote(), which is exactly wrong here: signOptimisticWrite is deliberately NOT queued for recovery
+   * (a vote is a cheap idempotent re-tap with nothing else riding on it), so a token drought on this
+   * step threw straight out of this method with NOTHING durable behind it — no feed post, no queued
+   * retry, and step 2 below was never even reached. Silent to the author: "allow replies" just did
+   * nothing. It now queues on the ordinary 'post' PendingWrite pipeline (the exact one post() uses),
+   * carrying the step-2 recipe on a `promoteSource` field so the chain survives a restart: the moment
+   * signPendingWrite has this post's real signed event id in hand — live, or after coercePendingWrite
+   * rehydrates and drainPendingPosts re-signs it post-restart — it derives and queues step 2 itself
+   * (see signPendingWrite's promoteSource branch). Step 2 (the in-place edit) queues on the SAME
+   * 'channelEdit'/'groupEdit' PendingWrite variant a plain editChannelMessage/editGroupMessage uses
+   * (via the promotedFeedId field), so a drought on ITS OWN space-write signature gets the identical
+   * optimistic-placeholder + 'failed'+Retry+calm-reason + drainPendingPosts treatment, independent of
+   * step 1's outcome (T4.3 — this part predates T4.4 and is unchanged).
    */
   async promoteChannelPost(
     message: Event,
@@ -10989,7 +11079,6 @@ export class AppRuntime {
     contentWarning?: string,
   ): Promise<void> {
     if (!this.identity) return;
-    const body = this.withMyName(content);
     // Promotion is offered in PRIVATE spaces too (author-only via the card's isMine gate): the
     // author publishing their OWN words to the public feed is a deliberate choice, same display +
     // mechanism as a public channel. The one hard rule: the in-place EDIT of the private source
@@ -11012,38 +11101,32 @@ export class AppRuntime {
     } else {
       return;
     }
-    // 1) Publish the canonical feed thread (article if titled, else a plain note). Build the UNSIGNED
-    // template FIRST and render it optimistically via signOptimisticWrite — mirrors post()'s
-    // publish-durability fix (#3/#5): promoting must not block on a Tor blind-token draw.
+    // 1) Publish the canonical feed thread (article if titled, else a plain note) through the SAME
+    // durable pipeline post() uses — placeholder rendered instantly, draw+sign after, 'failed'+Retry
+    // + persisted-per-account + drainPendingPosts-recovered on a drought, exactly like any other post.
+    // `promoteSource` is what lets signPendingWrite chain step 2 off THIS intent once it signs — live
+    // or post-restart — instead of step 2 being built here and lost the moment step 1 throws.
+    const intent: PendingPostWrite = {
+      type: 'post',
+      id: this.localComposeId(),
+      content,
+      tags,
+      title,
+      label,
+      contentWarning,
+      cid: this.activeCid,
+      slotId: this.activeSlotId,
+      promoteSource: channelId
+        ? {kind: 'channel', channelId, originalId: message.id, content}
+        : {kind: 'group', groupId: groupId!, originalId: message.id, content},
+    };
     const unsigned = title
-      ? buildArticle(title, body, tags, undefined, label)
-      : buildPost(body, tags, this.mediaForContent(content), contentWarning);
-    const feedEvent = await this.signOptimisticWrite(unsigned, () => this.feedSigner.sign(unsigned));
-    if (!feedEvent) return; // silo guard dropped it (switched community/account mid-draw)
-    // 2) Edit the source channel/group message in place: final text + the promoted marker. Queues on
-    // the durable pipeline exactly like a plain author edit — see this method's doc.
-    const editIntent: PendingChannelEditWrite | PendingGroupEditWrite = channelId
-      ? {
-          type: 'channelEdit',
-          id: this.localComposeId(),
-          channelId,
-          originalId: message.id,
-          content,
-          promotedFeedId: feedEvent.id,
-          cid: this.activeCid,
-          slotId: this.activeSlotId,
-        }
-      : {
-          type: 'groupEdit',
-          id: this.localComposeId(),
-          groupId: groupId!,
-          originalId: message.id,
-          content,
-          promotedFeedId: feedEvent.id,
-          cid: this.activeCid,
-          slotId: this.activeSlotId,
-        };
-    await this.queuePendingWrite(editIntent);
+      ? buildArticle(title, this.withMyName(content), tags, undefined, label)
+      : buildPost(this.withMyName(content), tags, this.mediaForContent(content), contentWarning);
+    // Same true-local-publish-order tracking a plain post() gets (audit #48) — a promoted post's wire
+    // created_at is fuzzed exactly like any other blind feed post, so it needs the same fix.
+    this.recordOwnPostOrder(intent.id);
+    await this.queuePendingWrite(intent, unsigned);
   }
 
   async vote(postId: string, authorPubkey: string, direction: VoteDirection): Promise<void> {

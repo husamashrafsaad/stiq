@@ -384,6 +384,57 @@ it('copies a nostr:-prefixed link from a plain group-chat bubble\'s ⋯ menu (B1
   expect(Clipboard.setString).toHaveBeenCalledWith(expect.stringMatching(/^nostr:/));
 });
 
+// Surface audit (T4.4): a PLAIN (non-broadcast) group-chat bubble never offered "Enable replies" at
+// all — promoteChannelPost accepts any GroupKind.Chat message just as readily as a broadcast card, so
+// the affordance was simply missing on this surface. Author-only; hidden once already promoted.
+describe('plain group-chat bubble — "Enable replies" surface (T4.4 surface audit)', () => {
+  const myMessage: Event = {id: 'mine1', pubkey: ME, created_at: 2, kind: 9, tags: [['h', 'g1']], content: 'my own words', sig: 's'};
+
+  it('offers "Turn on replies" via the ⋯ menu for MY OWN plain chat message', () => {
+    const onEnableReplies = jest.fn();
+    const tree = render({...base(), messages: [myMessage], onEnableReplies});
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'message actions')[0]!.props.onPress();
+    });
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === `enable-replies-${myMessage.id}`)[0]!.props.onPress();
+    });
+    expect(onEnableReplies).toHaveBeenCalledWith(myMessage);
+  });
+
+  it('hides "Turn on replies" for someone ELSE\'s plain chat message (author-only)', () => {
+    const onEnableReplies = jest.fn();
+    // `messages` (module fixture) is authored by BOB, not ME.
+    const tree = render({...base(), onEnableReplies});
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'message actions')[0]!.props.onPress();
+    });
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === 'enable-replies-m1')).toHaveLength(0);
+  });
+
+  it('hides "Turn on replies" once the message is already promoted', () => {
+    const onEnableReplies = jest.fn();
+    const promoted: Event = {...myMessage, tags: [...myMessage.tags, ['promoted', 'f'.repeat(64)]]};
+    const tree = render({...base(), messages: [promoted], onEnableReplies});
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === 'message actions')[0]!.props.onPress();
+    });
+    expect(tree.root.findAll(n => n.props.accessibilityLabel === `enable-replies-${promoted.id}`)).toHaveLength(0);
+  });
+
+  it('a PROMOTED plain chat message renders a tap-through "view discussion" row wired to onOpenPromoted', () => {
+    const feedId = 'f'.repeat(64);
+    const onOpenPromoted = jest.fn();
+    const promoted: Event = {...myMessage, tags: [...myMessage.tags, ['promoted', feedId]]};
+    const tree = render({...base(), messages: [promoted], onOpenPromoted, getFeedReplyCount: () => 5});
+    expect(allText(tree)).toContain('view discussion');
+    act(() => {
+      tree.root.findAll(n => n.props.accessibilityLabel === `open-promoted-${promoted.id}`)[0]!.props.onPress();
+    });
+    expect(onOpenPromoted).toHaveBeenCalledWith(feedId);
+  });
+});
+
 it('the quick sheet Share row copies the stiq:space share token', () => {
   const props = {...base(), isPrivate: true, shareToken: 'stiq:space:AbCd123'};
   const tree = render(props);
