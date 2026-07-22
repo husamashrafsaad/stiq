@@ -91,7 +91,7 @@ import {
   saveSpaceEmbed,
 } from '../../channels/savedEmbeds';
 import {EmbedReader, type EmbedReaderTarget} from '../../feed/components/EmbedReader';
-import {parseEventEmbed} from '../../events/eventEmbed';
+import {parseEventEmbed, type EventRef} from '../../events/eventEmbed';
 import {EventDetailHost} from '../../events/components/EventDetailHost';
 import {EventsOrganizerHost} from '../../events/components/EventsOrganizerHost';
 import type {EventsApi} from '../../events/api';
@@ -883,6 +883,11 @@ export function MainScreen({
   const [modConsoleOpen, setModConsoleOpen] = useState(false);
   /** The open event detail's 31923 coordinate (embed tap / reminder tap / organizer preview). */
   const [openEventCoord, setOpenEventCoord] = useState<string | null>(null);
+  /** The decoded `stiq:event:` token behind the open coordinate, when this open came from one — lets
+   * EventDetailHost render a degraded VM (title/date/cover/host + `de` snippet) immediately instead
+   * of a bare skeleton while the real doc's lazy fetch is still in flight. Null for opens that never
+   * had a token (reminder tap, organizer preview, nav-origin restore). */
+  const [openEventRef, setOpenEventRef] = useState<EventRef | null>(null);
   // The open read-only embed (a draft or a private-space post shared as an embed). Opened by
   // openEmbedTarget when its card is tapped; `readerSavedToken` reflects a just-saved onward-copy so
   // the reader's action can flip to "Saved ✓" without a store re-read.
@@ -1244,6 +1249,7 @@ export function MainScreen({
         setOpenPeer(origin.peer);
         break;
       case 'event':
+        setOpenEventRef(null);
         setOpenEventCoord(origin.coordinate);
         break;
     }
@@ -1316,11 +1322,13 @@ export function MainScreen({
     const eventRef = parseEventEmbed(id);
     if (eventRef) {
       pushIfOrigin({kind: 'event', coordinate: eventRef.coordinate});
+      setOpenEventRef(eventRef);
       setOpenEventCoord(eventRef.coordinate);
       return;
     }
     if (/^31923:[0-9a-f]{64}:.+$/.test(id)) {
       pushIfOrigin({kind: 'event', coordinate: id});
+      setOpenEventRef(null);
       setOpenEventCoord(id);
       return;
     }
@@ -1434,6 +1442,7 @@ export function MainScreen({
   const closeOpenEventView = (): void => {
     const origin = openEventCoord !== null ? popNavOriginIfMatches({kind: 'event', coordinate: openEventCoord}) : null;
     setOpenEventCoord(null);
+    setOpenEventRef(null);
     if (origin) restoreNavOrigin(origin);
   };
   // Closing a channel/group that was opened FROM a Log-tab hearth pick or a profile drill-in
@@ -2340,6 +2349,7 @@ export function MainScreen({
       }
     } else if (t.kind === 'event') {
       // An event reminder fired — open the detail straight over whatever is showing.
+      setOpenEventRef(null);
       setOpenEventCoord(t.coordinate);
     } else if (t.kind === 'group_requests') {
       // A pending-join-request row: open the group straight on its Manage page (the review queue).
@@ -2473,7 +2483,13 @@ export function MainScreen({
           }
         }}
         onOpenDrafts={() => { void openDrafts(); }}
-        onOpenYourEvents={events ? () => setEventsOrgOpen(true) : undefined}
+        onOpenYourEvents={events ? () => {
+          setEventsOrgOpen(true);
+          // Republish sweep (2026-07-21 incident fix): the host opening their events management
+          // surface is one of the two triggers (the other is a relay reconnect) that self-heals a
+          // doc that silently never landed on the relay.
+          events.republishMine();
+        } : undefined}
         pinEnabled={pinEnabled}
         onSetPinEnabled={onSetPinEnabled}
         onVerifyPin={onVerifyPin}
@@ -2625,6 +2641,7 @@ export function MainScreen({
         <EventDetailHost
           api={events}
           coordinate={openEventCoord}
+          eventRef={openEventRef}
           onClose={closeOpenEventView}
           onOpenPeer={pk => {
             setTab('feed');
@@ -2643,7 +2660,10 @@ export function MainScreen({
           savedPosts={savedPosts}
           savedEmbedTokens={savedEmbedTokens}
           onClose={() => setEventsOrgOpen(false)}
-          onPreview={coordinate => setOpenEventCoord(coordinate)}
+          onPreview={coordinate => {
+            setOpenEventRef(null);
+            setOpenEventCoord(coordinate);
+          }}
         />
       )}
 

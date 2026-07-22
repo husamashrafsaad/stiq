@@ -17,7 +17,8 @@ import type {GradientSpec} from '../../media/gradient';
 import {openSafeLink} from '../../ui/safeLink';
 import {saveEventEmbed} from '../../channels/savedEmbeds';
 import type {EventsApi} from '../api';
-import {detailEventFrom} from '../detailVm';
+import {degradedEventFrom, detailEventFrom} from '../detailVm';
+import type {EventRef} from '../eventEmbed';
 import {EventDetailScreen} from './EventDetailScreen';
 import {ApplySheet, ShareSheet} from './EventSheets';
 import {buildIcs} from '../format';
@@ -33,12 +34,18 @@ import type {EventDetailVM, ReminderState, ReminderUnit} from '../types';
 export function EventDetailHost({
   api,
   coordinate,
+  eventRef,
   onClose,
   onOpenPeer,
 }: {
   api: EventsApi;
   /** The open event's 31923 coordinate, or null when the overlay is hidden. */
   coordinate: string | null;
+  /** The decoded `stiq:event:` token, when this open came from one (embed tap / forward) — lets the
+   * screen render a real (degraded) VM immediately instead of the bare skeleton while api.doc()'s
+   * lazy fetch is still in flight. Null for a raw-coordinate open (reminder tap, organizer preview)
+   * that never had a token, and once the real doc has landed (see the `doc ??` fallback below). */
+  eventRef?: EventRef | null;
   onClose: () => void;
   /** Open a DM with the host (MainScreen closes this overlay first — the DM view is in-tree). */
   onOpenPeer: (pubkey: string) => void;
@@ -79,10 +86,17 @@ export function EventDetailHost({
   const doc = coordinate ? api.doc(coordinate) : null;
   const live = coordinate ? api.live(coordinate) : null;
   const rsvp = coordinate ? api.myRsvp(coordinate) : null;
+  // Only trust the ref while it actually describes the currently-open coordinate — guards a stale
+  // prop surviving one render past a coordinate change.
+  const ref = coordinate && eventRef && eventRef.coordinate === coordinate ? eventRef : null;
 
   let vm: EventDetailVM | null = null;
-  if (coordinate && doc) {
-    const {event, showSpots} = detailEventFrom(doc, live, Math.floor(Date.now() / 1000));
+  // True once the doc has landed — everything below this stays real until then.
+  let degraded = false;
+  if (coordinate && (doc || ref)) {
+    const {event, showSpots} = doc
+      ? detailEventFrom(doc, live, Math.floor(Date.now() / 1000))
+      : degradedEventFrom(ref!, live, Math.floor(Date.now() / 1000));
     vm = {
       event,
       rsvp: rsvp?.state ?? null,
@@ -96,6 +110,7 @@ export function EventDetailHost({
     if (rsvp?.autoAddLabel && !vm.event.autoAdd) {
       vm.event.autoAdd = {target: 'group', label: rsvp.autoAddLabel};
     }
+    degraded = !doc;
   }
 
   const setReminderFor = async (n: number, unit: ReminderUnit): Promise<void> => {
@@ -162,6 +177,7 @@ export function EventDetailHost({
           {vm ? (
             <EventDetailScreen
               vm={vm}
+              banner={degraded ? 'Fetching full details…' : undefined}
               cb={{
                 onToggleInterested: () => {
                   if (coordinate) void api.toggleInterested(coordinate).then(bump);
@@ -204,7 +220,7 @@ export function EventDetailHost({
                   if (addr) Clipboard.setString(addr);
                 },
                 onMessageHost: () => {
-                  const host = doc?.addr.pubkey;
+                  const host = doc?.addr.pubkey ?? ref?.addr.pubkey;
                   onClose();
                   if (host) onOpenPeer(host);
                 },

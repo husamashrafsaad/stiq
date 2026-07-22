@@ -133,7 +133,17 @@ function CoverGradient({spec}: {spec: GradientSpec}): React.JSX.Element {
 
 // ── screen ───────────────────────────────────────────────────────────────────────
 
-export function EventDetailScreen({vm, cb}: {vm: EventDetailVM; cb: EventDetailCallbacks}): React.JSX.Element {
+export function EventDetailScreen({
+  vm,
+  cb,
+  banner,
+}: {
+  vm: EventDetailVM;
+  cb: EventDetailCallbacks;
+  /** Optional degraded-state notice (EventDetailHost: opened from a token, full doc not landed
+   * yet) — "Fetching full details…". Absent once the real doc resolves. */
+  banner?: string;
+}): React.JSX.Element {
   const {event, rsvp, reveal, reminder} = vm;
   const {host, location, cover, autoAdd} = event;
 
@@ -427,6 +437,14 @@ export function EventDetailScreen({vm, cb}: {vm: EventDetailVM; cb: EventDetailC
       </View>
 
       <ScrollView style={s.flex1} contentContainerStyle={s.scroll} showsVerticalScrollIndicator={false}>
+        {/* degraded-state notice — opened from a token before the full doc landed */}
+        {banner && (
+          <View style={s.bannerFetching}>
+            <Text style={s.bannerGlyph}>⏳</Text>
+            <Text style={s.bannerFetchingText}>{banner}</Text>
+          </View>
+        )}
+
         {/* cover */}
         {hasCover ? (
           <View style={s.cover}>
@@ -800,6 +818,20 @@ const s = StyleSheet.create({
   },
   bannerGlyph: {fontSize: 15},
   bannerTextCancel: {flex: 1, fontSize: 13, color: colors.textPrimary, lineHeight: 20},
+  bannerFetching: {
+    flexDirection: 'row',
+    gap: 9,
+    alignItems: 'center',
+    marginTop: 14,
+    marginHorizontal: 16,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 13,
+  },
+  bannerFetchingText: {flex: 1, fontSize: 12.5, color: colors.textSecondary, lineHeight: 18},
 
   // title + host
   titleWrap: {paddingTop: 16, paddingHorizontal: 16, paddingBottom: 4},
