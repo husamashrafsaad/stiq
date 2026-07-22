@@ -65,20 +65,42 @@ export async function markSeen(sourceId: string, ts: number): Promise<boolean> {
 }
 
 /**
- * Unread count for a source: messages newer than last-seen, excluding the viewer's own.
- * `msgs` is the source's message list (any order); `selfPubkey` is omitted from the count.
+ * Unread count for a source: messages newer than the seen watermark, excluding the viewer's own.
+ * `msgs` is the source's message list (any order); `selfPubkey` is omitted from the count. `floor`
+ * clamps the lower bound to a community's first-entry timestamp (Point 7) so history posted before
+ * the member joined never counts — even when it streams in AFTER the join. Default 0 keeps the
+ * legacy behavior for every caller that doesn't pass one.
  */
 export function unreadCount(
   sourceId: string,
   msgs: ReadonlyArray<{created_at: number; pubkey: string}>,
   selfPubkey?: string | null,
+  floor = 0,
 ): number {
-  const since = lastSeen(sourceId);
+  const since = Math.max(lastSeen(sourceId), floor);
   let n = 0;
   for (const m of msgs) {
     if (m.created_at > since && m.pubkey !== selfPubkey) n++;
   }
   return n;
+}
+
+/**
+ * Badge for a community space: the real post-join unread count, or — on first community entry, for a
+ * space the member hasn't opened yet — a single "1" newcomer nudge (Point 7). `floor` is the
+ * community's firstEnteredAt(): 0 (an established/untracked member) disables the nudge entirely, so
+ * the badge is just the plain unread count. Opening a space advances lastSeen to >= floor (see
+ * MainScreen.markSourceSeen), which clears the nudge even for a space that has no messages yet.
+ */
+export function spaceBadge(
+  sourceId: string,
+  msgs: ReadonlyArray<{created_at: number; pubkey: string}>,
+  selfPubkey: string | null | undefined,
+  floor: number,
+): number {
+  const real = unreadCount(sourceId, msgs, selfPubkey, floor);
+  if (real > 0) return real;
+  return floor > 0 && lastSeen(sourceId) < floor ? 1 : 0;
 }
 
 // ─── Notification-center read state ─────────────────────────────────────────────
