@@ -11,7 +11,8 @@
  * re-read after every mutation) so the parent only has to hand it the runtime handlers.
  */
 import React, {useCallback, useEffect, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Modal, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {DENSE_MAX_FONT_SCALE, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {onionHostOf} from '../../tor/onionAuth';
@@ -134,18 +135,16 @@ export function RelaysSheet({
   );
 
   const actionBtn = (label: string, onPress: () => void, danger?: boolean): React.JSX.Element => (
-    <Pressable
+    <Press
       style={[s.rowBtn, {borderColor: danger ? c.danger : c.borderLight}]}
       onPress={onPress}
-      disabled={busy}
-      hitSlop={4}
-      android_ripple={{color: '#ffffff10'}}>
+      disabled={busy}>
       <Text
         style={[s.rowBtnText, {color: danger ? c.danger : c.textPrimary}]}
         maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
         {label}
       </Text>
-    </Pressable>
+    </Press>
   );
 
   const activeRow = (r: RelayView): React.JSX.Element => (
@@ -211,11 +210,11 @@ export function RelaysSheet({
             <Text style={[s.title, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               Relays
             </Text>
-            <Pressable onPress={onClose} hitSlop={10}>
+            <Press onPress={onClose} hitSlop={10}>
               <Text style={[s.done, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 Done
               </Text>
-            </Pressable>
+            </Press>
           </View>
 
           <ScrollView style={s.list} showsVerticalScrollIndicator={false}>
@@ -293,17 +292,16 @@ export function RelaysSheet({
                 Relay list is full ({snap?.cap}). Mute or remove one to add another.
               </Text>
             ) : null}
-            <Pressable
-              style={[s.addBtn, {backgroundColor: canAdd ? c.accent : c.surface}, !canAdd && s.disabled]}
+            <Press
+              style={[s.addBtn, {backgroundColor: canAdd ? c.accent : c.surface}]}
               onPress={submitAdd}
-              disabled={!canAdd}
-              android_ripple={{color: '#ffffff20'}}>
+              disabled={!canAdd}>
               <Text
                 style={[s.addText, {color: canAdd ? c.onAccent : c.textMuted}]}
                 maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 Add relay
               </Text>
-            </Pressable>
+            </Press>
 
             <View style={s.bottomPad} />
           </ScrollView>

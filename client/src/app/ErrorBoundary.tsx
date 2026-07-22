@@ -1,5 +1,6 @@
 import React from 'react';
-import {SafeAreaView, ScrollView, StyleSheet, Text, Pressable} from 'react-native';
+import {SafeAreaView, ScrollView, StyleSheet, Text} from 'react-native';
+import {Press} from '../ui/Press';
 import {log} from '../util/log';
 
 interface Props {
@@ -58,9 +59,9 @@ export class ErrorBoundary extends React.Component<Props, State> {
             <Text style={s.title}>Something went wrong</Text>
             <Text style={s.msg}>{this.state.error.message}</Text>
             <Text style={s.stack}>{this.state.error.stack}</Text>
-            <Pressable style={s.btn} onPress={this.reset}>
+            <Press style={s.btn} onPress={this.reset}>
               <Text style={s.btnText}>Try again</Text>
-            </Pressable>
+            </Press>
           </ScrollView>
         </SafeAreaView>
       );
