@@ -3634,6 +3634,7 @@ function App(): React.JSX.Element {
       onGetModLog={() => runtimeRef.current?.getModLog() ?? []}
       onGetLogPost={targetId => runtimeRef.current?.getLogPost(targetId) ?? {item: null, thread: []}}
       onGetPostItem={id => runtimeRef.current?.feedItemFor(id) ?? null}
+      onResolveIdentity={id => runtimeRef.current?.resolveIdentityById(id) ?? null}
       onModeratePost={(postId, authorPubkey, action) => {
         if (action === 'hideUser') setPendingBan({pubkey: authorPubkey});
         else setPendingRemoval({kind: 'post', targetId: postId, authorPubkey});
