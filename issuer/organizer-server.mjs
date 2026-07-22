@@ -21,7 +21,7 @@ import {execFile} from 'child_process';
 import QRCode from 'qrcode';
 import {startMailbox, isOnionRelayUrl} from './mailbox.mjs';
 import {issueInviteCredential, normalizeEntry, summarizeInvite} from './invite-issuance.mjs';
-import {createContentKeyCustody} from './contentEpochKeys.mjs';
+import {createContentKeyCustody, buildContentEpochDoc} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, publishWithRetry, fetchEvents, encodeNpub, decodeNpub, verifyReaderAuth} from './organizer-nostr.mjs';
 import {buildArchive, collectArtifactPaths} from './archive.mjs';
@@ -2995,6 +2995,13 @@ const server = createServer(async (req, res) => {
         // got it in their join code, and without it every gated write would fail. Best-effort; the flip
         // itself already succeeded.
         publishTokenKeys().catch(e => console.error('[organizer] token-keys publish failed:', e?.message || e));
+        // Re-broadcast the content-epoch doc the moment contentEncryption flips, in EITHER direction:
+        // publishContentEpoch() itself re-reads READ_AUTH (just updated above), so turning it off
+        // announces the deactivation doc immediately (not up to 6h later on the next republish tick),
+        // and turning it back on immediately resumes announcing the real current epoch.
+        if (typeof body.contentEncryption === 'boolean') {
+          publishContentEpoch().catch(e => console.error('[organizer] content-epoch publish failed:', e?.message || e));
+        }
         return json(res, {ok: true, reloaded, state: buildActivationState()});
       } catch (e) {
         return fail(res, e, e && e.code === 'EACCES' ? 500 : 400);
@@ -3438,13 +3445,21 @@ startMailbox({
 // buildActivationState. Also re-run periodically + on relay reconnect — see below — so a startup-time
 // Tor hiccup can't leave the fleet stuck forever; kind-30078 is replaceable, so re-publishing the same
 // content is always safe/idempotent.
+//
+// GATED on READ_AUTH (2026-07-22 incident): READ_AUTH is the organizer's in-memory mirror of the
+// relay's content_encryption/read_auth_required flags (kept accurate by the write-before-mutate
+// /api/activation flow above). While it is false, announcing a real epoch here is actively harmful —
+// an OLD field client (pre-dating the relay-flag gate added to ensureWriteEpoch/sealRequiredNow in the
+// client) has NO other signal that encryption is off and will keep provisioning + sealing under
+// whatever epoch this doc names. buildContentEpochDoc (contentEpochKeys.mjs) picks the doc body —
+// see its doc comment for the full compatibility analysis against client/src/blind/contentKey.ts,
+// including the case this CANNOT fix (a client that already holds a provisioned epoch's key).
 let contentEpochPublishStatus = {attempted: false, ok: null, attempts: 0, message: '', at: null};
 publishContentEpoch().catch(e => console.error('[organizer] content-epoch publish failed:', e?.message || e));
 async function publishContentEpoch() {
-  const event = signConfig('stiq:content-epoch', [], JSON.stringify({
-    epoch: contentCustody.currentEpoch(),
-    rotateEvery: CONTENT_ROTATE_EVERY,
-  }));
+  const event = signConfig('stiq:content-epoch', [], JSON.stringify(
+    buildContentEpochDoc(READ_AUTH, contentCustody.currentEpoch(), CONTENT_ROTATE_EVERY),
+  ));
   const result = await publishWithRetry(event, RELAY_WS);
   contentEpochPublishStatus = {
     attempted: true,
