@@ -51,7 +51,7 @@ import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {isOnline, phaseAwareLabel, type ConnectionState} from '../../connection';
 import type {ConnectionPhase} from '../../tor/ladder';
-import {GUIDED_AUTO_LADDER, AUTHOR_NOTE_ENABLED} from '../../config';
+import {GUIDED_AUTO_LADDER, AUTHOR_NOTE_ENABLED, SCOPED_CHANNEL_SYNC} from '../../config';
 import type {Feed, FeedItem} from '../../feed/feed';
 import {resolveAuthor, resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
@@ -294,6 +294,13 @@ export interface MainScreenProps {
    * unmounts/remounts when its id swaps (Phase 3.2). Omitted → lists key on raw event ids.
    */
   listKeyFor?: (id: string) => string;
+  /**
+   * Has the scoped sub `channel:<id>` / `group:<id>` settled its stored-history replay this
+   * session (EOSE or CLOSED)? Phase 5 stale-first: until it settles, an empty message list means
+   * "still loading over Tor", so ChannelView/GroupView suppress their "No broadcasts/messages
+   * yet." empty states instead of flashing a false claim. Omitted → empty states show as before.
+   */
+  onIsSpaceSynced?: (subKey: string) => boolean;
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
@@ -636,6 +643,7 @@ export function MainScreen({
   onUnsubscribeChannel,
   onGetThread,
   listKeyFor,
+  onIsSpaceSynced,
   onGetChannelMessages,
   onComment,
   onSetPinnedComment,
@@ -1613,6 +1621,17 @@ export function MainScreen({
     () => (openChannelId ? onGetChannelMessages(openChannelId) : []),
     [openChannelId, storeVersions.channels],
   );
+  // Phase 5 stale-first: an opened channel kicks off a scoped history fetch over Tor
+  // (SCOPED_CHANNEL_SYNC → AppRuntime.openChannel), so an empty channelMsgs is "still loading"
+  // until that sub settles (EOSE/CLOSED — onIsSpaceSynced) — ChannelView must not claim
+  // "No broadcasts yet." in that window. Flag off → no scoped sub ever settles, so the gate
+  // must stay open (never-pending) or an empty channel would suppress its empty state forever.
+  const channelHistoryPending =
+    SCOPED_CHANNEL_SYNC &&
+    channelMsgs.length === 0 &&
+    openChannelId !== null &&
+    onIsSpaceSynced !== undefined &&
+    !onIsSpaceSynced(`channel:${openChannelId}`);
   // Open-group prop cluster (finding #4). Each of these is a full store scan and, for a PRIVATE
   // group, a NIP-44 decrypt of the whole history — so computing them inline on every MainScreen
   // render (composer keystrokes, search keystrokes, expand/collapse) re-decrypted the group each
@@ -1623,6 +1642,13 @@ export function MainScreen({
     () => (openGroupId ? onGetGroupMessages?.(openGroupId) ?? [] : []),
     [openGroupId, storeVersions.groups],
   );
+  // Phase 5 stale-first — GroupView twin of channelHistoryPending above (openGroup's scoped sub is
+  // always wired, no flag): suppress "No messages yet." until the group's history replay settles.
+  const groupHistoryPending =
+    openGroupMsgs.length === 0 &&
+    openGroupId !== null &&
+    onIsSpaceSynced !== undefined &&
+    !onIsSpaceSynced(`group:${openGroupId}`);
   const openGroupState = useMemo(
     () => (openGroupId ? onGetGroupState?.(openGroupId) ?? undefined : undefined),
     [openGroupId, storeVersions.groups],
@@ -3324,6 +3350,7 @@ export function MainScreen({
           <GroupView
           key={openGroupId}
           listKeyFor={listKeyFor}
+          historyPending={groupHistoryPending}
           groupId={openGroupId}
           initialScreen={openGroupInitialScreen}
           onEnableReplies={startEnableReplies}
@@ -3490,6 +3517,7 @@ export function MainScreen({
           <ChannelView
             key={openChannel.id}
             listKeyFor={listKeyFor}
+            historyPending={channelHistoryPending}
             onBack={closeOpenChannelView}
             channel={openChannel}
             onEnableReplies={startEnableReplies}

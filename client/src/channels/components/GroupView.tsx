@@ -85,6 +85,11 @@ export interface GroupViewProps {
   members: string[];
   admins: string[];
   pending?: string[];
+  /** Phase 5 stale-first: the group's scoped history fetch hasn't settled yet (no EOSE/CLOSED),
+   * so an empty `messages` means "still loading over Tor" — the "No messages yet." empty state is
+   * suppressed rather than flashing a false claim. Omitted → empty state shows as before.
+   * (Distinct from `pending`, which is the pending JOIN REQUEST pubkeys.) */
+  historyPending?: boolean;
   messages: Event[]; // kind-9 group chat, oldest first
   repliesByParent?: Map<string, Event[]>; // kind-12 replies keyed by parent message id
   currentUserPubkey?: string;
@@ -646,7 +651,7 @@ const MessageItem = React.memo(function MessageItem({
 export function GroupView(props: GroupViewProps): React.JSX.Element {
   const {
     groupId, name, about, closed, isPrivate, gradient, broadcast = false, members, admins,
-    pending = [], messages, currentUserPubkey, isMember, isAdmin, isOwner,
+    pending = [], messages, historyPending, currentUserPubkey, isMember, isAdmin, isOwner,
     onJoin, onLeave, onKick, onAddMember, onEditGroup, onApprove, onDeny, onDelete, onTransfer,
     logOffer, onSetLogOffer, onRevokeLogOffer,
     joinQueue, invited = [], onInvitePeople, onRevokeInvite, shareToken,
@@ -1546,7 +1551,9 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         // A tap on a link chip / REFERENCED card must register even while the composer keyboard is
         // still up (parity with the DM chat list) — without this the first tap only dismisses it.
         keyboardShouldPersistTaps="handled"
-        ListEmptyComponent={<Text style={s.empty} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No messages yet.</Text>}
+        // Stale-first: while the scoped history fetch is still replaying (historyPending), claim
+        // nothing — a group with real history must never flash "No messages yet." mid-load.
+        ListEmptyComponent={historyPending ? null : <Text style={s.empty} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No messages yet.</Text>}
         renderItem={renderRow}
       />
         <JumpButton visible={jump.showJump} direction={channelFeed ? 'up' : 'down'} onPress={scrollToLatest} />

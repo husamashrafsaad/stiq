@@ -145,6 +145,9 @@ export interface AppShellProps {
   onGetThread: (postId: string) => CommentNode[];
   /** Stable list key across the optimistic placeholder→real-id swap (AppRuntime.stableListKey). */
   listKeyFor?: (id: string) => string;
+  /** Has `channel:<id>` / `group:<id>` settled its stored-history replay this session? (Phase 5
+   * stale-first — AppRuntime.isScopedSubSynced; gates the spaces' empty states.) */
+  onIsSpaceSynced?: (subKey: string) => boolean;
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
@@ -460,6 +463,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           getChannelMessageInteractions={props.getChannelMessageInteractions}
           onGetThread={props.onGetThread}
           listKeyFor={props.listKeyFor}
+          onIsSpaceSynced={props.onIsSpaceSynced}
           onGetChannelMessages={props.onGetChannelMessages}
           onComment={props.onComment}
           onSetPinnedComment={props.onSetPinnedComment}

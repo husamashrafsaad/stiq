@@ -382,6 +382,10 @@ export class RelayClient {
   private readonly subscribedListeners = new Set<() => void>();
   /** Fires when the relay CLOSEs a subscription (e.g. `auth-required:`/`restricted:`). */
   private readonly subErrorListeners = new Set<(err: {subId: string; message: string}) => void>();
+  /** Fires on the EOSE of a caller-named SCOPED subscription (subscribeScoped) — "this channel/
+   *  group's stored history has fully replayed". Phase 5 stale-first: the UI uses this to stop
+   *  treating an empty message list as still-loading (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md). */
+  private readonly scopedEoseListeners = new Set<(subId: string) => void>();
   /** Fires for every relay NOTICE frame (NIP-01) — never silently dropped. */
   private readonly noticeListeners = new Set<(message: string) => void>();
   private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
@@ -1352,6 +1356,18 @@ export class RelayClient {
       // The legacy (non-negentropy) manual resync REQ has replayed its backlog — round done.
       // settleResync() closes the sub + removes it from knownSubIds (shared with the watchdog path).
       this.settleResync();
+    } else if (msg.type === 'EOSE' && this.knownSubIds.has(msg.subId)) {
+      // Any other EOSE on a live sub is a SCOPED one (subscribeScoped) finishing its stored-history
+      // replay — the plan's own subs were consumed by the pendingSubs branch above. Previously
+      // dropped on the floor; now surfaced so the UI can distinguish "history synced, genuinely
+      // empty" from "still replaying" (Phase 5 stale-first).
+      for (const listener of this.scopedEoseListeners) {
+        try {
+          listener(msg.subId);
+        } catch {
+          // a throwing listener must not kill the connection
+        }
+      }
     } else if (msg.type === 'CLOSED') {
       this.handleClosed(msg.subId, msg.message);
     } else if (msg.type === 'NOTICE') {
@@ -1552,6 +1568,13 @@ export class RelayClient {
   onSubError(cb: (err: {subId: string; message: string}) => void): () => void {
     this.subErrorListeners.add(cb);
     return () => this.subErrorListeners.delete(cb);
+  }
+
+  /** Fires when a SCOPED subscription (subscribeScoped) receives its EOSE — its stored history has
+   *  fully replayed and an empty local list for that scope is now genuinely empty. */
+  onScopedEose(cb: (subId: string) => void): () => void {
+    this.scopedEoseListeners.add(cb);
+    return () => this.scopedEoseListeners.delete(cb);
   }
 
   /** Fires for every relay NOTICE frame (NIP-01) — never silently dropped. */

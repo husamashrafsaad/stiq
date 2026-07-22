@@ -60,6 +60,10 @@ const EMPTY_TALLIES: EmojiTally[] = [];
 export interface ChannelViewProps {
   channel: Channel;
   messages: Event[];
+  /** Phase 5 stale-first: the channel's scoped history fetch hasn't settled yet (no EOSE/CLOSED),
+   * so an empty `messages` means "still loading over Tor" — the "No broadcasts yet." empty state
+   * is suppressed rather than flashing a false claim. Omitted → empty state shows as before. */
+  historyPending?: boolean;
   isOwner: boolean;
   currentUserPubkey?: string;
   /** Whether the viewer subscribes to this channel (NIP-51). Undefined hides the toggle. */
@@ -149,6 +153,7 @@ export interface ChannelViewProps {
 export function ChannelView({
   channel,
   messages,
+  historyPending,
   isOwner,
   currentUserPubkey,
   subscribed,
@@ -613,9 +618,15 @@ export function ChannelView({
       />
 
       {messages.length === 0 ? (
+        // Stale-first: while the scoped history fetch is still replaying (historyPending), claim
+        // NOTHING — a channel with real history must never flash "No broadcasts yet." mid-load.
+        historyPending ? (
+          <View style={s.empty} />
+        ) : (
         <View style={s.empty}>
           <Text style={s.emptyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No broadcasts yet.</Text>
         </View>
+        )
       ) : (
         <View style={s.feedWrap}>
           <FlatList

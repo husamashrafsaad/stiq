@@ -4170,7 +4170,35 @@ export class AppRuntime {
     } else {
       log.warn('relay', `subscription "${err.subId}" closed by relay: ${err.message}`);
     }
+    // Phase 5 stale-first: a CLOSED scoped sub will never EOSE — no more history is coming, so the
+    // UI must stop treating that space's empty list as "still loading" (or its empty state would be
+    // suppressed forever). "Synced" here means "settled", not "successful".
+    this.markScopedSubSynced(err.subId);
   }
+
+  // ── Scoped-sub history sync (Phase 5, PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md) ──────────────
+  /**
+   * Scoped sub ids (`channel:<id>` / `group:<id>`) whose stored-history replay has SETTLED this
+   * session — EOSE arrived (history fully replayed) or the relay CLOSED the sub (nothing more is
+   * coming). Until a space's id lands here, its empty message list means "still loading", and
+   * ChannelView/GroupView suppress their "No broadcasts/messages yet." empty states (the
+   * stale-first rule: never claim empty before the first load has settled). Session-scoped on
+   * purpose: once history has replayed once, the local store holds it, so later reconnects can't
+   * re-introduce the false-empty flash. Cleared on a community switch (clearSwitchCaches).
+   */
+  private readonly _scopedSubsSynced = new Set<string>();
+
+  /** Record a scoped sub's history replay as settled (EOSE or CLOSED) and refresh the UI gates. */
+  markScopedSubSynced(subId: string): void {
+    if (this._scopedSubsSynced.has(subId)) return;
+    this._scopedSubsSynced.add(subId);
+    // Non-urgent: this only relaxes an empty-state gate; a reconnect's EOSE burst coalesces.
+    this.emit(false);
+  }
+
+  /** Has `channel:<id>` / `group:<id>` settled its stored-history replay this session? Arrow
+   *  property (stable identity) — handed to MainScreen as the `onIsSpaceSynced` prop. */
+  readonly isScopedSubSynced = (subId: string): boolean => this._scopedSubsSynced.has(subId);
 
   /**
    * C2 consumer: a relay NOTICE frame (wired from RelayClient.onNotice) — a human-readable relay
@@ -8499,6 +8527,7 @@ export class AppRuntime {
     this._rosterOverlay.clear(); // session-only optimistic admin-action intents never survive a switch
     this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext with the space keys
     this._spaceKeyDeliveryMeta.clear();
+    this._scopedSubsSynced.clear(); // the incoming community's spaces haven't replayed history yet
     this.uploadedMedia.clear();
     // Drop the OUTGOING community/account's optimistic compose placeholders (purge from its store) +
     // its in-memory recovery queue: a switch discards them exactly as a restart would. The PERSISTED
