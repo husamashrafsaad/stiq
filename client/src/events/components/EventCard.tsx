@@ -562,7 +562,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   dateTbdEmojiFeed: {fontSize: 19, lineHeight: 19},
-  dateTbdLabel: {fontSize: 8, fontWeight: weight.bold, letterSpacing: 0.56, textTransform: 'uppercase', color: colors.textMuted},
+  dateTbdLabel: {fontSize: 9.5, fontWeight: weight.bold, letterSpacing: 0.56, textTransform: 'uppercase', color: colors.textMuted},
 
   dateTileCompact: {width: 44, borderRadius: 12, backgroundColor: colors.surfaceAlt, overflow: 'hidden', flexShrink: 0},
   dateMonthCompact: {
