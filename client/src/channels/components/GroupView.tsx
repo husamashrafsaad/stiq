@@ -201,6 +201,13 @@ export interface GroupViewProps {
    *  A join-request notification tap passes 'manage' to land straight on the review queue. */
   initialScreen?: 'chat' | 'manage';
   onBack: () => void;
+  /**
+   * Stable React list key for an event id (AppRuntime.stableListKey). Our own optimistic
+   * post/reply's `local-…` placeholder id is swapped for the real event id when it signs — keying
+   * rows through this keeps ONE key across that swap so the just-sent message never
+   * unmounts/remounts (FeedList.feedItemKey's cure, applied here). Omitted → raw id.
+   */
+  listKeyFor?: (id: string) => string;
 }
 
 function short(pubkey: string): string {
@@ -649,7 +656,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
     getAuthorGradient, onEditGroupMessage, onIsSpaceKeyMissing, onLookupEvent, onOpenRef, onOpenInviteLink, onEnableReplies, onOpenPromoted,
     getFeedReplyCount, allowVoice, pictureRules, picturesSpentBytes, pinnedMessageId, onSetPinned, onSaveReactions,
     sendStatus, sendReasons, onRetry, onCancel, draftStore, onLoadOlder, onGetPhonebook,
-    initialScreen,
+    initialScreen, listKeyFor,
   } = props;
   // Type is fixed at creation. Derive the human label, avatar shape, and join model from the flags:
   //   private + broadcast  = Private channel (members read, admins post; join by invite OR request)
@@ -1522,7 +1529,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         ref={listRef}
         style={s.chat}
         data={orderedMessages}
-        keyExtractor={m => m.id}
+        keyExtractor={m => (listKeyFor ? listKeyFor(m.id) : m.id)}
         onScroll={jump.onScroll}
         onMomentumScrollEnd={jump.onScroll}
         onScrollEndDrag={jump.onScroll}

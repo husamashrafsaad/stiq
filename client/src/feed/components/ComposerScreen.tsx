@@ -350,7 +350,11 @@ export function ComposerScreen({
   const labels = useMemo(() => normalizeLabels(labelsProp) ?? DEFAULT_LABELS, [labelsProp]);
   const limits = useMemo(() => limitsFromRules(postRules), [postRules]);
 
-  // Reset the whole form whenever the composer opens (fresh post, or a resumed draft).
+  // Reset the whole form whenever the composer opens (fresh post, or a resumed draft) — and also
+  // when a DIFFERENT draft is resumed while the composer is already open (Drafts opened from inside
+  // the composer): the host used to force that case with `key={draft.id}` remounts, which rebuilt
+  // the entire WebView editor on every resume (Phase 3.5); keying the reset on the draft id here
+  // replaces the remount with a plain state re-seed.
   useEffect(() => {
     if (!visible) return;
     setStep(1);
@@ -388,7 +392,7 @@ export function ComposerScreen({
     setCovenantOpen(false);
     setRulesOpen(false);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible]);
+  }, [visible, initialDraft?.id]);
 
   // Auto-open the rules banner exactly once per covenant version (first visit to the space, or the
   // organizer bumped the version) — thereafter it lives behind the byline's ⓘ button.

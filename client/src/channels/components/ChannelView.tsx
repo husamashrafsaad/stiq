@@ -136,6 +136,13 @@ export interface ChannelViewProps {
   draftStore?: DraftStoreApi;
   /** Scroll-back pagination: fetch older broadcasts (fires near the bottom/oldest end of the list). */
   onLoadOlder?: () => void;
+  /**
+   * Stable React list key for an event id (AppRuntime.stableListKey). Our own optimistic
+   * broadcast's `local-…` placeholder id is swapped for the real event id when it signs — keying
+   * rows through this keeps ONE key across that swap so the just-sent message never
+   * unmounts/remounts (FeedList.feedItemKey's cure, applied here). Omitted → raw id.
+   */
+  listKeyFor?: (id: string) => string;
 }
 
 
@@ -181,6 +188,7 @@ export function ChannelView({
   picturesSpentBytes,
   draftStore,
   onLoadOlder,
+  listKeyFor,
 }: ChannelViewProps): React.JSX.Element {
   const [pinnedExpanded, setPinnedExpanded] = useState(false);
   const [draft, setDraft] = useState('');
@@ -613,7 +621,7 @@ export function ChannelView({
           <FlatList
             ref={listRef}
             data={ordered}
-            keyExtractor={m => m.id}
+            keyExtractor={m => (listKeyFor ? listKeyFor(m.id) : m.id)}
             contentContainerStyle={s.list}
             onScroll={handleScroll}
             // Re-evaluate on settle too — a throttled onScroll can drop the final resting frame,

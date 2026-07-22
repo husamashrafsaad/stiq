@@ -534,8 +534,11 @@ export function ConversationView({
   );
 }
 
-/** Stable keyExtractor (module-level, so its identity never changes across renders). */
-const dmKey = (m: DirectMessage): string => m.id;
+/** Stable keyExtractor (module-level, so its identity never changes across renders).
+ *  `localId ?? id`: sendDM mutates an outgoing echo's `id` from its optimistic `local-…` value to
+ *  the real gift-wrap id once PoW sealing finishes — keying on `id` alone remounted the just-sent
+ *  bubble (the bottom-most, most visible row) mid-send. `localId` survives that adoption. */
+const dmKey = (m: DirectMessage): string => m.localId ?? m.id;
 
 /**
  * DmRow — the FlatList cell. It is React.memo'd and receives STABLE callbacks (the per-message

@@ -32,6 +32,7 @@ import {
 } from 'react-native';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useScrollChrome} from '../../ui/useScrollChrome';
+import {useLazyModalMount} from '../../ui/useLazyModalMount';
 import {Press} from '../../ui/Press';
 import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
@@ -280,6 +281,13 @@ export interface MainScreenProps {
   onSubscribeChannel?: (channelId: string) => void;
   onUnsubscribeChannel?: (channelId: string) => void;
   onGetThread: (postId: string) => CommentNode[];
+  /**
+   * Stable React list key for an event id (AppRuntime.stableListKey): the `local-…` placeholder id
+   * an optimistic write rendered under, carried across the placeholder→real-id swap. Threaded to
+   * every message list (thread comments, channel broadcasts, group chat) so a just-sent row never
+   * unmounts/remounts when its id swaps (Phase 3.2). Omitted → lists key on raw event ids.
+   */
+  listKeyFor?: (id: string) => string;
   onGetChannelMessages: (channelId: string) => Event[];
   onComment?: (content: string, rootId: string, rootPubkey: string, rootKind: number, parentId: string, parentPubkey: string, parentKind: number) => void;
   onSetPinnedComment?: (postId: string, postAuthorPubkey: string, postKind: number, content: string) => void;
@@ -621,6 +629,7 @@ export function MainScreen({
   onSubscribeChannel,
   onUnsubscribeChannel,
   onGetThread,
+  listKeyFor,
   onGetChannelMessages,
   onComment,
   onSetPinnedComment,
@@ -900,22 +909,21 @@ export function MainScreen({
   // executes each body + builds its (discarded) element tree on every MainScreen render. Gate the
   // MOUNT on "has this ever been opened": until first open the tree is never constructed; after first
   // open the component STAYS mounted so its Modal still plays the normal slide/fade EXIT animation on
-  // close (unmounting on close would make it vanish instantly). Refs, not state: latching during
-  // render is a pure idempotent assignment and triggers no extra re-render.
-  const settingsMounted = useRef(false);
-  settingsMounted.current ||= settingsOpen;
-  const modConsoleMounted = useRef(false);
-  modConsoleMounted.current ||= modConsoleOpen && isModerator;
-  const timeSheetMounted = useRef(false);
-  timeSheetMounted.current ||= timeSheetOpen;
-  const draftsMounted = useRef(false);
-  draftsMounted.current ||= draftsOpen;
-  const composerMounted = useRef(false);
-  composerMounted.current ||= composerOpen;
-  const notifMounted = useRef(false);
-  notifMounted.current ||= notifOpen;
-  const eventsOrgMounted = useRef(false);
-  eventsOrgMounted.current ||= eventsOrgOpen;
+  // close (unmounting on close would make it vanish instantly).
+  //
+  // Phase 3.4 (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md): the old `mounted.current ||= open` ref
+  // idiom set mount + visible in the SAME render on first open — the exact Android RN 0.76
+  // mount-already-visible failure mode the app-wide "always-mount + toggle visible" rule exists to
+  // avoid (LogScreen.tsx DetailSheet, StiqAlert.tsx). useLazyModalMount keeps the lazy mount but
+  // sequences first open as mount-hidden → flip-visible-next-commit; each sub-screen's `visible`
+  // prop now comes from the hook, NOT from the raw open state.
+  const settingsModal = useLazyModalMount(settingsOpen);
+  const modConsoleModal = useLazyModalMount(modConsoleOpen && isModerator);
+  const timeSheetModal = useLazyModalMount(timeSheetOpen);
+  const draftsModal = useLazyModalMount(draftsOpen);
+  const composerModal = useLazyModalMount(composerOpen);
+  const notifModal = useLazyModalMount(notifOpen);
+  const eventsOrgModal = useLazyModalMount(eventsOrgOpen);
 
   const openDrafts = async (): Promise<void> => {
     if (!draftStore) return;
@@ -973,7 +981,10 @@ export function MainScreen({
   // the tap that opens the overlay. Held in state and filled by a deferred InteractionManager pass
   // (see below), mirroring openNotifications. Cleared in the same commit as a post switch/close (the
   // prev-id reset block) so a different post never briefly shows the previous post's thread.
-  const [threadNodes, setThreadNodes] = useState<CommentNode[]>([]);
+  // `null` = not computed yet for the open post (render NOTHING in the empty slot — never the
+  // "No comments yet." copy, which used to flash on every open of a commented post); `[]` =
+  // computed and genuinely empty (Phase 3.1 null-vs-[] discipline / stale-first rule).
+  const [threadNodes, setThreadNodes] = useState<CommentNode[] | null>(null);
   // Author's-note edit-history dialog (scrollable list of every prior version).
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
   // Post detail: inline author's-note editor, the ⋯ action sheet, and the Comments/Post jump.
@@ -1006,7 +1017,9 @@ export function MainScreen({
     // Drop the previous post's thread in the SAME commit as the new/closed post — the deferred
     // compute below refills it for the new post; this prevents the old thread flashing under the
     // new header (and empties it on close). A stale deferred pass is guarded off by openPost.id.
-    setThreadNodes([]);
+    // `null`, NOT `[]`: not-yet-computed must be distinguishable from genuinely-empty so the
+    // "No comments yet." empty state can't flash during the compute gap (Phase 3.1).
+    setThreadNodes(null);
   }
   // Profile: open from tapped author
   const [openProfile, setOpenProfile] = useState<Profile | null>(null);
@@ -1448,6 +1461,10 @@ export function MainScreen({
       (openChannelId !== null ? popNavOriginIfMatches({kind: 'channel', channelId: openChannelId}) : null);
     setOpenChannelId(null);
     setOpenChannelPostId(null);
+    // Also drop the channel-detail sheet flag: leaving it latched meant the NEXT channel could
+    // mount its detail Modal already-visible (the Android mount-visible failure) or open straight
+    // into the detail sheet instead of the channel (Phase 3.6 reset gap).
+    setChannelDetailOpen(false);
     if (origin) restoreNavOrigin(origin);
   };
   const closeOpenGroupView = (): void => {
@@ -2308,6 +2325,9 @@ export function MainScreen({
     if (tab === 'channels' && openChannelPostId !== null) { closeOpenChannelPostView(); return true; }
     if (tab === 'feed' && openPost !== null) { closeOpenPostView(); return true; }
     if (searchActive) { cancelSearch(); return true; }
+    // The channel-detail sheet sits OVER the channel: peel it alone first, so BACK returns to the
+    // channel instead of skipping past it (Phase 3.6 — this branch was missing entirely).
+    if (tab === 'channels' && channelDetailOpen) { setChannelDetailOpen(false); return true; }
     if (tab === 'channels' && openChannelId !== null) { closeOpenChannelView(); return true; }
     if (tab === 'channels' && openGroupId !== null) { closeOpenGroupView(); return true; }
     if (tab === 'channels' && showNewMessage) { setShowNewMessage(false); return true; }
@@ -2457,8 +2477,8 @@ export function MainScreen({
           )}
         </View>
       )}
-      {settingsMounted.current && <SettingsScreen
-        visible={settingsOpen}
+      {settingsModal.mounted && <SettingsScreen
+        visible={settingsModal.visible}
         onClose={() => setSettingsOpen(false)}
         profile={myProfile}
         onOpenProfile={() => {
@@ -2507,9 +2527,9 @@ export function MainScreen({
 
 
       {/* Notification center — live-derived list, snapshotted at open time (no persisted log). */}
-      {notifMounted.current && (
+      {notifModal.mounted && (
         <NotificationsScreen
-          visible={notifOpen}
+          visible={notifModal.visible}
           onClose={() => setNotifOpen(false)}
           items={notifItems}
           prefs={onGetNotificationPrefs?.() ?? DEFAULT_PREFS}
@@ -2534,10 +2554,10 @@ export function MainScreen({
           the organizer-signed roster makes this user a moderator. Moderation here removes nothing:
           the actions publish signed advisories that route an author's/post's content to the mod log
           (reversible from the "Logged" tab). Lift-ban keeps the legacy hard-ban liftable. */}
-      {modConsoleMounted.current && (
+      {modConsoleModal.mounted && (
         <ErrorBoundary scope="moderator-console" onReset={() => setModConsoleOpen(false)}>
           <ModeratorConsole
-            visible={modConsoleOpen && isModerator}
+            visible={modConsoleModal.visible}
             onClose={() => setModConsoleOpen(false)}
             scopes={modScopes}
             reports={pendingReports}
@@ -2563,8 +2583,8 @@ export function MainScreen({
       )}
 
       {/* Search time-frame picker — feed, channels and groups share this single instance. */}
-      {timeSheetMounted.current && <TimeFrameSheet
-        visible={timeSheetOpen}
+      {timeSheetModal.mounted && <TimeFrameSheet
+        visible={timeSheetModal.visible}
         value={timeSel}
         onClose={() => setTimeSheetOpen(false)}
         onApply={setTimeSel}
@@ -2584,8 +2604,8 @@ export function MainScreen({
           end of this SafeAreaView), not a top tab bar. It binds to the same `tab`/`setTab` state. */}
 
       {/* ── Drafts screen — grouped/filtered list with rule-mirrored status chips + undo ── */}
-      {draftsMounted.current && <DraftsScreen
-        visible={draftsOpen}
+      {draftsModal.mounted && <DraftsScreen
+        visible={draftsModal.visible}
         drafts={draftList}
         limits={limitsFromRules(postRules)}
         labels={labels}
@@ -2626,10 +2646,10 @@ export function MainScreen({
           }}
         />
       )}
-      {events && eventsOrgMounted.current && (
+      {events && eventsOrgModal.mounted && (
         <EventsOrganizerHost
           api={events}
-          visible={eventsOrgOpen}
+          visible={eventsOrgModal.visible}
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
           allowVoice={allowVoice}
@@ -2643,10 +2663,11 @@ export function MainScreen({
 
       {/* Full-page composer (No.1) — a slide-up editor. Lazy-mounted on first open (its RichEditor
           WebView subtree is the heaviest element here), then kept mounted so the slide-down close
-          animation still plays. `key` forces a clean remount when a different draft is resumed. */}
-      {composerMounted.current && <ComposerScreen
-        key={resumeDraft?.id ?? 'new'}
-        visible={composerOpen}
+          animation still plays. Deliberately NOT keyed by draft id: ComposerScreen resets its own
+          state via effect when `initialDraft` changes (Phase 3.5) — the old `key={draft.id}` forced
+          a full unmount/rebuild of the WebView editor on every draft resume. */}
+      {composerModal.mounted && <ComposerScreen
+        visible={composerModal.visible}
         allowVoice={allowVoice}
         pictureRules={pictureRules}
         pictureSpentBytes={picturesSpentBytes}
@@ -2773,7 +2794,9 @@ export function MainScreen({
             </View>
           </View>
           <ThreadView
-            nodes={threadNodes}
+            nodes={threadNodes ?? []}
+            pending={threadNodes === null}
+            listKeyFor={listKeyFor}
             listRef={threadListRef}
             opPubkey={openPost.authorPubkey}
             sendStatus={sendStatus}
@@ -3034,7 +3057,7 @@ export function MainScreen({
                   style={styles.commentsHead}
                   onLayout={e => { detailHeaderHeightRef.current = e.nativeEvent.layout.y; }}>
                   <Text style={styles.commentsEyebrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>COMMENTS</Text>
-                  <Text style={styles.commentsNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{countComments(threadNodes)}</Text>
+                  <Text style={styles.commentsNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{countComments(threadNodes ?? [])}</Text>
                   <View style={styles.commentsRule} />
                 </View>
               </View>
@@ -3303,6 +3326,7 @@ export function MainScreen({
           {searchActive && renderSearchBar('Search messages…')}
           <GroupView
           key={openGroupId}
+          listKeyFor={listKeyFor}
           groupId={openGroupId}
           initialScreen={openGroupInitialScreen}
           onEnableReplies={startEnableReplies}
@@ -3466,6 +3490,7 @@ export function MainScreen({
           {searchActive && renderSearchBar('Search messages…')}
           <ChannelView
             key={openChannel.id}
+            listKeyFor={listKeyFor}
             onBack={closeOpenChannelView}
             channel={openChannel}
             onEnableReplies={startEnableReplies}
