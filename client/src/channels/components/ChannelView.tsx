@@ -30,7 +30,7 @@ import {encodeInlineVoice} from '../../feed/voice';
 import {PictureComposer} from '../../feed/components/PictureComposer';
 import {extractInlinePictures} from '../../feed/picture';
 import {DEFAULT_PICTURE_RULES, type PictureRules} from '../../feed/pictureRules';
-import {ChannelEditorModal, type ChannelEditorEmbed} from './ChannelEditorModal';
+import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {promotedFeedId} from '../promote';
 import {type NostrEventSummary} from '../../ui/NostrLinkPreview';
 import {decodeNameHeader} from '../../profile/displayName';
@@ -49,6 +49,7 @@ import {
   savedEmbedIsPrivate,
   toSavedEmbedRow,
   type SavedEmbed,
+  type SavedEmbedRow,
 } from '../savedEmbeds';
 import {ChannelComposer, SpaceHeader, SpaceBackButton, StatusPill, npubFor} from './primitives';
 import {BroadcastCard} from './BroadcastCard';
@@ -138,6 +139,8 @@ export interface ChannelViewProps {
   picturesSpentBytes?: number;
   /** Persists the in-progress broadcast so an unsent draft is restored on reopen (No.7). */
   draftStore?: DraftStoreApi;
+  /** Open the unified Drafts list from the expanded editor's byline. */
+  onOpenDrafts?: () => void;
   /** Scroll-back pagination: fetch older broadcasts (fires near the bottom/oldest end of the list). */
   onLoadOlder?: () => void;
   /**
@@ -192,6 +195,7 @@ export function ChannelView({
   pictureRules,
   picturesSpentBytes,
   draftStore,
+  onOpenDrafts,
   onLoadOlder,
   listKeyFor,
 }: ChannelViewProps): React.JSX.Element {
@@ -208,6 +212,10 @@ export function ChannelView({
 
   // In-progress broadcast autosave (No.7): an unsent draft persists per channel and is restored on
   // reopen. The slot holds only the NEW broadcast — never an edit-in-progress (gated on !editingId).
+  // Phase 4: the full editor (ComposerScreen, below) now self-persists into this SAME location's
+  // slot via its own `draftStore`/`draftLocation` props — `slot` here is only still needed for what
+  // ComposerScreen can't reach: the compact `ChannelComposer`'s own keystrokes (typed without ever
+  // opening the full editor), the load-on-mount hydration, and the send-time clear.
   const draftLoc = useMemo<DraftLocation>(
     () => ({kind: 'channel', channelId: channel.id, channelType: 'public', channelName: channel.name}),
     [channel.id, channel.name],
@@ -230,7 +238,7 @@ export function ChannelView({
   // The same saved posts, shaped for the full editor's embed picker (No.8). One shared row builder
   // (toSavedEmbedRow) handles every embed kind — post, public channel post, space, event, private-space
   // post, and draft — so a new kind is surfaced here and in every other composer at once.
-  const editorEmbeds: ChannelEditorEmbed[] = useMemo(
+  const editorEmbeds: SavedEmbedRow[] = useMemo(
     () =>
       savedEmbeds.map(item => {
         const selfContained =
@@ -745,21 +753,34 @@ export function ChannelView({
         </View>
       </Modal>
 
-      {/* §2: the `+` → Expand action opens the full WYSIWYG editor over the same draft. */}
+      {/* §2: the `+` → Expand action opens the full Post Editor v2 engine, message-mode, over the
+          same draft — the same rich body/Aa-blocks/insert-bar/byline the feed uses, minus title/
+          tags/label/CW/Details (a broadcast stays a broadcast; see ComposerScreen's messageMode doc).
+          Phase 4: `draftStore`/`draftLocation` make the editor itself the DraftStore participant
+          (autosave, long-press "Saved ✓", delete-on-send all self-run, keyed by the SAME stable
+          `inProgressDraftId` the compact `ChannelComposer` below already writes to via `slot`) — both
+          composers converge on one row. Withheld while editing an EXISTING broadcast (`editingId`):
+          the slot is for the next NEW broadcast only, never an edit-in-progress (matches the compact
+          composer's own `if (!editingId)` guard on `slot.persist` below). */}
       {canPost && (
-        <ChannelEditorModal
+        <ComposerScreen
           visible={editorOpen}
           onClose={() => setEditorOpen(false)}
-          title={editingId ? 'Edit broadcast' : channel.name}
-          editing={!!editingId}
+          messageMode
+          headerTitle={editingId ? 'Edit broadcast' : channel.name}
+          submitLabel={editingId ? 'Save' : 'Send'}
           value={draft}
           allowVoice={allowVoice}
           pictureRules={pictureRules}
-          picturesSpentBytes={picturesSpentBytes}
-          onChangeDraft={v => { setDraft(v); if (!editingId) slot.persist(v); }}
+          pictureSpentBytes={picturesSpentBytes}
+          onChangeDraft={v => setDraft(v)}
           onSubmit={sendText}
-          savedEmbeds={editorEmbeds}
-          onRemoveEmbed={handleRemoveEmbed}
+          savedEmbedTokens={editorEmbeds}
+          onRemoveSavedToken={handleRemoveEmbed}
+          space={{name: channel.name, gradient: channel.gradient, shape: isOpen ? 'octagon' : 'square'}}
+          onOpenDrafts={onOpenDrafts}
+          draftStore={editingId ? undefined : draftStore}
+          draftLocation={editingId ? undefined : draftLoc}
         />
       )}
     </View>

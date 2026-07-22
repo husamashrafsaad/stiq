@@ -45,6 +45,14 @@ export interface DraftsScreenProps {
   onDuplicate?: (draft: Draft) => void;
   /** Save this draft to the embed picker as a self-contained `stiq:draft:` token (share it as an embed). */
   onSaveEmbed?: (draft: Draft) => void;
+  /** Owner's pending draft-access request count (Phase 5§F), keyed by the draft's stable `shareId` —
+   *  drives the "Manage access (N pending)" menu label. Sync (the runtime derives it off already-
+   *  cached local state, no relay round-trip) — matches the presentational, callback-only shape this
+   *  component keeps everywhere else (no direct runtime access). */
+  onGetPendingAccessCount?: (shareId: string) => number;
+  /** Open the owner's "Manage access" queue for this draft — offered only once `draft.shareId` is
+   *  set, i.e. the draft has actually been shared at least once (`onSaveEmbed` mints it). */
+  onManageAccess?: (draft: Draft) => void;
 }
 
 const FILTERS: {key: Filter; label: string}[] = [
@@ -74,6 +82,8 @@ export function DraftsScreen({
   onDelete,
   onDuplicate,
   onSaveEmbed,
+  onGetPendingAccessCount,
+  onManageAccess,
 }: DraftsScreenProps): React.JSX.Element {
   const labels = useMemo(() => normalizeLabels(labelsProp) ?? DEFAULT_LABELS, [labelsProp]);
   // Local, optimistic copy so delete can animate + be undone before it commits to the store.
@@ -131,7 +141,9 @@ export function DraftsScreen({
   const now = Date.now();
   const filtered = items.filter(d => {
     if (filter === 'all') return true;
-    if (filter === 'channel') return d.location?.kind === 'channel';
+    // A comment draft belongs to a conversation, not the feed — group it with the other
+    // "somewhere other than the feed" drafts rather than stranding it under the note/article modes.
+    if (filter === 'channel') return d.location?.kind === 'channel' || d.location?.kind === 'comment';
     return modeOf(d.title) === filter;
   });
   const groups: {bucket: Bucket; rows: Draft[]}[] = (['Today', 'This week', 'Older'] as Bucket[])
@@ -226,7 +238,16 @@ export function DraftsScreen({
                   <Text style={s.sheetItemText}>Save to embed</Text>
                 </Press>
               )}
+              {/* Only once this draft has actually been shared (has a shareId) — Phase 5§F. */}
+              {sheetFor?.shareId && onManageAccess && (
+                <Press variant="row" style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onManageAccess(d); }}>
+                  <Text style={s.sheetItemText}>
+                    Manage access ({onGetPendingAccessCount?.(sheetFor.shareId) ?? 0} pending)
+                  </Text>
+                </Press>
+              )}
               <Press variant="row" style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) deleteDraft(d); }}>
+
                 <Text style={[s.sheetItemText, s.sheetDanger]}>Delete draft</Text>
               </Press>
               <Press style={[s.sheetItem, s.sheetCancel]} onPress={() => setSheetFor(null)}>
@@ -259,16 +280,25 @@ function DraftCard({
   const status = draftStatus(kind, chars, words, draft.label ?? null, limits);
   const meta = draft.label ? labelMetaFor(draft.label, labels) : null;
   const channel = draft.location?.kind === 'channel' ? draft.location : null;
+  // A comment draft carries its ROOT POST, not a channel — same chip treatment, seeded on the root
+  // so the swatch is stable per thread, with the eyebrow saying what it actually is.
+  const comment = draft.location?.kind === 'comment' ? draft.location : null;
   const count = kind === 'article' ? `${words.toLocaleString()} words` : `${chars} chars`;
 
   return (
     <Press variant="row" style={s.card} onPress={onPress}>
       <View style={s.cardTopRow}>
-        <Text style={s.cardEyebrow}>{kind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
+        <Text style={s.cardEyebrow}>{comment ? 'COMMENT' : kind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
         {channel && (
           <View style={s.cardChannel}>
             <GradientAvatar seed={channel.channelId} size={14} />
             <Text style={s.cardChannelName} numberOfLines={1}>{channel.channelName}</Text>
+          </View>
+        )}
+        {comment && (
+          <View style={s.cardChannel}>
+            <GradientAvatar seed={comment.rootId} size={14} />
+            <Text style={s.cardChannelName} numberOfLines={1}>{comment.rootLabel}</Text>
           </View>
         )}
         {meta && (

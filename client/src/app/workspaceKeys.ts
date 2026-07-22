@@ -108,6 +108,13 @@ export const pictureSpendKey = (slotId: string): string => `stiq.pictures.spend.
  *  re-sign — per ACCOUNT: the body is sensitive and belongs to one npub, so it rides an encrypted
  *  slot-scoped key exactly like the outbox (never a global/plaintext key). */
 export const pendingComposeKey = (slotId: string): string => `stiq.pending.compose.slot.${slotId}`;
+/** Draft-access requests THIS OWNER has silently denied (Phase 5§D) — per ACCOUNT (a
+ *  `DraftAccessRequest` is addressed to one npub's owner-key, and denying it publishes no relay-side
+ *  signal, so nothing else would ever stop the same request from re-appearing). Keyed
+ *  `${draftId}:${requesterPubkey}` → the denied request's `at`; a strictly newer re-request
+ *  re-surfaces in `getDraftAccessQueue` (see feed/draftAccess.ts). */
+export const draftAccessDeniedKey = (slotId?: string): string =>
+  slotId ? `stiq.draftaccess.denied.slot.${slotId}` : 'stiq.draftaccess.denied';
 
 // ── Event-store keys — now per-(CID, SLOT) for COMPLETE per-account isolation (finding #4). The
 //    encrypted event-cache DB used to be namespaced by community id ONLY and SHARED across the

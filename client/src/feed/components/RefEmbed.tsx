@@ -43,6 +43,13 @@ export interface RefEmbedView {
    * thing, since the npub can't be forged to match.
    */
   owner?: string;
+  /**
+   * Render variant. `'identityForward'` (Phase 6, draft cards with a KNOWN author) leads with
+   * `[GradientAvatar] · {name} · Draft` at the TOP, then title/excerpt below — instead of the
+   * generic eyebrow-first / author-last layout every other embed kind (and an author-less draft)
+   * uses. Omitted (undefined) ⇒ the existing generic layout.
+   */
+  variant?: 'identityForward';
 }
 
 function shortNpub(pubkey: string): string {
@@ -164,20 +171,37 @@ export function embedFromMsgRef(ref: MsgRef): RefEmbedView {
 }
 
 /**
- * Map a decoded `stiq:draft:…` token (an unpublished piece of writing) into the embed's display
- * fields — FULLY OFFLINE. Tapping it opens the full read view; the card shows the title/excerpt and,
- * when carried, the author. A draft is not a post: there is no "where" (it lives in no space).
+ * Map a decoded `stiq:draft:…` token into the embed's display fields — FULLY OFFLINE. A v2 pointer
+ * shows its title/excerpt teaser and, when carried, the author (tapping opens the reader, which
+ * resolves access state — request/pending/approved — and only THEN shows the full body). A legacy
+ * v1 token (the retired self-contained format) shows an explicit "no longer available" card instead
+ * of attempting to render stale content. A draft is not a post: there is no "where" (it lives in no
+ * space).
+ *
+ * Phase 6: a draft with a KNOWN author gets the `'identityForward'` variant — the card leads with
+ * the author's identity rather than burying it in the bottom "by" row, since a shared draft reads
+ * as "someone's writing", not a generic reference. An author-LESS draft (the token carried no `p`)
+ * has no identity to lead with, so it keeps the generic layout with its existing "Read draft" hint.
  */
-export function embedFromDraftRef(ref: DraftRef): RefEmbedView {
+export function embedFromDraftRef(ref: DraftRef | 'legacy'): RefEmbedView {
+  if (ref === 'legacy') {
+    return {
+      kind: 'Draft',
+      title: 'No longer available',
+      snip: 'This shared draft uses an old format that is no longer supported.',
+      name: 'Draft',
+    };
+  }
+  const hasIdentity = !!ref.author;
   const author = ref.authorName?.trim() || (ref.author ? shortNpub(ref.author) : '');
-  const excerpt = truncate(ref.body, 90);
   return {
     kind: 'Draft',
-    title: ref.title || excerpt || 'Untitled draft',
-    snip: ref.title ? truncate(ref.body, 140) || undefined : undefined,
+    title: ref.title || ref.excerpt || 'Untitled draft',
+    snip: ref.title ? truncate(ref.excerpt, 140) || undefined : undefined,
     name: author || 'Read draft',
     gradient: ref.authorGradient,
     seed: ref.author || ref.title || 'draft',
+    variant: hasIdentity ? 'identityForward' : undefined,
   };
 }
 
@@ -214,6 +238,27 @@ export interface RefEmbedProps {
 }
 
 export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
+  // Phase 6: an identified draft leads with the author's identity instead of the generic
+  // eyebrow-first / author-last layout every other embed kind uses (see RefEmbedView.variant doc +
+  // embedFromDraftRef). Every other kind — and an author-less draft — falls through to the
+  // untouched generic branch below.
+  if (view.variant === 'identityForward') {
+    return (
+      <Press
+        variant="row"
+        style={s.embed}
+        pressedStyle={s.embedPressed}
+        onPress={onPress}>
+        <View style={s.identityTop}>
+          <GradientAvatar gradient={view.gradient} seed={view.seed ?? view.name} size={20} shape={view.shape} />
+          <Text style={s.identityName} numberOfLines={1}>{view.name}</Text>
+          <Text style={s.identityDot}>{' · Draft'}</Text>
+        </View>
+        <Text style={[s.title, paragraphAlign(view.title)]} numberOfLines={2}>{view.title}</Text>
+        {view.snip ? <Text style={[s.snip, paragraphAlign(view.snip)]} numberOfLines={2}>{view.snip}</Text> : null}
+      </Press>
+    );
+  }
   return (
     <Press
       variant="row"
@@ -269,4 +314,9 @@ const s = StyleSheet.create({
   snip: {fontSize: 13, lineHeight: 19.5, color: colors.textSecondary, marginTop: 3, fontWeight: '400'},
   by: {flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 9},
   byName: {fontSize: 11.5, color: colors.textMuted, flexShrink: 1, fontWeight: '400'},
+  // Identity-forward layout (Phase 6, `variant: 'identityForward'`) — avatar · name · "· Draft" AT
+  // THE TOP, replacing the generic eyebrow/where row for this variant only.
+  identityTop: {flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 8},
+  identityName: {fontSize: 13, fontWeight: '600', color: colors.textPrimary, flexShrink: 1},
+  identityDot: {fontSize: 12, color: colors.textMuted},
 });

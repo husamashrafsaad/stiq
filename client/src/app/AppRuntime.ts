@@ -332,6 +332,29 @@ import {
   type MyJoinRequest,
   type SpaceInvitesDoc,
 } from '../channels/membership';
+import {
+  encodeDraftAccessPayload,
+  parseDraftAccessPayload,
+  buildDraftAccessRequestTags,
+  latestDraftAccessRequests,
+  KIND_DRAFT_ACCESS,
+  draftAccessDTag,
+  encodeDraftAccessDoc,
+  parseDraftAccessDoc,
+  foldDraftAccess,
+  draftDeliveryDTag,
+  buildDraftDeliveryTags,
+  encodeDraftDeliverySnapshot,
+  parseDraftDeliverySnapshot,
+  loadDeniedDraftAccess,
+  saveDeniedDraftAccess,
+  DRAFT_DELIVERY_TOMBSTONE,
+  DRAFT_DELIVERY_D_PREFIX,
+  type DraftAccessRequestPayload,
+  type DraftAccessDoc,
+  type DraftGrant,
+  type DraftDeliverySnapshot,
+} from '../feed/draftAccess';
 import {encodeSpaceEmbed} from '../channels/spaceEmbed';
 import {
   loadEncryptedSpaces,
@@ -460,7 +483,7 @@ import {
   parseRankingEvent,
   type RankingConfig,
 } from '../feed/sort';
-import {buildThread, partitionThread, type CommentNode} from '../feed/thread';
+import {buildThread, partitionThread, countComments, type CommentNode} from '../feed/thread';
 import {
   buildRemoveReport,
   buildRestore,
@@ -503,6 +526,7 @@ import {
   dmMuteId,
   chMuteId,
   allCommentsMuteId,
+  draftMuteId,
   type NotifItem,
 } from '../notifications/notifications';
 import {setLogPagePrefsSlot, ensureLogPagePrefsLoaded} from './logPagePrefs';
@@ -809,6 +833,8 @@ export interface AppSnapshot {
   postRules: PostRules;
   /** Organizer posting guidelines (composer rules banner + covenant sheet); null when unset. */
   postingGuidelines: PostingGuidelines | null;
+  /** The active community's display name (EnrolledCommunity.name), for the composer byline; null when unset/unenrolled. */
+  communityName: string | null;
   /** Organizer-defined moderation reason buckets (removal picker + mod-log flair). */
   reasons: ReasonsConfig;
   /** Organizer-tuned "Rising" ranking parameters (half-life + score weight). */
@@ -854,6 +880,21 @@ export interface AppSnapshot {
      *  announcement/guide/featured memos key on instead of `feed`, which never moves for a
      *  config-only write. Optional for the same static-fallback reason as `thread`. */
     config?: number;
+    /**
+     * Bumps on anything a draft's access state is derived from: a `DraftAccessRequest`, a
+     * `DraftDelivery`, or the owner's `draft-access:<id>` AppData doc — plus the two counters that
+     * move with NO relay-visible event (a silent deny, and a delivery decrypt that resolves after
+     * `ver` was already read).
+     *
+     * Load-bearing for `EmbedReader`: the reader's access check must re-run when an approval lands
+     * while the reader is ALREADY OPEN, or a requester sits on "Requested · waiting for the owner"
+     * until they back out and re-enter. Before this existed the re-check happened only incidentally
+     * — App.tsx passes the draft callbacks as inline arrows, so their identity changed every render
+     * and the effect re-fired as a side effect of that. Wrapping those callbacks in `useCallback`
+     * (an ordinary perf change) would have silently killed the live unlock. This makes the signal
+     * explicit. Optional for the same static-fallback reason as `thread`.
+     */
+    draftAccess?: number;
   };
   /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
   notifUnreadCount: number;
@@ -1555,6 +1596,50 @@ export class AppRuntime {
   /** Group ids whose 39000/39001/39002 preview fetch was already requested this session. */
   private readonly _previewFetched = new Set<string>();
   /**
+   * Draft access control (Phase 5§D, feed/draftAccess.ts) — mirrors the join-request caches above,
+   * but simpler in one respect: a `DraftAccessRequest` has no relay-side authoritative pending list
+   * to diverge from (contrast the 39004 pending set a join request's local `myJoinRequests` record
+   * has to survive a silent decline against), so "pending" is read straight off the durable local
+   * copy of the requester's own request event (see `draftAccessOwnerFor`) rather than needing its
+   * own separate persisted map.
+   */
+  /** Decrypted `DraftDelivery` snapshots, keyed by draftId and tagged with the source event id, so a
+   *  newer (or revoke-tombstoned) delivery is never served from a stale decrypt. */
+  private readonly _draftDeliveryCache = new Map<
+    string,
+    {eventId: string; snapshot: DraftDeliverySnapshot | null}
+  >();
+  /**
+   * Bumped whenever {@link getMyDraftDelivery} finishes a FRESH decrypt (a cache miss it just
+   * filled) — folded into `deriveNotifications()`'s cache key (Phase 5§G's draft-access-granted
+   * block). The decrypt is genuinely async (NIP-44) and finishes strictly after the DraftDelivery
+   * event itself already bumped `storeVersionOf`, so without this counter a derive that ran while
+   * the decrypt was still in flight would cache the row-less pass forever — nothing else would ever
+   * signal that new (decrypted) information became available.
+   */
+  private _draftDeliveryDecryptVersion = 0;
+  /** Decrypted `DraftAccessRequest` notes for MY OWN queue (owner side), keyed by request event id. */
+  private readonly _draftAccessNoteCache = new Map<string, DraftAccessRequestPayload | null>();
+  /** Request event ids currently being unsealed, so the async decrypt kicks once per event. */
+  private readonly _draftAccessNoteInflight = new Set<string>();
+  /**
+   * Draft-access requests I (as owner) have silently denied — {@link denyDraftAccess} publishes
+   * nothing at all, so this local, per-slot record is the ONLY thing stopping the same request from
+   * re-appearing in {@link getDraftAccessQueue} forever. Keyed `${draftId}:${requesterPubkey}` → the
+   * denied request's `at`. Loaded in loadWorkspaceState; persisted per identity slot.
+   */
+  private _draftAccessDenied: Record<string, number> = {};
+  /**
+   * Bumped whenever {@link denyDraftAccess} records a genuinely new (or strictly-newer) denial.
+   * `deriveNotifications()`'s owner-side draft-access-request block folds this into its cache key
+   * (Phase 5§G): a silent deny publishes NOTHING (by design — see denyDraftAccess's doc), so unlike
+   * every other source feeding that cache there is no relay-visible event to bump `storeVersionOf`
+   * for. Without this counter, denying a request from the (concurrently-built) Manage-access UI
+   * would leave the just-denied row stuck in the notification center until some UNRELATED event
+   * happened to invalidate the cache.
+   */
+  private _draftAccessDenyVersion = 0;
+  /**
    * Channel coordinates whose view is CURRENTLY on screen and therefore holds a scoped kind-1311
    * subscription (config's SCOPED_CHANNEL_SYNC). Deliberately NOT persisted and not a membership
    * list — unlike {@link joinedGroups} this is pure view state, so it is rebuilt from scratch each
@@ -1710,7 +1795,10 @@ export class AppRuntime {
    * Posts rows) + myPubkey (a community/identity switch invalidates it) + the `this.inbox` ARRAY
    * IDENTITY — DMs decrypt asynchronously into a rebuilt inbox array with NO store-version bump
    * (the gift-wrap events landed long before their plaintext), so without this key a list cached
-   * mid-decrypt would never grow its DM rows.
+   * mid-decrypt would never grow its DM rows. + _draftAccessDenyVersion (Phase 5§G — a silent deny
+   * has no relay-visible event to bump `ver` for; see its field doc) + _draftDeliveryDecryptVersion
+   * (Phase 5§G — a DraftDelivery's async decrypt resolves strictly after `ver` already bumped for
+   * the event's own arrival; see its field doc).
    */
   private _notifCache:
     | {
@@ -1719,6 +1807,8 @@ export class AppRuntime {
         prefsVersion: number;
         readVersion: number;
         mutedVersion: number;
+        draftDenyVersion: number;
+        draftDeliveryVersion: number;
         inbox: readonly Conversation[];
         myPubkey: string | undefined;
         items: NotifItem[];
@@ -2015,6 +2105,19 @@ export class AppRuntime {
     Kind.Comment,
     Kind.Report,
     Kind.MuteList,
+  ];
+
+  /**
+   * Everything a draft's access state is derived from (Phase 5§D) — the scoped signal behind
+   * `AppSnapshot.storeVersions.draftAccess`. `AppData` is in here because the owner's grant/revoke
+   * doc (`draft-access:<draftId>`) rides kind-30078; that makes this counter move on unrelated
+   * AppData writes too, which is the correct direction to err (a redundant re-check costs one cheap
+   * derive; a MISSED one leaves an approved reader staring at the teaser).
+   */
+  private static readonly DRAFT_ACCESS_VIEW_KINDS: readonly number[] = [
+    Kind.DraftAccessRequest,
+    Kind.DraftDelivery,
+    Kind.AppData,
   ];
 
   /**
@@ -2589,6 +2692,9 @@ export class AppRuntime {
       // Which (space, member) pairs this admin device has already keyed (30079) — the dedupe
       // behind the member-arrival key backfill, persisted so cold starts don't re-deliver.
       loadDeliveredSpaceKeys(slotId).then(m => { this._deliveredKeyTo = new Map(Object.entries(m)); }),
+      // Draft-access requests I've silently denied (Phase 5§D) — same per-slot siloing; see
+      // denyDraftAccess/getDraftAccessQueue.
+      loadDeniedDraftAccess(slotId).then(m => { this._draftAccessDenied = m; }),
       // Hydrate the LOCAL "spaces I treat as encrypted" set so isEncryptedSpace() is synchronous and
       // outgoingSeal is fail-closed from the first render — independent of the relay's 39000.
       loadEncryptedSpaces(slotId),
@@ -5361,6 +5467,7 @@ export class AppRuntime {
       labels: this.labels,
       postRules: this.postRules,
       postingGuidelines: this.postingGuidelines,
+      communityName: this.activeCommunity?.name ?? null,
       reasons: this.reasons,
       ranking: this.ranking,
       allowVoice: this.enrolled && this.cachedLimits()?.allowVoice === true,
@@ -5377,6 +5484,10 @@ export class AppRuntime {
         identity: this._identityVersion,
         thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
         config: this.storeVersionOf(AppRuntime.CONFIG_VIEW_KINDS) ?? 0,
+        draftAccess:
+          (this.storeVersionOf(AppRuntime.DRAFT_ACCESS_VIEW_KINDS) ?? 0) +
+          this._draftAccessDenyVersion +
+          this._draftDeliveryDecryptVersion,
       },
       notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
       syncing: this.relaySyncing(),
@@ -5417,6 +5528,7 @@ export class AppRuntime {
       labels: this.labels,
       postRules: this.postRules,
       postingGuidelines: this.postingGuidelines,
+      communityName: this.activeCommunity?.name ?? null,
       reasons: this.reasons,
       ranking: this.ranking,
       allowVoice: false,
@@ -5436,6 +5548,10 @@ export class AppRuntime {
         identity: this._identityVersion,
         thread: (this.storeVersionOf(AppRuntime.THREAD_VIEW_KINDS) ?? 0) + this._mutedVersion,
         config: this.storeVersionOf(AppRuntime.CONFIG_VIEW_KINDS) ?? 0,
+        draftAccess:
+          (this.storeVersionOf(AppRuntime.DRAFT_ACCESS_VIEW_KINDS) ?? 0) +
+          this._draftAccessDenyVersion +
+          this._draftDeliveryDecryptVersion,
       },
       // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
       // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.
@@ -5842,11 +5958,22 @@ export class AppRuntime {
       // off the derivation does not read 10009 at all, and widening the key would invalidate this
       // cache on every Follow for no change in output.
       ...(SCOPED_CHANNEL_SYNC ? [Kind.ChannelSubscriptions] : []),
+      // Draft-access source (Phase 5§G): DraftAccessRequest (owner-side queue) + DraftDelivery
+      // (requester-side "granted") events, plus Kind.AppData (grant/revoke docs — the SAME broad
+      // bucket other AppData-keyed caches in this file already fold in, e.g. line ~8611; a draft's
+      // access-list doc is just one more AppData subtype riding it).
+      Kind.DraftAccessRequest, Kind.DraftDelivery, Kind.AppData,
     ]);
     const identityVersion = this._identityVersion;
     const prefsVersion = this._prefsVersion;
     const readVersion = this._readVersion;
     const mutedVersion = this._mutedVersion;
+    // Phase 5§G: a silent deny never touches the store (no relay-visible event), so it needs its own
+    // version signal — see _draftAccessDenyVersion's doc.
+    const draftDenyVersion = this._draftAccessDenyVersion;
+    // Phase 5§G: a DraftDelivery's decrypt finishes strictly AFTER the event itself already bumped
+    // `ver` — see _draftDeliveryDecryptVersion's doc.
+    const draftDeliveryVersion = this._draftDeliveryDecryptVersion;
     const c = this._notifCache;
     if (
       ver !== undefined &&
@@ -5856,6 +5983,8 @@ export class AppRuntime {
       c.prefsVersion === prefsVersion &&
       c.readVersion === readVersion &&
       c.mutedVersion === mutedVersion &&
+      c.draftDenyVersion === draftDenyVersion &&
+      c.draftDeliveryVersion === draftDeliveryVersion &&
       c.inbox === this.inbox &&
       c.myPubkey === this.myPubkey
     ) {
@@ -6072,12 +6201,117 @@ export class AppRuntime {
       }
     }
 
+    // Draft access requests — OWNER side (Phase 5§G). Someone asked to view one of MY shared drafts
+    // and I haven't granted or (silently) denied them yet. Mirrors the join-request block just above
+    // in spirit — a pending ask routed to a "manage" surface — but collapses to ONE actionable row
+    // PER DRAFT rather than one row per request: a "Manage access" screen shows the WHOLE queue for
+    // that draft at once (mirrors group_requests routing to a single Manage page), so one notification
+    // is enough to say "there's something to review here", closer to the channel-broadcast block's
+    // "latest per source" collapse than the join-request block's "one row per request". Scanning
+    // DraftAccessRequest events addressed to me (`p == me`) directly — rather than cross-referencing
+    // AppRuntime's own draft list — is deliberate: `getDraftAccessQueue` itself needs no such
+    // cross-reference (a request is "mine to decide" purely by virtue of naming ME as the `p` tag),
+    // and AppRuntime has no SYNCHRONOUS view of the (async, SecureStorage-backed) DraftStore for
+    // deriveNotifications to read here. One consequence: this row cannot show the draft's title
+    // (not carried on the request event, and not available without an async draft-store read) — the
+    // Manage-access screen the tap opens resolves that once the local draft is looked up there.
+    if (this.myPubkey) {
+      const me = this.myPubkey;
+      const pendingDraftIds = new Set<string>();
+      for (const ev of this.deps.store.query({kinds: [Kind.DraftAccessRequest]})) {
+        if (!ev.tags.some(t => t[0] === 'p' && t[1] === me)) continue;
+        const draftId = ev.tags.find(t => t[0] === 'd')?.[1];
+        if (draftId) pendingDraftIds.add(draftId);
+      }
+      for (const draftId of pendingDraftIds) {
+        if (isSourceMutedSync(draftMuteId(draftId))) continue; // a future Manage-access mute toggle
+        // getDraftAccessQueue already excludes requesters I've already granted (getDraftAccessGranted
+        // instead) or silently denied (_draftAccessDenied) — every entry here is genuinely pending.
+        const queue = this.getDraftAccessQueue(draftId);
+        if (queue.length === 0) continue;
+        const latest = queue[0]!; // sorted desc by `at` — the most recently asking requester
+        // Gated on the dedicated `drafts` category. This first shipped borrowing the group-channel
+        // descriptor as the closest existing analog, which meant silencing draft requests also
+        // silenced group-join requests — one switch could not express "join requests yes, draft
+        // chatter no". See NotificationPrefs.drafts.
+        const desc: NotifDescriptor = {kind: 'draft', event: 'request'};
+        if (!isNotifAllowed(prefs, desc)) continue;
+        const others = queue.length - 1;
+        items.push({
+          id: latest.reqId,
+          ts: latest.at,
+          kind: 'draft',
+          target: {kind: 'draft_requests', draftId},
+          read: isNotifRead(latest.reqId, latest.at),
+          actor: latest.name || 'Someone',
+          action:
+            others > 0
+              ? `and ${others} other${others === 1 ? '' : 's'} requested access to your draft`
+              : 'requested access to your draft',
+          avatar: {
+            shape: 'circle',
+            seed: nip19.npubEncode(latest.pubkey),
+            gradient: this.gradientFor(latest.pubkey),
+          },
+        });
+      }
+    }
+
+    // Draft access GRANTED — REQUESTER side (Phase 5§G). Genuinely new ground: a group-join approval
+    // notifies nobody at all (the requester only discovers it by polling membership state) — this is
+    // the first "your request was approved" notification in the app. Derived by noticing a
+    // DraftDelivery addressed to me whose CURRENT latest event (by created_at, per draftId) decrypts
+    // to a real snapshot — a revoke's tombstone (or a not-yet-approved/undecryptable delivery) yields
+    // no row, so a silent denial and a silent revoke both stay exactly that: silent. The decrypt
+    // reuses the SAME _draftDeliveryCache getMyDraftDelivery populates (never a second, divergent
+    // decrypt path) — an uncached delivery kicks getMyDraftDelivery in the background (which caches +
+    // emits on completion) and is skipped THIS pass, picked up on the re-derive right after.
+    if (this.myPubkey) {
+      const me = this.myPubkey;
+      const latestDeliveryByDraft = new Map<string, Event>();
+      for (const ev of this.deps.store.query({kinds: [Kind.DraftDelivery]})) {
+        if (!ev.tags.some(t => t[0] === 'p' && t[1] === me)) continue;
+        const draftId = this.draftIdFromDeliveryTag(ev, me);
+        if (!draftId) continue;
+        const prev = latestDeliveryByDraft.get(draftId);
+        if (!prev || ev.created_at > prev.created_at) latestDeliveryByDraft.set(draftId, ev);
+      }
+      for (const [draftId, ev] of latestDeliveryByDraft) {
+        const cached = this._draftDeliveryCache.get(draftId);
+        if (!cached || cached.eventId !== ev.id) {
+          void this.getMyDraftDelivery(draftId, ev.pubkey); // fire-and-forget: caches + emits when done
+          continue;
+        }
+        if (!cached.snapshot) continue; // tombstone (revoked) or corrupt — nothing to notify about
+        if (isSourceMutedSync(dmMuteId(ev.pubkey))) continue; // honor a DM mute of the owner too
+        // Gated on the dedicated `drafts` category — same switch as the request block above, since
+        // the two are halves of one conversation. Previously this borrowed the DM descriptor (a
+        // DraftDelivery is mechanically DM-shaped: a private seal riding `#p == me`), which meant
+        // turning off draft approvals also turned off DMs. The explicit DM-mute check on the line
+        // above is kept: muting the OWNER as a person still suppresses their approval.
+        const desc: NotifDescriptor = {kind: 'draft', event: 'granted'};
+        if (!isNotifAllowed(prefs, desc)) continue;
+        items.push({
+          id: ev.id,
+          ts: ev.created_at,
+          kind: 'draft',
+          target: {kind: 'draft_reader', draftId, ownerPubkey: ev.pubkey},
+          read: isNotifRead(ev.id, ev.created_at),
+          actor: this.displayNames.nameFor(ev.pubkey) || 'Someone',
+          action: 'approved your request to read',
+          targetText: cached.snapshot.ti ? quoted(cached.snapshot.ti) : undefined,
+          avatar: {shape: 'circle', seed: nip19.npubEncode(ev.pubkey), gradient: this.gradientFor(ev.pubkey)},
+        });
+      }
+    }
+
     items.sort((a, b) => b.ts - a.ts);
     const capped = items.length > 100 ? items.slice(0, 100) : items;
 
     if (ver !== undefined) {
       this._notifCache = {
         ver, identityVersion, prefsVersion, readVersion, mutedVersion,
+        draftDenyVersion, draftDeliveryVersion,
         inbox: this.inbox, myPubkey: this.myPubkey, items: capped,
       };
     }
@@ -8458,6 +8692,409 @@ export class AppRuntime {
     delete this.myJoinRequests[gid];
     void saveMyJoinRequests(this.myJoinRequests, this.activeSlotId);
     this.emit();
+  }
+
+  // ── Draft access control: "a key to enter" (Phase 5§D; see feed/draftAccess.ts's module doc) ──
+  // Every `draftId` below is a Draft's stable `shareId` (feed/drafts.ts) — the id a shared
+  // `stiq:draft:` embed carries — NOT the draft's local, per-device `id`. Modeled 1:1 on the
+  // join-request flow just above (requestToJoin/getJoinRequestQueue/approveJoin/denyJoin/
+  // joinRequestStateFor), reusing the SAME `Identity.sealForPeer`/`openFromPeer` primitive
+  // `sealJoinNoteFor`/`unsealJoinNote` use, rather than inventing a parallel pattern.
+
+  /**
+   * Request access to someone else's shared draft — mirrors {@link requestToJoin}. `note`, when
+   * given, becomes the requester's displayed name for this ask (falling back to my own display
+   * name); `DraftAccessRequestPayload` carries only a name (no free-text note field — see
+   * feed/draftAccess.ts), so there is nothing further to seal.
+   *
+   * Unlike a join request, nothing here needs its own persisted "I asked" bookkeeping the way
+   * {@link requestToJoin} needs `myJoinRequests`: a NIP-29 join request needs one because a silent
+   * decline actively CLEARS the relay's 39004 pending entry, so the requester must remember locally
+   * in order to keep rendering 'pending' after that clear. A `DraftAccessRequest` has no such
+   * relay-side list to diverge from — the request event itself, once durably saved by
+   * `publishOptimistic`, IS the record {@link getDraftAccessState} and {@link getDraftAccessQueue}
+   * both read "pending" off.
+   */
+  async requestDraftAccess(draftId: string, ownerPubkey: string, note?: string): Promise<void> {
+    if (!this.identity) return;
+    const name = note?.trim() || this.displayNames.getMyName() || undefined;
+    const content = await this.identity.sealForPeer(ownerPubkey, encodeDraftAccessPayload({n: name}));
+    const event = await this.identity.sign({
+      kind: Kind.DraftAccessRequest,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: buildDraftAccessRequestTags(draftId, ownerPubkey),
+      content,
+    });
+    await this.publishOptimistic(event);
+    this.emit();
+  }
+
+  /**
+   * The owner's pending-request queue for one of THEIR OWN shared drafts — mirrors
+   * {@link getJoinRequestQueue}: joins the raw `DraftAccessRequest` events addressed to me against
+   * whichever of my own doc's actions (grant OR revoke) most recently touched that pubkey, plus my
+   * local silent-deny record (see `denyDraftAccess`'s doc). A request drops out of the pending queue
+   * once I've acted on it EITHER way — approved (they belong in {@link getDraftAccessGranted}
+   * instead) or revoked (they belong in neither list — "revoked", not "asking") — unless a STRICTLY
+   * NEWER request arrives after that action, which re-opens the question and surfaces them again.
+   */
+  getDraftAccessQueue(draftId: string): {
+    pubkey: string;
+    /** The raw request event id — a stable id a "Manage access" UI can key read state on. */
+    reqId: string;
+    at: number;
+    name?: string;
+  }[] {
+    if (!this.myPubkey) return [];
+    const raw = latestDraftAccessRequests(this.deps.store, draftId, this.myPubkey);
+    if (raw.size === 0) return [];
+    const lastActionAt = this.lastDraftAccessActionAt(this.myPubkey, draftId);
+    const out: {pubkey: string; reqId: string; at: number; name?: string}[] = [];
+    for (const [pk, ev] of raw) {
+      const acted = lastActionAt.get(pk);
+      if (acted !== undefined && acted >= ev.created_at) continue; // already granted or revoked since
+      const deniedAt = this._draftAccessDenied[`${draftId}:${pk}`];
+      if (deniedAt !== undefined && deniedAt >= ev.created_at) continue; // silently declined, not re-surfaced
+      const unsealed = this.unsealDraftAccessNote(ev);
+      out.push({pubkey: pk, reqId: ev.id, at: ev.created_at, name: unsealed?.n ?? this.displayNames.nameFor(pk) ?? undefined});
+    }
+    return out.sort((a, b) => b.at - a.at);
+  }
+
+  /**
+   * The owner's "Approved" list for one of THEIR OWN shared drafts — the folded grant set (latest
+   * grant per pubkey, minus a same-or-later revoke), for a "Manage access" UI's revoke `✕` list
+   * (mirrors `GroupView`'s Members-list revoke treatment, per the plan's Phase 5§F).
+   */
+  getDraftAccessGranted(draftId: string): {pubkey: string; at: number; name?: string}[] {
+    if (!this.myPubkey) return [];
+    return this.foldedDraftAccessGrants(this.myPubkey, draftId)
+      .map(g => ({pubkey: g.p, at: g.at, name: this.displayNames.nameFor(g.p) ?? undefined}))
+      .sort((a, b) => b.at - a.at);
+  }
+
+  /** Per-pubkey timestamp of the most recent action (grant OR revoke, whichever is newer) in MY
+   *  `draft-access:<draftId>` doc — the single signal {@link getDraftAccessQueue} needs to tell "never
+   *  yet decided" apart from "already decided, one way or the other". */
+  private lastDraftAccessActionAt(ownerPubkey: string, draftId: string): Map<string, number> {
+    const out = new Map<string, number>();
+    const found = this.latestDraftAccessDoc(ownerPubkey, draftId);
+    if (!found) return out;
+    for (const g of found.doc.grants) {
+      const cur = out.get(g.p);
+      if (cur === undefined || g.at > cur) out.set(g.p, g.at);
+    }
+    for (const r of found.doc.revokes) {
+      const cur = out.get(r.p);
+      if (cur === undefined || r.at > cur) out.set(r.p, r.at);
+    }
+    return out;
+  }
+
+  /** My seal off a DraftAccessRequest, decrypted once per event id (async; emit() re-renders on
+   *  completion) — mirrors {@link unsealJoinNote}. */
+  private unsealDraftAccessNote(ev: Event): DraftAccessRequestPayload | undefined {
+    const cached = this._draftAccessNoteCache.get(ev.id);
+    if (cached !== undefined) return cached ?? undefined;
+    if (!this.identity) {
+      this._draftAccessNoteCache.set(ev.id, null);
+      return undefined;
+    }
+    if (!this._draftAccessNoteInflight.has(ev.id)) {
+      this._draftAccessNoteInflight.add(ev.id);
+      void this.identity
+        .openFromPeer(ev.pubkey, ev.content)
+        .then(plain => this._draftAccessNoteCache.set(ev.id, parseDraftAccessPayload(plain)))
+        .catch(() => this._draftAccessNoteCache.set(ev.id, null))
+        .finally(() => {
+          this._draftAccessNoteInflight.delete(ev.id);
+          this.emit();
+        });
+    }
+    return undefined;
+  }
+
+  /**
+   * Approve a pending request for one of MY OWN shared drafts — mirrors
+   * {@link approveJoin}/{@link addGroupMember}'s read-modify-publish + deliver shape: (1) add a
+   * grant to my `draft-access:<draftId>` doc (mirrors {@link publishMyInvitesDoc}), (2) build the
+   * CURRENT draft snapshot (from the live `Draft`, so a later edit + re-approve delivers the
+   * update — the locked "edit propagation" decision) and publish it as a `DraftDelivery` sealed
+   * directly to the requester. No-ops if `draftId` doesn't name one of my own current drafts.
+   */
+  async approveDraftAccess(draftId: string, requesterPubkey: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const draft = (await this.drafts.all()).find(d => d.shareId === draftId);
+    if (!draft) return; // not (or no longer) mine — nothing to grant or deliver
+    await this.publishMyDraftAccessDoc(draftId, doc => {
+      const at = Math.floor(Date.now() / 1000);
+      return {
+        grants: [...doc.grants.filter(g => g.p !== requesterPubkey), {p: requesterPubkey, at}],
+        revokes: doc.revokes.filter(r => r.p !== requesterPubkey), // a re-approve supersedes my own old revoke
+      };
+    });
+    const snapshot: DraftDeliverySnapshot = {b: draft.content};
+    if (draft.title) snapshot.ti = draft.title;
+    if (draft.tags.length > 0) snapshot.tg = [...draft.tags];
+    if (draft.label) snapshot.l = draft.label;
+    if (draft.contentWarning) snapshot.cw = draft.contentWarning;
+    await this.publishDraftDelivery(draftId, requesterPubkey, encodeDraftDeliverySnapshot(snapshot));
+  }
+
+  /**
+   * Deny a pending request — mirrors {@link denyJoin}'s silent-decline posture, but even more so:
+   * denyJoin still PUBLISHES a real 9001 that clears the relay's authoritative pending list; a
+   * draft has no such list, so there is NOTHING that would ever tell the relay or the requester a
+   * decision was made. This device only remembers not to keep re-surfacing the same request in
+   * {@link getDraftAccessQueue} (see feed/draftAccess.ts's `loadDeniedDraftAccess` doc) — a
+   * STRICTLY NEWER re-request surfaces again, mirroring the "Not now" invite-dismissal precedent.
+   */
+  async denyDraftAccess(draftId: string, requesterPubkey: string): Promise<void> {
+    const key = `${draftId}:${requesterPubkey}`;
+    const at = Math.floor(Date.now() / 1000);
+    const prev = this._draftAccessDenied[key];
+    if (prev === undefined || at > prev) {
+      this._draftAccessDenied = {...this._draftAccessDenied, [key]: at};
+      await saveDeniedDraftAccess(this._draftAccessDenied, this.activeSlotId);
+      // No relay-visible event resulted from this — bump the dedicated counter
+      // deriveNotifications() folds in, since storeVersionOf alone would never see this change.
+      this._draftAccessDenyVersion++;
+    }
+    this.emit();
+  }
+
+  /**
+   * Revoke a previously-granted draft access — mirrors {@link revokeSpaceInvite}: add a revoke
+   * entry to my `draft-access:<draftId>` doc. FORWARD-ONLY, same posture as a group kick
+   * (`rotateSpaceKey`'s doc comment): this cannot erase a snapshot the requester's client already
+   * decrypted and may have cached — there is no key to rotate the way a live space's does. It also
+   * republishes the `DraftDelivery` slot for this requester with a sealed TOMBSTONE plaintext (see
+   * `DRAFT_DELIVERY_TOMBSTONE` — NIP-44 rejects a truly empty plaintext, so this is the closest
+   * equivalent): since `DraftDelivery` is parameterized-replaceable, any FRESH read of "the latest
+   * delivery for (draftId, requesterPubkey)" — {@link getMyDraftDelivery}, {@link
+   * getDraftAccessState} — now resolves to nothing, which is what makes a revoke observable for
+   * FUTURE checks at all. A requester who already fetched + decrypted the real snapshot before
+   * this ran keeps whatever they already hold; comments they posted while they had access are
+   * likewise not retroactively hidden (Phase 7§B) — forward-secrecy, not retroactive erasure,
+   * exactly the posture already accepted for a group kick.
+   */
+  async revokeDraftAccess(draftId: string, requesterPubkey: string): Promise<void> {
+    await this.publishMyDraftAccessDoc(draftId, doc => ({
+      grants: doc.grants.filter(g => g.p !== requesterPubkey),
+      revokes: [
+        ...doc.revokes.filter(r => r.p !== requesterPubkey),
+        {p: requesterPubkey, at: Math.floor(Date.now() / 1000)},
+      ],
+    }));
+    await this.publishDraftDelivery(draftId, requesterPubkey, DRAFT_DELIVERY_TOMBSTONE);
+  }
+
+  /** Read-modify-publish MY `draft-access:<draftId>` doc — mirrors {@link publishMyInvitesDoc},
+   *  minus the space-epoch sealing (a draft-access doc has no "space" to encrypt under; it is
+   *  plain JSON, exactly the shape the plan specifies). */
+  private async publishMyDraftAccessDoc(
+    draftId: string,
+    mutate: (doc: DraftAccessDoc) => DraftAccessDoc,
+  ): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const found = this.latestDraftAccessDoc(this.myPubkey, draftId);
+    const current: DraftAccessDoc = found?.doc ?? {grants: [], revokes: []};
+    const next = mutate(current);
+    // Strictly-monotonic per-author timestamp (mirrors publishMyInvitesDoc): a grant + a revoke in
+    // the same wall-clock second would otherwise tie on created_at, and a replaceable-latest reader
+    // could keep the OLDER doc.
+    const createdAt = Math.max(Math.floor(Date.now() / 1000), (found?.event.created_at ?? 0) + 1);
+    const event = await this.identity.sign({
+      kind: KIND_DRAFT_ACCESS,
+      created_at: createdAt,
+      tags: [['d', draftAccessDTag(draftId)]],
+      content: encodeDraftAccessDoc(next),
+    });
+    await this.publishOptimistic(event);
+    this.emit();
+  }
+
+  /** The latest `draft-access:<draftId>` doc authored by `ownerPubkey`, or undefined when none is
+   *  cached / none parses. Addressable events aren't guaranteed deduped in the local store, so
+   *  (like {@link getSpaceInvited}/{@link publishMyInvitesDoc}) this picks the highest created_at
+   *  by hand rather than assuming only one copy is ever cached. */
+  private latestDraftAccessDoc(
+    ownerPubkey: string,
+    draftId: string,
+  ): {doc: DraftAccessDoc; event: Event} | undefined {
+    const dTag = draftAccessDTag(draftId);
+    let latest: Event | undefined;
+    for (const ev of this.deps.store.query({kinds: [KIND_DRAFT_ACCESS]})) {
+      if (ev.pubkey !== ownerPubkey) continue;
+      if (!ev.tags.some(t => t[0] === 'd' && t[1] === dTag)) continue;
+      if (!latest || ev.created_at > latest.created_at) latest = ev;
+    }
+    if (!latest) return undefined;
+    const doc = parseDraftAccessDoc(latest.content);
+    return doc ? {doc, event: latest} : undefined;
+  }
+
+  /** The folded (latest-grant-wins-unless-revoked) grant set for one owner's draft — a thin
+   *  single-author wrapper over {@link foldDraftAccess}. */
+  private foldedDraftAccessGrants(ownerPubkey: string, draftId: string): DraftGrant[] {
+    const found = this.latestDraftAccessDoc(ownerPubkey, draftId);
+    if (!found) return [];
+    return foldDraftAccess([{author: ownerPubkey, doc: found.doc}], new Set([ownerPubkey]));
+  }
+
+  /**
+   * The inverse of {@link buildDraftDeliveryTags}/{@link draftDeliveryDTag}: recover `draftId` from
+   * a `DraftDelivery` event's `d` tag, given the event is already known to be addressed to `me` (its
+   * `p` tag). Used by {@link deriveNotifications}'s draft-access-granted block, which discovers
+   * candidate draftIds by scanning ALL DraftDelivery events addressed to me rather than starting
+   * from a known draftId — the direction none of the existing helpers above run. Exact prefix/suffix
+   * match (not a naive split on ':') because both `draftId` and a pubkey are plain hex and could in
+   * principle contain no ':' themselves, but matching the literal wrapping is simplest and safest.
+   */
+  private draftIdFromDeliveryTag(ev: Event, me: string): string | undefined {
+    const d = ev.tags.find(t => t[0] === 'd')?.[1];
+    if (!d || !d.startsWith(DRAFT_DELIVERY_D_PREFIX) || !d.endsWith(`:${me}`)) return undefined;
+    const draftId = d.slice(DRAFT_DELIVERY_D_PREFIX.length, d.length - me.length - 1);
+    return draftId || undefined;
+  }
+
+  /** The latest `DraftDelivery` event addressed to `requesterPubkey` for `draftId` — optionally
+   *  scoped to a known `ownerPubkey` signer. Used from BOTH sides: a requester checking their own
+   *  delivery (`requesterPubkey = me`) and an owner computing the next monotonic created_at when
+   *  approving/revoking (`requesterPubkey = them`). */
+  private latestDraftDeliveryEvent(
+    draftId: string,
+    requesterPubkey: string,
+    ownerPubkey?: string,
+  ): Event | undefined {
+    const dTag = draftDeliveryDTag(draftId, requesterPubkey);
+    let latest: Event | undefined;
+    for (const ev of this.deps.store.query({kinds: [Kind.DraftDelivery]})) {
+      if (!ev.tags.some(t => t[0] === 'd' && t[1] === dTag)) continue;
+      if (ownerPubkey && ev.pubkey !== ownerPubkey) continue;
+      if (!latest || ev.created_at > latest.created_at) latest = ev;
+    }
+    return latest;
+  }
+
+  /** Seal `plaintext` to `requesterPubkey` and publish it as the `DraftDelivery` for
+   *  (draftId, requesterPubkey), strictly newer than whatever's already published there so
+   *  "latest wins" always resolves to this call — the shared plumbing behind both a real
+   *  approval (`plaintext` = the encoded snapshot) and a revoke's tombstone
+   *  (`plaintext` = `DRAFT_DELIVERY_TOMBSTONE`). */
+  private async publishDraftDelivery(draftId: string, requesterPubkey: string, plaintext: string): Promise<void> {
+    if (!this.identity || !this.myPubkey) return;
+    const content = await this.identity.sealForPeer(requesterPubkey, plaintext);
+    const prior = this.latestDraftDeliveryEvent(draftId, requesterPubkey, this.myPubkey);
+    const createdAt = Math.max(Math.floor(Date.now() / 1000), (prior?.created_at ?? 0) + 1);
+    const event = await this.identity.sign({
+      kind: Kind.DraftDelivery,
+      created_at: createdAt,
+      tags: buildDraftDeliveryTags(draftId, requesterPubkey),
+      content,
+    });
+    await this.publishOptimistic(event);
+  }
+
+  /**
+   * Who owns `draftId`, as far as THIS device can tell — derived from whichever local record
+   * already names them: my own `DraftAccessRequest`'s `p` tag (durable — `publishOptimistic` saved
+   * it already, so this survives a restart with no separate bookkeeping), or, failing that, the
+   * signer of any `DraftDelivery` addressed to me for this draftId (only the true owner's seal
+   * decrypts, but the SIGNER identity itself needs no decrypt to read). Undefined when neither
+   * exists — I've never engaged with this draftId at all.
+   */
+  private draftAccessOwnerFor(draftId: string): string | undefined {
+    if (!this.myPubkey) return undefined;
+    for (const ev of this.deps.store.query({kinds: [Kind.DraftAccessRequest]})) {
+      if (ev.pubkey !== this.myPubkey) continue;
+      if (!ev.tags.some(t => t[0] === 'd' && t[1] === draftId)) continue;
+      const owner = ev.tags.find(t => t[0] === 'p' && t[1])?.[1];
+      if (owner) return owner;
+    }
+    const dTag = draftDeliveryDTag(draftId, this.myPubkey);
+    for (const ev of this.deps.store.query({kinds: [Kind.DraftDelivery]})) {
+      if (ev.tags.some(t => t[0] === 'd' && t[1] === dTag)) return ev.pubkey;
+    }
+    return undefined;
+  }
+
+  /**
+   * Fetch + decrypt MY OWN `DraftDelivery` for `draftId` — the frozen snapshot an owner sealed to
+   * me on approval. `ownerPubkey`, when supplied (e.g. from an already-parsed `DraftRef`), scopes
+   * the lookup to a known signer; omitted, any delivery addressed to me under this draftId is
+   * tried. Cached per draftId, keyed to the source event id, so a newer (or revoke-tombstoned)
+   * delivery is never served from a stale decrypt (see `_draftDeliveryCache`'s field doc). Returns
+   * `null` for "nothing valid to decrypt yet" — never distinguished from "not yet approved" vs
+   * "revoked" here; {@link getDraftAccessState} is what tells those apart for the caller.
+   *
+   * A FRESH decrypt (a cache miss this call just filled) bumps {@link _draftDeliveryDecryptVersion}
+   * and calls {@link emit} — mirrors {@link unsealDraftAccessNote}'s "cache then announce" contract.
+   * Needed so `deriveNotifications()`'s draft-access-granted block (Phase 5§G), which fires this off
+   * in the background on an uncached delivery and reads {@link _draftDeliveryCache} back
+   * synchronously, doesn't stay stuck on a pre-decrypt derive forever once the decrypt lands.
+   */
+  async getMyDraftDelivery(draftId: string, ownerPubkey?: string): Promise<DraftDeliverySnapshot | null> {
+    if (!this.identity || !this.myPubkey) return null;
+    const latest = this.latestDraftDeliveryEvent(draftId, this.myPubkey, ownerPubkey);
+    if (!latest) return null;
+    const cached = this._draftDeliveryCache.get(draftId);
+    if (cached && cached.eventId === latest.id) return cached.snapshot;
+    try {
+      const plain = await this.identity.openFromPeer(latest.pubkey, latest.content);
+      const snapshot = parseDraftDeliverySnapshot(plain);
+      this._draftDeliveryCache.set(draftId, {eventId: latest.id, snapshot});
+      this._draftDeliveryDecryptVersion++;
+      this.emit();
+      return snapshot;
+    } catch {
+      this._draftDeliveryCache.set(draftId, {eventId: latest.id, snapshot: null});
+      this._draftDeliveryDecryptVersion++;
+      this.emit();
+      return null;
+    }
+  }
+
+  /**
+   * My relationship to a shared draft — mirrors {@link joinRequestStateFor}'s state shape, but
+   * ASYNC where that one is sync: resolving 'owner' consults the local (SecureStorage-backed)
+   * DraftStore, and resolving 'approved' requires attempting a NIP-44 decrypt, both genuinely async
+   * (unlike group membership, a plain synchronous EventStore tag scan).
+   *
+   *  - 'owner'    — `draftId` names one of my own current drafts (`this.drafts`).
+   *  - 'approved' — a `DraftDelivery` addressed to me exists and decrypts to a real snapshot.
+   *  - 'pending'  — no delivery yet, but I have an outstanding `DraftAccessRequest` for it.
+   *  - 'none'     — neither of the above (including: a delivery exists but is a revoke's tombstone
+   *                 and no longer decrypts to anything — see revokeDraftAccess).
+   */
+  async getDraftAccessState(draftId: string): Promise<'owner' | 'none' | 'pending' | 'approved'> {
+    if ((await this.drafts.all()).some(d => d.shareId === draftId)) return 'owner';
+    if (!this.myPubkey) return 'none';
+    const ownerPubkey = this.draftAccessOwnerFor(draftId);
+    if (!ownerPubkey) return 'none';
+    if (this.latestDraftDeliveryEvent(draftId, this.myPubkey, ownerPubkey)) {
+      const snapshot = await this.getMyDraftDelivery(draftId, ownerPubkey);
+      return snapshot ? 'approved' : 'none';
+    }
+    return latestDraftAccessRequests(this.deps.store, draftId, ownerPubkey).has(this.myPubkey)
+      ? 'pending'
+      : 'none';
+  }
+
+  /**
+   * Phase 7§A (runtime half): a draft's comment thread, keyed by its stable `shareId` — the id
+   * every embedded copy of a shared draft carries, so the SAME thread resolves wherever it's
+   * opened (the locked "one unified thread" decision). Thin wrapper: `buildThread` never validates
+   * that its root id names a real, fetched post (comments.ts's root-id scan is a bare string
+   * match), so this resolves correctly even for a draft that has never been published anywhere.
+   */
+  getDraftThread(shareId: string): CommentNode[] {
+    return buildThread(this.deps.store, shareId);
+  }
+
+  /** Total comment count for a draft's thread (the reader's "COMMENTS N" row, Phase 6). */
+  getDraftCommentCount(shareId: string): number {
+    return countComments(this.getDraftThread(shareId));
   }
 
   /**

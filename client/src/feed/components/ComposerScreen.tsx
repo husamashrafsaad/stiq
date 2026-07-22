@@ -40,10 +40,11 @@ import {hasEmbedToken, labelEmbedTokens} from '../embedTokens';
 import {stripBlockMarkdown} from '../plainText';
 import {colors, radius} from '../../ui/theme';
 import {paragraphAlign} from '../../ui/textDirection';
-import {GradientAvatar} from '../../ui/GradientAvatar';
+import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import type {GradientSpec} from '../../media/gradient';
-import type {DraftStoreApi, Draft} from '../drafts';
-import {newDraftId} from '../drafts';
+import {safeNpubEncode} from '../../util/npub';
+import type {DraftStoreApi, Draft, DraftLocation} from '../drafts';
+import {newDraftId, inProgressDraftId} from '../drafts';
 import {normalizeTag} from '../tags';
 import {labelMetaFor, normalizeLabels, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../labels';
 import {scopeAppliesTo, DEFAULT_POST_RULES, type PostRules} from '../postRules';
@@ -105,6 +106,23 @@ export interface ComposerScreenProps {
   guidelinesSeenKey?: string;
   /** The viewer's gradient identity, for the "Posting to the community" byline. */
   myGradient?: GradientSpec | null;
+  /**
+   * The viewer's own pubkey (hex) — derives a stable per-user byline avatar seed when `myGradient`
+   * is unset, so an un-gradiented user doesn't share one identical fallback swatch with everyone
+   * else. Only used for the feed byline (ignored when `space` is set).
+   */
+  myPubkey?: string;
+  /** Real name of the community/space credited in the feed byline ("Posting to <b>{communityName}</b>"). */
+  communityName?: string;
+  /**
+   * When posting INTO a channel/group rather than the feed, the byline shows this space's own
+   * identity — its own gradient, rendered in its own shape (square/octagon/hexagon/diamond) — in
+   * place of the poster's gradient circle, and its name in place of `communityName`.
+   */
+  space?: {name: string; gradient?: GradientSpec | null; shape: AvatarShape};
+  /** Byline leading verb — default "Posting to"; a DM/comment caller overrides with "Message to" /
+   * "Replying in" so the sentence reads correctly for that surface. */
+  bylineVerb?: string;
   /** Saved (bookmarked) posts the author can embed as a reference via the 🔖 Embed button. */
   savedPosts?: {id: string; title: string; snippet: string; name?: string; gradient?: GradientSpec | null}[];
   /** Remove a post from the saved list (the ✕ on an Embed-picker row). */
@@ -142,6 +160,49 @@ export interface ComposerScreenProps {
   initialBody?: string;
   /** Editor placeholder override. */
   bodyPlaceholder?: string;
+  /** Override byline visibility independent of `bodyOnly` (e.g. show it in the Events description
+   * editor, which is bodyOnly but should NOT be byline-less). Default: shown for the full post flow,
+   * hidden for plain bodyOnly. Always shown when `messageMode` is set. */
+  showByline?: boolean;
+  /**
+   * Message mode — the chat composer variant (channels/groups/DMs/comments' "expand to editor").
+   * Implies a bodyOnly-shaped single-step editor (no title/tags/label/CW/Details) with the byline
+   * shown, but with two load-bearing differences from plain bodyOnly:
+   *  - The body is CONTROLLED (`value`/`onChangeDraft`, mirroring the retired FullMessageEditor's
+   *    contract) so the caller's own draft state / autosave slot stays in sync on every keystroke —
+   *    this is what makes Cancel safe to close immediately with no confirm (nothing can be lost; the
+   *    caller already has the latest text).
+   *  - No word-ceiling meter (a chat message isn't an article) — Send is gated on non-empty + media
+   *    caps only, mirroring FullMessageEditor's `canSend`.
+   * `draftStore`/tags/labels/title/Details are unused in this mode.
+   */
+  messageMode?: boolean;
+  /** Controlled body for `messageMode` (ignored otherwise). */
+  value?: string;
+  /** Fires on every body edit in `messageMode` — mirrors the retired FullMessageEditor's onChangeDraft. */
+  onChangeDraft?: (md: string) => void;
+  /** Right-pill label. `messageMode` default 'Send'; plain bodyOnly default 'Done'. */
+  submitLabel?: string;
+  /**
+   * `messageMode` only (No.7/Phase 4): the caller's channel/group/DM location. Paired with
+   * `draftStore`, this makes the screen a real DraftStore participant instead of a dumb controlled
+   * text box — autosave and the long-press "Drafts" save now write a `Draft` carrying this
+   * `location`, keyed by the STABLE {@link inProgressDraftId} rather than a fresh per-session id, so
+   * there is exactly one resumable in-progress draft per location no matter which composer (the
+   * compact bubble outside this screen, or this full editor) last touched it — both converge on the
+   * same row. `onSubmit` additionally deletes it (mirrors `doPublish`'s publish-time delete). Ignored
+   * outside `messageMode`; a `messageMode` caller with no location (a comment thread has none to key
+   * on) falls back to `onLongPressDrafts` for the long-press instead.
+   */
+  draftLocation?: DraftLocation;
+  /**
+   * `messageMode` only: long-press "Drafts" in the byline. When `draftStore` (+ `draftLocation`) is
+   * wired, this screen self-saves via `saveDraftNow` and this prop is unused — kept only as the
+   * fallback for a `messageMode` caller with no location to key a DraftStore slot on (e.g.
+   * `CommentComposer`, which still flushes its own draft/slot state directly). Ignored outside
+   * `messageMode`.
+   */
+  onLongPressDrafts?: () => void;
 }
 
 const AUTOSAVE_DEBOUNCE_MS = 800;
@@ -274,6 +335,10 @@ export function ComposerScreen({
   postingGuidelines = null,
   guidelinesSeenKey = 'community',
   myGradient,
+  myPubkey,
+  communityName,
+  space,
+  bylineVerb = 'Posting to',
   savedPosts = [],
   onRemoveSaved,
   savedEmbedTokens = [],
@@ -283,11 +348,23 @@ export function ComposerScreen({
   onOpenDrafts,
   pictureRules = DEFAULT_PICTURE_RULES,
   pictureSpentBytes = 0,
-  bodyOnly = false,
+  bodyOnly: bodyOnlyProp = false,
   headerTitle,
   initialBody,
   bodyPlaceholder,
+  showByline,
+  messageMode = false,
+  value: controlledValue,
+  onChangeDraft,
+  submitLabel,
+  draftLocation,
+  onLongPressDrafts,
 }: ComposerScreenProps): React.JSX.Element {
+  // messageMode implies the bodyOnly-shaped single-step layout (no title/tags/label/CW/Details) — every
+  // existing `bodyOnly` check below (title hidden, Details skipped, Done pill, draftStore ignored, …)
+  // therefore applies to messageMode too, with no further changes needed at each call site.
+  const bodyOnly = bodyOnlyProp || messageMode;
+  const displayByline = messageMode || showByline || !bodyOnly;
   // Inline media (picture/voice) tokens carry multi-KB base64 that must NOT cross the RichEditor
   // WebView bridge — it silently drops large payloads, so a media note fails to post (see
   // INLINE_MEDIA_POST_FAILURE.md §0). The editor holds only a compact placeholder token; the full
@@ -322,11 +399,15 @@ export function ComposerScreen({
   const [curBlock, setCurBlock] = useState<RichEditorBlock>('body');
   const [rulesOpen, setRulesOpen] = useState(false);
   const [covenantOpen, setCovenantOpen] = useState(false);
+  // Long-press "Drafts" confirmation — briefly flips the label to "Saved ✓" (not the global Toast,
+  // which is reserved for relay-confirmed post delivery; see ui/Toast.tsx's own docstring on why).
+  const [justSaved, setJustSaved] = useState(false);
 
   const edRef = useRef<RichEditorHandle>(null);
   // bodyOnly dirty check: the content state exactly as seeded on open (placeholder form).
   const initialContentRef = useRef('');
   const draftId = useRef(initialDraft?.id ?? newDraftId());
+  const savedFlashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ceilingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -350,9 +431,11 @@ export function ComposerScreen({
     setStep(1);
     slide.setValue(0);
     setPublishing(false);
+    setJustSaved(false);
     // Cancel any autosave still pending from a previous session BEFORE swapping the media map, so a
     // stale debounced save can't fire against the fresh (empty) map and persist a dangling placeholder.
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
+    if (savedFlashTimer.current) { clearTimeout(savedFlashTimer.current); savedFlashTimer.current = null; }
     // Fresh media map per open; ingest a resumed draft's real base64 tokens into placeholders so the
     // editor bridge only ever carries the compact form.
     mediaRefs.current = new MediaRefs();
@@ -368,7 +451,12 @@ export function ComposerScreen({
       draftId.current = initialDraft.id;
     } else {
       setTitle('');
-      const seeded = bodyOnly && initialBody ? mediaRefs.current.ingest(initialBody) : '';
+      const seeded =
+        messageMode && controlledValue
+          ? mediaRefs.current.ingest(controlledValue)
+          : bodyOnly && initialBody
+            ? mediaRefs.current.ingest(initialBody)
+            : '';
       setContent(seeded);
       initialContentRef.current = seeded;
       setTags([]);
@@ -376,7 +464,11 @@ export function ComposerScreen({
       setLabel(undefined);
       setCwMode(false);
       setCwText('');
-      draftId.current = newDraftId();
+      // messageMode with a wired location gets the STABLE per-location id (No.7/Phase 4) instead of
+      // a fresh random one, so this screen's own autosave/saveDraftNow always converge on the exact
+      // same Draft row the compact composer's own slot already writes to — never a second, orphaned
+      // draft appearing alongside it just because the full editor was opened this time.
+      draftId.current = messageMode && draftLocation ? inProgressDraftId(draftLocation) : newDraftId();
     }
     setBlockSheetOpen(false);
     setCovenantOpen(false);
@@ -399,6 +491,7 @@ export function ComposerScreen({
     () => () => {
       if (saveTimer.current) clearTimeout(saveTimer.current);
       if (ceilingTimer.current) clearTimeout(ceilingTimer.current);
+      if (savedFlashTimer.current) clearTimeout(savedFlashTimer.current);
     },
     [],
   );
@@ -445,10 +538,12 @@ export function ComposerScreen({
           label: lbl ?? null,
           contentWarning: cw,
           savedAt: Date.now(),
+          // undefined outside messageMode (feed drafts stay location-less — "absent ⇒ feed").
+          location: draftLocation,
         });
       }, AUTOSAVE_DEBOUNCE_MS);
     },
-    [draftStore],
+    [draftStore, draftLocation],
   );
   const save = useCallback(
     (over: Partial<{title: string; content: string; tags: string[]; label: PostLabel | undefined; cw: string | undefined}>) => {
@@ -469,6 +564,11 @@ export function ComposerScreen({
   };
   const handleContentChange = (c: string): void => {
     setContent(c);
+    // messageMode: no internal DraftStore (draftStore is unused in this mode) — instead push every
+    // edit straight back to the caller, mirroring the retired FullMessageEditor's onChangeDraft. This
+    // is what keeps the caller's own draft state / autosave slot in sync live, which in turn is what
+    // makes Cancel safe to close immediately with no confirm (see handleCancel).
+    if (messageMode) onChangeDraft?.(mediaRefs.current.reassemble(c));
     save({content: c});
   };
 
@@ -761,6 +861,12 @@ export function ComposerScreen({
       if (flushTimer) clearTimeout(flushTimer);
       const body = mediaRefs.current.reassemble(raw.trim() ? raw : content);
       void onSubmit(body, []);
+      // messageMode: the send just now retired this location's in-progress slot — delete it
+      // (mirrors doPublish's publish-time delete). The compact bubble composer's own Send button
+      // bypasses this screen entirely and clears its slot itself; this covers the full-editor Send
+      // path on its own authority, so a message has exactly one source of truth for "is this draft
+      // still live" regardless of which composer sent it.
+      if (messageMode) void draftStore?.delete(draftId.current);
       onClose();
     };
     if (edRef.current) {
@@ -781,10 +887,32 @@ export function ComposerScreen({
       label: label ?? null,
       contentWarning: cwMode && cwText.trim() ? cwText.trim() : undefined,
       savedAt: Date.now(),
+      location: draftLocation,
     });
   };
 
+  // Long-press "Drafts": flush the current writing to the drafts list immediately (creating or
+  // updating in place), then flash "Saved ✓" for a beat. Post mode always owns a DraftStore
+  // directly (saveDraftNow). messageMode does too now, WHEN the caller wired one — self-saving is
+  // what lets the byline announce "Saved ✓" on its own authority rather than trusting a delegate to
+  // have actually flushed something. Only a messageMode caller with no draftStore (no location to
+  // key a slot on, e.g. a comment thread) falls back to the pre-Phase-4 `onLongPressDrafts` delegate.
+  const handleDraftsLongPress = (): void => {
+    if (messageMode && !draftStore) onLongPressDrafts?.();
+    else saveDraftNow();
+    setJustSaved(true);
+    if (savedFlashTimer.current) clearTimeout(savedFlashTimer.current);
+    savedFlashTimer.current = setTimeout(() => { setJustSaved(false); savedFlashTimer.current = null; }, 1500);
+  };
+
   const handleCancel = (): void => {
+    if (messageMode) {
+      // Every keystroke already round-tripped through onChangeDraft (handleContentChange) into the
+      // caller's own draft state / autosave slot — nothing is lost by closing immediately, so unlike
+      // plain bodyOnly there is no confirm here (matches the retired FullMessageEditor's Cancel).
+      onClose();
+      return;
+    }
     if (bodyOnly) {
       // No draft store in this mode — the caller holds the value; Done is the only way to apply.
       if (content === initialContentRef.current) {
@@ -842,7 +970,14 @@ export function ComposerScreen({
   };
 
   const titleDir = paragraphAlign(title);
-  const rightEnabled = step === 1 ? write.ok && media.ok : details.ok && !publishing;
+  // messageMode: no word-ceiling gate (a chat message isn't an article) — Send is gated on non-empty
+  // body + media caps only, mirroring the retired FullMessageEditor's `canSend`.
+  const rightEnabled = messageMode
+    ? content.trim().length > 0 && media.ok
+    : step === 1 ? write.ok && media.ok : details.ok && !publishing;
+  // A per-user seed for the byline's fallback gradient (when myGradient is unset) — without it every
+  // un-gradiented user renders the identical fallback swatch (gradientFromSeed is deterministic).
+  const mySeed = myPubkey ? safeNpubEncode(myPubkey) : 'me';
 
   return (
     <Modal visible={visible} animationType="slide" onRequestClose={step === 1 ? handleCancel : handleBack}>
@@ -861,16 +996,21 @@ export function ComposerScreen({
               onPress={bodyOnly ? handleDone : step === 1 ? handleNext : handlePublish}
               disabled={!rightEnabled}
               hitSlop={10}>
-              <Text style={s.pillText}>{bodyOnly ? 'Done' : step === 1 ? 'Next' : 'Publish'}</Text>
+              <Text style={s.pillText}>{bodyOnly ? submitLabel ?? 'Done' : step === 1 ? 'Next' : 'Publish'}</Text>
             </Press>
           </View>
         </View>
 
         {/* ── Byline: who & where + a Drafts entry ── */}
-        {!bodyOnly && <View style={s.byline}>
-          <GradientAvatar gradient={myGradient} seed="me" size={28} />
+        {displayByline && <View style={s.byline}>
+          <GradientAvatar
+            gradient={space ? space.gradient : myGradient}
+            seed={space ? space.name : mySeed}
+            size={28}
+            shape={space?.shape}
+          />
           <Text style={s.bylineText} numberOfLines={1}>
-            Posting to <Text style={s.bylineStrong}>the community</Text> · anonymously
+            {bylineVerb} <Text style={s.bylineStrong}>{space ? space.name : communityName ?? 'the community'}</Text>
           </Text>
           <View style={s.flex} />
           {postingGuidelines && (
@@ -882,9 +1022,13 @@ export function ComposerScreen({
               <Text style={[s.rulesInfoGlyph, rulesOpen && s.rulesInfoGlyphOn]}>i</Text>
             </Press>
           )}
-          {onOpenDrafts && draftStore && (
-            <Press onPress={onOpenDrafts} accessibilityLabel="view drafts">
-              <Text style={s.draftsLink}>Drafts</Text>
+          {onOpenDrafts && (draftStore || messageMode) && (
+            <Press
+              onPress={onOpenDrafts}
+              onLongPress={handleDraftsLongPress}
+              delayLongPress={500}
+              accessibilityLabel="view drafts">
+              <Text style={s.draftsLink}>{justSaved ? 'Saved ✓' : 'Drafts'}</Text>
             </Press>
           )}
         </View>}
@@ -959,7 +1103,10 @@ export function ComposerScreen({
                     ref={edRef}
                     value={content}
                     onChange={handleContentChange}
-                    placeholder={bodyPlaceholder ?? (postKind === 'article' ? 'Write your article…' : 'Share an idea with the community…')}
+                    placeholder={
+                      bodyPlaceholder ??
+                      (messageMode ? 'Write a message…' : postKind === 'article' ? 'Write your article…' : 'Share an idea with the community…')
+                    }
                     minHeight={220}
                     maxHeight={Math.round(Dimensions.get('window').height * 0.5)}
                     onRequestLink={openLinkDialog}
@@ -972,8 +1119,11 @@ export function ComposerScreen({
                   />
                 </ScrollView>
 
-                {/* Size-rule meter — pinned under the writing area, gates Next. */}
-                <Animated.View
+                {/* Size-rule meter — pinned under the writing area, gates Next. Hidden in messageMode:
+                    a chat message isn't an article and was never word-ceilinged (rightEnabled above
+                    already gates Send on non-empty + media caps only, matching the retired
+                    FullMessageEditor's canSend). */}
+                {!messageMode && <Animated.View
                   style={[
                     s.meter,
                     {transform: [{translateX: meterShake.interpolate({inputRange: [-1, 1], outputRange: [-6, 6]})}]},
@@ -997,7 +1147,7 @@ export function ComposerScreen({
                   <Text style={[s.meterCount, write.state === 'over' && {color: colors.danger}]}>
                     <Text style={s.meterCountNum}>{write.count}</Text> / {write.denom}
                   </Text>
-                </Animated.View>
+                </Animated.View>}
 
                 {/* Insert bar (v2) — a row of equal icon chips + a right-anchored undo/redo history
                     group behind a hairline rule. Tools live HERE, never in the nav bar. Aa opens the

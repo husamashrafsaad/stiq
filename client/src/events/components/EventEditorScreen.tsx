@@ -874,6 +874,9 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         visible={descOpen}
         onClose={() => setDescOpen(false)}
         bodyOnly
+        showByline
+        communityName={hostName}
+        myGradient={toGradientSpec(hostGrad)}
         headerTitle="Description"
         bodyPlaceholder="What happens, who it’s for, what to bring…"
         initialBody={cDesc}

@@ -1,13 +1,14 @@
 /**
- * FullMessageEditor "Add a link" — stiq: deep-link scheme handling.
+ * ComposerScreen "Add a link" — stiq: deep-link scheme handling.
  *
- * Bug: the Insert bar's "Add a link" dialog fed the typed URL through a check that only recognized
- * `https?://` — any other scheme (including our own `stiq:` deep links, e.g. `stiq://join?c=…`) fell
- * into the "no scheme" branch and got `https://` PREPENDED, corrupting `stiq://join?c=…` into
- * `https://stiq://join?c=…` before it even reached the WebView editor's own allowlist. This mirrors
- * the fix already present in ComposerScreen's insertLink (see ComposerScreen.tsx) and the WebView
- * bridge's own scheme guard (richEditorHtml.ts — see richEditorHtml.test.ts for that half of the
- * round-trip). Ordinary bare-host input (e.g. "example.com") must still get https:// prepended.
+ * Ported from the retired FullMessageEditor's own copy of this test when FullMessageEditor was
+ * deleted (its insert bar/link dialog were absorbed into ComposerScreen's messageMode — see
+ * ComposerScreen.tsx's messageMode doc). The bug this guards: the link dialog's typed URL fed
+ * through a check that only recognized `https?://` — any other scheme (including our own `stiq:`
+ * deep links, e.g. `stiq://join?c=…`) fell into the "no scheme" branch and got `https://`
+ * PREPENDED, corrupting `stiq://join?c=…` into `https://stiq://join?c=…` before it even reached the
+ * WebView editor's own allowlist (richEditorHtml.ts — see richEditorHtml.test.ts for that half of
+ * the round-trip). Ordinary bare-host input (e.g. "example.com") must still get https:// prepended.
  */
 jest.mock('@react-native-async-storage/async-storage', () =>
   require('@react-native-async-storage/async-storage/jest/async-storage-mock'),
@@ -36,11 +37,17 @@ jest.mock('./VoiceComposer', () => ({VoiceComposer: () => null}));
 import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
-import {FullMessageEditor} from './FullMessageEditor';
+import {ComposerScreen} from './ComposerScreen';
 
-/** Press the pill/button whose visible label exactly equals `label` (same helper as the sibling
- *  FullMessageEditor.media.test.tsx / ComposerScreen.media.test.tsx suites). */
-function press(tree: renderer.ReactTestRenderer, label: string): void {
+/** Press the pressable whose accessibilityLabel matches (the insert bar is icon-only). */
+function pressByLabel(tree: renderer.ReactTestRenderer, label: string): void {
+  const target = tree.root.findAll(n => n.props?.accessibilityLabel === label)[0];
+  if (!target) throw new Error(`no pressable labelled "${label}"`);
+  act(() => { target.props.onPress(); });
+}
+
+/** Press the pressable whose visible text exactly equals `label` (the link dialog's own buttons). */
+function pressByText(tree: renderer.ReactTestRenderer, label: string): void {
   const target = tree.root
     .findAll(n => typeof n.props?.onPress === 'function')
     .find(n => n.findAll(() => true)
@@ -61,38 +68,46 @@ function renderEditor(): renderer.ReactTestRenderer {
   let tree!: renderer.ReactTestRenderer;
   act(() => {
     tree = renderer.create(
-      <FullMessageEditor visible onClose={jest.fn()} title="Comment" value="" onChangeDraft={jest.fn()} onSubmit={jest.fn()} />,
+      <ComposerScreen
+        visible
+        messageMode
+        onClose={jest.fn()}
+        headerTitle="Comment"
+        value=""
+        onChangeDraft={jest.fn()}
+        onSubmit={jest.fn()}
+      />,
     );
   });
   return tree;
 }
 
-describe('FullMessageEditor "Add a link" — scheme handling', () => {
+describe('ComposerScreen "Add a link" — scheme handling', () => {
   beforeEach(() => { rich.links.length = 0; });
 
   it('forwards a stiq: deep link to the editor byte-for-byte (no https:// mangling)', () => {
     const tree = renderEditor();
-    press(tree, 'Link');
+    pressByLabel(tree, 'Insert link');
     fillLinkUrl(tree, 'stiq://join?c=abc123');
-    press(tree, 'Insert');
+    pressByText(tree, 'Add link');
     expect(rich.links).toEqual([{text: 'stiq://join?c=abc123', url: 'stiq://join?c=abc123'}]);
     act(() => { tree.unmount(); });
   });
 
   it('still normalizes a bare host to https:// (unchanged behavior for ordinary links)', () => {
     const tree = renderEditor();
-    press(tree, 'Link');
+    pressByLabel(tree, 'Insert link');
     fillLinkUrl(tree, 'example.com');
-    press(tree, 'Insert');
+    pressByText(tree, 'Add link');
     expect(rich.links).toEqual([{text: 'https://example.com', url: 'https://example.com'}]);
     act(() => { tree.unmount(); });
   });
 
   it('passes an explicit https:// URL through unchanged', () => {
     const tree = renderEditor();
-    press(tree, 'Link');
+    pressByLabel(tree, 'Insert link');
     fillLinkUrl(tree, 'https://example.com/path');
-    press(tree, 'Insert');
+    pressByText(tree, 'Add link');
     expect(rich.links).toEqual([{text: 'https://example.com/path', url: 'https://example.com/path'}]);
     act(() => { tree.unmount(); });
   });

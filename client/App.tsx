@@ -241,6 +241,7 @@ const INITIAL: AppSnapshot = {
   labels: DEFAULT_LABELS,
   postRules: DEFAULT_POST_RULES,
   postingGuidelines: null,
+  communityName: null,
   reasons: DEFAULT_REASONS,
   ranking: DEFAULT_RANKING,
   allowVoice: false,
@@ -3687,12 +3688,39 @@ function App(): React.JSX.Element {
       onUnblockUser={pubkey => { void runtimeRef.current?.unblockDmPeer(pubkey); }}
       isUserBlocked={pubkey => runtimeRef.current?.isUserBlocked(pubkey) ?? false}
       draftStore={draftStoreRef.current}
+      // Draft access control (Phase 5§D) — mirrors onRequestToJoin/onGetJoinRequestQueue's shape
+      // exactly (optional-chain the runtime, fall back to the "nothing yet" value when it's not
+      // up). These were previously left unwired here even though AppShell/MainScreen/EmbedReader
+      // already forwarded them end-to-end — because every prop is optional, that gap built and
+      // tested green while the feature was inert at runtime. See draftAccess.ts's module doc.
+      onGetDraftAccessState={draftId => runtimeRef.current?.getDraftAccessState(draftId) ?? Promise.resolve('none')}
+      onGetMyDraftDelivery={(draftId, ownerPubkey) =>
+        runtimeRef.current?.getMyDraftDelivery(draftId, ownerPubkey) ?? Promise.resolve(null)
+      }
+      onRequestDraftAccess={(draftId, ownerPubkey) =>
+        runtimeRef.current?.requestDraftAccess(draftId, ownerPubkey) ?? Promise.resolve()
+      }
+      onGetDraftThread={shareId => runtimeRef.current?.getDraftThread(shareId) ?? []}
+      onGetDraftCommentCount={shareId => runtimeRef.current?.getDraftCommentCount(shareId) ?? 0}
+      // Owner-side "Manage access" (Phase 5§F) — same optional-chain + fallback shape as the five above.
+      onGetDraftAccessQueue={draftId => runtimeRef.current?.getDraftAccessQueue(draftId) ?? []}
+      onGetDraftAccessGranted={draftId => runtimeRef.current?.getDraftAccessGranted(draftId) ?? []}
+      onApproveDraftAccess={(draftId, requesterPubkey) =>
+        runtimeRef.current?.approveDraftAccess(draftId, requesterPubkey) ?? Promise.resolve()
+      }
+      onDenyDraftAccess={(draftId, requesterPubkey) =>
+        runtimeRef.current?.denyDraftAccess(draftId, requesterPubkey) ?? Promise.resolve()
+      }
+      onRevokeDraftAccess={(draftId, requesterPubkey) =>
+        runtimeRef.current?.revokeDraftAccess(draftId, requesterPubkey) ?? Promise.resolve()
+      }
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       onSetGradient={spec => { void runtimeRef.current?.setMyGradient(spec); }}
       tagPolicy={snapshot.tagPolicy}
       labels={snapshot.labels}
       postRules={snapshot.postRules}
       postingGuidelines={snapshot.postingGuidelines}
+      communityName={snapshot.communityName}
       ranking={snapshot.ranking}
       allowVoice={snapshot.allowVoice}
       pictureRules={snapshot.pictureRules}

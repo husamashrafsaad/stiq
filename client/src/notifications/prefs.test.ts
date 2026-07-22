@@ -30,12 +30,14 @@ function prefs(overrides: Partial<{
   byType: Partial<NotificationPrefs['channels']['byType']>;
   postTypes: Partial<NotificationPrefs['postTypes']>;
   replies: boolean;
+  drafts: boolean;
   hideNames: boolean;
   push: Partial<{
     enabled: boolean;
     dms: boolean;
     channels: boolean;
     replies: boolean;
+    drafts: boolean;
     postTypes: Partial<NotificationPrefs['push']['postTypes']>;
   }>;
 }> = {}): NotificationPrefs {
@@ -51,12 +53,14 @@ function prefs(overrides: Partial<{
     },
     postTypes: {...DEFAULT_PREFS.postTypes, ...(overrides.postTypes ?? {})},
     replies: overrides.replies ?? DEFAULT_PREFS.replies,
+    drafts: overrides.drafts ?? DEFAULT_PREFS.drafts,
     hideNamesOnLockscreen: overrides.hideNames ?? DEFAULT_PREFS.hideNamesOnLockscreen,
     push: {
       enabled: overrides.push?.enabled ?? DEFAULT_PREFS.push.enabled,
       dms: overrides.push?.dms ?? DEFAULT_PREFS.push.dms,
       channels: overrides.push?.channels ?? DEFAULT_PREFS.push.channels,
       replies: overrides.push?.replies ?? DEFAULT_PREFS.push.replies,
+      drafts: overrides.push?.drafts ?? DEFAULT_PREFS.push.drafts,
       postTypes: {...DEFAULT_PREFS.push.postTypes, ...(overrides.push?.postTypes ?? {})},
     },
   };
@@ -298,6 +302,9 @@ describe('getPrefs deep-merge over a partial persisted blob', () => {
       dms: true,
       channels: true,
       replies: true,
+      // Absent from any blob written before the shared-drafts category existed, so it merges to the
+      // default (ON) — the same upgrade-parity rule every other key here is asserting.
+      drafts: true,
       postTypes: {note: true, article: true, picture: true, voice: true, poll: true},
     });
     // And isPushAllowed behaves exactly as isNotifAllowed would have pre-split, for every kind.
@@ -353,5 +360,43 @@ describe('getPrefs deep-merge over a partial persisted blob', () => {
     const mod = require('./prefs');
     const loaded = await mod.loadPrefs();
     expect(loaded).toEqual(mod.DEFAULT_PREFS);
+  });
+});
+
+describe('draft access (shared drafts) — its own category, not a borrowed one', () => {
+  // These notifications first shipped riding the group-channel descriptor (owner side) and the DM
+  // descriptor (requester side), because no dedicated category existed. That coupling meant
+  // silencing draft chatter also silenced group-join requests and DMs. These pin the decoupling.
+  it('is allowed by default, both halves', () => {
+    expect(isNotifAllowed(prefs(), {kind: 'draft', event: 'request'})).toBe(true);
+    expect(isNotifAllowed(prefs(), {kind: 'draft', event: 'granted'})).toBe(true);
+  });
+
+  it('is silenced by its own switch, both halves', () => {
+    const p = prefs({drafts: false});
+    expect(isNotifAllowed(p, {kind: 'draft', event: 'request'})).toBe(false);
+    expect(isNotifAllowed(p, {kind: 'draft', event: 'granted'})).toBe(false);
+  });
+
+  it('is INDEPENDENT of the channels/group and dm switches it used to borrow', () => {
+    // Turning off group channels must no longer silence draft requests...
+    const noGroups = prefs({byType: {group: false}});
+    expect(isNotifAllowed(noGroups, {kind: 'draft', event: 'request'})).toBe(true);
+    // ...and turning off DMs must no longer silence draft approvals.
+    const noDms = prefs({dmsEnabled: false});
+    expect(isNotifAllowed(noDms, {kind: 'draft', event: 'granted'})).toBe(true);
+  });
+
+  it('does not leak the other way either — silencing drafts leaves groups and DMs alone', () => {
+    const p = prefs({drafts: false});
+    expect(isNotifAllowed(p, {kind: 'channel', channelId: 'g1', channelType: 'group'})).toBe(true);
+    expect(isNotifAllowed(p, {kind: 'dm', peer: 'p1'})).toBe(true);
+  });
+
+  it('push is gated by its own switch and still requires the in-app category (push ⊆ in-app)', () => {
+    expect(isPushAllowed(prefs(), {kind: 'draft', event: 'request'})).toBe(true);
+    expect(isPushAllowed(prefs({push: {drafts: false}}), {kind: 'draft', event: 'request'})).toBe(false);
+    // In-app off ⇒ push off regardless of the push sub-switch.
+    expect(isPushAllowed(prefs({drafts: false, push: {drafts: true}}), {kind: 'draft', event: 'granted'})).toBe(false);
   });
 });

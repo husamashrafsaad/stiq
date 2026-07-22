@@ -64,6 +64,7 @@ import {DEFAULT_SPACE_RULE_SET, resolveReactionPalette} from '../../channels/spa
 import {promotedFeedId} from '../../channels/promote';
 import {ComposerScreen} from '../../feed/components/ComposerScreen';
 import {DraftsScreen} from '../../feed/components/DraftsScreen';
+import {DraftAccessScreen} from '../../feed/components/DraftAccessScreen';
 import {limitsFromRules} from '../../feed/editorRules';
 import {searchFeed} from '../../feed/search';
 import {SearchTimeButton} from '../../ui/SearchTimeButton';
@@ -82,9 +83,10 @@ import {ChannelPostView} from '../../channels/components/ChannelPostView';
 import {ChannelDetail} from '../../channels/components/ChannelDetail';
 import {CreateChannel} from '../../channels/components/CreateChannel';
 import {GroupView} from '../../channels/components/GroupView';
-import {parseSpaceEmbed, encodeSpaceEmbed} from '../../channels/spaceEmbed';
+import {parseSpaceEmbed, encodeSpaceEmbed, sanitizeBody} from '../../channels/spaceEmbed';
 import {parseMsgEmbed} from '../../channels/msgEmbed';
-import {parseDraftEmbed, encodeDraftEmbed, draftBodyWouldTrim} from '../../feed/draftEmbed';
+import {parseDraftEmbed, encodeDraftEmbed, draftExcerptWouldTrim, MAX_DRAFT_EXCERPT_LEN, type DraftRef} from '../../feed/draftEmbed';
+import type {DraftDeliverySnapshot} from '../../feed/draftAccess';
 import {
   ensureSavedEmbedsLoaded,
   isEmbedSaved,
@@ -133,7 +135,7 @@ import type {PendingReport} from '../../moderation/queue';
 import type {BannedMember} from '../../moderation/bans';
 import type {LoggedAuthor} from '../../moderation/advisory';
 import type {PinnedCommentHistory} from '../../feed/pinned';
-import {type DraftStoreApi, type Draft} from '../../feed/drafts';
+import {type DraftStoreApi, type Draft, newDraftId, newShareId} from '../../feed/drafts';
 import {labelMetaFor, DEFAULT_LABELS, type PostLabel, type LabelConfig} from '../../feed/labels';
 import {DEFAULT_POST_RULES, type PostRules} from '../../feed/postRules';
 import type {PostingGuidelines} from '../../feed/postingGuidelines';
@@ -174,7 +176,13 @@ type NavDestination =
   | {kind: 'post'; postId: string}
   | {kind: 'dm'; peer: string}
   | {kind: 'channelPost'; postId: string}
-  | {kind: 'event'; coordinate: string};
+  | {kind: 'event'; coordinate: string}
+  // Phase 5§G notification targets (notifications.ts) — no dedicated "return to X on close" wiring
+  // exists for these yet (that's the Phase 5§F Manage-access queue UI, a separate pass), so these
+  // exist only to keep notifTargetToDestination/navDestinationsEqual exhaustive; a pushed origin of
+  // either kind is simply never popped today.
+  | {kind: 'draftReader'; draftId: string}
+  | {kind: 'draftRequests'; draftId: string};
 
 /** Structural equality for two `NavDestination`s — same kind AND same identifying field. */
 function navDestinationsEqual(a: NavDestination, b: NavDestination): boolean {
@@ -188,6 +196,8 @@ function navDestinationsEqual(a: NavDestination, b: NavDestination): boolean {
     case 'dm': return a.peer === (b as {peer: string}).peer;
     case 'channelPost': return a.postId === (b as {postId: string}).postId;
     case 'event': return a.coordinate === (b as {coordinate: string}).coordinate;
+    case 'draftReader': return a.draftId === (b as {draftId: string}).draftId;
+    case 'draftRequests': return a.draftId === (b as {draftId: string}).draftId;
   }
 }
 
@@ -200,7 +210,7 @@ export interface MainScreenProps {
    * channel/group-only writes (LiveChat/LiveActivity/GroupChat are excluded from the feed cache), so
    * memos that read channel/group/identity data key on these instead. See AppSnapshot.storeVersions.
    */
-  storeVersions?: {channels: number; groups: number; identity: number; thread?: number; config?: number};
+  storeVersions?: {channels: number; groups: number; identity: number; thread?: number; config?: number; draftAccess?: number};
   inbox: Conversation[];
   channels: Channel[];
   currentUserPubkey: string | null;
@@ -340,6 +350,22 @@ export interface MainScreenProps {
     authorPubkey?: string,
   ) => void;
   draftStore?: DraftStoreApi;
+  // ── Draft access control (Phase 5§D/E) — mirror the like-named AppRuntime methods 1:1; forwarded
+  // straight through to EmbedReader, which is the sole consumer. See feed/draftAccess.ts's module
+  // doc for the request → approve → deliver model these read/drive.
+  onGetDraftAccessState?: (draftId: string) => Promise<'owner' | 'none' | 'pending' | 'approved'>;
+  onGetMyDraftDelivery?: (draftId: string, ownerPubkey?: string) => Promise<DraftDeliverySnapshot | null>;
+  onRequestDraftAccess?: (draftId: string, ownerPubkey: string) => Promise<void>;
+  /** A draft's synthetic comment thread (Phase 7§A), keyed by its stable `shareId`. */
+  onGetDraftThread?: (shareId: string) => CommentNode[];
+  onGetDraftCommentCount?: (shareId: string) => number;
+  // ── Owner-side "Manage access" (Phase 5§F) — mirrors the like-named AppRuntime methods 1:1;
+  // forwarded straight through to DraftAccessScreen, the sole consumer.
+  onGetDraftAccessQueue?: (draftId: string) => {pubkey: string; reqId: string; at: number; name?: string}[];
+  onGetDraftAccessGranted?: (draftId: string) => {pubkey: string; at: number; name?: string}[];
+  onApproveDraftAccess?: (draftId: string, requesterPubkey: string) => Promise<void>;
+  onDenyDraftAccess?: (draftId: string, requesterPubkey: string) => Promise<void>;
+  onRevokeDraftAccess?: (draftId: string, requesterPubkey: string) => Promise<void>;
   onSetDisplayName?: (name: string) => void;
   /** Set or change the viewer's identity gradient. */
   onSetGradient?: (spec: import('../../media/gradient').GradientSpec) => void;
@@ -424,6 +450,8 @@ export interface MainScreenProps {
   postRules?: PostRules;
   /** Organizer posting guidelines (composer rules banner + covenant sheet); null/absent = none. */
   postingGuidelines?: PostingGuidelines | null;
+  /** The active community's display name, for the composer byline ("Posting to <b>{name}</b>"). */
+  communityName?: string | null;
   /** Organizer-tuned Rising ranking parameters (feed "Rising" sort). */
   ranking?: RankingConfig;
 
@@ -601,7 +629,7 @@ export function MainScreen({
   torBootstrap,
   torPhase,
   feed,
-  storeVersions = {channels: 0, groups: 0, identity: 0, thread: 0, config: 0},
+  storeVersions = {channels: 0, groups: 0, identity: 0, thread: 0, config: 0, draftAccess: 0},
   inbox,
   channels,
   currentUserPubkey,
@@ -669,6 +697,16 @@ export function MainScreen({
   onChannelOwnerHide,
   onModerationRestore,
   draftStore,
+  onGetDraftAccessState,
+  onGetMyDraftDelivery,
+  onRequestDraftAccess,
+  onGetDraftThread,
+  onGetDraftCommentCount,
+  onGetDraftAccessQueue,
+  onGetDraftAccessGranted,
+  onApproveDraftAccess,
+  onDenyDraftAccess,
+  onRevokeDraftAccess,
   onSetDisplayName,
   onSetGradient,
   pinEnabled,
@@ -712,6 +750,7 @@ export function MainScreen({
   labels = DEFAULT_LABELS,
   postRules = DEFAULT_POST_RULES,
   postingGuidelines = null,
+  communityName = null,
   ranking = DEFAULT_RANKING,
   groups = [],
   relaySupportsNip29 = false,
@@ -881,6 +920,10 @@ export function MainScreen({
   const [promoteTarget, setPromoteTarget] = useState<Event | null>(null);
   const [draftsOpen, setDraftsOpen] = useState(false);
   const [draftList, setDraftList] = useState<Draft[]>([]);
+  /** The owner's "Manage access" queue (Phase 5§F) — open when non-null. `title` is best-effort (the
+   *  owner's own local `draftList` echo has it; a bare notification tap only carries the shareId, so
+   *  this is left undefined rather than faked). */
+  const [manageAccessTarget, setManageAccessTarget] = useState<{shareId: string; title?: string} | null>(null);
   const [replyTarget, setReplyTarget] = useState<CommentNode | null>(null);
   /** The mod-log entry whose full-post view (Overlay B) is open, or null. */
   const [logPostInfo, setLogPostInfo] = useState<LogPostOpenInfo | null>(null);
@@ -933,6 +976,7 @@ export function MainScreen({
   const modConsoleModal = useLazyModalMount(modConsoleOpen && isModerator);
   const timeSheetModal = useLazyModalMount(timeSheetOpen);
   const draftsModal = useLazyModalMount(draftsOpen);
+  const draftAccessModal = useLazyModalMount(!!manageAccessTarget);
   const composerModal = useLazyModalMount(composerOpen);
   const notifModal = useLazyModalMount(notifOpen);
   const eventsOrgModal = useLazyModalMount(eventsOrgOpen);
@@ -961,6 +1005,21 @@ export function MainScreen({
   const resume = (d: Draft): void => {
     setDraftsOpen(false);
     const loc = d.location;
+    // A comment draft resumes by REOPENING ITS THREAD — the composer there re-loads the slot keyed
+    // on this same rootId. Same lookup the nav-origin stack uses to restore an open post, so a root
+    // that has since fallen out of the feed cache still resolves via onGetPostItem. If it resolves
+    // to nothing (the post is genuinely gone), fall through to the full-page composer rather than
+    // silently doing nothing — the writing is still the user's, and it is never lost.
+    if (loc && loc.kind === 'comment') {
+      const item = feed.items.find(f => f.id === loc.rootId) ?? onGetPostItem?.(loc.rootId) ?? null;
+      if (item) {
+        setComposerOpen(false);
+        setResumeDraft(undefined);
+        setTab('feed');
+        setOpenPost(item);
+        return;
+      }
+    }
     // A channel/group/DM draft resumes IN its home surface — navigating there re-loads its
     // in-progress slot (No.5/No.7). Only feed drafts open the full-page composer.
     if (loc && loc.kind === 'channel') {
@@ -1884,50 +1943,89 @@ export function MainScreen({
   const removeSavedEmbedToken = useCallback((id: string): void => {
     void removeEmbed(id).then(() => setSavedEmbedsVersion(v => v + 1)).catch(() => {});
   }, []);
-  // Save a read-only embed (draft / private-space post) onward into the viewer's OWN embed picker —
-  // the token is self-contained, so this is just storing it verbatim keyed by the token itself.
+  // Save a read-only `msg` embed (a private-space post quote) onward into the viewer's OWN embed
+  // picker — the token is self-contained, so this is just storing it verbatim keyed by the token
+  // itself. A DRAFT embed no longer offers this action from the reader: re-saving the same v2
+  // POINTER token would just be "re-share this exact embed", which Phase 5's access-control model
+  // explicitly forbids (EmbedReader's header only ever calls this for `t.msg` now — see its module
+  // doc). Forking a DELIVERED COPY (`forkDraftFromDelivery` below) is the only onward path for a draft.
   const saveReaderEmbedOnward = useCallback((t: EmbedReaderTarget): void => {
+    if (!t.msg) return;
     const savedAt = Math.floor(Date.now() / 1000);
-    const done = (): void => { setReaderSavedToken(t.token); setSavedEmbedsVersion(v => v + 1); };
-    if (t.draft) {
-      void saveDraftEmbed({token: t.token, title: t.draft.title, author: t.draft.author}, savedAt).then(done).catch(() => {});
-    } else if (t.msg) {
-      void saveMessageEmbed(
-        {id: t.token, token: t.token, author: t.msg.author, kind: t.msg.kind, name: t.msg.name},
-        savedAt,
-      ).then(done).catch(() => {});
-    }
+    void saveMessageEmbed(
+      {id: t.token, token: t.token, author: t.msg.author, kind: t.msg.kind, name: t.msg.name},
+      savedAt,
+    ).then(() => { setReaderSavedToken(t.token); setSavedEmbedsVersion(v => v + 1); }).catch(() => {});
   }, []);
-  // Save a DRAFT to the embed picker (the author sharing their own unpublished writing). Encodes a
-  // self-contained `stiq:draft:` token carrying the author's identity; a long draft is trimmed to fit
-  // a post, so we confirm first (the full draft always stays in the Drafts list untouched).
+  // Share a DRAFT as a `stiq:draft:` v2 POINTER (Phase 5§A) — a teaser, NEVER the full body; that is
+  // the security property the whole access-control model rests on. Mints the draft's stable
+  // `shareId` ONCE, at first share (feed/drafts.ts's `newShareId` doc), and persists it back onto the
+  // draft so a later edit or re-share keeps addressing the SAME access-control doc and the SAME
+  // comment thread. `draftExcerptWouldTrim` still warns first when the shared excerpt won't be the
+  // whole (short) piece — the full draft always stays intact in Drafts either way.
   const saveDraftAsEmbed = useCallback((draft: Draft): void => {
     const author = currentUserPubkey ?? undefined;
-    const token = encodeDraftEmbed({
-      title: draft.title,
-      body: draft.content,
-      tags: draft.tags,
-      label: draft.label,
-      contentWarning: draft.contentWarning,
-      author,
-      authorName: author ? onGetProfile?.(author)?.name : undefined,
-      authorGradient: myGradient,
-    });
+    const shareId = draft.shareId ?? newShareId(author ?? '', draft.content);
     const commit = (): void => {
+      if (!draft.shareId) {
+        const withShareId: Draft = {...draft, shareId};
+        void draftStore?.save(withShareId);
+        setDraftList(list => list.map(d => (d.id === draft.id ? withShareId : d)));
+      }
+      const token = encodeDraftEmbed({
+        id: shareId,
+        title: draft.title,
+        excerpt: sanitizeBody(draft.content, MAX_DRAFT_EXCERPT_LEN),
+        author,
+        authorName: author ? onGetProfile?.(author)?.name : undefined,
+        authorGradient: myGradient,
+      });
       void saveDraftEmbed({token, title: draft.title, author}, Math.floor(Date.now() / 1000))
         .then(() => setSavedEmbedsVersion(v => v + 1))
         .catch(() => {});
     };
-    if (draftBodyWouldTrim(draft.content)) {
+    if (draftExcerptWouldTrim(draft.content)) {
       Alert.alert(
-        'Long draft',
-        'This draft is long — the embed will carry a trimmed copy so it fits inside a post. The full draft stays saved in your Drafts.',
-        [{text: 'Cancel', style: 'cancel'}, {text: 'Save embed', onPress: commit}],
+        'Share a preview only',
+        'This embed shows readers a short excerpt, never the full piece — the full writing is only delivered to people you approve. The complete draft stays in your Drafts either way.',
+        [{text: 'Cancel', style: 'cancel'}, {text: 'Share preview', onPress: commit}],
       );
     } else {
       commit();
     }
-  }, [currentUserPubkey, myGradient, onGetProfile]);
+  }, [currentUserPubkey, myGradient, onGetProfile, draftStore]);
+  /** An OWNER's own live draft, read straight from the local, already-loaded `draftList` echo of the
+   *  DraftStore (Phase 5§E: "an owner reads their live local draft instead" of a `DraftDelivery` —
+   *  they are never their own requester, so there is nothing to decrypt). Mirrors the snapshot shape
+   *  `AppRuntime.approveDraftAccess` builds for a REAL delivery, byte-for-byte. */
+  const getOwnerDraftSnapshot = useCallback((shareId: string): DraftDeliverySnapshot | null => {
+    const d = draftList.find(x => x.shareId === shareId);
+    if (!d) return null;
+    const snap: DraftDeliverySnapshot = {b: d.content};
+    if (d.title) snap.ti = d.title;
+    if (d.tags.length > 0) snap.tg = [...d.tags];
+    if (d.label) snap.l = d.label;
+    if (d.contentWarning) snap.cw = d.contentWarning;
+    return snap;
+  }, [draftList]);
+  /** Fork a delivered/owned draft snapshot into the viewer's OWN Drafts ("Save a copy to my drafts",
+   *  Phase 5§E) — the only onward path once unlocked. Deliberately mints NO `shareId`: ownership has
+   *  genuinely changed, so one is minted fresh (feed/drafts.ts's `newShareId`) only when the forker
+   *  first shares THEIR copy themselves (`saveDraftAsEmbed` above), starting a new access-list and a
+   *  new comment thread rather than colliding with the original. */
+  const forkDraftFromDelivery = useCallback((ref: DraftRef, snapshot: DraftDeliverySnapshot): void => {
+    const forked: Draft = {
+      id: newDraftId(),
+      title: snapshot.ti ?? ref.title ?? '',
+      content: snapshot.b,
+      tags: snapshot.tg ? [...snapshot.tg] : [],
+      savedAt: Math.floor(Date.now() / 1000),
+      label: snapshot.l ?? null,
+      contentWarning: snapshot.cw,
+    };
+    void draftStore?.save(forked);
+    setDraftList(list => [forked, ...list]);
+  }, [draftStore]);
   // Phone book = everyone you can recognise: people you DM, channel owners, and group members —
   // deduped by pubkey, you excluded (bech32 encode + profile store scan per contact + a group-member
   // store scan per group). Extracted so it feeds BOTH the NewMessageScreen memo (below) and the
@@ -1999,6 +2097,7 @@ export function MainScreen({
         onBlock={onBlockUser ? () => onBlockUser(openConversation.peer) : undefined}
         onUnblock={onUnblockUser ? () => onUnblockUser(openConversation.peer) : undefined}
         draftStore={draftStore}
+        onOpenDrafts={() => { void openDrafts(); }}
       />
     ) : (
       <InboxList
@@ -2360,6 +2459,11 @@ export function MainScreen({
         // closeOpenChannelPostView (its own dedicated close site) pops it precisely.
         case 'channelPost': onTarget = tab === 'channels' && openChannelId !== null; break;
         case 'event': onTarget = openEventCoord === t.coordinate; break;
+        // Phase 5§G notification targets — no live surface tracks "still on this destination" today
+        // (see the NavDestination union's own comment), so treat as always-on-target: conservative
+        // in the same direction as this effect's stated policy (never evict a still-live entry).
+        case 'draftReader': onTarget = true; break;
+        case 'draftRequests': onTarget = true; break;
       }
       if (onTarget) break;
       stack.pop();
@@ -2426,6 +2530,20 @@ export function MainScreen({
       setOpenChannelId(null);
       setOpenGroupInitialScreen('manage');
       setOpenGroupId(t.groupId);
+    } else if (t.kind === 'draft_requests') {
+      // A pending draft-access-request row (Phase 5§G/notifications.ts) — open the real Manage
+      // access queue (Phase 5§F) straight on this draft. `t.draftId` is the stable `shareId`; the
+      // title is looked up from the local draftList echo when available (best-effort — a bare
+      // notification tap carries only the shareId, so this may be undefined for a not-yet-loaded
+      // Drafts list, which DraftAccessScreen already handles as an absent header line).
+      setManageAccessTarget({shareId: t.draftId, title: draftList.find(d => d.shareId === t.draftId)?.title});
+    } else if (t.kind === 'draft_reader') {
+      // A requester's draft just unlocked (Phase 5§G) — open it straight in the reader. Only
+      // draftId/ownerPubkey travel on the notification (no cached title/excerpt/gradient), so this
+      // builds the MINIMAL DraftRef EmbedReader needs; access state + the real snapshot are resolved
+      // live exactly as any other open (the DraftRef's optional fields are all it can't supply).
+      setTab('feed');
+      setEmbedReader({token: t.draftId, draft: {id: t.draftId, excerpt: '', author: t.ownerPubkey}});
     } else {
       // Always land on the feed so a tap is never a silent no-op (the previous behaviour when the
       // root post had aged out of the cache — common for a cold-start tap on an older reply). Open
@@ -2447,6 +2565,8 @@ export function MainScreen({
     // A join-request row lands on the same group the origin stack tracks as a 'group' destination.
     t.kind === 'group_requests' ? {kind: 'group', groupId: t.groupId} :
     t.kind === 'event' ? {kind: 'event', coordinate: t.coordinate} :
+    t.kind === 'draft_requests' ? {kind: 'draftRequests', draftId: t.draftId} :
+    t.kind === 'draft_reader' ? {kind: 'draftReader', draftId: t.draftId} :
     {kind: 'post', postId: t.rootId};
 
   // Cold-start / background taps arrive as a pendingNav prop (App.tsx routes notifee's
@@ -2682,15 +2802,51 @@ export function MainScreen({
           setDraftList(list => [copy, ...list]);
         }}
         onSaveEmbed={saveDraftAsEmbed}
+        onGetPendingAccessCount={shareId => onGetDraftAccessQueue?.(shareId)?.length ?? 0}
+        onManageAccess={draft => { if (draft.shareId) setManageAccessTarget({shareId: draft.shareId, title: draft.title}); }}
       />}
 
-      {/* ── Read-only embed reader — a draft or a private-space post shared as an embed. Opened from
-          any embed card tap (openEmbedTarget); a viewer can save it onward to their own picker. ── */}
+      {/* ── Owner's "Manage access" queue (Phase 5§F) — reached from the Drafts ⋯ menu once a draft
+          has a shareId, or from a 'draft_requests' notification tap. ── */}
+      {draftAccessModal.mounted && <DraftAccessScreen
+        visible={draftAccessModal.visible}
+        draftId={manageAccessTarget?.shareId ?? ''}
+        draftTitle={manageAccessTarget?.title}
+        onClose={() => setManageAccessTarget(null)}
+        onGetPending={onGetDraftAccessQueue}
+        onGetApproved={onGetDraftAccessGranted}
+        onApprove={onApproveDraftAccess}
+        onDeny={onDenyDraftAccess}
+        onRevoke={onRevokeDraftAccess}
+      />}
+
+      {/* ── Read-only embed reader — a draft (access-gated, Phase 5/6/7) or a private-space post
+          shared as an embed. Opened from any embed card tap (openEmbedTarget) or a draft-access
+          notification (navigateToNotification's 'draft_reader' case); a `msg` can still be saved
+          onward to the viewer's own picker — a draft's onward action is forking instead. ── */}
       <EmbedReader
         target={embedReader}
         onClose={() => setEmbedReader(null)}
         onSaveEmbed={saveReaderEmbedOnward}
         saved={!!embedReader && (readerSavedToken === embedReader.token || isEmbedSaved(embedReader.token))}
+        onAuthorPress={onGetProfile ? pubkey => setOpenProfile(onGetProfile(pubkey)) : undefined}
+        onGetDraftAccessState={onGetDraftAccessState}
+        onGetMyDraftDelivery={onGetMyDraftDelivery}
+        onRequestDraftAccess={onRequestDraftAccess}
+        // Re-runs the reader's access check whenever an access-relevant event lands, so an approval
+        // arriving while the reader is ALREADY OPEN unlocks it in place (see storeVersions.draftAccess).
+        accessVersion={storeVersions.draftAccess ?? 0}
+        onGetOwnerDraftSnapshot={getOwnerDraftSnapshot}
+        onForkDraft={forkDraftFromDelivery}
+        onGetDraftThread={onGetDraftThread}
+        onGetDraftCommentCount={onGetDraftCommentCount}
+        onComment={onComment}
+        onGetProfile={onGetProfile}
+        allowVoice={allowVoice}
+        pictureRules={pictureRules}
+        picturesSpentBytes={picturesSpentBytes}
+        myGradient={myGradient}
+        myPubkey={currentUserPubkey ?? undefined}
       />
 
       {/* ── Events surface — the viewer's event detail (embed tap / reminder tap / preview) and
@@ -2750,6 +2906,8 @@ export function MainScreen({
         postingGuidelines={postingGuidelines}
         guidelinesSeenKey={currentUserPubkey ?? 'community'}
         myGradient={myGradient}
+        myPubkey={currentUserPubkey ?? undefined}
+        communityName={promoteTarget ? undefined : communityName ?? undefined}
         savedPosts={savedPosts}
         onRemoveSaved={onToggleBookmark}
         savedEmbedTokens={savedEmbedTokens}
@@ -3158,6 +3316,18 @@ export function MainScreen({
                 allowVoice={allowVoice}
                 pictureRules={pictureRules}
                 picturesSpentBytes={picturesSpentBytes}
+                myGradient={myGradient}
+                myPubkey={currentUserPubkey ?? undefined}
+                rootTitle={openPost.title || undefined}
+                // A half-written comment survives leaving the thread, keyed on the ROOT POST. Only
+                // wired here (of the four CommentComposer surfaces) because `resume` below can
+                // genuinely reopen a feed post by id — see DraftLocation's 'comment' variant doc.
+                draftStore={draftStore}
+                draftLocation={{
+                  kind: 'comment',
+                  rootId: openPost.id,
+                  rootLabel: openPost.title?.trim() || openPost.content.trim().slice(0, 60) || 'a post',
+                }}
                 onSubmit={text => {
                   const parent = replyTarget
                     ? {id: replyTarget.event.id, pubkey: replyTarget.event.pubkey, kind: replyTarget.event.kind}
@@ -3420,6 +3590,7 @@ export function MainScreen({
           pictureRules={pictureRules}
           picturesSpentBytes={picturesSpentBytes}
           draftStore={draftStore}
+          onOpenDrafts={() => { void openDrafts(); }}
           onGetPhonebook={buildPhonebookContacts}
           name={openGroupState?.name ?? groups.find(g => g.id === openGroupId)?.name ?? 'group'}
           about={openGroupState?.about}
@@ -3587,6 +3758,7 @@ export function MainScreen({
             pictureRules={pictureRules}
             picturesSpentBytes={picturesSpentBytes}
             draftStore={draftStore}
+            onOpenDrafts={() => { void openDrafts(); }}
             messages={searchActive ? filterMessages(channelMsgs, m => m.content, m => m.created_at) : channelMsgs}
             isOwner={openChannel.owner === currentUserPubkey}
             currentUserPubkey={currentUserPubkey ?? undefined}

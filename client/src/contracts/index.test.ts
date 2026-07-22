@@ -125,27 +125,31 @@ describe('contract kind lists — pinned membership (feed REQ + ingest gate + st
   it('FEED_KINDS pins the feed-content list (the pre-consolidation set + the P4 witness 1986)', () => {
     // 1986 (KIND_SPEND_WITNESS) is added so the feed REQ pulls the double-spend witness and the
     // firehose ingest accepts it; it rides the firehose but is never rendered (see FEED_STORE_READ_KINDS).
+    // 1987 (DraftAccessRequest, Phase 5§D): sealed to its owner, so — same posture as 1986/1111 — it
+    // rides the open firehose and is never rendered as a feed item either.
     // 31923/31925 (events surface): the event doc + interested RSVP ride the firehose exactly like
     // the channel-definition kind (an embed must upgrade live for members who merely SEE it) but,
-    // like 1986/1311/30311, are NEVER in the store-read set — an event is an embed, not a feed item.
-    expect(FEED_KINDS).toEqual([1, 7, 1111, 1984, 1986, 30023, 1068, 1018, 1222, 1244, 1311, 30311, 31923, 31925]);
+    // like 1986/1987/1311/30311, are NEVER in the store-read set — an event is an embed, not a feed item.
+    expect(FEED_KINDS).toEqual([1, 7, 1111, 1984, 1986, 1987, 30023, 1068, 1018, 1222, 1244, 1311, 30311, 31923, 31925]);
   });
 
   it('SUBSCRIBED_KINDS = FEED_KINDS plus the firehose-only kinds (DMs, config, key delivery)', () => {
     // Same SET as the original hand-written events.ts list, order-independent (+ the P4 witness 1986
-    // + the events surface's 31923/31925).
+    // + the events surface's 31923/31925 + the draft-access request 1987 [via FEED_KINDS] and
+    // delivery 30500 [a firehose-only extra, `#p == me`-scoped exactly like SpaceKeyDelivery]).
     expect([...SUBSCRIBED_KINDS].sort((a, b) => a - b)).toEqual(
-      [1, 7, 1018, 1059, 1068, 1111, 1222, 1244, 1311, 1984, 1986, 30023, 30078, 30079, 30311, 31923, 31925],
+      [1, 7, 1018, 1059, 1068, 1111, 1222, 1244, 1311, 1984, 1986, 1987, 30023, 30078, 30079, 30311, 30500, 31923, 31925],
     );
-    // Every feed kind is admitted by the ingest gate, plus exactly the three firehose extras.
+    // Every feed kind is admitted by the ingest gate, plus exactly the four firehose extras.
     for (const k of FEED_KINDS) {
       expect(isSubscribedKind(k)).toBe(true);
     }
     expect(isSubscribedKind(Kind.GiftWrap)).toBe(true);
     expect(isSubscribedKind(Kind.AppData)).toBe(true);
     expect(isSubscribedKind(Kind.SpaceKeyDelivery)).toBe(true);
+    expect(isSubscribedKind(Kind.DraftDelivery)).toBe(true);
     expect(isSubscribedKind(Kind.ChannelMessage)).toBe(false); // scoped-discovery kind, never firehose
-    expect(SUBSCRIBED_KINDS.length).toBe(FEED_KINDS.length + 3);
+    expect(SUBSCRIBED_KINDS.length).toBe(FEED_KINDS.length + 4);
   });
 
   it('GROUP_KINDS is exactly the pre-consolidation group ingest allow-list + raw 9021', () => {
@@ -161,15 +165,24 @@ describe('contract kind lists — pinned membership (feed REQ + ingest gate + st
     expect(FEED_STORE_READ_KINDS).toEqual([1, 30023, 1068, 1222, 7, 1111, 1018, 1984, 10000]);
   });
 
-  it('FEED_STORE_READ_KINDS = FEED_KINDS + MuteList − {voice-reply 1244, LiveChat 1311, LiveActivity 30311, witness 1986, events 31923/31925}', () => {
+  it('FEED_STORE_READ_KINDS = FEED_KINDS + MuteList − {voice-reply 1244, LiveChat 1311, LiveActivity 30311, witness 1986, draft-access request 1987, events 31923/31925}', () => {
     // The store-read set is a DIFFERENT job from the feed REQ: it ADDS MuteList and OMITS the NIP-53
-    // live kinds, the voice reply, the P4 double-spend witness, and the events surface's doc + RSVP
-    // (all ride the firehose but are not rendered from the store scan — an event is an EMBED inside
-    // a post, never a feed item; events/eventsStore.ts reads 31923/31925 itself). Prove that
+    // live kinds, the voice reply, the P4 double-spend witness, the draft-access request, and the
+    // events surface's doc + RSVP (all ride the firehose but are not rendered from the store scan —
+    // an event is an EMBED inside a post, never a feed item; events/eventsStore.ts reads 31923/31925
+    // itself, and feed/draftAccess.ts's AppRuntime helpers read 1987 directly). Prove that
     // relationship as a set so it can't silently drift into (or out of) the feed REQ list.
     const set = new Set(FEED_STORE_READ_KINDS);
     expect(set.has(Kind.MuteList)).toBe(true); // added vs FEED_KINDS
-    const omittedFromStoreRead = [KIND_VOICE_COMMENT, Kind.LiveChat, Kind.LiveActivity, KIND_SPEND_WITNESS, KIND_EVENT, KIND_EVENT_RSVP];
+    const omittedFromStoreRead = [
+      KIND_VOICE_COMMENT,
+      Kind.LiveChat,
+      Kind.LiveActivity,
+      KIND_SPEND_WITNESS,
+      Kind.DraftAccessRequest,
+      KIND_EVENT,
+      KIND_EVENT_RSVP,
+    ];
     for (const omitted of omittedFromStoreRead) {
       expect(set.has(omitted)).toBe(false); // 1244 / 1311 / 30311 / 1986 / 31923 / 31925 omitted from the store-read scan
       expect(FEED_KINDS).toContain(omitted); // ...but each IS on the feed REQ list

@@ -7,6 +7,10 @@ import * as displayName from '../../profile/displayName';
 import {saveChannelEmbed, removeEmbed} from '../savedEmbeds';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import type {Event} from 'nostr-tools/pure';
+import {ComposerScreen} from '../../feed/components/ComposerScreen';
+import {BroadcastCard} from './BroadcastCard';
+import {DraftStore, inProgressDraftId, type DraftLocation} from '../../feed/drafts';
+import {InMemorySecureStorage} from '../../keys/keystore';
 
 const OWNER = 'a'.repeat(64);
 const ADMIN = 'b'.repeat(64);
@@ -264,6 +268,70 @@ describe('open-community card parity (no open banner; footer author circle is th
     });
     expect(findAvatars(tree!).some(n => n.props.shape === 'circle' && n.props.size === 18)).toBe(false);
     expect(tree!.root.findAll(n => n.props.accessibilityLabel === 'Author')).toHaveLength(0);
+  });
+});
+
+// Phase 4 (draft-editor-overhaul): the full editor (ComposerScreen, opened by the composer's ⤢
+// expand button) is now a real DraftStore participant for this channel's location — it self-persists
+// (autosave/long-press/delete-on-send) into the SAME single per-channel slot the compact
+// ChannelComposer's own keystrokes already write to (useInProgressDraft), keyed by the stable
+// inProgressDraftId. These pin the wiring end-to-end: a draft saved under that id hydrates the
+// compact composer on mount (the resume() surface actually shows the resumed text), the editor
+// receives the matching draftStore/draftLocation props, and both are withheld while editing an
+// EXISTING broadcast (the slot is for the next NEW broadcast only).
+describe('Phase 4 — location-tagged in-progress drafts', () => {
+  const loc: DraftLocation = {kind: 'channel', channelId: channel.id, channelType: 'public', channelName: channel.name};
+
+  it('hydrates the compact composer from a persisted per-channel draft on mount (resume() end-to-end)', async () => {
+    const store = new DraftStore(new InMemorySecureStorage());
+    await store.save({id: inProgressDraftId(loc), title: '', content: 'resumed broadcast text', tags: [], savedAt: Date.now(), location: loc});
+
+    let tree: renderer.ReactTestRenderer | undefined;
+    await act(async () => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={messages} isOwner onBroadcast={() => undefined} draftStore={store} />,
+      );
+    });
+    // Let the mount-time slot.load() promise resolve.
+    // eslint-disable-next-line @typescript-eslint/require-await
+    await act(async () => undefined);
+
+    const input = tree!.root.findAllByType(TextInput).find(i => i.props.placeholder === 'Broadcast a message…');
+    expect(input!.props.value).toBe('resumed broadcast text');
+  });
+
+  it('passes draftStore + draftLocation into the full editor so it can self-persist', () => {
+    const store = new DraftStore(new InMemorySecureStorage());
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView channel={channel} messages={messages} isOwner onBroadcast={() => undefined} draftStore={store} />,
+      );
+    });
+    const composer = tree!.root.findByType(ComposerScreen);
+    expect(composer.props.draftStore).toBe(store);
+    expect(composer.props.draftLocation).toEqual(loc);
+  });
+
+  it('withholds draftStore/draftLocation from the full editor while editing an EXISTING broadcast', () => {
+    const store = new DraftStore(new InMemorySecureStorage());
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ChannelView
+          channel={channel}
+          messages={messages}
+          isOwner
+          onBroadcast={() => undefined}
+          onEditMessage={() => undefined}
+          draftStore={store}
+        />,
+      );
+    });
+    act(() => { tree!.root.findAllByType(BroadcastCard)[0]!.props.onEdit!(); });
+    const composer = tree!.root.findByType(ComposerScreen);
+    expect(composer.props.draftStore).toBeUndefined();
+    expect(composer.props.draftLocation).toBeUndefined();
   });
 });
 

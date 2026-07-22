@@ -34,6 +34,10 @@ import {saveSpaceEmbed, removeEmbed} from '../savedEmbeds';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
 import type {Event} from 'nostr-tools/pure';
+import {TextInput} from 'react-native';
+import {ComposerScreen} from '../../feed/components/ComposerScreen';
+import {DraftStore, inProgressDraftId, type DraftLocation} from '../../feed/drafts';
+import {InMemorySecureStorage} from '../../keys/keystore';
 
 const ME = 'a'.repeat(64);
 const BOB = 'b'.repeat(64);
@@ -935,6 +939,54 @@ describe('Offer to community log (Manage page)', () => {
 
     act(() => { toggle.props.onValueChange(false); });
     expect(props.onRevokeLogOffer).toHaveBeenCalledTimes(1);
+  });
+
+  // Phase 4 (draft-editor-overhaul): the full editor (ComposerScreen, opened by the composer's ⤢
+  // expand button) is now a real DraftStore participant for this group/broadcast's location — it
+  // self-persists (autosave/long-press/delete-on-send) into the SAME single per-location slot the
+  // compact composer's own keystrokes already write to (useInProgressDraft), keyed by the stable
+  // inProgressDraftId. These pin the wiring end-to-end: a draft saved under that id hydrates the
+  // compact composer on mount (the resume() surface actually shows the resumed text), the editor
+  // receives the matching draftStore/draftLocation props, and both are withheld while editing an
+  // EXISTING message (the slot is for the next NEW message only).
+  describe('Phase 4 — location-tagged in-progress drafts', () => {
+    const loc: DraftLocation = {kind: 'channel', channelId: 'g1', channelType: 'private', channelName: 'Builders'};
+
+    it('hydrates the compact composer from a persisted per-group draft on mount (resume() end-to-end)', async () => {
+      const store = new DraftStore(new InMemorySecureStorage());
+      await store.save({id: inProgressDraftId(loc), title: '', content: 'resumed group message', tags: [], savedAt: Date.now(), location: loc});
+
+      let tree: renderer.ReactTestRenderer | undefined;
+      await act(async () => {
+        tree = renderer.create(<GroupView {...base()} draftStore={store} />);
+      });
+      // Let the mount-time slot.load() promise resolve.
+      // eslint-disable-next-line @typescript-eslint/require-await
+      await act(async () => undefined);
+
+      const input = tree!.root.findAllByType(TextInput).find(i => i.props.placeholder === 'Message');
+      expect(input!.props.value).toBe('resumed group message');
+    });
+
+    it('passes draftStore + draftLocation into the full editor so it can self-persist', () => {
+      const store = new DraftStore(new InMemorySecureStorage());
+      const tree = render({...base(), draftStore: store});
+      const composer = tree.root.findByType(ComposerScreen);
+      expect(composer.props.draftStore).toBe(store);
+      expect(composer.props.draftLocation).toEqual(loc);
+    });
+
+    it('withholds draftStore/draftLocation from the full editor while editing an EXISTING message', () => {
+      const store = new DraftStore(new InMemorySecureStorage());
+      const tree = render({...base(), draftStore: store, onEditGroupMessage: jest.fn()});
+      // MessageItem receives the parent's stable start-edit callback as `onStartEdit` — call it
+      // directly to enter edit mode without needing a specific author/permission setup.
+      const startEdit = tree.root.findAll(n => typeof n.props?.onStartEdit === 'function')[0]!;
+      act(() => { (startEdit.props.onStartEdit as (id: string, content: string) => void)('m1', 'hi group'); });
+      const composer = tree.root.findByType(ComposerScreen);
+      expect(composer.props.draftStore).toBeUndefined();
+      expect(composer.props.draftLocation).toBeUndefined();
+    });
   });
 });
 
