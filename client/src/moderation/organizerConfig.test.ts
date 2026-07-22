@@ -616,6 +616,37 @@ describe('organizerConfig — currentLogPage (d="stiq:log-page")', () => {
     expect(v2).not.toBe(v1a);
   });
 
+  it('parses a welcome block with its duration and a `w`-prefixed version', () => {
+    const store = new InMemoryEventStore();
+    const wire = JSON.stringify({welcome: {ver: 'w1', t: 'Hello', s: 'glad you\'re here', b: 'Welcome aboard!', sig: '— us', dur: 172800}});
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], wire, 999));
+    const doc = currentLogPage(store, ORGANIZER_NPUB)!;
+    expect(doc.welcome).toMatchObject({
+      title: 'Hello',
+      subline: 'glad you\'re here',
+      body: 'Welcome aboard!',
+      signature: '— us',
+      durSecs: 172800,
+    });
+    expect(doc.welcome!.version).toMatch(/^w1~w[0-9a-f]+$/);
+  });
+
+  it('welcome is undefined when its body is absent/blank', () => {
+    const store = new InMemoryEventStore();
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], JSON.stringify({welcome: {t: 'Hi', dur: 3600}}), 1));
+    expect(currentLogPage(store, ORGANIZER_NPUB)?.welcome).toBeUndefined();
+  });
+
+  it('welcome and note versions never collide for identical text (Point 3 hand-off)', () => {
+    const store = new InMemoryEventStore();
+    const wire = JSON.stringify({note: {b: 'X'}, welcome: {b: 'X', dur: 3600}});
+    store.save(appData(ORGANIZER_HEX, ORGANIZER_D_LOG_PAGE, [], wire, 999));
+    const doc = currentLogPage(store, ORGANIZER_NPUB)!;
+    expect(doc.note!.version).not.toBe(doc.welcome!.version);
+    expect(doc.note!.version.startsWith('n')).toBe(true);
+    expect(doc.welcome!.version.startsWith('w')).toBe(true);
+  });
+
   it('drops non-hex and duplicate people pubkeys, and caps at MAX_LOG_PEOPLE', () => {
     const store = new InMemoryEventStore();
     const hexOf = (n: number): string => n.toString(16).padStart(64, '0');

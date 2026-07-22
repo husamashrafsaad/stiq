@@ -574,6 +574,7 @@ export const ORGANIZER_D_LOG_PAGE = 'stiq:log-page';
 export const MAX_LOG_PICKS = 8;
 export const MAX_LOG_PEOPLE = 12;
 export const MAX_LOG_NOTE_BODY = 2000;
+export const MAX_LOG_WELCOME_BODY = 2000;
 export const MAX_LOG_RULES_BODY = 8000;
 export const MAX_LOG_BLURB = 140;
 export const MAX_LOG_ROLE = 40;
@@ -595,6 +596,21 @@ export interface LogPageNote {
   /** The organizer's HAND-PICKED avatar gradient for the note card. Absent → their live
    *  profile-identity gradient (a cosmetic slot: changing it never bumps the version). */
   gradient?: GradientSpec | null;
+}
+
+/** The organizer's welcome message — shown to a member for `durSecs` from THEIR first entry, then
+ * replaced by the latest note (Point 6). Same shape as the note; its own `version` (a `w`-prefixed
+ * hash, distinct from any note version) keys the tuck-away contract so the welcome→letter hand-off
+ * auto-reopens a tucked card (Point 3). */
+export interface LogPageWelcome {
+  version: string;
+  title?: string;
+  subline?: string;
+  body: string;
+  signature?: string;
+  gradient?: GradientSpec | null;
+  /** How long the welcome lasts from the member's first entry, in seconds. */
+  durSecs: number;
 }
 
 /** The standing rules tucked inside the note card. */
@@ -648,6 +664,7 @@ export interface LogPageCopyOverrides {
 
 export interface LogPageDoc {
   note?: LogPageNote;
+  welcome?: LogPageWelcome;
   rules?: LogPageRules;
   picks: LogPagePick[];
   people: LogPagePerson[];
@@ -671,6 +688,14 @@ function noteVersionOf(body: string): string {
   let h = 5381;
   for (let i = 0; i < body.length; i++) h = ((h << 5) + h + body.charCodeAt(i)) >>> 0;
   return `n${h.toString(16)}`;
+}
+
+/** Welcome collapse-key hash — `w`-prefixed so it can never collide with a note version (`n`),
+ * which is what makes the welcome→letter hand-off auto-reopen a tucked card (Point 3). */
+function welcomeVersionOf(body: string): string {
+  let h = 5381;
+  for (let i = 0; i < body.length; i++) h = ((h << 5) + h + body.charCodeAt(i)) >>> 0;
+  return `w${h.toString(16)}`;
 }
 
 /**
@@ -714,6 +739,28 @@ export function currentLogPage(
       body: noteBody,
       signature,
       gradient: typeof noteRaw?.g === 'string' && noteRaw.g ? decodeGradient(noteRaw.g) : undefined,
+    };
+  }
+
+  // Welcome — same shape as the note plus a duration; hidden entirely when there's no body. Its
+  // effective version folds a `w`-prefixed content hash (as the note does with `n`), so it can never
+  // collide with a note version and the welcome→letter hand-off always auto-reopens a tucked card.
+  let welcome: LogPageWelcome | undefined;
+  const welRaw = raw.welcome && typeof raw.welcome === 'object' ? (raw.welcome as Record<string, unknown>) : undefined;
+  const welBody = typeof welRaw?.b === 'string' ? welRaw.b.trim().slice(0, MAX_LOG_WELCOME_BODY) : '';
+  if (welBody) {
+    const welSig = shortText(welRaw?.sig, 80);
+    const welWireVer = shortText(welRaw?.ver, 64);
+    const welContentVer = welcomeVersionOf(`${welBody} ${welSig ?? ''}`);
+    const durRaw = num(welRaw?.dur);
+    welcome = {
+      version: welWireVer ? `${welWireVer}~${welContentVer}` : welContentVer,
+      title: shortText(welRaw?.t),
+      subline: shortText(welRaw?.s),
+      body: welBody,
+      signature: welSig,
+      gradient: typeof welRaw?.g === 'string' && welRaw.g ? decodeGradient(welRaw.g) : undefined,
+      durSecs: durRaw && durRaw > 0 ? durRaw : 0,
     };
   }
 
@@ -799,6 +846,7 @@ export function currentLogPage(
 
   return {
     note,
+    welcome,
     rules,
     picks,
     people,
