@@ -14,7 +14,6 @@ import {
   Alert,
   Dimensions,
   Modal,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -22,6 +21,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, space, radius} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
 import {RichEditor, type RichEditorHandle} from './RichEditor';
@@ -155,40 +155,39 @@ export function FullMessageEditor({
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <SafeAreaView style={s.page}>
         <View style={s.header}>
-          <Pressable onPress={onClose} hitSlop={8}>
+          <Press onPress={onClose}>
             <Text style={s.cancel}>Cancel</Text>
-          </Pressable>
+          </Press>
           <Text style={s.title} numberOfLines={1}>{title}</Text>
-          <Pressable
-            style={[s.sendBtn, !canSend && s.sendBtnDisabled]}
+          <Press
+            style={s.sendBtn}
             onPress={submit}
-            disabled={!canSend}
-            hitSlop={8}>
+            disabled={!canSend}>
             <Text style={s.sendText}>{editing ? 'Save' : 'Send'}</Text>
-          </Pressable>
+          </Press>
         </View>
 
         <View style={s.insertRow}>
-          <Pressable style={s.insertBtn} onPress={openLink}>
+          <Press style={s.insertBtn} onPress={openLink}>
             <Icon name="🔗" size={15} /><Text style={s.insertLabel}>Link</Text>
-          </Pressable>
-          <Pressable style={s.insertBtn} onPress={() => edRef.current?.paste()}>
+          </Press>
+          <Press style={s.insertBtn} onPress={() => edRef.current?.paste()}>
             <Icon name="📋" size={15} /><Text style={s.insertLabel}>Paste</Text>
-          </Pressable>
+          </Press>
           {savedEmbeds && (
-            <Pressable style={s.insertBtn} onPress={() => setSavedOpen(true)}>
+            <Press style={s.insertBtn} onPress={() => setSavedOpen(true)}>
               <Icon name="🔖" size={15} /><Text style={s.insertLabel}>Saved</Text>
-            </Pressable>
+            </Press>
           )}
           {allowVoice && (
-            <Pressable style={s.insertBtn} onPress={() => setVoiceOpen(true)}>
+            <Press style={s.insertBtn} onPress={() => setVoiceOpen(true)}>
               <Icon name="🎙️" size={15} /><Text style={s.insertLabel}>Voice</Text>
-            </Pressable>
+            </Press>
           )}
           {pictureRules?.allow && (
-            <Pressable style={s.insertBtn} onPress={() => setPictureOpen(true)}>
+            <Press style={s.insertBtn} onPress={() => setPictureOpen(true)}>
               <Icon name="🖼️" size={15} /><Text style={s.insertLabel}>Picture</Text>
-            </Pressable>
+            </Press>
           )}
         </View>
 
@@ -228,8 +227,8 @@ export function FullMessageEditor({
 
         {/* Saved · tap to embed */}
         <Modal visible={savedOpen} transparent animationType="fade" onRequestClose={() => setSavedOpen(false)}>
-          <Pressable style={s.savedBack} onPress={() => setSavedOpen(false)}>
-            <Pressable style={s.savedSheet} onPress={() => {}}>
+          <Press variant="bare" style={s.savedBack} onPress={() => setSavedOpen(false)} accessibilityRole="none">
+            <Press variant="bare" style={s.savedSheet} onPress={() => {}} accessibilityRole="none">
               <View style={s.savedHead}>
                 <Text style={s.savedHeadTitle}>SAVED · TAP TO EMBED</Text>
                 <Text style={s.savedHeadNum}>{savedEmbeds?.length ? `${savedEmbeds.length} saved` : ''}</Text>
@@ -240,31 +239,31 @@ export function FullMessageEditor({
                 ) : (
                   savedEmbeds.map(item => (
                     <View key={item.id} style={s.savedRow}>
-                      <Pressable style={s.savedRowMain} onPress={() => insertEmbed(item)}>
+                      <Press variant="row" style={s.savedRowMain} onPress={() => insertEmbed(item)}>
                         <Text style={s.savedKind}>{item.label}</Text>
                         <Text style={s.savedTitle} numberOfLines={1}>{item.title}</Text>
                         {item.snippet ? <Text style={s.savedSnip} numberOfLines={1}>{item.snippet}</Text> : null}
-                      </Pressable>
+                      </Press>
                       {onRemoveEmbed && (
-                        <Pressable style={s.savedRemove} hitSlop={8} onPress={() => onRemoveEmbed(item.id)}>
+                        <Press style={s.savedRemove} onPress={() => onRemoveEmbed(item.id)}>
                           <Text style={s.savedRemoveText}>✕</Text>
-                        </Pressable>
+                        </Press>
                       )}
                     </View>
                   ))
                 )}
               </ScrollView>
-              <Pressable style={s.savedDone} onPress={() => setSavedOpen(false)}>
+              <Press style={s.savedDone} onPress={() => setSavedOpen(false)}>
                 <Text style={s.savedDoneText}>Done</Text>
-              </Pressable>
-            </Pressable>
-          </Pressable>
+              </Press>
+            </Press>
+          </Press>
         </Modal>
 
         {/* Insert-link dialog */}
         <Modal visible={linkOpen} transparent animationType="fade" onRequestClose={() => setLinkOpen(false)}>
-          <Pressable style={s.linkOverlay} onPress={() => setLinkOpen(false)}>
-            <Pressable style={s.linkDialog} onPress={() => {}}>
+          <Press variant="bare" style={s.linkOverlay} onPress={() => setLinkOpen(false)} accessibilityRole="none">
+            <Press variant="bare" style={s.linkDialog} onPress={() => {}} accessibilityRole="none">
               <Text style={s.linkDialogTitle}>Insert link</Text>
               <TextInput
                 style={s.linkInput}
@@ -284,18 +283,18 @@ export function FullMessageEditor({
                 keyboardType="url"
               />
               <View style={s.linkActions}>
-                <Pressable style={[s.linkBtn, s.linkCancel]} onPress={() => setLinkOpen(false)}>
+                <Press style={[s.linkBtn, s.linkCancel]} onPress={() => setLinkOpen(false)}>
                   <Text style={s.linkCancelText}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  style={[s.linkBtn, s.linkInsert, !linkUrl.trim() && s.linkInsertDisabled]}
+                </Press>
+                <Press
+                  style={[s.linkBtn, s.linkInsert]}
                   disabled={!linkUrl.trim()}
                   onPress={insertLink}>
                   <Text style={s.linkInsertText}>Insert</Text>
-                </Pressable>
+                </Press>
               </View>
-            </Pressable>
-          </Pressable>
+            </Press>
+          </Press>
         </Modal>
       </SafeAreaView>
     </Modal>

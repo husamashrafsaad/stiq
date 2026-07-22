@@ -22,7 +22,6 @@ import React, {useState} from 'react';
 import {
   Keyboard,
   Modal,
-  Pressable,
   StyleSheet,
   Text,
   TextInput,
@@ -30,6 +29,7 @@ import {
   type NativeSyntheticEvent,
   type TextInputSelectionChangeEventData,
 } from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors} from '../../ui/theme';
 import {Icon, hasIcon} from '../../ui/icons';
 import {dirAlign, firstStrongDir, splitParagraphs} from '../../ui/textDirection';
@@ -107,12 +107,12 @@ export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>
   return (
     <View style={s.wrap}>
       <View style={s.bubble}>
-        <Pressable
+        <Press
           style={s.roundBtn}
           onPress={() => { Keyboard.dismiss(); setMenuOpen(true); }}
           accessibilityLabel="composer-add">
           <Text style={s.plusIcon}>＋</Text>
-        </Pressable>
+        </Press>
         <TextInput
           ref={ref}
           style={[s.input, inputDir]}
@@ -125,7 +125,7 @@ export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>
           blurOnSubmit={false}
           accessibilityLabel={accessibilityInput}
         />
-        <Pressable
+        <Press
           style={[s.roundBtn, s.sendBtn]}
           onPress={onSend}
           accessibilityLabel={accessibilitySend}>
@@ -136,16 +136,17 @@ export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>
             <View style={s.arrowStem} />
             <View style={s.arrowHead} />
           </View>
-        </Pressable>
+        </Press>
       </View>
 
       {/* `+` popover — anchored just above the composer bar (bottom-left), dark scrim to dismiss. */}
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={s.menuBackdrop} onPress={() => setMenuOpen(false)} />
+        <Press variant="bare" style={s.menuBackdrop} onPress={() => setMenuOpen(false)} accessibilityRole="none" />
         <View style={s.menuCard}>
           {items.map((it, i) => (
-            <Pressable
+            <Press
               key={it.label}
+              variant="row"
               style={[s.menuRow, i === items.length - 1 && s.menuRowLast]}
               accessibilityLabel={`composer-add-${it.label}`}
               onPress={() => { setMenuOpen(false); it.onPress(); }}>
@@ -155,14 +156,14 @@ export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>
                 {hasIcon(it.icon) ? <Icon name={it.icon} size={16} /> : <Text style={s.menuIconTxt}>{it.icon}</Text>}
               </View>
               <Text style={s.menuLabel}>{it.label}</Text>
-            </Pressable>
+            </Press>
           ))}
         </View>
       </Modal>
 
       {/* "Add a link" — a minimal URL prompt (Android-safe; RN Alert.prompt is iOS-only). */}
       <Modal visible={linkOpen} transparent animationType="fade" onRequestClose={() => setLinkOpen(false)}>
-        <Pressable style={s.linkBackdrop} onPress={() => setLinkOpen(false)} />
+        <Press variant="bare" style={s.linkBackdrop} onPress={() => setLinkOpen(false)} accessibilityRole="none" />
         <View style={s.linkCard}>
           <Text style={s.linkTitle}>Add a link</Text>
           <TextInput
@@ -178,12 +179,12 @@ export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>
             accessibilityLabel="composer-link-input"
           />
           <View style={s.linkActions}>
-            <Pressable onPress={() => setLinkOpen(false)} hitSlop={8}>
+            <Press onPress={() => setLinkOpen(false)}>
               <Text style={s.linkCancel}>Cancel</Text>
-            </Pressable>
-            <Pressable onPress={attachLink} hitSlop={8} accessibilityLabel="composer-link-attach">
+            </Press>
+            <Press onPress={attachLink} accessibilityLabel="composer-link-attach">
               <Text style={s.linkAttach}>Attach</Text>
-            </Pressable>
+            </Press>
           </View>
         </View>
       </Modal>

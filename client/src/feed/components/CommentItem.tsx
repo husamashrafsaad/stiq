@@ -6,9 +6,10 @@
  * Replies are indented by depth and ride a left rail. The ⋯ opens a bottom action sheet.
  */
 import React, {useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Modal, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {CommentNode} from '../thread';
+import {Press} from '../../ui/Press';
 import {colors} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {RichText} from './RichText';
@@ -117,17 +118,17 @@ export const CommentItem = React.memo(function CommentItem({
 
   return (
     <View style={[styles.comment, isReply && styles.reply, {marginLeft: node.depth * 16}, isFirst && styles.noTopBorder]}>
-      <Pressable onPress={onAuthorPress} hitSlop={6} style={styles.avatarCol}>
+      <Press onPress={onAuthorPress} style={styles.avatarCol}>
         <GradientAvatar gradient={authorGradient} seed={npubFull} size={isReply ? 28 : 34} />
-      </Pressable>
+      </Press>
 
       <View style={styles.body}>
         {/* Name row */}
-        <Pressable onPress={onAuthorPress} hitSlop={4} style={styles.nameRow}>
+        <Press onPress={onAuthorPress} style={styles.nameRow}>
           <Text style={[styles.name, isReply && styles.nameReply]} numberOfLines={1}>{name}</Text>
           {isOp ? <Text style={styles.opBadge}>Author</Text> : null}
           <Text style={styles.when}>{relativeTime(node.event.created_at)}</Text>
-        </Pressable>
+        </Press>
 
         {/* Body (rich text + reference embeds + link bubbles). RichText applies per-paragraph
             direction internally; we also align the body container on the comment's first-strong
@@ -140,98 +141,103 @@ export const CommentItem = React.memo(function CommentItem({
           onOpenNostrPost={onOpenNostrPost}
         />
         {long ? (
-          <Pressable onPress={() => setExpanded(e => !e)} hitSlop={6}>
+          <Press onPress={() => setExpanded(e => !e)}>
             <Text style={styles.showMore}>{expanded ? 'Read less' : 'Read more'}</Text>
-          </Pressable>
+          </Press>
         ) : null}
 
         {/* Meta row: ✦ like · Reply · replies toggle · ⋯ */}
         <View style={styles.meta}>
           {score != null ? (
-            <Pressable style={styles.act} onPress={onLike} hitSlop={6} accessibilityLabel="like">
+            <Press style={styles.act} onPress={onLike} accessibilityLabel="like">
               <Text style={[styles.likeGlyph, liked && styles.likeOn]}>✦</Text>
               <Text style={[styles.likeCount, liked && styles.likeOn]}>{score}</Text>
-            </Pressable>
+            </Press>
           ) : null}
-          <Pressable accessibilityLabel="reply" onPress={onReply} hitSlop={6}>
+          <Press accessibilityLabel="reply" onPress={onReply}>
             <Text style={styles.replyAct}>Reply</Text>
-          </Pressable>
+          </Press>
           <View style={styles.spacer} />
           <SendProgress status={status} reason={reason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
           {replyCount > 0 ? (
-            <Pressable accessibilityLabel="toggle-replies" onPress={onToggle} hitSlop={6} style={styles.toggle}>
+            <Press accessibilityLabel="toggle-replies" onPress={onToggle} style={styles.toggle}>
               <Text style={styles.caret}>{collapsed ? '▸' : '▾'}</Text>
               <Text style={styles.toggleText}>
                 {collapsed
                   ? `${replyCount} ${replyCount === 1 ? 'reply' : 'replies'} hidden`
                   : `${replyCount} ${replyCount === 1 ? 'reply' : 'replies'}`}
               </Text>
-            </Pressable>
+            </Press>
           ) : null}
-          <Pressable accessibilityLabel="comment-more" onPress={() => setMenuOpen(true)} hitSlop={6} style={styles.moreC}>
+          <Press accessibilityLabel="comment-more" onPress={() => setMenuOpen(true)} style={styles.moreC}>
             <Text style={styles.moreCText}>⋯</Text>
-          </Pressable>
+          </Press>
         </View>
       </View>
 
       {/* ⋯ action sheet */}
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={styles.sheetBack} onPress={() => setMenuOpen(false)}>
-          <Pressable style={styles.sheet} onPress={() => {}}>
+        <Press variant="bare" style={styles.sheetBack} onPress={() => setMenuOpen(false)} accessibilityRole="none">
+          <Press variant="bare" style={styles.sheet} onPress={() => {}} accessibilityRole="none">
             <View style={styles.sheetCard}>
-              <Pressable style={styles.sheetItem} onPress={copyLink}>
+              <Press variant="row" style={styles.sheetItem} onPress={copyLink}>
                 <View style={styles.sheetIcon}><Icon name="🔗" size={16}/></View>
                 <Text style={styles.sheetText}>Copy link</Text>
-              </Pressable>
+              </Press>
               {onSaveComment && (
-                <Pressable
+                <Press
+                  variant="row"
                   accessibilityLabel="save-comment"
                   style={styles.sheetItem}
                   onPress={() => { setMenuOpen(false); onSaveComment(); }}>
                   <View style={styles.sheetIcon}><Icon name={isSaved ? '✅' : '🔖'} size={16}/></View>
                   <Text style={styles.sheetText}>{isSaved ? 'Saved · tap to remove' : 'Save'}</Text>
-                </Pressable>
+                </Press>
               )}
               {onMuteAuthor && (
-                <Pressable
+                <Press
+                  variant="row"
                   accessibilityLabel="mute-author"
                   style={styles.sheetItem}
                   onPress={() => { setMenuOpen(false); onMuteAuthor(); }}>
                   <View style={styles.sheetIcon}><Icon name="🔕" size={16}/></View>
                   <Text style={styles.sheetText}>Mute this author</Text>
-                </Pressable>
+                </Press>
               )}
-              <Pressable
+              <Press
+                variant="row"
                 accessibilityLabel="report-comment"
                 style={styles.sheetItem}
                 onPress={() => { setMenuOpen(false); onReportComment?.(); }}>
                 <View style={styles.sheetIcon}><Icon name="🚩" size={16}/></View>
                 <Text style={[styles.sheetText, styles.sheetDanger]}>Report</Text>
-              </Pressable>
+              </Press>
               {isModerator && onModeratorHide && (
-                <Pressable
+                <Press
+                  variant="row"
                   accessibilityLabel="mod-hide-comment"
                   style={styles.sheetItem}
                   onPress={() => { setMenuOpen(false); onModeratorHide(); }}>
                   <View style={styles.sheetIcon}><Icon name="🙈" size={16}/></View>
                   <Text style={[styles.sheetText, styles.sheetDanger]}>Hide comment</Text>
-                </Pressable>
+                </Press>
               )}
               {isModerator && onModeratorHideUser && (
-                <Pressable
+                <Press
+                  variant="row"
                   accessibilityLabel="mod-hide-user"
                   style={[styles.sheetItem, styles.sheetItemLast]}
                   onPress={() => { setMenuOpen(false); onModeratorHideUser(); }}>
                   <View style={styles.sheetIcon}><Icon name="🚫" size={16}/></View>
                   <Text style={[styles.sheetText, styles.sheetDanger]}>Hide this user</Text>
-                </Pressable>
+                </Press>
               )}
             </View>
-            <Pressable style={styles.sheetCancel} onPress={() => setMenuOpen(false)}>
+            <Press style={styles.sheetCancel} onPress={() => setMenuOpen(false)}>
               <Text style={styles.sheetCancelText}>Cancel</Text>
-            </Pressable>
-          </Pressable>
-        </Pressable>
+            </Press>
+          </Press>
+        </Press>
       </Modal>
     </View>
   );

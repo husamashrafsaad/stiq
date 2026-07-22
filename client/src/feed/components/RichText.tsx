@@ -7,8 +7,9 @@
  * images render as blocks beneath the text.
  */
 import React, {useMemo, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import {Modal, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
+import {Press} from '../../ui/Press';
 import {colors, type as typeScale} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {openSafeLink} from '../../ui/safeLink';
@@ -468,10 +469,10 @@ function DetailsBlock({summary, body, onLinkPress, selectable}: DetailsBlockProp
   const [open, setOpen] = useState(false);
   return (
     <View style={s.details}>
-      <Pressable style={s.detailsHead} onPress={() => setOpen(o => !o)} accessibilityRole="button">
+      <Press variant="row" style={s.detailsHead} onPress={() => setOpen(o => !o)}>
         <Text style={[s.detailsChevron, open && s.detailsChevronOpen]}>{'▸'}</Text>
         <Text style={s.detailsSummary}>{summary || 'Details'}</Text>
-      </Pressable>
+      </Press>
       {open && (
         <View style={s.detailsBody}>
           <Text style={s.detailsBodyText} selectable={selectable}>
@@ -742,26 +743,26 @@ export function RichText({
 
       {/* External-link dialog (design .dlg) */}
       <Modal visible={!!dlg} transparent animationType="fade" onRequestClose={() => setDlg(null)}>
-        <Pressable style={s.dlgBack} onPress={() => setDlg(null)}>
-          <Pressable style={s.dlg} onPress={() => {}}>
+        <Press variant="bare" style={s.dlgBack} onPress={() => setDlg(null)} accessibilityRole="none">
+          <Press variant="bare" style={s.dlg} onPress={() => {}} accessibilityRole="none">
             <View style={s.dlgHead}>
               <Text style={s.dlgEyebrow}>EXTERNAL LINK</Text>
               <Text style={s.dlgTitle}>{dlg?.title ?? 'Link'}</Text>
               <Text style={s.dlgUrl} numberOfLines={4}>{cleaned}</Text>
             </View>
             <View style={s.dlgFoot}>
-              <Pressable style={[s.dlgBtn, s.dlgBtnCancel]} onPress={() => setDlg(null)}>
+              <Press style={[s.dlgBtn, s.dlgBtnCancel]} onPress={() => setDlg(null)}>
                 <Text style={s.dlgCancelText}>Cancel</Text>
-              </Pressable>
-              <Pressable
+              </Press>
+              <Press
                 style={s.dlgBtn}
                 disabled={info?.kind === 'invalid'}
                 onPress={() => openExternal(cleaned)}>
                 <Text style={s.dlgOpenText}>Open link</Text>
-              </Pressable>
+              </Press>
             </View>
-          </Pressable>
-        </Pressable>
+          </Press>
+        </Press>
       </Modal>
     </View>
   );
