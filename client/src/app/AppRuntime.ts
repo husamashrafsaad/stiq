@@ -350,6 +350,7 @@ import {
   saveDeniedDraftAccess,
   DRAFT_DELIVERY_TOMBSTONE,
   DRAFT_DELIVERY_D_PREFIX,
+  DRAFT_COMMENT_ROOT_KIND,
   type DraftAccessRequestPayload,
   type DraftAccessDoc,
   type DraftGrant,
@@ -6023,7 +6024,14 @@ export class AppRuntime {
       const rootAuthorPubkey = commentRootAuthor(ev);
       const parentAuthorPubkey = commentParentAuthor(ev);
       if (rootAuthorPubkey !== this.myPubkey && parentAuthorPubkey !== this.myPubkey) continue;
-      if (ev.pubkey === this.myPubkey) continue; // my own reply to my own comment/post — never notify me
+      // A comment publishes BLIND: signed by a per-post throwaway key, with the real author sealed in
+      // the encrypted stiq_attr attestation. So resolve the real identity (never the raw ev.pubkey) —
+      // otherwise (a) my OWN reply, whose throwaway signer ≠ my npub, slips past this self-skip and
+      // notifies me, and (b) a peer's reply renders "Someone" over a stranger's seed-gradient because
+      // the phonebook has no name for the throwaway. This is the resolveIdentity rule the embed-card
+      // fix pinned (getEvent was the last hold-out then; the notification centre was another).
+      const commenter = this.resolveIdentity(ev);
+      if (commenter.pubkey === this.myPubkey) continue; // my own reply — never notify me
 
       const rootId = commentRootId(ev);
       if (!rootId) continue;
@@ -6031,15 +6039,29 @@ export class AppRuntime {
       const postType = rootItem ? this.postTypeOfFeedItem(rootItem) : undefined;
       const desc: NotifDescriptor = {kind: 'reply', postType};
       if (!isNotifAllowed(prefs, desc)) continue;
-      const name = this.displayNames.nameFor(ev.pubkey);
+      const name = commenter.name;
       // Immediate parent, across both forms (commentParentId handles NIP-22 lowercase 'e' and the
       // hybrid form's reply/root markers). When that parent is my own comment, the reply targets my
-      // comment, not the post itself — phrase it per the design's copy table.
+      // comment, not the post itself — phrase it per the design's copy table. The parent is a comment
+      // too, so resolve ITS real author the same way (a blind parent's ev.pubkey is a throwaway).
       const parentId = commentParentId(ev);
       const parent = parentId && parentId !== rootId ? this.deps.store.getById(parentId) : null;
+      // A comment on a shared DRAFT has no published post — its synthetic root carries the
+      // DRAFT_COMMENT_ROOT_KIND sentinel (stamped on the kind-1111's uppercase 'K' tag by buildComment).
+      // Phrase it as a draft, and never try to title the (nonexistent) root post.
+      const isDraftRoot =
+        ev.kind === Kind.Comment &&
+        ev.tags.find(t => t[0] === 'K' && t[1])?.[1] === String(DRAFT_COMMENT_ROOT_KIND);
       const action =
-        parent && parent.pubkey === this.myPubkey ? 'replied to your comment on' : 'commented on your post';
-      const rootTitle = rootItem ? rootItem.title ?? excerpt(rootItem.content, 48) : '';
+        parent && this.resolveIdentity(parent).pubkey === this.myPubkey
+          ? 'replied to your comment on'
+          : isDraftRoot
+          ? 'commented on your draft'
+          : 'commented on your post';
+      // Title the root post the way a human reads it: its title, else a one-line summary of its body —
+      // run through inlineMediaSummary so an embed-only post ("stiq:draft:…", an event card, …) shows
+      // its label ("✍ Draft") instead of leaking the raw base64 token as gibberish.
+      const rootTitle = rootItem ? rootItem.title ?? excerpt(inlineMediaSummary(rootItem.content), 48) : '';
       const body = resolveContent(ev);
       const previewText = body.locked ? '' : excerpt(inlineMediaSummary(decodeNameHeader(body.text).text), 140);
       items.push({
@@ -6052,7 +6074,7 @@ export class AppRuntime {
         action,
         targetText: rootTitle ? quoted(rootTitle) : undefined,
         preview: previewText ? quoted(previewText) : undefined,
-        avatar: {shape: 'circle', seed: nip19.npubEncode(ev.pubkey), gradient: this.gradientFor(ev.pubkey)},
+        avatar: {shape: 'circle', seed: commenter.npub, gradient: commenter.gradient},
       });
     }
 
@@ -11129,12 +11151,17 @@ export class AppRuntime {
       const rootAuthorPubkey = commentRootAuthor(event);
       const parentAuthorPubkey = commentParentAuthor(event);
       const isForMe = rootAuthorPubkey === this.myPubkey || parentAuthorPubkey === this.myPubkey;
-      if (isForMe && event.pubkey !== this.myPubkey) {
+      // Resolve the real author from stiq_attr, never the throwaway event.pubkey a blind comment is
+      // signed by — so my OWN reply is correctly skipped (its throwaway ≠ my npub) and a peer's push
+      // carries their real display name instead of the blank "Someone replied". (Same rule as the
+      // notification-centre derivation above and the embed-card fix.)
+      const commenter = this.resolveIdentity(event);
+      if (isForMe && commenter.pubkey !== this.myPubkey) {
         const rootId = commentRootId(event);
         if (rootId) {
           const rootItem = this.feedItemFor(rootId);
           const postType = rootItem ? this.postTypeOfFeedItem(rootItem) : undefined;
-          void notifyComment(rootId, this.displayNames.nameFor(event.pubkey) ?? '', postType, event.created_at);
+          void notifyComment(rootId, commenter.name ?? '', postType, event.created_at);
         }
       }
     }
