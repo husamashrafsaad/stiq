@@ -12,8 +12,20 @@ import {
   type Limits,
 } from './editorRules';
 import {DEFAULT_POST_RULES, DEFAULT_NOTE_MEDIA_MAX, DEFAULT_ARTICLE_MEDIA_MAX, type PostRules} from './postRules';
+import {bodyForMeasure} from './inlineMedia';
+import {encodeEventEmbed} from '../events/eventEmbed';
 
 const L: Limits = DEFAULT_LIMITS; // noteMax 280, articleMin 150, articleMax 2000 (soft)
+
+/** A real event card token — deliberately longer than the whole note limit, as field ones are. */
+const EVENT_TOKEN = encodeEventEmbed({
+  addr: {pubkey: 'a'.repeat(64), d: 'launch-night'},
+  type: 'inperson',
+  title: 'Launch night',
+  description: 'Doors at seven, talks at eight, and a long table afterwards. '.repeat(4),
+  hostName: 'Aya',
+  area: 'The old print works',
+});
 
 describe('modeOf', () => {
   it('is a note when the title is empty/blank', () => {
@@ -166,6 +178,37 @@ describe('measureBody', () => {
     expect(measureBody('', 'hi [[pic:2;2;AAAA]]')).toEqual({kind: 'note', chars: 2, words: 1});
     // A picture-only body measures as zero prose (validateWrite treats it as media, not empty).
     expect(measureBody('', '[[pic:2;2;AAAA]]')).toEqual({kind: 'note', chars: 0, words: 0});
+  });
+  it('excludes an embedded card from the char/word count (a card is not prose either)', () => {
+    expect(measureBody('', `hi ${EVENT_TOKEN}`)).toEqual({kind: 'note', chars: 2, words: 1});
+    expect(measureBody('', EVENT_TOKEN)).toEqual({kind: 'note', chars: 0, words: 0});
+  });
+});
+
+describe('an embedded card never spends the note character budget (the composer meter)', () => {
+  // What the composer computes on every keystroke: countStats(bodyForMeasure(body), bodyHasEmbed(body)).
+  const meter = (body: string) => validateWrite('note', countStats(bodyForMeasure(body), true), L);
+
+  it('measures the prose only, so a short note plus a card is publishable', () => {
+    // The token alone is longer than the whole note limit — counting it blocked Next outright.
+    expect(EVENT_TOKEN.length).toBeGreaterThan(L.noteMax);
+    const v = meter(`Come to this ${EVENT_TOKEN}`);
+    expect(v.ok).toBe(true);
+    expect(v.state).toBe('ok');
+    expect(v.count).toBe('Come to this'.length); // countStats trims the space the token left behind
+    expect(v.msg).toBe(`${L.noteMax - v.count} characters left`);
+  });
+
+  it('still blocks on prose that is genuinely over the limit, card or no card', () => {
+    const tooLong = 'x'.repeat(L.noteMax + 1);
+    expect(meter(tooLong).state).toBe('over');
+    expect(meter(`${tooLong} ${EVENT_TOKEN}`).state).toBe('over');
+  });
+
+  it('treats a card-only body as content, not as an empty post', () => {
+    const v = meter(EVENT_TOKEN);
+    expect(v.ok).toBe(true);
+    expect(v.count).toBe(0);
   });
 });
 

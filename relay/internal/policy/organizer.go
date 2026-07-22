@@ -259,6 +259,36 @@ func countInlineMedia(content string) int {
 		len(inlineVoiceRe.FindAllStringIndex(content, -1))
 }
 
+// Embed/reference token grammars — MUST match the client's feed/embedTokens.ts. An embed is a
+// machine payload (a base64url card snapshot, or a bech32 id) that every renderer replaces with a
+// CARD, so the reader never sees it as text; like inline media it is EXEMPT from the length limit.
+// Without this a note carrying one event card (~2 KB of base64) always exceeds a 280-character
+// noteMax and is hard-rejected, even though the composer — which stops counting it — accepted it.
+var (
+	stiqEmbedRe = regexp.MustCompile(`stiq:(?:event|space|msg|draft):[A-Za-z0-9_-]+`)
+	nostrRefRe  = regexp.MustCompile(`(?i)nostr:(?:nevent1|note1|naddr1)[a-z0-9]+`)
+)
+
+// stripEmbedTokens removes every embed/reference token. The two passes are independent (a `stiq:`
+// payload is base64url so it cannot contain a bech32 ref, and vice versa), so their order does not
+// change the residue; the order against inline media does, and is fixed in bodyForMeasure.
+func stripEmbedTokens(content string) string {
+	return nostrRefRe.ReplaceAllString(stiqEmbedRe.ReplaceAllString(content, ""), "")
+}
+
+// bodyForMeasure reduces a body to the prose a reader actually sees — inline media FIRST, then
+// embed/reference tokens — which is what the community's length rule applies to. Named for, and
+// byte-for-byte identical to, the client's bodyForMeasure (client/src/feed/inlineMedia.ts).
+//
+// STRIP ORDER IS LOAD-BEARING both times: a media token can be nested inside the other type's frame,
+// and an embed token nested inside a media frame invalidates that frame (its base64 field would
+// contain a ':'), so media-then-embeds and embeds-then-media leave DIFFERENT residues for an
+// adversarial body. Running the client's exact order here is what guarantees a post the composer
+// accepted is never rejected on length. (TestInlineMediaStripMatchesClient pins both orders.)
+func bodyForMeasure(content string) string {
+	return stripEmbedTokens(stripInlineMedia(content))
+}
+
 // govRules is the parsed governance policy. channelCreate ∈ {"", "any", "mods", "org"}.
 type govRules struct {
 	newcomerDays       int // bind age (days) below which a member is a "newcomer"; 0 ⇒ disabled
@@ -501,10 +531,11 @@ func (h *ConfigHolder) checkPostRules(event *nostr.Event) (reject bool, msg stri
 	if rules == nil {
 		return false, ""
 	}
-	// Inline media (pictures + voice) is EXEMPT from the length limit — measure PROSE only, matching
-	// the client's bodyForMeasure. Without this a single picture/voice note (base64 is thousands of
-	// runes) would always exceed noteMax and be rejected, even though the composer accepts it.
-	prose := stripInlineMedia(event.Content)
+	// Inline media (pictures + voice) and embed cards (event/space/private-post/draft + nostr refs)
+	// are EXEMPT from the length limit — measure PROSE only, matching the client's bodyForMeasure.
+	// Without this a single picture, voice note, or embedded card (base64 is thousands of runes)
+	// would always exceed noteMax and be rejected, even though the composer accepts it.
+	prose := bodyForMeasure(event.Content)
 	media := countInlineMedia(event.Content)
 	switch event.Kind {
 	case kindNote:

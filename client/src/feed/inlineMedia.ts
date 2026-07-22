@@ -1,8 +1,9 @@
 /**
- * Cross-modality helpers for bodies that carry inline media tokens (voice + pictures).
+ * Cross-modality helpers for bodies that carry NON-PROSE tokens — inline media (voice + pictures)
+ * and embed/reference cards (see ./embedTokens).
  *
- * Both voice clips and pictures ride inside a message body as self-delimited base64 tokens. Two
- * places must treat that token as media, not prose:
+ * Voice clips, pictures and embeds all ride inside a message body as self-delimited machine payloads
+ * that the reader never sees as text. Two places must treat such a token as content, not prose:
  *   - one-line PREVIEWS (inbox, reply quotes, pinned bars) must show a short label, never the
  *     multi-KB base64 blob → `inlineMediaSummary`.
  *   - LENGTH MEASUREMENT (composer length gate, draft readiness, auto-moderation) must not count a
@@ -10,22 +11,35 @@
  */
 import {stripInlineVoices, hasInlineVoice, extractInlineVoices, countInlineVoices, type VoiceMessage} from './voice';
 import {stripInlinePictures, hasInlinePicture, extractInlinePictures, countInlinePictures, type InlinePicture} from './picture';
+import {stripEmbedTokens, labelEmbedTokens, firstEmbedLabel} from './embedTokens';
 
 /**
- * Replace inline media tokens with short placeholders IN PLACE, preserving surrounding text and
- * line breaks. Use where a body is shown verbatim (e.g. an edit-history view) rather than collapsed
- * to one line — so a media token never leaks its base64 blob but the rest of the text is intact.
+ * Replace inline media and embed tokens with short placeholders IN PLACE, preserving surrounding
+ * text and line breaks. Use where a body is shown verbatim as plain text (an edit-history view, a
+ * draft row) rather than collapsed to one line — so a token never leaks its base64 blob but the
+ * rest of the text is intact.
  */
 export function labelInlineMedia(text: string): string {
-  return text.replace(/\[\[pic:[^\]]+\]\]/g, '🖼️ picture').replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice');
+  return labelEmbedTokens(
+    text.replace(/\[\[pic:[^\]]+\]\]/g, '🖼️ picture').replace(/\[\[voice:[^\]]+\]\]/g, '🎙 voice'),
+  );
 }
 
-/** Strip every inline media token so a body can be measured as prose (chars/words). */
+/**
+ * Strip every non-prose token — inline media, then embed/reference cards — so a body can be measured
+ * as prose (chars/words).
+ *
+ * STRIP ORDER IS LOAD-BEARING, and the relay repeats it exactly (organizer.go `bodyForMeasure`):
+ * media first, embeds second. A body like `[[pic:8;4;stiq:event:AAA]]` measures differently either
+ * way — the pic frame is invalid while it still contains the `:`-bearing token, so stripping embeds
+ * first would leave a DIFFERENT residue than stripping media first. Client and relay must land on
+ * the same number or the relay rejects a post the composer accepted.
+ */
 export function bodyForMeasure(body: string): string {
   let out = body;
   if (hasInlineVoice(out)) out = stripInlineVoices(out);
   if (hasInlinePicture(out)) out = stripInlinePictures(out);
-  return out;
+  return stripEmbedTokens(out);
 }
 
 /**
@@ -88,13 +102,13 @@ export function segmentInlineMedia(body: string): BodySegment[] {
 
 /**
  * Collapse a body into a one-line preview: prose if any, else a media label ("🎙️ Voice message" /
- * "🖼️ Picture"), else ''. Replaces per-modality summaries so a message that is media-only never
- * leaks its base64 into a quote/preview.
+ * "🖼️ Picture"), else the label of the embed it carries ("📅 Event"), else ''. Replaces per-modality
+ * summaries so a message that is media- or embed-only never leaks its base64 into a quote/preview.
  */
 export function inlineMediaSummary(text: string): string {
   const stripped = bodyForMeasure(text).replace(/\s+/g, ' ').trim();
   if (stripped) return stripped;
   if (hasInlineVoice(text)) return '🎙️ Voice message';
   if (hasInlinePicture(text)) return '🖼️ Picture';
-  return '';
+  return firstEmbedLabel(text);
 }
