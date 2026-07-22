@@ -15,7 +15,8 @@
  * flow is THE app's pixel-picture studio (feed/PictureComposer) — both pure components.
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import type {GradientSpec} from '../../media/gradient';
 import {colors} from '../../ui/theme';
 import {fmtWhen, recurLabel} from '../format';
@@ -132,14 +133,14 @@ function Segmented({
       {options.map(o => {
         const active = o.key === value;
         return (
-          <Pressable
+          <Press
             key={o.key}
             onPress={() => onChange(o.key)}
             style={[s.segBtn, active && s.segBtnActive]}
             accessibilityRole="tab"
             accessibilityState={{selected: active}}>
             <Text style={[s.segText, active ? s.segTextActive : s.segTextInactive]}>{o.label}</Text>
-          </Pressable>
+          </Press>
         );
       })}
     </View>
@@ -160,14 +161,13 @@ function ChipSelect({
       {options.map(o => {
         const active = o.value === value;
         return (
-          <Pressable
+          <Press
             key={o.value}
             onPress={() => onChange(o.value)}
             style={[s.chip, active && s.chipActive]}
-            accessibilityRole="button"
             accessibilityState={{selected: active}}>
             <Text style={[s.chipText, active && s.chipTextActive]}>{o.label}</Text>
-          </Pressable>
+          </Press>
         );
       })}
     </View>
@@ -178,14 +178,13 @@ function HideToggle({state, onToggle}: {state: HideState; onToggle: () => void})
   if (state === 'auto') {return <Text style={s.hideAuto}>empty · auto-hidden</Text>;}
   const isHidden = state === 'hidden';
   return (
-    <Pressable
+    <Press
       onPress={onToggle}
       hitSlop={10}
       style={[s.hideBtn, isHidden ? s.hideBtnHidden : s.hideBtnShown]}
-      accessibilityRole="button"
       accessibilityLabel={isHidden ? 'Section hidden — tap to show' : 'Section visible to viewers'}>
       <Text style={[s.hideText, isHidden ? s.hideTextHidden : s.hideTextShown]}>{isHidden ? '🙈 Hidden' : '👁 Shown'}</Text>
-    </Pressable>
+    </Press>
   );
 }
 
@@ -199,7 +198,7 @@ function TypeRow({
   onPress: () => void;
 }): React.JSX.Element {
   return (
-    <Pressable onPress={onPress} style={s.typeRow} accessibilityRole="radio" accessibilityState={{selected}}>
+    <Press variant="row" onPress={onPress} style={s.typeRow} accessibilityRole="radio" accessibilityState={{selected}}>
       <View style={s.typeIcon}>
         <Text style={s.typeGlyph}>{option.glyph}</Text>
       </View>
@@ -212,7 +211,7 @@ function TypeRow({
           <Text style={s.checkGlyph}>✓</Text>
         </View>
       )}
-    </Pressable>
+    </Press>
   );
 }
 
@@ -425,9 +424,9 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
   return (
     <View style={s.root}>
       <View style={s.header}>
-        <Pressable onPress={onBack} style={s.backBtn} hitSlop={8} accessibilityRole="button" accessibilityLabel="Back">
+        <Press onPress={onBack} style={s.backBtn} accessibilityLabel="Back">
           <Text style={s.backText}>‹ Your events</Text>
-        </Pressable>
+        </Press>
         <Text style={s.headerTitle}>{createTitle}</Text>
         <View style={s.headerSpacer} />
       </View>
@@ -449,7 +448,8 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
 
         {/* external toggle card */}
         <View style={[s.extCard, external && s.extCardOn]}>
-          <Pressable
+          <Press
+            variant="row"
             onPress={() => setExternal(v => !v)}
             style={s.extRow}
             accessibilityRole="switch"
@@ -465,7 +465,7 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
               </Text>
             </View>
             <ToggleSwitch on={external} />
-          </Pressable>
+          </Press>
           {external && (
             <View style={s.extReveal}>
               <View style={s.noteRowTight}>
@@ -513,10 +513,10 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
             <Text style={s.copiedText}>✓ Added — insert it from any composer’s 🔖 Embed picker</Text>
           </View>
         ) : (
-          <Pressable onPress={onEmbed} style={s.copyBtn} accessibilityRole="button" accessibilityLabel="Add this event card to your embeds">
+          <Press onPress={onEmbed} style={s.copyBtn} accessibilityLabel="Add this event card to your embeds">
             <Text style={s.copyGlyph}>🔖</Text>
             <Text style={s.copyText}>Add to my embeds</Text>
-          </Pressable>
+          </Press>
         )}
         <Text style={[s.helpNote, s.mt9]}>
           There’s no feed to announce to — add the card to your embeds, then drop it into any post, channel, group or
@@ -532,23 +532,23 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         </View>
         {coverMode === 'gradient' && (
           <>
-            <Pressable onPress={openGrad} style={s.coverSwatch} accessibilityRole="button" accessibilityLabel="Edit cover colours">
+            <Press variant="row" onPress={openGrad} style={s.coverSwatch} accessibilityLabel="Edit cover colours">
               <GradientRect gradient={coverGradient} style={StyleSheet.absoluteFill} />
               <View style={s.editColorsPill}>
                 <Text style={s.editColorsText}>🎨 Edit colors</Text>
               </View>
-            </Pressable>
+            </Press>
             <Text style={[s.helpNote, s.mb20]}>A color wash — always visible, nothing to load. Tap to pick your own colors.</Text>
           </>
         )}
         {coverMode === 'image' && (
           <>
-            <Pressable
+            <Press
+              variant="row"
               onPress={() => {
                 if (pictureRules?.allow) setPicOpen(true);
               }}
               style={s.imageDrop}
-              accessibilityRole="button"
               accessibilityLabel={coverImage ? 'Replace the cover image' : 'Choose an image'}>
               <Text style={s.imageDropGlyph}>🖼️</Text>
               <Text style={s.imageDropTitle}>{coverImage ? 'Image attached' : 'Choose an image'}</Text>
@@ -559,16 +559,14 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
                   ? 'Tap to replace — opens the pixel studio'
                   : 'Opens the pixel studio — same as pictures in a post'}
               </Text>
-            </Pressable>
+            </Press>
             {coverImage ? (
-              <Pressable
+              <Press
                 onPress={() => setCoverImage('')}
                 style={s.removeImageBtn}
-                hitSlop={8}
-                accessibilityRole="button"
                 accessibilityLabel="Remove the cover image">
                 <Text style={s.removeImageText}>✕ Remove image</Text>
-              </Pressable>
+              </Press>
             ) : null}
             <View style={s.noteCard}>
               <Text style={s.noteGlyphLg}>🔒</Text>
@@ -609,51 +607,51 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         <View style={s.eyebrowRow}>
           <Eyebrow>Description</Eyebrow>
           <View style={s.flex1} />
-          <Pressable onPress={() => setDescOpen(true)} style={s.expandBtn} hitSlop={8} accessibilityRole="button">
+          <Press onPress={() => setDescOpen(true)} style={s.expandBtn}>
             <Text style={s.expandText}>⤢ Expand editor</Text>
-          </Pressable>
+          </Press>
           <HideToggle state={descState} onToggle={() => toggleHidden('desc')} />
         </View>
-        <Pressable onPress={() => setDescOpen(true)} style={s.descPreview} accessibilityRole="button" accessibilityLabel="Edit description">
+        <Press variant="row" onPress={() => setDescOpen(true)} style={s.descPreview} accessibilityLabel="Edit description">
           <Text style={cDesc.trim() ? s.descText : s.descPlaceholder} numberOfLines={8}>
             {cDesc.trim() ? labelInlineMedia(cDesc) : 'What happens, who it’s for, what to bring…'}
           </Text>
-        </Pressable>
+        </Press>
 
         {/* date / time / tz / recurrence */}
         <Eyebrow style={s.mb8}>Date &amp; time</Eyebrow>
         <View style={s.dateRow}>
-          <Pressable
+          <Press
+            variant="row"
             onPress={() => setDateOpen(true)}
             style={[s.dateInput, s.pickField]}
-            accessibilityRole="button"
             accessibilityLabel="Pick the event date">
             <Text style={rawDate ? s.pickText : s.pickPlaceholder} numberOfLines={1}>
               {rawDate ? when.dateLabel : 'Pick a date'}
             </Text>
             <Text style={s.pickChevron}>▾</Text>
-          </Pressable>
-          <Pressable
+          </Press>
+          <Press
+            variant="row"
             onPress={() => setTimeOpen(true)}
             style={[s.timeInput, s.pickField]}
-            accessibilityRole="button"
             accessibilityLabel="Pick the event time">
             <Text style={rawTime ? s.pickText : s.pickPlaceholder} numberOfLines={1}>
               {rawTime || 'Time'}
             </Text>
             <Text style={s.pickChevron}>▾</Text>
-          </Pressable>
+          </Press>
         </View>
-        <Pressable
+        <Press
+          variant="row"
           onPress={() => setTzOpen(true)}
           style={[s.tzField, s.pickField, s.mb10]}
-          accessibilityRole="button"
           accessibilityLabel="Pick the time zone">
           <Text style={s.pickText} numberOfLines={1}>
             {cTz}
           </Text>
           <Text style={s.pickChevron}>▾</Text>
-        </Pressable>
+        </Press>
         <View style={s.mb16}>
           <ChipSelect options={RECUR_OPTIONS} value={cRecur} onChange={v => setCRecur(v as Recurrence)} />
         </View>
@@ -737,14 +735,15 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
                   />
                   <Text style={s.spotsHint}>spots · viewers see “{capPreviewLimit}”</Text>
                 </View>
-                <Pressable
+                <Press
+                  variant="row"
                   onPress={() => setWaitOn(v => !v)}
                   style={[s.toggleRow, s.mb20]}
                   accessibilityRole="switch"
                   accessibilityState={{checked: waitOn}}>
                   <Text style={s.toggleRowLabel}>Waitlist when full</Text>
                   <ToggleSwitch on={waitOn} />
-                </Pressable>
+                </Press>
               </>
             ) : (
               <View style={s.noteCard}>
@@ -758,35 +757,34 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
 
             <Eyebrow style={s.mb8}>When you approve a guest</Eyebrow>
             <View style={s.autoCard}>
-              <Pressable
+              <Press
+                variant="row"
                 onPress={() => setAutoOn(v => !v)}
                 style={s.autoToggleRow}
                 accessibilityRole="switch"
                 accessibilityState={{checked: autoOn}}>
                 <Text style={s.toggleRowLabel}>Bring them into a chat</Text>
                 <ToggleSwitch on={autoOn} />
-              </Pressable>
+              </Press>
               {autoOn && (
                 <>
                   <View style={s.targetRow}>
-                    <Pressable
+                    <Press
                       onPress={() => setAutoTarget('group')}
                       style={[s.targetBtn, autoTarget === 'group' ? s.targetBtnActive : s.targetBtnInactive]}
-                      accessibilityRole="button"
                       accessibilityState={{selected: autoTarget === 'group'}}>
                       <Text style={[s.targetText, autoTarget === 'group' ? s.targetTextActive : s.targetTextInactive]}>
                         New group chat
                       </Text>
-                    </Pressable>
-                    <Pressable
+                    </Press>
+                    <Press
                       onPress={() => setAutoTarget('channel')}
                       style={[s.targetBtn, autoTarget === 'channel' ? s.targetBtnActive : s.targetBtnInactive]}
-                      accessibilityRole="button"
                       accessibilityState={{selected: autoTarget === 'channel'}}>
                       <Text style={[s.targetText, autoTarget === 'channel' ? s.targetTextActive : s.targetTextInactive]}>
                         A channel I run
                       </Text>
-                    </Pressable>
+                    </Press>
                   </View>
                   {autoTarget === 'group' ? (
                     <TextInput
@@ -847,18 +845,17 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         </View>
 
         {/* CTAs */}
-        <Pressable
+        <Press
           onPress={onPublishPress}
           disabled={!canPublish}
-          style={[s.publishBtn, !canPublish && s.publishBtnDisabled]}
-          accessibilityRole="button"
+          style={s.publishBtn}
           accessibilityState={{disabled: !canPublish}}>
           <Text style={s.publishText}>{publishLabel}</Text>
-        </Pressable>
+        </Press>
         {mode !== 'edit' && (
-          <Pressable onPress={() => onSaveDraft(assembleDraft(true))} style={s.draftBtn} accessibilityRole="button">
+          <Press onPress={() => onSaveDraft(assembleDraft(true))} style={s.draftBtn}>
             <Text style={s.draftText}>Save as draft</Text>
-          </Pressable>
+          </Press>
         )}
       </ScrollView>
 

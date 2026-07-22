@@ -11,7 +11,8 @@
  * This replaces the old card, which downloaded the full image over CLEARNET just to blur it.
  */
 import React, {useEffect, useState} from 'react';
-import {ActivityIndicator, Image, Pressable, StyleSheet, Text, View} from 'react-native';
+import {ActivityIndicator, Image, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import {BlurhashView} from '../../ui/BlurhashView';
 import {getMediaService} from '../../media/mediaService';
@@ -82,16 +83,17 @@ export function ImagePlaceholderCard({meta}: ImagePlaceholderCardProps): React.J
   if (state.phase === 'loaded') {
     // data: URI — rendered from in-memory bytes, no network fetch.
     return (
-      <Pressable onPress={() => setState({phase: 'idle'})} style={[s.frame, aspect ? {aspectRatio: aspect} : s.fixed]}>
+      <Press variant="row" onPress={() => setState({phase: 'idle'})} style={[s.frame, aspect ? {aspectRatio: aspect} : s.fixed]}>
         <Image source={{uri: state.dataUri}} style={StyleSheet.absoluteFill} resizeMode="cover" />
-      </Pressable>
+      </Press>
     );
   }
 
   const blocked = REQUIRE_ONION_MEDIA && isClearnet;
 
   return (
-    <Pressable
+    <Press
+      variant="row"
       style={[s.frame, aspect ? {aspectRatio: aspect} : s.fixed]}
       onPress={blocked || state.phase === 'loading' ? undefined : load}
       accessibilityLabel="image-placeholder">
@@ -117,7 +119,7 @@ export function ImagePlaceholderCard({meta}: ImagePlaceholderCardProps): React.J
         </Text>
         {state.phase === 'error' && <Text style={s.error} numberOfLines={2}>{state.reason}</Text>}
       </View>
-    </Pressable>
+    </Press>
   );
 }
 

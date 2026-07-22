@@ -9,7 +9,8 @@
  * {@link ReactionBar}). {@link ReactionField} (free-text emoji entry) remains available too.
  */
 import React, {useState} from 'react';
-import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius, weight} from '../../ui/theme';
 import {DEFAULT_SPACE_REACTIONS} from '../spaceRules';
 
@@ -87,9 +88,9 @@ export function ReactionBar({
     <View style={s.barWrap}>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.bar} keyboardShouldPersistTaps="handled">
         {palette.map(emoji => (
-          <Pressable key={emoji} style={s.barChip} hitSlop={4} onPress={() => onPick(emoji)} accessibilityLabel={`react-${emoji}`}>
+          <Press key={emoji} style={s.barChip} onPress={() => onPick(emoji)} accessibilityLabel={`react-${emoji}`}>
             <Text style={s.emoji}>{emoji}</Text>
-          </Pressable>
+          </Press>
         ))}
       </ScrollView>
       <TextInput

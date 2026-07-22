@@ -4966,7 +4966,35 @@ export class AppRuntime {
     } else {
       log.warn('relay', `subscription "${err.subId}" closed by relay: ${err.message}`);
     }
+    // Phase 5 stale-first: a CLOSED scoped sub will never EOSE — no more history is coming, so the
+    // UI must stop treating that space's empty list as "still loading" (or its empty state would be
+    // suppressed forever). "Synced" here means "settled", not "successful".
+    this.markScopedSubSynced(err.subId);
   }
+
+  // ── Scoped-sub history sync (Phase 5, PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md) ──────────────
+  /**
+   * Scoped sub ids (`channel:<id>` / `group:<id>`) whose stored-history replay has SETTLED this
+   * session — EOSE arrived (history fully replayed) or the relay CLOSED the sub (nothing more is
+   * coming). Until a space's id lands here, its empty message list means "still loading", and
+   * ChannelView/GroupView suppress their "No broadcasts/messages yet." empty states (the
+   * stale-first rule: never claim empty before the first load has settled). Session-scoped on
+   * purpose: once history has replayed once, the local store holds it, so later reconnects can't
+   * re-introduce the false-empty flash. Cleared on a community switch (clearSwitchCaches).
+   */
+  private readonly _scopedSubsSynced = new Set<string>();
+
+  /** Record a scoped sub's history replay as settled (EOSE or CLOSED) and refresh the UI gates. */
+  markScopedSubSynced(subId: string): void {
+    if (this._scopedSubsSynced.has(subId)) return;
+    this._scopedSubsSynced.add(subId);
+    // Non-urgent: this only relaxes an empty-state gate; a reconnect's EOSE burst coalesces.
+    this.emit(false);
+  }
+
+  /** Has `channel:<id>` / `group:<id>` settled its stored-history replay this session? Arrow
+   *  property (stable identity) — handed to MainScreen as the `onIsSpaceSynced` prop. */
+  readonly isScopedSubSynced = (subId: string): boolean => this._scopedSubsSynced.has(subId);
 
   /**
    * C2 consumer: a relay NOTICE frame (wired from RelayClient.onNotice) — a human-readable relay
@@ -9561,8 +9589,12 @@ export class AppRuntime {
       return;
     }
     // Optimistic local echo — we can't read our own outgoing wrap back, so track it ourselves.
+    const localEchoId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const echo: DirectMessage = {
-      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: localEchoId,
+      // Keeps the bubble's React key stable when `echo.id` adopts the real wrap id below —
+      // the thread keys on `localId ?? id`, so the just-sent row never remounts mid-send.
+      localId: localEchoId,
       rumorId: '', // filled from the seal below, so a reaction to my own message can target it
       sender: this.myPubkey ?? '',
       text,
@@ -9970,6 +10002,7 @@ export class AppRuntime {
     this._rosterOverlay.clear(); // session-only optimistic admin-action intents never survive a switch
     this._spacePlaintextCache.clear(); // drop decrypted private-space plaintext with the space keys
     this._spaceKeyDeliveryMeta.clear();
+    this._scopedSubsSynced.clear(); // the incoming community's spaces haven't replayed history yet
     this.uploadedMedia.clear();
     // Drop the OUTGOING community/account's optimistic compose placeholders (purge from its store) +
     // its in-memory recovery queue: a switch discards them exactly as a restart would. The PERSISTED
@@ -11184,6 +11217,24 @@ export class AppRuntime {
   }
 
   /**
+   * LOCAL-ONLY, session-only map: real signed event id → the `local-…` placeholder id it replaced
+   * (recorded at the swap in signPendingWrite, for EVERY write type in the union). Powers
+   * {@link stableListKey}: a list keyed through it keeps the SAME React key across the
+   * optimistic-placeholder → real-event id swap, so your just-sent comment / channel message /
+   * group reply never unmounts+remounts (the visible "flicker" the feed already fixed via
+   * FeedList.feedItemKey/sortAt — this is the same cure for every other list). Bounded like
+   * _ownPostOrder; an evicted entry re-keys a row once, hundreds of items back, unnoticed.
+   */
+  private readonly _swapKeys = new Map<string, string>();
+
+  /**
+   * Stable React list key for an event id: the placeholder id this event replaced (if it was one of
+   * our own optimistic writes) or the id itself. Arrow property so the function identity is stable
+   * for the life of the runtime — safe to hand straight to keyExtractor-deriving props.
+   */
+  readonly stableListKey = (id: string): string => this._swapKeys.get(id) ?? id;
+
+  /**
    * Render an optimistic placeholder Event from an unsigned template so the feed shows the write
    * INSTANTLY — before the (possibly seconds-long, Tor-bound) blind draw+sign. Authored by my pubkey
    * with a PLACEHOLDER signature: store.save renders it and `awaitingSign` drives its send ring, but
@@ -11653,6 +11704,13 @@ export class AppRuntime {
       if (seq !== undefined) {
         this._ownPostOrder.set(event.id, seq);
         this._ownPostOrder.delete(intent.id);
+      }
+      // Remember which placeholder this real id replaced so list keys survive the swap (see
+      // stableListKey) — for every write type, not just feed posts.
+      this._swapKeys.set(event.id, intent.id);
+      if (this._swapKeys.size > 512) {
+        const oldest = this._swapKeys.keys().next().value;
+        if (oldest !== undefined) this._swapKeys.delete(oldest);
       }
       // Queue this write's media blobs FIRST and make the post's delivery DEPEND on theirs (see
       // publishOptimistic's `dependsOn` + deliver()'s gate): the post is not sent to the relay until

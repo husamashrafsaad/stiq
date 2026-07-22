@@ -43,7 +43,17 @@
  * and is never made to look slow.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Animated, Easing, Image, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Image, Modal, StyleSheet, Text, View} from 'react-native';
+import Reanimated, {
+  cancelAnimation,
+  Easing,
+  runOnJS,
+  useAnimatedStyle,
+  useSharedValue,
+  withRepeat,
+  withTiming,
+} from 'react-native-reanimated';
+import {Press} from '../../ui/Press';
 import {colors, radius, space, weight as fweight} from '../../ui/theme';
 import {Icon} from '../../ui/icons';
 import {getMediaService} from '../../media/mediaService';
@@ -119,13 +129,19 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
 
-  const stageH = useRef(new Animated.Value(0)).current;
-  const chipOpacity = useRef(new Animated.Value(1)).current;
-  const contentOpacity = useRef(new Animated.Value(0)).current;
-  const hintOpacity = useRef(new Animated.Value(0)).current;
+  // Phase 4.4 (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md): the height tween is reanimated now, so
+  // the per-frame relayout is driven from the UI thread instead of ticking the JS thread — the last
+  // JS-driven animation that lived inside feed rows.
+  const stageH = useSharedValue(0);
+  const chipOpacity = useSharedValue(1);
+  const contentOpacity = useSharedValue(0);
+  const hintOpacity = useSharedValue(0);
   const lastTap = useRef(0);
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
-  const stageAnim = useRef<Animated.CompositeAnimation | null>(null);
+  // Animation generation. Completion callbacks land asynchronously (runOnJS off the UI thread), so
+  // a tween superseded mid-flight — retry tap over a collapse, failure over an expansion — must not
+  // let its late "I was cancelled" callback stomp the state of the tween that took over.
+  const animGen = useRef(0);
   const mounted = useRef(true);
   // The chip's measured box. REFS, not state: nothing in the render reads them — they only feed the
   // tween — so measuring must not cost every picture in the feed a re-render.
@@ -151,8 +167,12 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
     return () => {
       mounted.current = false;
       t.forEach(clearTimeout);
-      stageAnim.current?.stop();
+      cancelAnimation(stageH);
+      cancelAnimation(chipOpacity);
+      cancelAnimation(contentOpacity);
+      cancelAnimation(hintOpacity);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const setExpandedBoth = useCallback((next: boolean): void => {
@@ -162,33 +182,30 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
 
   /** Grow the frame from the height the chip occupies RIGHT NOW to a square, and fade the faces. */
   const expand = useCallback((): void => {
-    stageAnim.current?.stop();
+    const gen = ++animGen.current;
     // Entering from rest: pin the tween to the chip's measured height so the first expanded frame is
     // pixel-identical to the chip that was on screen the frame before. THIS is what makes the
     // transition continuous — starting at 0 (or at a stale value) is the original bug. Already
     // expanded (a retry mid-collapse) means `stageH` is live and must be left where it is.
-    if (!expandedRef.current) stageH.setValue(chipH.current);
+    // (Assigning a shared value mid-tween also cancels that tween, so no explicit stop is needed.)
+    if (!expandedRef.current) stageH.value = chipH.current;
     setExpandedBoth(true);
     setResizing(true);
-    stageAnim.current = Animated.parallel([
-      // `height` can't ride the native driver, so this is JS-driven — it re-lays-out the row every
-      // frame. `resizing` rasterizes JUST the frame for that window, and the callback drops it the
-      // instant the animation settles — never left stuck on, which is what left neighbours blurry.
-      Animated.timing(stageH, {toValue: width.current, duration: EXPAND_MS, easing: CURVE, useNativeDriver: false}),
-      // The chip's face leaves early so the card reads as growing rather than as a label being
-      // stretched; the stage's contents come up over the whole expansion, so the ring becomes legible
-      // exactly as the frame makes room for it and never flashes in a box too small to hold it.
-      //
-      // JS-driven, though opacity could ride the native driver: these are co-timed with the height
-      // above, which CANNOT be, so the JS thread is already ticking this window frame-by-frame and two
-      // extra values on that same tick cost nothing. In exchange the whole tween is one driver, so it
-      // completes as one thing — including its callback, which is what drops the hardware texture.
-      Animated.timing(chipOpacity, {toValue: 0, duration: 200, easing: CURVE, useNativeDriver: false}),
-      Animated.timing(contentOpacity, {toValue: 1, duration: EXPAND_MS, easing: CURVE, useNativeDriver: false}),
-    ]);
-    stageAnim.current.start(({finished}) => {
-      if (mounted.current && finished) setResizing(false);
+    const settle = (): void => {
+      if (mounted.current && animGen.current === gen) setResizing(false);
+    };
+    // The height tween re-lays-out the row every frame — reanimated drives it from the UI thread,
+    // so a busy JS tick no longer stutters the growth. `resizing` rasterizes JUST the frame for
+    // that window, and the completion callback drops it the instant the animation settles — never
+    // left stuck on, which is what left neighbours blurry.
+    stageH.value = withTiming(width.current, {duration: EXPAND_MS, easing: CURVE}, finished => {
+      if (finished) runOnJS(settle)();
     });
+    // The chip's face leaves early so the card reads as growing rather than as a label being
+    // stretched; the stage's contents come up over the whole expansion, so the ring becomes legible
+    // exactly as the frame makes room for it and never flashes in a box too small to hold it.
+    chipOpacity.value = withTiming(0, {duration: 200, easing: CURVE});
+    contentOpacity.value = withTiming(1, {duration: EXPAND_MS, easing: CURVE});
   }, [stageH, chipOpacity, contentOpacity, setExpandedBoth]);
 
   /**
@@ -198,7 +215,7 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
    */
   const collapse = useCallback(
     (animated: boolean): void => {
-      stageAnim.current?.stop();
+      const gen = ++animGen.current;
       const rest = (): void => {
         if (!mounted.current) return;
         setExpandedBoth(false);
@@ -206,24 +223,26 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
         setOpen(false);
       };
       if (!animated || chipH.current === 0) {
-        stageH.setValue(chipH.current);
-        chipOpacity.setValue(1);
-        contentOpacity.setValue(0);
+        // Direct assignment cancels any in-flight tween on each value and snaps it.
+        stageH.value = chipH.current;
+        chipOpacity.value = 1;
+        contentOpacity.value = 0;
         rest();
         return;
       }
       setResizing(true);
-      stageAnim.current = Animated.parallel([
-        Animated.timing(stageH, {toValue: chipH.current, duration: COLLAPSE_MS, easing: CURVE, useNativeDriver: false}),
-        Animated.timing(chipOpacity, {toValue: 1, duration: COLLAPSE_MS, easing: CURVE, useNativeDriver: false}),
-        Animated.timing(contentOpacity, {toValue: 0, duration: 160, easing: CURVE, useNativeDriver: false}),
-      ]);
-      stageAnim.current.start(({finished}) => {
-        // Interrupted means a retry tap took over mid-collapse — it owns the frame now, so leave it
-        // expanded and let `expand` carry on from wherever the height happens to be.
+      const done = (finished: boolean): void => {
+        // A stale generation means a retry tap took over mid-collapse — it owns the frame now, so
+        // leave it expanded and let `expand` carry on from wherever the height happens to be.
+        if (animGen.current !== gen) return;
         if (finished) rest();
         else if (mounted.current) setResizing(false);
+      };
+      stageH.value = withTiming(chipH.current, {duration: COLLAPSE_MS, easing: CURVE}, finished => {
+        runOnJS(done)(finished === true);
       });
+      chipOpacity.value = withTiming(1, {duration: COLLAPSE_MS, easing: CURVE});
+      contentOpacity.value = withTiming(0, {duration: 160, easing: CURVE});
     },
     [stageH, chipOpacity, contentOpacity, setExpandedBoth],
   );
@@ -242,9 +261,9 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
   useEffect(() => {
     if (state !== 'loaded') return;
     // Flash "double-tap to open" for 2200ms.
-    Animated.timing(hintOpacity, {toValue: 0.95, duration: 300, useNativeDriver: true}).start();
+    hintOpacity.value = withTiming(0.95, {duration: 300});
     const t = setTimeout(() => {
-      if (mounted.current) Animated.timing(hintOpacity, {toValue: 0, duration: 300, useNativeDriver: true}).start();
+      if (mounted.current) hintOpacity.value = withTiming(0, {duration: 300});
     }, 2200);
     timers.current.push(t);
   }, [state, hintOpacity]);
@@ -331,28 +350,33 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
     }
   };
 
+  const stageHeightStyle = useAnimatedStyle(() => ({height: stageH.value}));
+  const chipFaceStyle = useAnimatedStyle(() => ({opacity: chipOpacity.value}));
+  const stageContentStyle = useAnimatedStyle(() => ({opacity: contentOpacity.value}));
+  const hintStyle = useAnimatedStyle(() => ({opacity: hintOpacity.value}));
+
   return (
     <View style={s.wrap}>
       {/* THE FRAME. Mounted in every state; the tap moves it, it never swaps out. At rest it is a
           transparent, height-auto container and the chip inside draws the whole card, so an idle
           picture is pixel-for-pixel the chip it always was. */}
-      <Animated.View
-        style={[s.frame, expanded && s.frameStage, expanded && {height: stageH}]}
+      <Reanimated.View
+        style={[s.frame, expanded && s.frameStage, expanded && stageHeightStyle]}
         renderToHardwareTextureAndroid={resizing}>
         {/* The chip's face. Stays painted while the frame grows out from underneath it — pinned to the
             top so it holds still and fades, rather than being dragged down by the growing box. It is
             never unmounted: it is what the frame retreats to on a failure, and remounting it would
             re-introduce a frame where neither face is on screen. */}
-        <Animated.View
-          style={[expanded && s.chipPinned, {opacity: chipOpacity}]}
+        <Reanimated.View
+          style={[expanded && s.chipPinned, chipFaceStyle]}
           pointerEvents={chipInert ? 'none' : 'auto'}
           accessibilityElementsHidden={chipInert}
           importantForAccessibility={chipInert ? 'no-hide-descendants' : 'auto'}>
-          <Pressable
-            // Function form, not a bare style object: without a pressed state this had NO feedback
-            // between touch-down and release. The load itself can take a Tor round-trip, and the
-            // expand tween only starts on release, so the tap read as ignored until it wasn't.
-            style={({pressed}) => [s.chip, pressed && !dead && s.chipPressed]}
+          <Press
+            // Press supplies the pressed-state feedback itself (scale+dim); this custom
+            // background-tint pressedStyle layers the chip's own highlight on top of it.
+            style={s.chip}
+            pressedStyle={dead ? undefined : s.chipPressed}
             onPress={dead ? undefined : load}
             onLayout={e => {
               const {width: w, height: h} = e.nativeEvent.layout;
@@ -377,19 +401,22 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
             <View style={s.go}>
               <Text style={s.goIcon}>{failed ? (retryable ? '↻' : '⚠') : '↓'}</Text>
             </View>
-          </Pressable>
-        </Animated.View>
+          </Press>
+        </Reanimated.View>
 
         {/* The stage's contents, fading up into the space the expansion is making. */}
         {expanded && (
-          <Animated.View
-            style={[s.stageFill, {opacity: contentOpacity}]}
+          <Reanimated.View
+            style={[s.stageFill, stageContentStyle]}
             pointerEvents={state === 'loaded' ? 'auto' : 'none'}
             accessibilityLabel="picture-stage">
             {state === 'loaded' && thumbUri && (
-              <Pressable style={s.stageFill} onPressIn={markTap}>
+              // bare: a double-tap-to-open gesture surface over the loaded photo — scale/dim feedback
+              // here would fight the photo itself, and the tap outcome is the fullscreen viewer, not a
+              // button press.
+              <Press variant="bare" style={s.stageFill} onPressIn={markTap}>
                 <Image source={{uri: thumbUri}} style={s.stageImg} resizeMode="cover" accessibilityLabel="picture-image" />
-              </Pressable>
+              </Press>
             )}
             {/* The loading circle the card expands into. Indefinite by design: it is bound to a real
                 Tor round-trip whose duration nobody can predict, so it is never given a duration and
@@ -403,13 +430,13 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
               </View>
             )}
             {state === 'loaded' && (
-              <Animated.View style={[s.hint, {opacity: hintOpacity}]} pointerEvents="none">
+              <Reanimated.View style={[s.hint, hintStyle]} pointerEvents="none">
                 <Text style={s.hintText}>double-tap to open</Text>
-              </Animated.View>
+              </Reanimated.View>
             )}
-          </Animated.View>
+          </Reanimated.View>
         )}
-      </Animated.View>
+      </Reanimated.View>
 
       {toast && (
         <View style={s.toastInline}>
@@ -423,14 +450,14 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
       <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
         <View style={s.viewer}>
           <View style={s.viewerTop}>
-            <Pressable
-              style={({pressed}) => [s.viewerX, pressed && s.viewerXPressed]}
+            <Press
+              style={s.viewerX}
+              pressedStyle={s.viewerXPressed}
               onPress={() => setOpen(false)}
               hitSlop={10}
-              accessibilityRole="button"
               accessibilityLabel="Close picture">
               <Text style={s.viewerXIcon}>✕</Text>
-            </Pressable>
+            </Press>
             <Text style={s.viewerTitle} numberOfLines={1}>{label}</Text>
             <View style={{width: 38}} />
           </View>
@@ -447,24 +474,24 @@ export function PictureChip({picture, onReport}: PictureChipProps): React.JSX.El
               </Text>
             )}
             <View style={s.viewerActs}>
-              <Pressable
-                style={({pressed}) => [s.saveBtn, pressed && s.saveBtnPressed, saving && s.saveBtnBusy]}
+              <Press
+                style={s.saveBtn}
+                pressedStyle={s.saveBtnPressed}
                 onPress={savePng}
                 disabled={saving}
-                accessibilityRole="button"
                 accessibilityState={{busy: saving, disabled: saving}}
                 accessibilityLabel="Save picture as PNG">
                 <Text style={s.saveText}>{saving ? '⤓ Saving…' : '⤓ Save PNG'}</Text>
-              </Pressable>
+              </Press>
               {onReport && (
-                <Pressable
+                <Press
                   style={s.reportBtn}
                   onPress={() => {
                     onReport();
                     flashToast('Report sent to admins');
                   }}>
                   <Text style={s.reportIcon}>⚑</Text>
-                </Pressable>
+                </Press>
               )}
             </View>
           </View>
@@ -496,16 +523,16 @@ function errorLabel(error: MediaLoadError | null): string {
   }
 }
 
-/** A 0.8s spinning ring (design .pic-load .spin). */
+/** A 0.8s spinning ring (design .pic-load .spin) — UI-thread driven, so it keeps spinning even
+ * while the JS thread chews on the arriving bytes. */
 function Spinner(): React.JSX.Element {
-  const spin = useRef(new Animated.Value(0)).current;
+  const spin = useSharedValue(0);
   useEffect(() => {
-    const loop = Animated.loop(Animated.timing(spin, {toValue: 1, duration: 800, easing: Easing.linear, useNativeDriver: true}));
-    loop.start();
-    return () => loop.stop();
+    spin.value = withRepeat(withTiming(1, {duration: 800, easing: Easing.linear}), -1, false);
+    return () => cancelAnimation(spin);
   }, [spin]);
-  const rotate = spin.interpolate({inputRange: [0, 1], outputRange: ['0deg', '360deg']});
-  return <Animated.View style={[s.spinner, {transform: [{rotate}]}]} accessibilityLabel="picture-spinner" />;
+  const style = useAnimatedStyle(() => ({transform: [{rotate: `${spin.value * 360}deg`}]}));
+  return <Reanimated.View style={[s.spinner, style]} accessibilityLabel="picture-spinner" />;
 }
 
 const s = StyleSheet.create({

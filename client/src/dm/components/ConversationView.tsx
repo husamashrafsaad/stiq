@@ -8,7 +8,8 @@
  * `ChatBubble` primitive so DMs and group chats share exactly one bubble implementation.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, FlatList, Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Alert, FlatList, Modal, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {decodeNameHeader} from '../../profile/displayName';
 import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedIsPrivate, savedEmbedUri, toSavedEmbedRow, type SavedEmbed, type SavedEmbedRow} from '../../channels/savedEmbeds';
 import {dmMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
@@ -295,19 +296,19 @@ export function ConversationView({
       {/* Header — back chevron + tappable identity block + ⋯, both open the detail sheet */}
       <View style={s.header}>
         {onBack && <BackButton onPress={onBack} style={s.backBtn} />}
-        <Pressable style={s.identity} onPress={openDetail} accessibilityLabel="open-dm-detail">
+        <Press style={s.identity} onPress={openDetail} accessibilityLabel="open-dm-detail">
           <GradientAvatar gradient={peerGradient} seed={npub} size={32} shape="circle" />
           <View style={s.peerText}>
             <Text style={s.peerName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text>
             <Text style={s.peerNpub} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(npub)}</Text>
           </View>
-        </Pressable>
-        <Pressable onPress={toggleSearch} hitSlop={8} style={s.searchBtn} accessibilityLabel="search-dm">
+        </Press>
+        <Press onPress={toggleSearch} style={s.searchBtn} accessibilityLabel="search-dm">
           <Text style={[s.searchIcon, searchOpen && s.searchIconOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔍</Text>
-        </Pressable>
-        <Pressable onPress={openDetail} hitSlop={8} style={s.moreBtn} accessibilityLabel="dm-menu">
+        </Press>
+        <Press onPress={openDetail} style={s.moreBtn} accessibilityLabel="dm-menu">
           <Text style={s.moreDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-        </Pressable>
+        </Press>
       </View>
 
       {/* In-conversation search bar (self-contained — see searchOpen). */}
@@ -323,9 +324,9 @@ export function ConversationView({
             returnKeyType="search"
           />
           <SearchTimeButton selection={timeSel} onPress={() => setTimeSheetOpen(true)} />
-          <Pressable style={s.searchClose} onPress={toggleSearch} hitSlop={8} accessibilityLabel="cancel-search">
+          <Press style={s.searchClose} onPress={toggleSearch} accessibilityLabel="cancel-search">
             <Text style={s.searchCloseText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕</Text>
-          </Pressable>
+          </Press>
         </View>
       )}
 
@@ -386,9 +387,9 @@ export function ConversationView({
       {blocked ? (
         <View style={s.blockedFooter}>
           <Text style={s.blockedText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🚫 You blocked this user. </Text>
-          <Pressable onPress={handleUnblock} hitSlop={6}>
+          <Press onPress={handleUnblock}>
             <Text style={s.blockedUnblock} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Unblock</Text>
-          </Pressable>
+          </Press>
         </View>
       ) : (
         <Composer
@@ -414,7 +415,7 @@ export function ConversationView({
 
       {/* SAVED · TAP TO EMBED picker — embeds a saved post/comment into the message. */}
       <Modal visible={savedOpen} transparent animationType="slide" onRequestClose={() => setSavedOpen(false)}>
-        <Pressable style={s.scrim} onPress={() => setSavedOpen(false)} />
+        <Press variant="bare" style={s.scrim} onPress={() => setSavedOpen(false)} accessibilityRole="none" />
         <View style={s.savedWrap}>
           <View style={s.savedCard}>
             <View style={s.savedHeader}>
@@ -430,25 +431,25 @@ export function ConversationView({
                     item.kind === 30311 || item.kind === 39000 || item.kind === 31923 || !!item.draftToken || !!item.msgToken;
                   const row = toSavedEmbedRow(item, selfContained ? undefined : lookupEvent?.(item.id));
                   return (
-                    <Pressable key={item.id} style={s.savedRow} onPress={() => embedSaved(item)} accessibilityRole="button" accessibilityLabel={`${row.title}, tap to embed`}>
+                    <Press key={item.id} variant="row" style={s.savedRow} onPress={() => embedSaved(item)} accessibilityLabel={`${row.title}, tap to embed`}>
                       <Text style={s.savedRowLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.label}</Text>
                       <Text style={s.savedRowTitle} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.title}</Text>
                       {row.snippet ? <Text style={s.savedRowSnippet} numberOfLines={2} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{row.snippet}</Text> : null}
-                    </Pressable>
+                    </Press>
                   );
                 })}
               </ScrollView>
             )}
           </View>
-          <Pressable style={s.savedDone} onPress={() => setSavedOpen(false)}>
+          <Press style={s.savedDone} onPress={() => setSavedOpen(false)}>
             <Text style={s.savedDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
-          </Pressable>
+          </Press>
         </View>
       </Modal>
 
       {/* ⋯ react — pick any emoji for this message. */}
       <Modal visible={!!reactMenuFor} transparent animationType="fade" onRequestClose={() => setReactMenuFor(null)}>
-        <Pressable style={s.scrim} onPress={() => setReactMenuFor(null)} />
+        <Press variant="bare" style={s.scrim} onPress={() => setReactMenuFor(null)} accessibilityRole="none" />
         <View style={s.reactMenuWrap}>
           <View style={s.reactMenuCard}>
             <ReactionBar onPick={emoji => { if (reactMenuFor) onReact?.(reactMenuFor.rumorId, emoji); setReactMenuFor(null); }} />
@@ -458,7 +459,7 @@ export function ConversationView({
 
       {/* Who reacted — in a 1:1 DM the reactor is you or the peer. */}
       <Modal visible={!!whoFor} transparent animationType="fade" onRequestClose={() => setWhoFor(null)}>
-        <Pressable style={s.scrim} onPress={() => setWhoFor(null)} />
+        <Press variant="bare" style={s.scrim} onPress={() => setWhoFor(null)} accessibilityRole="none" />
         <View style={s.reactMenuWrap}>
           <View style={s.savedCard}>
             <View style={s.savedHeader}>
@@ -482,15 +483,15 @@ export function ConversationView({
               )}
             </ScrollView>
           </View>
-          <Pressable style={s.savedDone} onPress={() => setWhoFor(null)}>
+          <Press style={s.savedDone} onPress={() => setWhoFor(null)}>
             <Text style={s.savedDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
-          </Pressable>
+          </Press>
         </View>
       </Modal>
 
       {/* Overlay B — DM detail sheet */}
       <Modal visible={detailOpen} transparent animationType="slide" onRequestClose={closeDetail}>
-        <Pressable style={s.scrim} onPress={closeDetail} accessibilityLabel="close-dm-detail" />
+        <Press variant="bare" style={s.scrim} onPress={closeDetail} accessibilityLabel="close-dm-detail" accessibilityRole="none" />
         <View style={s.sheet}>
           <View style={s.grabberRow}>
             <View style={s.grabber} />
@@ -515,19 +516,19 @@ export function ConversationView({
             </View>
 
             {onOpenProfile && (
-              <Pressable style={s.profileRow} onPress={handleOpenProfile} accessibilityLabel="view-profile">
+              <Press variant="row" style={s.profileRow} onPress={handleOpenProfile} accessibilityLabel="view-profile">
                 <Text style={s.profileLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>👤 View profile</Text>
-              </Pressable>
+              </Press>
             )}
 
             {blocked ? (
-              <Pressable style={s.dangerRow} onPress={handleUnblock}>
+              <Press variant="row" style={s.dangerRow} onPress={handleUnblock}>
                 <Text style={s.unblockLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Unblock user</Text>
-              </Pressable>
+              </Press>
             ) : (
-              <Pressable style={s.dangerRow} onPress={handleBlock}>
+              <Press variant="row" style={s.dangerRow} onPress={handleBlock}>
                 <Text style={s.blockLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🚫 Block user</Text>
-              </Pressable>
+              </Press>
             )}
           </View>
         </View>
@@ -544,8 +545,11 @@ export function ConversationView({
   );
 }
 
-/** Stable keyExtractor (module-level, so its identity never changes across renders). */
-const dmKey = (m: DirectMessage): string => m.id;
+/** Stable keyExtractor (module-level, so its identity never changes across renders).
+ *  `localId ?? id`: sendDM mutates an outgoing echo's `id` from its optimistic `local-…` value to
+ *  the real gift-wrap id once PoW sealing finishes — keying on `id` alone remounted the just-sent
+ *  bubble (the bottom-most, most visible row) mid-send. `localId` survives that adoption. */
+const dmKey = (m: DirectMessage): string => m.localId ?? m.id;
 
 /**
  * DmRow — the FlatList cell. It is React.memo'd and receives STABLE callbacks (the per-message
@@ -687,9 +691,9 @@ const DmBubble = React.memo(function DmBubble({
             <View style={s.failedRow}>
               <Text style={s.statusFailed} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✕ failed</Text>
               {onRetry ? (
-                <Pressable onPress={onRetry} hitSlop={8} accessibilityRole="button">
+                <Press onPress={onRetry}>
                   <Text style={s.retryLink} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Retry</Text>
-                </Pressable>
+                </Press>
               ) : null}
             </View>
             {failReason ? (

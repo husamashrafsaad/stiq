@@ -71,6 +71,15 @@ function visibleModalContaining(tree: renderer.ReactTestRenderer, text: string):
   return candidates[0]!;
 }
 
+/** Post-Phase 4.1, "navigation left the feed" no longer unmounts FeedList — the feed's TabLayer
+ * stays mounted, hidden (opacity 0) and untouchable (pointerEvents none). Assert THAT instead. */
+function expectFeedLayerHidden(tree: renderer.ReactTestRenderer): void {
+  const layer = tree.root.findAll(
+    n => n.props?.testID === 'tab-layer-feed' && typeof n.props?.pointerEvents === 'string',
+  )[0]!;
+  expect(layer.props.pointerEvents).toBe('none');
+}
+
 // P1-1 (UI-freeze A2) made the thread view's `threadNodes` fill via a deferred
 // InteractionManager.runAfterInteractions(setThreadNodes) instead of a synchronous useMemo. Any test
 // that opens a feed post leaves that task pending; if it fires AFTER the test/module has torn down it
@@ -107,7 +116,7 @@ describe('openEmbedTarget — stiq:space: public channel token', () => {
       (feedList.props.onOpenNostrPost as (id: string) => void)(token);
     });
 
-    expect(tree.root.findAllByType(FeedList)).toHaveLength(0);
+    expectFeedLayerHidden(tree);
     expect(tree.root.findByType(ChannelView).props.channel.id).toBe(`30311:${owner}:d1`);
   });
 
@@ -194,7 +203,7 @@ describe('openEmbedTarget — stiq:space: public channel token', () => {
     });
 
     expect(tree.root.findAllByType(ChannelView)).toHaveLength(0);
-    expect(tree.root.findAllByType(FeedList)).toHaveLength(0);
+    expectFeedLayerHidden(tree);
     expect(safeStringify(tree)).toContain('Opening channel');
   });
 });
@@ -224,7 +233,7 @@ describe('openEmbedTarget — stiq:space: private group token', () => {
       (feedList.props.onOpenNostrPost as (id: string) => void)(token);
     });
 
-    expect(tree.root.findAllByType(FeedList)).toHaveLength(0);
+    expectFeedLayerHidden(tree);
     expect(tree.root.findByType(GroupView).props.groupId).toBe('g1');
   });
 

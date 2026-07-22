@@ -6,13 +6,13 @@ import React, {useEffect, useState} from 'react';
 import {
   Alert,
   FlatList,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import {Press} from '../../ui/Press';
 import type {Profile, ProfileIdea} from '../profile';
 import type {FeedItem} from '../../feed/feed';
 import {MAX_DISPLAY_NAME} from '../displayName';
@@ -46,10 +46,10 @@ function NpubChip({npub}: {npub: string}): React.JSX.Element {
     Alert.alert('Copied!');
   };
   return (
-    <Pressable style={s.npubChip} onPress={copyNpub} hitSlop={4}>
+    <Press style={s.npubChip} onPress={copyNpub}>
       <Text style={s.npubChipText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{shortNpub(npub)}</Text>
       <Text style={s.npubCopyIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}> ⎘</Text>
-    </Pressable>
+    </Press>
   );
 }
 
@@ -83,9 +83,9 @@ function NameConflictBanner({onRename}: {onRename: () => void}): React.JSX.Eleme
         Another member was already using this name before you, so to everyone else in the community
         you're shown as your npub, not your name. Picking a different one fixes it.
       </Text>
-      <Pressable style={s.conflictBtn} onPress={onRename}>
+      <Press style={s.conflictBtn} onPress={onRename}>
         <Text style={s.conflictBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Pick a different name</Text>
-      </Pressable>
+      </Press>
     </View>
   );
 }
@@ -190,14 +190,14 @@ export function ProfileScreen({
             return (
               <View style={s.headerCard}>
                 {/* Avatar (tappable on own profile → gradient editor) */}
-                <Pressable
+                <Press
                   onPress={editable && onSetGradient ? () => { setGradDraft(savedGradient ?? gradientFromSeed(profile.npub)); setGradOpen(v => !v); } : undefined}
                   style={s.avatarWrap}>
                   <GradientAvatar gradient={shownGradient} seed={profile.npub} size={80} ring />
                   {editable && onSetGradient && (
                     <View style={s.editBadge}><Text style={s.editBadgeText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️</Text></View>
                   )}
-                </Pressable>
+                </Press>
 
                 {/* Name */}
                 {editing ? (
@@ -214,9 +214,9 @@ export function ProfileScreen({
                       onSubmitEditing={saveName}
                       maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}
                     />
-                    <Pressable style={s.nameSaveBtn} onPress={saveName}>
+                    <Press style={s.nameSaveBtn} onPress={saveName}>
                       <Text style={s.nameSaveText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save</Text>
-                    </Pressable>
+                    </Press>
                   </View>
                 ) : (
                   <View style={s.nameRow}>
@@ -260,31 +260,31 @@ export function ProfileScreen({
                 {/* Action buttons */}
                 {editable ? (
                   <View style={s.actionsRow}>
-                    <Pressable
+                    <Press
                       style={[s.actionBtn, s.actionBtnPrimary]}
                       onPress={() => { setNameDraft(savedName); setEditing(true); }}>
                       <Text style={s.actionBtnPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Edit profile</Text>
-                    </Pressable>
-                    <Pressable style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {
+                    </Press>
+                    <Press style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {
                       copySensitive(profile.npub);
                       Alert.alert('Copied!');
                     }}>
                       <Text style={s.actionBtnSecondaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Share npub</Text>
-                    </Pressable>
+                    </Press>
                   </View>
                 ) : (
                   <View style={s.actionsRow}>
                     {onOpenDM && (
-                      <Pressable style={[s.actionBtn, s.actionBtnPrimary]} onPress={() => onOpenDM(profile.pubkey)}>
+                      <Press style={[s.actionBtn, s.actionBtnPrimary]} onPress={() => onOpenDM(profile.pubkey)}>
                         <Text style={s.actionBtnPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Message</Text>
-                      </Pressable>
+                      </Press>
                     )}
-                    <Pressable style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {
+                    <Press style={[s.actionBtn, s.actionBtnSecondary]} onPress={() => {
                       copySensitive(profile.npub);
                       Alert.alert('Copied!');
                     }}>
                       <Text style={s.actionBtnSecondaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Share npub</Text>
-                    </Pressable>
+                    </Press>
                   </View>
                 )}
               </View>
@@ -298,9 +298,9 @@ export function ProfileScreen({
               <View style={s.gradientCard}>
                 <View style={s.gradCardHeader}>
                   <Text style={s.sectionTitleInline} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>IDENTITY GRADIENT</Text>
-                  <Pressable hitSlop={8} onPress={() => setGradOpen(false)}>
+                  <Press onPress={() => setGradOpen(false)}>
                     <Text style={s.gradCollapse} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
-                  </Pressable>
+                  </Press>
                 </View>
                 <Text style={s.gradHelp} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   This gradient is how the community recognizes you — no name, no face. Make it
@@ -309,11 +309,11 @@ export function ProfileScreen({
                 <View style={s.gradMakerWrap}>
                   <GradientMaker value={gradDraft} onChange={setGradDraft} previewSize={120} />
                 </View>
-                <Pressable
+                <Press
                   style={[s.gradSetBtn, !dirty && s.gradSetBtnDisabled]}
                   onPress={dirty ? saveGradient : undefined}>
                   <Text style={s.gradSetBtnText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{dirty ? 'Save gradient' : 'Saved'}</Text>
-                </Pressable>
+                </Press>
               </View>
             );
           }
@@ -324,14 +324,14 @@ export function ProfileScreen({
                 <Text style={s.sectionTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>ACTIVE IN</Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.channelScroll}>
                   {profile.channels.map(ch => (
-                    <Pressable
+                    <Press
                       key={ch.id}
+                      variant="row"
                       style={s.channelCard}
-                      onPress={() => onOpenChannel(ch.id)}
-                      android_ripple={{color: '#ffffff08'}}>
+                      onPress={() => onOpenChannel(ch.id)}>
                       <GradientAvatar gradient={ch.gradient} seed={ch.id} size={40} radius={radius.md} />
                       <Text style={s.channelCardName} numberOfLines={2} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{ch.name}</Text>
-                    </Pressable>
+                    </Press>
                   ))}
                 </ScrollView>
               </View>
@@ -342,16 +342,15 @@ export function ProfileScreen({
             return (
               <View style={s.tabRow}>
                 {(['posts', 'ideas'] as const).map(t => (
-                  <Pressable
+                  <Press
                     key={t}
-                    accessibilityRole="button"
                     accessibilityLabel={t === 'posts' ? 'Show posts' : 'Show ideas'}
                     style={[s.tabChip, profileTab === t && s.tabChipActive]}
                     onPress={() => setProfileTab(t)}>
                     <Text style={[s.tabChipText, profileTab === t && s.tabChipTextActive]}>
                       {t === 'posts' ? 'Posts' : 'Ideas'}
                     </Text>
-                  </Pressable>
+                  </Press>
                 ))}
               </View>
             );
@@ -368,10 +367,10 @@ export function ProfileScreen({
           if (item._type === 'idea') {
             const idea = item.idea;
             return (
-              <Pressable
+              <Press
+                variant="row"
                 style={s.postCard}
-                onPress={idea.rootPost && onOpenPost ? () => onOpenPost(idea.rootPost!) : undefined}
-                android_ripple={{color: '#ffffff0a'}}>
+                onPress={idea.rootPost && onOpenPost ? () => onOpenPost(idea.rootPost!) : undefined}>
                 <Text style={s.postCardContentLead} numberOfLines={3}>
                   {idea.content || '(no text)'}
                 </Text>
@@ -381,16 +380,16 @@ export function ProfileScreen({
                   })}
                   {idea.rootTitle ? `  ·  on “${idea.rootTitle}”` : ''}
                 </Text>
-              </Pressable>
+              </Press>
             );
           }
 
           // Post mini-card
           return (
-            <Pressable
+            <Press
+              variant="row"
               style={s.postCard}
-              onPress={onOpenPost ? () => onOpenPost(item.item) : undefined}
-              android_ripple={{color: '#ffffff0a'}}>
+              onPress={onOpenPost ? () => onOpenPost(item.item) : undefined}>
               {item.item.title ? (
                 <Text style={s.postCardTitle}>{item.item.title}</Text>
               ) : null}
@@ -406,7 +405,7 @@ export function ProfileScreen({
                 {item.item.score ? `  ·  ${item.item.score > 0 ? '+' : ''}${item.item.score}` : ''}
                 {item.item.commentCount ? `  ·  💬 ${item.item.commentCount}` : ''}
               </Text>
-            </Pressable>
+            </Press>
           );
         }}
       />

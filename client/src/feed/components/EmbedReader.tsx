@@ -27,6 +27,7 @@
  */
 import React, {useCallback, useEffect, useState} from 'react';
 import {Modal, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {RichText} from './RichText';
@@ -142,19 +143,21 @@ export function EmbedReader({
     <Modal visible={!!target} animationType="slide" onRequestClose={onClose}>
       <SafeAreaView style={s.page}>
         <View style={s.header}>
-          <Pressable onPress={onClose} hitSlop={10} style={s.headerSide}>
+          <Press onPress={onClose} hitSlop={10} style={s.headerSide}>
             <Text style={s.headerLeft}>‹ Back</Text>
-          </Pressable>
+          </Press>
           <Text style={s.headerEyebrow}>{msg ? 'PRIVATE POST' : 'DRAFT'}</Text>
+          {/* Drafts deliberately have NO save-onward path — forking is their only onward action
+              (Phase 5§E's locked decision), so this stays gated on `msg`. */}
           {msg && onSaveEmbed && target ? (
-            <Pressable
+            <Press
               onPress={() => { if (!saved) onSaveEmbed(target); }}
               hitSlop={10}
               disabled={saved}
               style={[s.headerSide, s.headerRight]}
               accessibilityLabel="save this embed">
               <Text style={[s.headerSave, saved && s.headerSaved]}>{saved ? 'Saved ✓' : 'Save to embed'}</Text>
-            </Pressable>
+            </Press>
           ) : (
             <View style={[s.headerSide, s.headerRight]} />
           )}

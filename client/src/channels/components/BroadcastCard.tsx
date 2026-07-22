@@ -8,7 +8,8 @@
  * onToggleReplies, onPostComment, …) — this component never branches on protocol.
  */
 import React, {useState} from 'react';
-import {Alert, Modal, Pressable, StyleSheet, Text, View} from 'react-native';
+import {Alert, Modal, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {Event} from 'nostr-tools/pure';
 import type {SendStatus} from '../../nostr/outbox';
@@ -145,11 +146,11 @@ export const BroadcastCard = React.memo(function BroadcastCard({
   if (isPinned && !pinnedExpanded) {
     const preview = inlineMediaSummary(decodeNameHeader(event.content).text);
     return (
-      <Pressable style={s.pinnedCollapsed} onPress={onTogglePinExpand}>
+      <Press variant="row" style={s.pinnedCollapsed} onPress={onTogglePinExpand}>
         <Text style={s.pinnedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>📌 Pinned</Text>
         <Text style={s.pinnedPreview} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{preview}</Text>
         <Text style={s.pinnedChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>▾</Text>
-      </Pressable>
+      </Press>
     );
   }
 
@@ -163,10 +164,10 @@ export const BroadcastCard = React.memo(function BroadcastCard({
       frameColor={promoted ? colors.accent : undefined}
       onPress={openTarget}>
       {isPinned && (
-        <Pressable style={s.pinnedToggleRow} onPress={onTogglePinExpand} hitSlop={6}>
+        <Press style={s.pinnedToggleRow} onPress={onTogglePinExpand}>
           <Text style={s.pinnedLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>📌 Pinned</Text>
           <Text style={s.pinnedChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>▴</Text>
-        </Pressable>
+        </Press>
       )}
       {promoted && (
         /* Channels 2.0 §4: the "✦ On the feed" frame is the reward for turning on replies. The accent
@@ -189,58 +190,60 @@ export const BroadcastCard = React.memo(function BroadcastCard({
       />
 
       <Modal visible={menuOpen} transparent animationType="fade" onRequestClose={() => setMenuOpen(false)}>
-        <Pressable style={s.sheetBackdrop} onPress={() => setMenuOpen(false)} />
+        {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
+        <Press variant="bare" style={s.sheetBackdrop} onPress={() => setMenuOpen(false)} accessibilityRole="none" />
         <View style={s.sheetWrap}>
           <View style={s.sheetCard}>
-          <Pressable style={s.menuRow} onPress={act(copyLink)}>
+          <Press variant="row" style={s.menuRow} onPress={act(copyLink)}>
             <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔗</Text><Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Copy link</Text>
-          </Pressable>
+          </Press>
           {isMine && onEdit && !promoted && (
-            <Pressable style={s.menuRow} onPress={act(onEdit)}>
+            <Press variant="row" style={s.menuRow} onPress={act(onEdit)}>
               <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️</Text><Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Edit</Text>
-            </Pressable>
+            </Press>
           )}
           {onTogglePin && (
-            <Pressable style={s.menuRow} onPress={act(onTogglePin)}>
+            <Press variant="row" style={s.menuRow} onPress={act(onTogglePin)}>
               <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>📌</Text>
               <Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{isPinned ? 'Unpin from channel' : 'Pin to channel'}</Text>
-            </Pressable>
+            </Press>
           )}
           {isMine && onEnableReplies && !promoted && (
-            <Pressable style={s.menuRow} onPress={act(onEnableReplies)}>
+            <Press variant="row" style={s.menuRow} onPress={act(onEnableReplies)}>
               <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>💬</Text>
               <Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Turn on replies</Text>
-            </Pressable>
+            </Press>
           )}
           {onSaveToEmbed && (
-            <Pressable style={s.menuRow} onPress={act(onSaveToEmbed)}>
+            <Press variant="row" style={s.menuRow} onPress={act(onSaveToEmbed)}>
               <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔖</Text><Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save to embed later</Text>
-            </Pressable>
+            </Press>
           )}
           {onMuteAuthor && (
-            <Pressable style={s.menuRow} onPress={act(onMuteAuthor)}>
+            <Press variant="row" style={s.menuRow} onPress={act(onMuteAuthor)}>
               <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🔕</Text><Text style={s.menuLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Mute this author</Text>
-            </Pressable>
+            </Press>
           )}
           {canModerate && onModerate && (
-            <Pressable
+            <Press
+              variant="row"
               style={s.menuRow}
               onPress={act(() => Alert.alert('Hide this message?', 'It will be removed from your channel and logged.', [
                 {text: 'Cancel', style: 'cancel'},
                 {text: 'Hide', style: 'destructive', onPress: () => onModerate(event.id, event.pubkey, 'hide')},
               ]))}>
               <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🚫</Text><Text style={[s.menuLabel, s.menuDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Hide message</Text>
-            </Pressable>
+            </Press>
           )}
           {onReport && (
-            <Pressable style={[s.menuRow, s.menuRowLast]} onPress={act(onReport)}>
+            <Press variant="row" style={[s.menuRow, s.menuRowLast]} onPress={act(onReport)}>
               <Text style={s.menuIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🚩</Text><Text style={[s.menuLabel, s.menuDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Report</Text>
-            </Pressable>
+            </Press>
           )}
           </View>
-          <Pressable style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
+          <Press style={s.sheetCancel} onPress={() => setMenuOpen(false)}>
             <Text style={s.sheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-          </Pressable>
+          </Press>
         </View>
       </Modal>
     </MessageCard>

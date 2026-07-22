@@ -12,7 +12,8 @@
  * Group chat are NIP-29 managed groups — selectable only when the relay supports NIP-29.
  */
 import React, {useState} from 'react';
-import {Pressable, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import type {ChannelMetadata} from '../channels';
 import {GradientMaker} from '../../ui/GradientMaker';
 import {randomGradient, type GradientSpec} from '../../media/gradient';
@@ -155,7 +156,8 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
             const disabled = t.type !== 'public' && t.type !== 'open' && !managedAvailable;
             const active = spaceType === t.type;
             return (
-              <Pressable
+              <Press
+                variant="row"
                 key={t.type}
                 style={[s.typeRow, active && s.typeRowActive, disabled && s.typeRowDisabled]}
                 disabled={disabled}
@@ -171,7 +173,7 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
                     <Text style={s.checkMark}>✓</Text>
                   </View>
                 )}
-              </Pressable>
+              </Press>
             );
           })}
         </View>
@@ -223,13 +225,13 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
           <Text style={s.hintText}>{selected.hint}</Text>
         </View>
 
-        <Pressable
-          style={[s.button, !name.trim() && s.buttonDisabled]}
+        <Press
+          style={s.button}
           onPress={create}
           disabled={!name.trim()}
           accessibilityLabel="create-channel">
           <Text style={s.buttonText}>Create {selected.label.toLowerCase()}</Text>
-        </Pressable>
+        </Press>
       </ScrollView>
     </View>
   );

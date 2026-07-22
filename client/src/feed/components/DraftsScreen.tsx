@@ -9,13 +9,13 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Modal,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius} from '../../ui/theme';
 import {relTimeAgo} from '../../ui/relTime';
 import {GradientAvatar} from '../../ui/GradientAvatar';
@@ -152,13 +152,13 @@ export function DraftsScreen({
     <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
       <SafeAreaView style={s.page}>
         <View style={s.header}>
-          <Pressable onPress={onClose} hitSlop={10} style={s.headerSide}>
+          <Press onPress={onClose} hitSlop={10} style={s.headerSide}>
             <Text style={s.headerLeft}>‹ Back</Text>
-          </Pressable>
+          </Press>
           <Text style={s.headerTitle}>Drafts</Text>
-          <Pressable onPress={onNew} hitSlop={10} style={[s.headerSide, s.headerRight]}>
+          <Press onPress={onNew} hitSlop={10} style={[s.headerSide, s.headerRight]}>
             <Text style={s.headerNew}>New</Text>
-          </Pressable>
+          </Press>
         </View>
 
         <View style={s.titleRow}>
@@ -170,9 +170,9 @@ export function DraftsScreen({
           {FILTERS.map(f => {
             const active = filter === f.key;
             return (
-              <Pressable key={f.key} onPress={() => setFilter(f.key)} style={[s.filterChip, active && s.filterChipActive]}>
+              <Press key={f.key} onPress={() => setFilter(f.key)} style={[s.filterChip, active && s.filterChipActive]}>
                 <Text style={[s.filterText, active && s.filterTextActive]}>{f.label}</Text>
-              </Pressable>
+              </Press>
             );
           })}
         </View>
@@ -207,16 +207,16 @@ export function DraftsScreen({
         {undo && (
           <View style={s.toast}>
             <Text style={s.toastText}>Draft deleted</Text>
-            <Pressable onPress={undoDelete} hitSlop={8}>
+            <Press onPress={undoDelete}>
               <Text style={s.toastUndo}>Undo</Text>
-            </Pressable>
+            </Press>
           </View>
         )}
 
         {/* ── Action sheet ── */}
         <Modal visible={!!sheetFor} transparent animationType="fade" onRequestClose={() => setSheetFor(null)}>
-          <Pressable style={s.sheetBack} onPress={() => setSheetFor(null)}>
-            <Pressable style={s.sheet} onPress={() => {}}>
+          <Press variant="bare" style={s.sheetBack} onPress={() => setSheetFor(null)} accessibilityRole="none">
+            <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
               {sheetFor && (
                 <View style={s.sheetPeek}>
                   <Text style={s.sheetPeekKind}>{modeOf(sheetFor.title) === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
@@ -225,33 +225,34 @@ export function DraftsScreen({
                   </Text>
                 </View>
               )}
-              <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onOpen(d); }}>
+              <Press variant="row" style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onOpen(d); }}>
                 <Text style={s.sheetItemText}>Continue editing</Text>
-              </Pressable>
-              <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) duplicate(d); }}>
+              </Press>
+              <Press variant="row" style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) duplicate(d); }}>
                 <Text style={s.sheetItemText}>Duplicate</Text>
-              </Pressable>
+              </Press>
               {onSaveEmbed && (
-                <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onSaveEmbed(d); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onSaveEmbed(d); }}>
                   <Text style={s.sheetItemText}>Save to embed</Text>
-                </Pressable>
+                </Press>
               )}
               {/* Only once this draft has actually been shared (has a shareId) — Phase 5§F. */}
               {sheetFor?.shareId && onManageAccess && (
-                <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onManageAccess(d); }}>
+                <Press variant="row" style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) onManageAccess(d); }}>
                   <Text style={s.sheetItemText}>
                     Manage access ({onGetPendingAccessCount?.(sheetFor.shareId) ?? 0} pending)
                   </Text>
-                </Pressable>
+                </Press>
               )}
-              <Pressable style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) deleteDraft(d); }}>
+              <Press variant="row" style={s.sheetItem} onPress={() => { const d = sheetFor; setSheetFor(null); if (d) deleteDraft(d); }}>
+
                 <Text style={[s.sheetItemText, s.sheetDanger]}>Delete draft</Text>
-              </Pressable>
-              <Pressable style={[s.sheetItem, s.sheetCancel]} onPress={() => setSheetFor(null)}>
+              </Press>
+              <Press style={[s.sheetItem, s.sheetCancel]} onPress={() => setSheetFor(null)}>
                 <Text style={s.sheetItemText}>Cancel</Text>
-              </Pressable>
-            </Pressable>
-          </Pressable>
+              </Press>
+            </Press>
+          </Press>
         </Modal>
       </SafeAreaView>
     </Modal>
@@ -280,7 +281,7 @@ function DraftCard({
   const count = kind === 'article' ? `${words.toLocaleString()} words` : `${chars} chars`;
 
   return (
-    <Pressable style={s.card} onPress={onPress} accessibilityRole="button">
+    <Press variant="row" style={s.card} onPress={onPress}>
       <View style={s.cardTopRow}>
         <Text style={s.cardEyebrow}>{kind === 'article' ? 'ARTICLE' : 'NOTE'}</Text>
         {channel && (
@@ -317,11 +318,11 @@ function DraftCard({
           <Text style={[s.statusMsg, {color: status.cls === 'ok' ? colors.success : colors.warning}]}>{status.msg}</Text>
         </View>
         <Text style={s.cardCount}>{count}</Text>
-        <Pressable hitSlop={10} onPress={onMenu} accessibilityLabel="Draft actions" style={s.cardMenu}>
+        <Press hitSlop={10} onPress={onMenu} accessibilityLabel="Draft actions" style={s.cardMenu}>
           <Text style={s.cardMenuDots}>⋯</Text>
-        </Pressable>
+        </Press>
       </View>
-    </Pressable>
+    </Press>
   );
 }
 

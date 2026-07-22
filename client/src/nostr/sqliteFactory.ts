@@ -108,6 +108,13 @@ export async function createEncryptedEventStore(
   }
   try {
     const key = await ensureCacheKey(storage, cid, slotId);
+    // Phase 6.3b (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md): `op.open` runs SQLCipher's key
+    // derivation SYNCHRONOUSLY on the JS thread (op-sqlite is sync-JSI by design — it cannot move
+    // off-thread), a one-off ~100-300ms block on cold open and on every community switch. The
+    // switch UI keeps painting the outgoing community's stale snapshot (AppRuntime.switching →
+    // _lastSnapshot), so the block is invisible as long as the LAST frame before it is fresh —
+    // this macrotask yield guarantees React commits + paints that frame before the KDF lands.
+    await new Promise<void>(resolve => setTimeout(resolve, 0));
     const db = op.open({name: dbFileFor(cid, slotId), encryptionKey: key});
     return new SqliteEventStore(adapt(db), policy);
   } catch {

@@ -11,12 +11,12 @@ import {
   KeyboardAvoidingView,
   Modal,
   Platform,
-  Pressable,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import {Press} from './Press';
 import {DENSE_MAX_FONT_SCALE, colors, radius, space, type as typeScale, weight} from './theme';
 import {
   ALL_TIME,
@@ -119,7 +119,7 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
       <View style={s.backdrop}>
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="close-time-frame" />
+        <Press variant="bare" style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="close-time-frame" accessibilityRole="none" />
         <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <View style={s.sheet}>
             <View style={s.grabber} />
@@ -197,16 +197,15 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
                     />
                   </>
                 )}
-                <Pressable
+                <Press
                   style={[s.nowChip, toNow && s.nowChipActive]}
-                  hitSlop={4}
                   onPress={() => { setToNow(n => !n); selectCustom(); }}>
                   <Text
                     style={[s.nowChipText, toNow && s.nowChipTextActive]}
                     maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Now
                   </Text>
-                </Pressable>
+                </Press>
               </View>
             </View>
 
@@ -221,12 +220,12 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
             )}
 
             <View style={s.actions}>
-              <Pressable style={s.clearBtn} onPress={clear} hitSlop={6}>
+              <Press style={s.clearBtn} onPress={clear}>
                 <Text style={s.clearText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Clear</Text>
-              </Pressable>
-              <Pressable style={s.applyBtn} onPress={apply} hitSlop={6}>
+              </Press>
+              <Press style={s.applyBtn} onPress={apply}>
                 <Text style={s.applyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Apply</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
         </KeyboardAvoidingView>
@@ -237,11 +236,11 @@ export function TimeFrameSheet({visible, value, onClose, onApply}: TimeFrameShee
 
 function Chip({label, active, onPress}: {label: string; active: boolean; onPress: () => void}): React.JSX.Element {
   return (
-    <Pressable style={[s.chip, active && s.chipActive]} onPress={onPress} hitSlop={4}>
+    <Press style={[s.chip, active && s.chipActive]} onPress={onPress}>
       <Text style={[s.chipText, active && s.chipTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
         {label}
       </Text>
-    </Pressable>
+    </Press>
   );
 }
 

@@ -12,7 +12,8 @@
  * - `OptionSheet` — a generic single-select list sheet (used for timezone and similar dropdowns).
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {Modal, Pressable, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Modal, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius, weight} from '../../ui/theme';
 
 // ── Shared date helpers (plain Date math, no external libs) ────────────────────────────────────
@@ -120,26 +121,24 @@ export function DatePickerSheet({visible, value, onSelect, onClear, onClose}: Da
 
   return (
     <Modal transparent animationType="slide" visible={visible} onRequestClose={onClose}>
-      <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close date picker">
-        <Pressable style={s.sheet} onPress={() => {}} accessibilityRole="button" accessibilityLabel="Date picker">
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close date picker">
+        <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none" accessibilityLabel="Date picker">
           <View style={s.grabber} />
 
           <View style={s.calHeader}>
-            <Pressable
+            <Press
               style={s.calNavBtn}
               onPress={goPrevMonth}
-              accessibilityRole="button"
               accessibilityLabel="Previous month">
               <Text style={s.calNavText}>‹</Text>
-            </Pressable>
+            </Press>
             <Text style={s.calMonthLabel}>{`${MONTH_NAMES[viewMonth]} ${viewYear}`}</Text>
-            <Pressable
+            <Press
               style={s.calNavBtn}
               onPress={goNextMonth}
-              accessibilityRole="button"
               accessibilityLabel="Next month">
               <Text style={s.calNavText}>›</Text>
-            </Pressable>
+            </Press>
           </View>
 
           <View style={s.weekdayRow}>
@@ -159,39 +158,36 @@ export function DatePickerSheet({visible, value, onSelect, onClear, onClose}: Da
                 const sel = isSelected(d);
                 const todayFlag = !sel && isToday(d);
                 return (
-                  <Pressable
+                  <Press
                     key={colIdx}
                     style={[s.dayCell, sel ? s.dayCellSelected : null]}
                     onPress={() => pick(d)}
-                    accessibilityRole="button"
                     accessibilityLabel={`${MONTH_NAMES[viewMonth]} ${d}, ${viewYear}`}>
                     <Text style={[s.dayText, sel ? s.dayTextSelected : null, todayFlag ? s.dayTextToday : null]}>
                       {d}
                     </Text>
-                  </Pressable>
+                  </Press>
                 );
               })}
             </View>
           ))}
 
           <View style={s.footerRow}>
-            <Pressable
+            <Press
               style={s.ghostBtn}
               onPress={onClear}
-              accessibilityRole="button"
               accessibilityLabel="No date yet">
               <Text style={s.ghostBtnText}>No date yet</Text>
-            </Pressable>
-            <Pressable
+            </Press>
+            <Press
               style={s.accentBtn}
               onPress={onClose}
-              accessibilityRole="button"
               accessibilityLabel="Done choosing date">
               <Text style={s.accentBtnText}>Done</Text>
-            </Pressable>
+            </Press>
           </View>
-        </Pressable>
-      </Pressable>
+        </Press>
+      </Press>
     </Modal>
   );
 }
@@ -250,8 +246,8 @@ export function TimePickerSheet({visible, value, onSelect, onClear, onClose}: Ti
 
   return (
     <Modal transparent animationType="slide" visible={visible} onRequestClose={onClose}>
-      <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close time picker">
-        <Pressable style={s.sheet} onPress={() => {}} accessibilityRole="button" accessibilityLabel="Time picker">
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close time picker">
+        <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none" accessibilityLabel="Time picker">
           <View style={s.grabber} />
 
           <View style={s.timeColumns}>
@@ -261,14 +257,13 @@ export function TimePickerSheet({visible, value, onSelect, onClear, onClose}: Ti
                 {HOURS.map(h => {
                   const sel = h === pendingHour;
                   return (
-                    <Pressable
+                    <Press
                       key={h}
                       style={[s.timeRow, sel ? s.timeRowSelected : null]}
                       onPress={() => setPendingHour(h)}
-                      accessibilityRole="button"
                       accessibilityLabel={`${pad2(h)} hours`}>
                       <Text style={[s.timeRowText, sel ? s.timeRowTextSelected : null]}>{pad2(h)}</Text>
-                    </Pressable>
+                    </Press>
                   );
                 })}
               </ScrollView>
@@ -279,14 +274,13 @@ export function TimePickerSheet({visible, value, onSelect, onClear, onClose}: Ti
                 {MINUTES.map(m => {
                   const sel = m === pendingMinute;
                   return (
-                    <Pressable
+                    <Press
                       key={m}
                       style={[s.timeRow, sel ? s.timeRowSelected : null]}
                       onPress={() => setPendingMinute(m)}
-                      accessibilityRole="button"
                       accessibilityLabel={`${pad2(m)} minutes`}>
                       <Text style={[s.timeRowText, sel ? s.timeRowTextSelected : null]}>{pad2(m)}</Text>
-                    </Pressable>
+                    </Press>
                   );
                 })}
               </ScrollView>
@@ -294,23 +288,21 @@ export function TimePickerSheet({visible, value, onSelect, onClear, onClose}: Ti
           </View>
 
           <View style={s.footerRow}>
-            <Pressable
+            <Press
               style={s.ghostBtn}
               onPress={onClear}
-              accessibilityRole="button"
               accessibilityLabel="No time yet">
               <Text style={s.ghostBtnText}>No time yet</Text>
-            </Pressable>
-            <Pressable
+            </Press>
+            <Press
               style={s.accentBtn}
               onPress={setTime}
-              accessibilityRole="button"
               accessibilityLabel="Set time">
               <Text style={s.accentBtnText}>Set time</Text>
-            </Pressable>
+            </Press>
           </View>
-        </Pressable>
-      </Pressable>
+        </Press>
+      </Press>
     </Modal>
   );
 }
@@ -334,31 +326,31 @@ export interface OptionSheetProps {
 export function OptionSheet({visible, title, options, value, onSelect, onClose}: OptionSheetProps): React.JSX.Element {
   return (
     <Modal transparent animationType="slide" visible={visible} onRequestClose={onClose}>
-      <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button" accessibilityLabel={`Close ${title}`}>
-        <Pressable style={s.sheet} onPress={() => {}} accessibilityRole="button" accessibilityLabel={title}>
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel={`Close ${title}`}>
+        <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none" accessibilityLabel={title}>
           <View style={s.grabber} />
           <Text style={s.optionTitle}>{title}</Text>
           <ScrollView style={s.optionScroll} showsVerticalScrollIndicator={false}>
             {options.map(opt => {
               const sel = opt.value === value;
               return (
-                <Pressable
+                <Press
                   key={opt.value}
+                  variant="row"
                   style={s.optionRow}
                   onPress={() => onSelect(opt.value)}
-                  accessibilityRole="button"
                   accessibilityLabel={opt.label}>
                   <Text style={[s.optionLabel, sel ? s.optionLabelSelected : null]}>{opt.label}</Text>
                   {sel ? <Text style={s.optionCheck}>✓</Text> : null}
-                </Pressable>
+                </Press>
               );
             })}
           </ScrollView>
-          <Pressable style={s.cancelBtn} onPress={onClose} accessibilityRole="button" accessibilityLabel="Cancel">
+          <Press style={s.cancelBtn} onPress={onClose} accessibilityLabel="Cancel">
             <Text style={s.cancelBtnText}>Cancel</Text>
-          </Pressable>
-        </Pressable>
-      </Pressable>
+          </Press>
+        </Press>
+      </Press>
     </Modal>
   );
 }

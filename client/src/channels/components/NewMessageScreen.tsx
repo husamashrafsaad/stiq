@@ -6,7 +6,8 @@
  *                       tap opens the channel.
  */
 import React, {useMemo, useState} from 'react';
-import {FlatList, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {FlatList, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import type {GradientSpec} from '../../media/gradient';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {BackButton} from '../../ui/BackButton';
@@ -79,18 +80,18 @@ export function NewMessageScreen({
 
         {/* People / Public channels segmented toggle (§6) */}
         <View style={s.segment}>
-          <Pressable
+          <Press
             style={[s.segBtn, scope === 'people' && s.segBtnActive]}
             onPress={() => setScope('people')}
             accessibilityLabel="scope-people">
             <Text style={[s.segText, scope === 'people' && s.segTextActive]}>People</Text>
-          </Pressable>
-          <Pressable
+          </Press>
+          <Press
             style={[s.segBtn, scope === 'channels' && s.segBtnActive]}
             onPress={() => setScope('channels')}
             accessibilityLabel="scope-channels">
             <Text style={[s.segText, scope === 'channels' && s.segTextActive]}>Public channels</Text>
-          </Pressable>
+          </Press>
         </View>
 
         <View style={s.search}>
@@ -117,14 +118,14 @@ export function NewMessageScreen({
             keyExtractor={c => c.pubkey}
             ListEmptyComponent={<Text style={s.empty}>No contacts match your search.</Text>}
             renderItem={({item}) => (
-              <Pressable style={s.row} onPress={() => onSelect(item.pubkey)} accessibilityLabel={`contact-${item.pubkey}`}>
+              <Press variant="row" style={s.row} onPress={() => onSelect(item.pubkey)} accessibilityLabel={`contact-${item.pubkey}`}>
                 <GradientAvatar gradient={item.gradient} seed={item.npub} size={38} shape="circle" />
                 <View style={s.rowBody}>
                   <Text style={s.name} numberOfLines={1}>{item.name?.trim() || shortNpub(item.npub)}</Text>
                   <Text style={s.npub} numberOfLines={1}>{shortNpub(item.npub)}</Text>
                 </View>
                 <Text style={s.chevron}>›</Text>
-              </Pressable>
+              </Press>
             )}
           />
         </>
@@ -137,7 +138,8 @@ export function NewMessageScreen({
             keyExtractor={c => c.id}
             ListEmptyComponent={<Text style={s.empty}>No public channels match your search.</Text>}
             renderItem={({item}) => (
-              <Pressable
+              <Press
+                variant="row"
                 style={s.row}
                 onPress={() => onSelectChannel?.(item.id)}
                 accessibilityLabel={`channel-${item.id}`}>
@@ -155,7 +157,7 @@ export function NewMessageScreen({
                   </Text>
                 </View>
                 <Text style={s.chevron}>›</Text>
-              </Pressable>
+              </Press>
             )}
           />
         </>

@@ -30,7 +30,6 @@ import {
   Modal,
   NativeModules,
   Platform,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -38,6 +37,7 @@ import {
   View,
 } from 'react-native';
 import {WebView, type WebViewProps} from 'react-native-webview';
+import {Press} from './Press';
 import {colors, radius, space, type as typeScale, weight} from './theme';
 import {getMediaService} from '../media/mediaService';
 import type {ReadableArticle} from '../reader/readerMode';
@@ -331,9 +331,9 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
     <SafeAreaView style={s.container}>
       {/* Nav bar */}
       <View style={s.navBar}>
-        <Pressable style={s.closeBtn} onPress={close} hitSlop={8}>
+        <Press style={s.closeBtn} onPress={close}>
           <Text style={s.closeText}>✕</Text>
-        </Pressable>
+        </Press>
         <View style={s.domainPill}>
           <Text style={s.domainText} numberOfLines={1}>
             {info.kind === 'onion' ? '🧅' : info.secure ? '🔒' : '🌐'} {prettyDomain(finalUrl)}
@@ -341,9 +341,9 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
           <Text style={s.modeText}>{mode === 'reader' ? 'reader' : 'full page'}</Text>
         </View>
         {mode === 'fullpage' ? (
-          <Pressable style={s.closeBtn} onPress={() => void newIdentity()} hitSlop={8}>
+          <Press style={s.closeBtn} onPress={() => void newIdentity()}>
             <Text style={s.closeText}>⟳</Text>
-          </Pressable>
+          </Press>
         ) : (
           <View style={s.navSpacer} />
         )}
@@ -419,12 +419,12 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
               strongly recommend going back.
             </Text>
             <View style={s.confirmActions}>
-              <Pressable style={s.confirmStay} onPress={close}>
+              <Press style={s.confirmStay} onPress={close}>
                 <Text style={s.confirmStayText}>Go back</Text>
-              </Pressable>
-              <Pressable style={s.confirmGo} onPress={() => setThreatDismissed(true)}>
+              </Press>
+              <Press style={s.confirmGo} onPress={() => setThreatDismissed(true)}>
                 <Text style={s.confirmGoText}>Open anyway</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
         </View>
@@ -433,13 +433,13 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
       {/* Action bar: external hand-off. The hand-off button turns red when the chosen default is a
           non-Tor browser (tapping it warns you're leaving Tor). */}
       <View style={s.actionBar}>
-        <Pressable
+        <Press
           style={[s.actionBtn, !torBrowserPkg && preferredPkg ? s.actionBtnDanger : null]}
           onPress={openExternalPress}>
           <Text style={[s.actionText, !torBrowserPkg && preferredPkg ? s.actionTextDanger : null]}>
             Open in my browser
           </Text>
-        </Pressable>
+        </Press>
       </View>
 
       {/* Leaving-Tor confirmation — shown when a NON-Tor default browser is set. */}
@@ -452,12 +452,12 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
               browser leaves Tor — the site will see your real IP address.
             </Text>
             <View style={s.confirmActions}>
-              <Pressable style={s.confirmGo} onPress={() => setHandoff(null)}>
+              <Press style={s.confirmGo} onPress={() => setHandoff(null)}>
                 <Text style={s.confirmGoText}>Stay in stiq</Text>
-              </Pressable>
-              <Pressable style={[s.confirmStay, s.confirmStayDanger]} onPress={confirmNonTor}>
+              </Press>
+              <Press style={[s.confirmStay, s.confirmStayDanger]} onPress={confirmNonTor}>
                 <Text style={s.confirmStayText}>Leave Tor</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
         </View>
@@ -472,29 +472,29 @@ function SafeWebViewBody({url, onClose}: SafeWebViewProps): React.JSX.Element {
               Install Tor Browser to open links without leaving Tor — your real IP stays hidden.
             </Text>
 
-            <Pressable style={[s.extBtn, s.extBtnRec]} onPress={installTorBrowser}>
+            <Press style={[s.extBtn, s.extBtnRec]} onPress={installTorBrowser}>
               <Text style={s.extBtnTitle}>🧅 Install Tor Browser</Text>
               <Text style={s.extBtnSub}>Recommended — keeps every visit anonymous over Tor.</Text>
-            </Pressable>
+            </Press>
 
-            <Pressable style={s.extToggle} onPress={() => setShowOtherTor(v => !v)}>
+            <Press style={s.extToggle} onPress={() => setShowOtherTor(v => !v)}>
               <Text style={s.extToggleText}>{showOtherTor ? '▾' : '▸'} Other Tor browsers</Text>
-            </Pressable>
+            </Press>
             {showOtherTor && (
-              <Pressable style={s.extBtn} onPress={installTorAlpha}>
+              <Press style={s.extBtn} onPress={installTorAlpha}>
                 <Text style={s.extBtnTitle}>🧅 Tor Browser (Alpha)</Text>
                 <Text style={s.extBtnSub}>The alpha channel of Tor Browser for Android.</Text>
-              </Pressable>
+              </Press>
             )}
 
-            <Pressable style={s.extBtn} onPress={() => { setHandoff(null); close(); }}>
+            <Press style={s.extBtn} onPress={() => { setHandoff(null); close(); }}>
               <Text style={s.extBtnTitle}>Choose a browser in Settings</Text>
               <Text style={s.extBtnSub}>Settings → Browser. Non-Tor browsers leave Tor.</Text>
-            </Pressable>
+            </Press>
 
-            <Pressable style={[s.confirmStay, s.extCancel]} onPress={() => setHandoff(null)}>
+            <Press style={[s.confirmStay, s.extCancel]} onPress={() => setHandoff(null)}>
               <Text style={s.confirmStayText}>Stay in stiq</Text>
-            </Pressable>
+            </Press>
           </View>
         </View>
       )}
@@ -667,9 +667,9 @@ class SafeLinkErrorBoundary extends React.Component<
         // re-applies the top inset — otherwise the header flanks the Dynamic Island.
         <SafeAreaView style={s.container}>
           <View style={s.navBar}>
-            <Pressable style={s.closeBtn} onPress={this.props.onClose} hitSlop={8}>
+            <Press style={s.closeBtn} onPress={this.props.onClose}>
               <Text style={s.closeText}>✕</Text>
-            </Pressable>
+            </Press>
             <View style={s.domainPill}>
               <Text style={s.domainText} numberOfLines={1}>Couldn’t open link</Text>
             </View>

@@ -131,6 +131,35 @@ describe('RelayClient', () => {
     expect(synced).toBe(true);
   });
 
+  it('surfaces a SCOPED sub’s EOSE via onScopedEose without touching plan-sync state (Phase 5)', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore(), {
+      plan: () => [{subId: 'feed', filter: {kinds: [1]}}],
+    });
+    const scopedEoses: string[] = [];
+    let synced = false;
+    client.onScopedEose(subId => scopedEoses.push(subId));
+    client.onSynced(() => (synced = true));
+    socket.simulateOpen();
+
+    client.subscribeScoped('channel:ch1', [{kinds: [1311], '#a': ['ch1']}]);
+
+    // The scoped sub's stored-history replay finishes: the scoped listener fires with the sub id…
+    socket.emitEose('channel:ch1');
+    expect(scopedEoses).toEqual(['channel:ch1']);
+    // …and it must NOT count toward the plan's own synced state (feed hasn't EOSE'd yet).
+    expect(synced).toBe(false);
+
+    // The plan's own EOSE is consumed by the sync machinery, never surfaced as a scoped one.
+    socket.emitEose('feed');
+    expect(synced).toBe(true);
+    expect(scopedEoses).toEqual(['channel:ch1']);
+
+    // An unknown/closed sub id never fires the scoped listener.
+    socket.emitEose('never-opened');
+    expect(scopedEoses).toEqual(['channel:ch1']);
+  });
+
   it('validates, dedupes, caches, and notifies on real signed events', () => {
     const socket = new FakeRelaySocket();
     const store = new InMemoryEventStore();

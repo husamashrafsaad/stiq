@@ -4,7 +4,8 @@
  * layout (public channel, private/broadcast channel) so the chips are identical everywhere (RC-1).
  */
 import React from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../../ui/Press';
 import type {EmojiTally} from '../../reactions';
 import {colors, ctType, ctRadius, ctSpace, ctWeight, DENSE_MAX_FONT_SCALE} from '../../tokens';
 
@@ -22,16 +23,15 @@ export function ReactionChips({
   return (
     <View style={[s.row, inline && s.rowInline]}>
       {reactions.map(r => (
-        <Pressable
+        <Press
           key={r.emoji}
           style={[s.chip, inline && s.chipInline, r.mine && s.chipMine]}
-          hitSlop={4}
           disabled={!onReact}
           onPress={() => onReact?.(r.emoji)}
           accessibilityLabel={`react ${r.emoji}`}>
           <Text style={s.emoji} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{r.emoji}</Text>
           {r.count > 0 && <Text style={[s.count, r.mine && s.countMine]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{r.count}</Text>}
-        </Pressable>
+        </Press>
       ))}
     </View>
   );

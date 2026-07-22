@@ -14,7 +14,8 @@
  * props and fall back to the generic phrasing when the host has neither.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, Pressable, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import type {ApplySheetProps, ShareSheetProps} from '../types';
 
@@ -38,8 +39,8 @@ export function ApplySheet({visible, onClose, onSend, hostName, autoAddLabel}: A
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close">
-        <Pressable style={s.card} onPress={() => {}}>
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close">
+        <Press variant="bare" style={s.card} onPress={() => {}} accessibilityRole="none">
           <Grabber />
           <Text style={s.title} accessibilityRole="header">
             Apply to attend
@@ -75,14 +76,14 @@ export function ApplySheet({visible, onClose, onSend, hostName, autoAddLabel}: A
             </Text>
           </View>
 
-          <Pressable style={s.primaryBtn} onPress={send} accessibilityRole="button" accessibilityLabel="Send application">
+          <Press style={s.primaryBtn} onPress={send} accessibilityLabel="Send application">
             <Text style={s.primaryBtnText}>Send application</Text>
-          </Pressable>
-          <Pressable style={s.cancelBtn} onPress={onClose} hitSlop={8} accessibilityRole="button" accessibilityLabel="Cancel">
+          </Press>
+          <Press style={s.cancelBtn} onPress={onClose} accessibilityLabel="Cancel">
             <Text style={s.cancelText}>Cancel</Text>
-          </Pressable>
-        </Pressable>
-      </Pressable>
+          </Press>
+        </Press>
+      </Press>
     </Modal>
   );
 }
@@ -102,8 +103,8 @@ export function ShareSheet({visible, onClose, onAddToEmbeds, onForward}: ShareSh
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <Pressable style={s.scrim} onPress={onClose} accessibilityRole="button" accessibilityLabel="Close">
-        <Pressable style={s.card} onPress={() => {}}>
+      <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close">
+        <Press variant="bare" style={s.card} onPress={() => {}} accessibilityRole="none">
           <Grabber />
           <Text style={s.title} accessibilityRole="header">
             Share this event
@@ -126,22 +127,22 @@ export function ShareSheet({visible, onClose, onAddToEmbeds, onForward}: ShareSh
               <Text style={s.copiedText}>✓ Added — insert it from any composer’s 🔖</Text>
             </View>
           ) : (
-            <Pressable style={s.primaryBtn} onPress={addEmbed} accessibilityRole="button" accessibilityLabel="Add this event card to your embeds">
+            <Press style={s.primaryBtn} onPress={addEmbed} accessibilityLabel="Add this event card to your embeds">
               <Text style={s.primaryGlyph}>🔖</Text>
               <Text style={s.primaryBtnText}>Add to my embeds</Text>
-            </Pressable>
+            </Press>
           )}
 
-          <Pressable style={s.forwardBtn} onPress={onForward} accessibilityRole="button" accessibilityLabel="Forward to a channel or DM">
+          <Press style={s.forwardBtn} onPress={onForward} accessibilityLabel="Forward to a channel or DM">
             <Text style={s.forwardGlyph}>➦</Text>
             <Text style={s.forwardText}>Forward to a channel or DM</Text>
-          </Pressable>
+          </Press>
 
-          <Pressable style={s.cancelBtn} onPress={onClose} hitSlop={8} accessibilityRole="button" accessibilityLabel="Cancel">
+          <Press style={s.cancelBtn} onPress={onClose} accessibilityLabel="Cancel">
             <Text style={s.cancelText}>Cancel</Text>
-          </Pressable>
-        </Pressable>
-      </Pressable>
+          </Press>
+        </Press>
+      </Press>
     </Modal>
   );
 }

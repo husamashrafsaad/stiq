@@ -19,7 +19,6 @@
 import React, {useCallback, useState} from 'react';
 import {
   Image,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -27,6 +26,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import {Press} from '../../ui/Press';
 import {colors, radius} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
 import {GradientDot} from '../../ui/GradientDot';
@@ -223,16 +223,14 @@ export function EventDetailScreen({
             {vm.calAdded ? (
               <Text style={s.calAdded}>✓ Added — check your downloads</Text>
             ) : (
-              <Pressable
+              <Press
                 onPress={handleAddCal}
                 disabled={icsPending}
-                hitSlop={8}
-                style={[s.calBtn, icsPending && s.dim]}
-                accessibilityRole="button"
+                style={s.calBtn}
                 accessibilityLabel="Add to calendar (downloads an .ics file)">
                 <Text style={s.calBtnGlyph}>⤓</Text>
                 <Text style={s.calBtnText}>Add to calendar (.ics)</Text>
-              </Pressable>
+              </Press>
             )}
           </View>
         </View>
@@ -271,22 +269,18 @@ export function EventDetailScreen({
                 )}
                 {!!reveal.exactAddress && (
                   <View style={s.revealActions}>
-                    <Pressable
+                    <Press
                       onPress={() => cb.onCopyAddress?.()}
-                      hitSlop={8}
                       style={s.copyAddrChip}
-                      accessibilityRole="button"
                       accessibilityLabel="Copy address">
                       <Text style={s.copyAddrText}>Copy address</Text>
-                    </Pressable>
-                    <Pressable
+                    </Press>
+                    <Press
                       onPress={() => cb.onOpenMap?.()}
-                      hitSlop={8}
                       style={s.openMapChip}
-                      accessibilityRole="button"
                       accessibilityLabel="Open map">
                       <Text style={s.openMapText}>Open map</Text>
-                    </Pressable>
+                    </Press>
                   </View>
                 )}
               </>
@@ -363,14 +357,12 @@ export function EventDetailScreen({
           <View style={s.factBody}>
             <Text style={s.factTitle}>Organized elsewhere</Text>
             <Text style={s.accessSub}>RSVPs and full details are handled by the organizer, not on Stiq.</Text>
-            <Pressable
+            <Press
               onPress={() => cb.onOpenSource?.()}
-              hitSlop={8}
               style={s.sourcePill}
-              accessibilityRole="button"
               accessibilityLabel="Open event source">
               <Text style={s.sourcePillText}>Open event source ↗</Text>
-            </Pressable>
+            </Press>
           </View>
         </>
       ),
@@ -400,18 +392,17 @@ export function EventDetailScreen({
     <SafeAreaView style={s.screen}>
       {/* header */}
       <View style={s.header}>
-        <Pressable onPress={cb.onBack} hitSlop={12} accessibilityRole="button" accessibilityLabel="Back">
+        <Press onPress={cb.onBack} hitSlop={12} accessibilityLabel="Back">
           <Text style={s.back}>‹</Text>
-        </Pressable>
+        </Press>
         <Text style={s.headerTitle}>Event</Text>
-        <Pressable
+        <Press
           onPress={cb.onSharePress}
           hitSlop={12}
           style={s.shareBtn}
-          accessibilityRole="button"
           accessibilityLabel="Share this event">
           <Text style={s.share}>⤴</Text>
-        </Pressable>
+        </Press>
       </View>
 
       <ScrollView style={s.flex1} contentContainerStyle={s.scroll} showsVerticalScrollIndicator={false}>
@@ -436,16 +427,16 @@ export function EventDetailScreen({
                   accessibilityLabel="Event cover image"
                 />
               ) : (
-                <Pressable
+                <Press
+                  variant="row"
                   style={[StyleSheet.absoluteFill, s.coverHidden]}
                   onPress={() => setImageLoaded(true)}
-                  accessibilityRole="button"
                   accessibilityLabel="Load cover image (image is hidden until you tap, for privacy)">
                   <View style={s.loadPill}>
                     <Text style={s.loadPillText}>📷 Load image</Text>
                   </View>
                   <Text style={s.loadSub}>Hidden until you tap · privacy-safe</Text>
-                </Pressable>
+                </Press>
               ))}
             <View style={s.coverChips} pointerEvents="box-none">
               <View style={s.coverChip}>
@@ -508,14 +499,12 @@ export function EventDetailScreen({
                 {external ? `${npubShort} · shared this · not the organizer` : `${npubShort} · host`}
               </Text>
             </View>
-            <Pressable
+            <Press
               onPress={() => cb.onMessageHost?.()}
-              hitSlop={8}
               style={s.messageBtn}
-              accessibilityRole="button"
               accessibilityLabel={`Message ${host.name}`}>
               <Text style={s.messageText}>Message</Text>
-            </Pressable>
+            </Press>
           </View>
         </View>
 
@@ -555,23 +544,21 @@ export function EventDetailScreen({
         ) : external ? (
           <>
             <View style={s.barRow}>
-              <Pressable
+              <Press
                 onPress={cb.onToggleInterested}
                 style={[s.interestedBtn, rsvp === 'interested' ? s.interestedActive : s.interestedInactive]}
-                accessibilityRole="button"
                 accessibilityState={{selected: rsvp === 'interested'}}
                 accessibilityLabel="Interested">
                 <Text style={[s.interestedText, rsvp === 'interested' ? s.interestedTextActive : s.interestedTextInactive]}>
                   {rsvp === 'interested' ? '★' : '☆'} Interested
                 </Text>
-              </Pressable>
-              <Pressable
+              </Press>
+              <Press
                 onPress={() => cb.onOpenSource?.()}
                 style={s.primaryBtn}
-                accessibilityRole="button"
                 accessibilityLabel="Open event source">
                 <Text style={s.primaryBtnText}>Open event source ↗</Text>
-              </Pressable>
+              </Press>
             </View>
             <Text style={s.hint}>Stiq isn’t handling RSVPs for this one — mark interested to save it.</Text>
           </>
@@ -583,13 +570,11 @@ export function EventDetailScreen({
                 <Text style={s.cardTitle}>Application sent</Text>
                 <Text style={s.cardSub}>{host.name} reviews requests. You’ll be notified here.</Text>
               </View>
-              <Pressable
+              <Press
                 onPress={cb.onWithdraw}
-                hitSlop={8}
-                accessibilityRole="button"
                 accessibilityLabel="Withdraw application">
                 <Text style={s.linkUnderline}>Withdraw</Text>
-              </Pressable>
+              </Press>
             </View>
             <Text style={s.hint}>You’re marked interested while you wait.</Text>
           </>
@@ -616,39 +601,34 @@ export function EventDetailScreen({
                     accessibilityLabel="Remind me, number"
                   />
                   {UNITS.map(u => (
-                    <Pressable
+                    <Press
                       key={u}
                       onPress={() => setRemUnit(u)}
                       style={[s.unitChip, remUnit === u && s.unitChipActive]}
                       hitSlop={{top: 8, bottom: 8, left: 3, right: 3}}
-                      accessibilityRole="button"
                       accessibilityState={{selected: remUnit === u}}
                       accessibilityLabel={`Remind me, unit: ${u}`}>
                       <Text style={[s.unitChipText, remUnit === u && s.unitChipTextActive]}>{u}</Text>
-                    </Pressable>
+                    </Press>
                   ))}
                   <Text style={s.remBefore}>before</Text>
                 </View>
-                <Pressable
+                <Press
                   onPress={handleSetReminder}
                   style={s.setBtn}
-                  hitSlop={8}
-                  accessibilityRole="button"
                   accessibilityLabel="Set reminder">
                   <Text style={s.setBtnText}>Set</Text>
-                </Pressable>
+                </Press>
               </>
             ) : (
               <View style={s.remSetChip}>
                 <Text style={s.remBell}>🔔</Text>
                 <Text style={s.remSetText}>{reminderLabel(reminder.n, reminder.unit)}</Text>
-                <Pressable
+                <Press
                   onPress={handleEditReminder}
-                  hitSlop={8}
-                  accessibilityRole="button"
                   accessibilityLabel="Edit reminder">
                   <Text style={s.remEdit}>Edit</Text>
-                </Pressable>
+                </Press>
               </View>
             )}
           </>
@@ -661,44 +641,39 @@ export function EventDetailScreen({
               </Text>
               <Text style={s.cardSub}>We’ll notify you if a spot opens up.</Text>
             </View>
-            <Pressable
+            <Press
               onPress={cb.onLeaveWaitlist}
-              hitSlop={8}
-              accessibilityRole="button"
               accessibilityLabel="Leave the waitlist">
               <Text style={s.linkUnderline}>Leave</Text>
-            </Pressable>
+            </Press>
           </View>
         ) : (
           // null / 'interested' → the active two-tier bar
           <>
             <View style={s.barRow}>
-              <Pressable
+              <Press
                 onPress={cb.onToggleInterested}
                 style={[s.interestedBtn, rsvp === 'interested' ? s.interestedActive : s.interestedInactive]}
-                accessibilityRole="button"
                 accessibilityState={{selected: rsvp === 'interested'}}
                 accessibilityLabel="Interested">
                 <Text style={[s.interestedText, rsvp === 'interested' ? s.interestedTextActive : s.interestedTextInactive]}>
                   {rsvp === 'interested' ? '★' : '☆'} Interested
                 </Text>
-              </Pressable>
+              </Press>
               {isFull ? (
-                <Pressable
+                <Press
                   onPress={cb.onJoinWaitlist}
                   style={s.waitlistBtn}
-                  accessibilityRole="button"
                   accessibilityLabel="Join the waitlist">
                   <Text style={s.waitlistBtnText}>Join waitlist</Text>
-                </Pressable>
+                </Press>
               ) : (
-                <Pressable
+                <Press
                   onPress={cb.onApplyPress}
                   style={s.primaryBtn}
-                  accessibilityRole="button"
                   accessibilityLabel="Apply to attend">
                   <Text style={s.primaryBtnText}>Apply to attend</Text>
-                </Pressable>
+                </Press>
               )}
             </View>
             <Text style={s.hint}>

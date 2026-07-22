@@ -269,6 +269,8 @@ export class MirrorSet {
   private readonly syncListeners = new Set<() => void>();
   private readonly subErrorListeners = new Set<(err: {subId: string; message: string}) => void>();
   private readonly noticeListeners = new Set<(message: string) => void>();
+  /** Forwarded from the sub-carrying child only (scoped subs live on primary-or-promoted). */
+  private readonly scopedEoseListeners = new Set<(subId: string) => void>();
   /** Forwarded from the PRIMARY child only — scoped subs live on the primary (subscribeScoped). */
   private readonly subscribedListeners = new Set<() => void>();
 
@@ -455,6 +457,13 @@ export class MirrorSet {
     return () => this.subErrorListeners.delete(cb);
   }
 
+  /** Forwarded from the sub-carrying child only (primary or promoted — scoped subs live there, see
+   *  activeChild): a scoped subscription finished replaying its stored history. */
+  onScopedEose(cb: (subId: string) => void): () => void {
+    this.scopedEoseListeners.add(cb);
+    return () => this.scopedEoseListeners.delete(cb);
+  }
+
   onNotice(cb: (message: string) => void): () => void {
     this.noticeListeners.add(cb);
     return () => this.noticeListeners.delete(cb);
@@ -518,6 +527,14 @@ export class MirrorSet {
       entry.client.onSubscribed(() => {
         if (!entry.isPrimary && !entry.isPromoted) return;
         for (const cb of this.subscribedListeners) cb();
+      }),
+    );
+    entry.unsubs.push(
+      // Same fire-time guard as onSubscribed: only the sub-carrying child holds scoped subs, so a
+      // reconcile-only secondary can never fabricate a "history synced" signal.
+      entry.client.onScopedEose(subId => {
+        if (!entry.isPrimary && !entry.isPromoted) return;
+        for (const cb of this.scopedEoseListeners) cb(subId);
       }),
     );
   }
