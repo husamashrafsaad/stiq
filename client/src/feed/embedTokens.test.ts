@@ -21,7 +21,9 @@ const TOKENS = {
   event: encodeEventEmbed({addr: {pubkey: HEX64, d: 'party'}, type: 'inperson', title: 'Launch night'}),
   space: encodeSpaceEmbed({kind: 30311, owner: HEX64, identifier: 'general', private: false}),
   msg: encodeMsgEmbed({author: HEX64, body: 'hello from a private space'}),
-  draft: encodeDraftEmbed({body: 'an unpublished piece of writing'}),
+  // v2 draft embeds are POINTERS (id + excerpt), not carriers of the body — the real writing is
+  // delivered only to an approved reader. Matches ComposerScreen.embedTokens.test.ts.
+  draft: encodeDraftEmbed({id: 'b'.repeat(64), excerpt: 'an unpublished piece of writing'}),
 };
 
 describe('stripEmbedTokens — a card payload is not prose', () => {
