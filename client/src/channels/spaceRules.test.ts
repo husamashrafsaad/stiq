@@ -7,10 +7,12 @@ import {InMemoryEventStore} from '../nostr/store';
 import {Kind} from '../nostr/events';
 import {
   DEFAULT_SPACE_RULE_SET,
+  DEFAULT_SPACE_REACTIONS,
   buildSpaceSettings,
   getSpaceSettings,
   normalizeSpaceRules,
   parseSpaceSettings,
+  resolveReactionPalette,
   spaceSettingsDTag,
   type SpaceSettings,
 } from './spaceRules';
@@ -117,5 +119,27 @@ describe('getSpaceSettings', () => {
 
   it('returns null when no doc exists', () => {
     expect(getSpaceSettings(new InMemoryEventStore(), SPACE, new Set([OWNER]))).toBeNull();
+  });
+});
+
+describe('resolveReactionPalette', () => {
+  it('falls back to the standard default set when nothing is configured', () => {
+    expect(resolveReactionPalette(undefined)).toEqual(DEFAULT_SPACE_REACTIONS);
+    expect(resolveReactionPalette([])).toEqual(DEFAULT_SPACE_REACTIONS);
+  });
+
+  it("an owner's configured set wins outright, unchanged", () => {
+    expect(resolveReactionPalette(['🔥', '💯'])).toEqual(['🔥', '💯']);
+  });
+
+  it('returns the SAME array reference across calls for the unconfigured case (memo stability)', () => {
+    // ChannelView/GroupView key a reaction-tally useMemo on this value — a fresh array every call
+    // would recompute the tally on every render even though "no configured set" never changed.
+    expect(resolveReactionPalette(undefined)).toBe(resolveReactionPalette([]));
+  });
+
+  it('passes a configured set through by reference (no defensive copy)', () => {
+    const configured = ['🔥'];
+    expect(resolveReactionPalette(configured)).toBe(configured);
   });
 });

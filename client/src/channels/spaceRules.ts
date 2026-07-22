@@ -39,13 +39,34 @@ export function spaceSettingsDTag(spaceId: string): string {
 }
 
 /**
- * Suggested emoji palette for the reaction-CONFIGURATION UI only (ReactionPicker's `ReactionBar`
- * groups/DMs picker, and channel/group create+edit reaction pickers) — a set of options an admin can
- * pick from when choosing a space's one-tap reactions. It is never auto-applied as a space's live
- * reaction set: an unconfigured space shows NO one-tap palette (see GroupView's `EMPTY_REACTIONS` /
- * ChannelView's `reactionEmojis = []` default).
+ * Standard emoji palette — doubles as (1) the seed list for the reaction-CONFIGURATION UI
+ * (ReactionPicker's `ReactionBar` groups/DMs picker, channel/group create+edit reaction pickers) and
+ * (2) the LIVE one-tap chip set a broadcast-type space falls back to when its owner has never
+ * configured one (see {@link resolveReactionPalette}). It used to be suggestion-only — an unconfigured
+ * space showed NO one-tap chips at all, just a bare emoji-picker with no quick affordance — which made
+ * "react to a broadcast" a two-tap action (open picker → pick) for every space that never got
+ * specifically configured, i.e. almost all of them. A sensible standard default fixes that without
+ * taking away an owner's own configured set, which still wins outright.
  */
 export const DEFAULT_SPACE_REACTIONS: readonly string[] = ['👍', '❤️', '🔥', '😂', '🙏', '🎉', '👀'];
+
+/** The SAME array reference every time {@link resolveReactionPalette} falls back to it — a fresh
+ *  copy per call would defeat ChannelView's/GroupView's reaction-tally `useMemo`, which keys on this
+ *  value staying referentially stable across renders while "no configured set" hasn't changed. */
+const STANDARD_REACTION_SET: string[] = [...DEFAULT_SPACE_REACTIONS];
+
+/**
+ * The live one-tap reaction palette for a broadcast-type space (public channel, group broadcast/
+ * private channel): `configured` (the owner's set, passed through AS-IS — same reference in, same
+ * reference out) when non-empty, else the standard default — never an empty palette. Real reactions
+ * people actually sent still render via the off-palette union (tallyEmojiReactions' second pass)
+ * regardless of what this returns; this only decides the ALWAYS-SHOWN zero-count chip row. Shared by
+ * ChannelView (via MainScreen) and GroupView so the two broadcast surfaces can never drift on what
+ * "no configured set" renders as.
+ */
+export function resolveReactionPalette(configured: string[] | undefined): string[] {
+  return configured && configured.length > 0 ? configured : STANDARD_REACTION_SET;
+}
 
 /** Who may post top-level messages in a space. Informational (relay enforces the real permission). */
 export type PostAudience = 'owner' | 'admins' | 'members';
