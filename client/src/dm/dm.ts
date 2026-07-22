@@ -44,6 +44,13 @@ export interface DirectMessage {
   /** Delivery status slot — populated by the DM backend when available. */
   status?: 'sending' | 'sent' | 'failed';
   /**
+   * The optimistic `local-…` id this echo was FIRST rendered under, kept when sendDM later adopts
+   * the real gift-wrap id (`echo.id = wrap.id`). React list keys use `localId ?? id` so the
+   * just-sent bubble — the bottom-most, most-visible row — keeps ONE key across that adoption and
+   * never unmounts/remounts mid-send. Only ever present on our own outgoing echoes.
+   */
+  localId?: string;
+  /**
    * Human-facing reason a failed ('✕') send did not go through — the RAW seal/relay message, mapped
    * to calm copy at render via calmRejection (like Outbox.reasons() for posts). Set on a pre-relay
    * seal/token/PoW failure (sendDM) or a relay rejection (deliver→syncDmEcho); cleared when the send

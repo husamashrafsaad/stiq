@@ -23,7 +23,6 @@ import {
   NativeModules,
   type NativeSyntheticEvent,
   Platform,
-  Pressable,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -33,6 +32,7 @@ import {
 } from 'react-native';
 import Svg, {Defs, LinearGradient, Rect, Stop} from 'react-native-svg';
 import {useScrollChrome} from '../../ui/useScrollChrome';
+import {Press} from '../../ui/Press';
 import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {relTime, relTimeShort} from '../../ui/relTime';
@@ -2071,26 +2071,26 @@ export function MainScreen({
       contentContainerStyle={styles.qbarContent}>
       <View style={styles.qsortGroup}>
         {sorts.map((mode: SortMode) => (
-          <Pressable key={mode} style={styles.qsort} onPress={() => onSelectSort(mode)}>
+          <Press key={mode} style={styles.qsort} onPress={() => onSelectSort(mode)}>
             <Text style={[styles.qsortText, activeSort === mode && styles.qsortTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               {mode === 'hot' ? 'Rising' : mode === 'new' ? 'New' : 'Top'}
             </Text>
             {activeSort === mode && <View style={styles.qsortUnderline} />}
-          </Pressable>
+          </Press>
         ))}
       </View>
       <View style={styles.qtagGroup}>
-        <Pressable
+        <Press
           style={[styles.qchip, selectedTags.length === 0 && styles.qchipActive]}
           onPress={() => { setSelectedTags([]); void AsyncStorage.setItem(TAGS_STORAGE_KEY, '[]'); }}>
           <Text style={[styles.qchipText, selectedTags.length === 0 && styles.qchipTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>All</Text>
-        </Pressable>
+        </Press>
         {orderedTags.map(({tag: t}) => {
           const active = selectedTags.includes(t);
           return (
-            <Pressable key={t} style={[styles.qchip, active && styles.qchipActive]} onPress={() => toggleTag(t)}>
+            <Press key={t} style={[styles.qchip, active && styles.qchipActive]} onPress={() => toggleTag(t)}>
               <Text style={[styles.qchipText, active && styles.qchipTextActive]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{t}</Text>
-            </Pressable>
+            </Press>
           );
         })}
       </View>
@@ -2102,13 +2102,13 @@ export function MainScreen({
       {/* Sort + tag filter row — redesigned "Quiet" bar (drives the feed's persisted sort) */}
       {renderQuietBar(['hot', 'new'], sort, changeSort)}
       {/* Inline composer (pinned) — opens the full composer on tap */}
-      <Pressable style={styles.composer} onPress={startNewPost}>
+      <Press variant="row" style={styles.composer} onPress={startNewPost}>
         <GradientAvatar gradient={myGradient} seed={currentUserPubkey ?? ''} size={30} />
         <View style={styles.cfield}>
           <Text style={styles.ctext} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Share an idea…</Text>
           <Text style={{fontSize: 15, color: colors.textMuted}} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✎</Text>
         </View>
-      </Pressable>
+      </Press>
     </View>
   );
 
@@ -2144,9 +2144,9 @@ export function MainScreen({
   // Quiet fallback footer: infinite scroll handles paging, so this is just a subtle affordance
   // (and a tap target) shown while more items remain — not the primary mechanism.
   const loadMoreFooter = hasMoreFeed ? (
-    <Pressable style={styles.loadMoreBtn} onPress={loadMore} hitSlop={8}>
+    <Press style={styles.loadMoreBtn} onPress={loadMore}>
       <Text style={styles.loadMoreText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Load more</Text>
-    </Pressable>
+    </Press>
   ) : null;
 
   // Profile overlay — memoised so relay snapshots don't re-render it (same pattern as messagesContent).
@@ -2401,11 +2401,11 @@ export function MainScreen({
           ) : (
             <>
               <View style={styles.headerLeft}>
-                <Pressable onPress={() => setSettingsOpen(true)} hitSlop={8}>
+                <Press onPress={() => setSettingsOpen(true)}>
                   <Text style={styles.stiqTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                     Stiq<Text style={styles.stiqDot} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>.</Text>
                   </Text>
-                </Pressable>
+                </Press>
                 {/* M7: quiet "background sync" legibility — present only while a relay sync round is
                     actually running, so the widened 1 Hz emit cadence during a backlog reads as
                     intentional rather than the app being laggy. No icon libs: a plain muted dot. */}
@@ -2418,21 +2418,17 @@ export function MainScreen({
               </View>
               <View style={styles.headerActions}>
                 {searchAvailable && (
-                  <Pressable
-                    accessibilityRole="button"
+                  <Press
                     accessibilityLabel="Search"
                     style={styles.headerIconBtn}
-                    hitSlop={8}
                     onPress={() => setSearchActive(true)}>
                     <View><Icon name="🔍" size={17}/></View>
-                  </Pressable>
+                  </Press>
                 )}
                 {(tab === 'feed' || tab === 'channels') && (
-                  <Pressable
-                    accessibilityRole="button"
+                  <Press
                     accessibilityLabel="Notifications"
                     style={styles.headerIconBtn}
-                    hitSlop={8}
                     onPress={openNotifications}>
                     <View><Icon name="🔔" size={17}/></View>
                     {notifUnreadCount > 0 && (
@@ -2442,13 +2438,11 @@ export function MainScreen({
                         </Text>
                       </View>
                     )}
-                  </Pressable>
+                  </Press>
                 )}
                 {currentUserPubkey && (
-                  <Pressable
-                    accessibilityRole="button"
+                  <Press
                     accessibilityLabel="Your identity"
-                    hitSlop={8}
                     style={styles.meAvatar}
                     onPress={openMyProfile}>
                     <GradientAvatar
@@ -2456,7 +2450,7 @@ export function MainScreen({
                       seed={safeNpubEncode(currentUserPubkey)}
                       size={30}
                     />
-                  </Pressable>
+                  </Press>
                 )}
               </View>
             </>
@@ -2579,12 +2573,12 @@ export function MainScreen({
       {/* Connection banner only when NOT fully online (no banner when connected). Non-blocking —
           the cached feed stays scrollable while Tor connects; tap to open Connection settings. */}
       {!isOnline(connection) && (
-        <Pressable
+        <Press
+          variant="row"
           style={[styles.banner, styles.bannerOff]}
-          onPress={() => setSettingsOpen(true)}
-          android_ripple={{color: '#ffffff14'}}>
+          onPress={() => setSettingsOpen(true)}>
           <Text style={styles.bannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
-        </Pressable>
+        </Press>
       )}
       {/* Primary Current/Spaces/Updates navigation now lives in the floating <BottomDock> (rendered near the
           end of this SafeAreaView), not a top tab bar. It binds to the same `tab`/`setTab` state. */}
@@ -2747,7 +2741,7 @@ export function MainScreen({
           <View style={styles.appbar}>
             <BackButton label="Back" onPress={closeOpenPostView} />
             <View style={styles.appbarRight}>
-              <Pressable
+              <Press
                 style={styles.jumpBtn}
                 onPress={() => {
                   // FIX 2E: deterministic jump via measured offset (scrollToOffset always lands —
@@ -2772,10 +2766,10 @@ export function MainScreen({
                 }}>
                 <Text style={styles.jumpLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{jumpDir === 'down' ? 'Comments' : 'Post'}</Text>
                 <Text style={styles.jumpArrow} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{jumpDir === 'down' ? '↓' : '↑'}</Text>
-              </Pressable>
-              <Pressable style={styles.appbarMore} onPress={() => setDetailMenuOpen(true)} hitSlop={6} accessibilityRole="button" accessibilityLabel="post details">
+              </Press>
+              <Press style={styles.appbarMore} onPress={() => setDetailMenuOpen(true)} accessibilityLabel="post details">
                 <Text style={styles.appbarMoreText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
           <ThreadView
@@ -2852,14 +2846,13 @@ export function MainScreen({
               const detailScoreText = livePost.score > 0 ? `+${livePost.score}` : `${livePost.score}`;
               const detailCounters = (
                 <View style={styles.detailCounters}>
-                  <Pressable
+                  <Press
                     style={styles.pvVote}
                     onPress={() => onVote(openPost.id, openPost.authorPubkey, 'up')}
-                    hitSlop={6}
                     accessibilityLabel="upvote">
                     <Text style={[styles.pvVoteGlyph, detailVoted && styles.pvVoteOnText]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✦</Text>
                     <Text style={[styles.pvVoteText, detailVoted && styles.pvVoteOnText]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailScoreText}</Text>
-                  </Pressable>
+                  </Press>
                   <View style={{flexDirection: 'row', alignItems: 'center', gap: 6}}>
                     <Icon name="💬" size={14} />
                     <Text style={styles.detailReplies} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{`${livePost.commentCount ?? 0}`}</Text>
@@ -2881,9 +2874,9 @@ export function MainScreen({
                       />
                       {/* FIX 5A: ONE horizontal row — avatar · name · npub · date · ✦ · 💬 */}
                       <View style={styles.dtMeta}>
-                        <Pressable onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))} hitSlop={6} accessibilityRole="button" accessibilityLabel="View author profile">
+                        <Press onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))} accessibilityLabel="View author profile">
                           <GradientAvatar gradient={detailGrad} seed={openPost.author} size={22} />
-                        </Pressable>
+                        </Press>
                         {detailName ? <Text style={styles.dtName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailName}</Text> : null}
                         {/* npub shrinks (from the middle) so the date is NEVER clipped. */}
                         <Text style={styles.dtSub} numberOfLines={1} ellipsizeMode="middle" maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailNpub}</Text>
@@ -2908,10 +2901,9 @@ export function MainScreen({
                   ) : (
                     <>
                       {livePost.title ? <Text style={[styles.pvTitle, paragraphAlign(livePost.title ?? ''), rtlVerticalFix(livePost.title ?? '')]}>{livePost.title}</Text> : null}
-                      <Pressable
+                      <Press
                         style={styles.byline}
-                        onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))}
-                        hitSlop={6}>
+                        onPress={() => onGetProfile && setOpenProfile(onGetProfile(openPost.authorPubkey))}>
                         <GradientAvatar gradient={detailGrad} seed={openPost.author} size={38} />
                         <View style={styles.bylineId}>
                           <Text style={styles.bylineName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailName || detailNpub}</Text>
@@ -2934,7 +2926,7 @@ export function MainScreen({
                             <Text style={[styles.dLabelText, {color: lblMeta.color}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{lblMeta.text}</Text>
                           </View>
                         )}
-                      </Pressable>
+                      </Press>
                       <RichText
                         style={styles.articleBody}
                         content={openPost.content}
@@ -2984,17 +2976,17 @@ export function MainScreen({
                             {authorNoteMax > 0 ? `${noteDraft.length} / ${authorNoteMax}` : `${noteDraft.length}`}
                           </Text>
                           <View style={styles.noteBtnRow}>
-                            <Pressable style={[styles.noteBtn, styles.noteBtnGhost]} onPress={() => setNoteEditing(false)}>
+                            <Press style={[styles.noteBtn, styles.noteBtnGhost]} onPress={() => setNoteEditing(false)}>
                               <Text style={styles.noteBtnGhostText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-                            </Pressable>
-                            <Pressable
+                            </Press>
+                            <Press
                               style={[styles.noteBtn, styles.noteBtnPrimary]}
                               onPress={() => {
                                 onSetPinnedComment?.(openPost.id, openPost.authorPubkey, openPost.kind, noteDraft.trim());
                                 setNoteEditing(false);
                               }}>
                               <Text style={styles.noteBtnPrimaryText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Save note</Text>
-                            </Pressable>
+                            </Press>
                           </View>
                         </View>
                       </View>
@@ -3006,10 +2998,10 @@ export function MainScreen({
                             <Text style={styles.noteLabel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>AUTHOR'S NOTE</Text>
                           </View>
                           {isAuthor && onSetPinnedComment && (
-                            <Pressable style={styles.noteEdit} onPress={() => { setNoteDraft(noteText ?? ''); setNoteEditing(true); }}>
+                            <Press style={styles.noteEdit} onPress={() => { setNoteDraft(noteText ?? ''); setNoteEditing(true); }}>
                               <Icon name="✏️" size={12}/>
                               <Text style={styles.noteEditText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{noteText ? 'Edit' : 'Add note'}</Text>
-                            </Pressable>
+                            </Press>
                           )}
                         </View>
                         {noteText ? (
@@ -3025,11 +3017,11 @@ export function MainScreen({
                           </View>
                         )}
                         {pinnedHistory && pinnedHistory.history.length > 0 && (
-                          <Pressable onPress={() => setHistoryModalOpen(true)}>
+                          <Press onPress={() => setHistoryModalOpen(true)}>
                             <Text style={styles.pinnedHistoryToggle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                               {`View prior edits (${pinnedHistory.history.length})`}
                             </Text>
-                          </Pressable>
+                          </Press>
                         )}
                       </View>
                     )}
@@ -3074,10 +3066,11 @@ export function MainScreen({
           )}
           {/* ── Post detail ⋯ action sheet ── */}
           <Modal visible={detailMenuOpen} transparent animationType="fade" onRequestClose={() => setDetailMenuOpen(false)}>
-            <Pressable style={styles.aSheetBack} onPress={() => setDetailMenuOpen(false)}>
-              <Pressable style={styles.aSheet} onPress={() => {}}>
+            <Press variant="bare" style={styles.aSheetBack} onPress={() => setDetailMenuOpen(false)} accessibilityRole="none">
+              <Press variant="bare" style={styles.aSheet} onPress={() => {}} accessibilityRole="none">
                 <View style={styles.aSheetCard}>
-                  <Pressable
+                  <Press
+                    variant="row"
                     style={styles.aSheetItem}
                     onPress={() => {
                       const uri = openPost.identifier.startsWith('nostr:') ? openPost.identifier : `nostr:${openPost.identifier}`;
@@ -3090,35 +3083,35 @@ export function MainScreen({
                       <Icon name="🔗" size={16}/>
                     </View>
                     <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{detailCopied ? 'Copied ✓' : 'Copy link'}</Text>
-                  </Pressable>
+                  </Press>
                   {onToggleBookmark && (
-                    <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); onToggleBookmark(openPost.id); }}>
+                    <Press variant="row" style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); onToggleBookmark(openPost.id); }}>
                       <View style={styles.aSheetIcon}>
                         <Icon name={bookmarkedSet.has(openPost.id) ? '✅' : '🔖'} size={16}/>
                       </View>
                       <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{bookmarkedSet.has(openPost.id) ? 'Saved · tap to remove' : 'Save'}</Text>
-                    </Pressable>
+                    </Press>
                   )}
-                  <Pressable style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); /* TODO wire mute */ }}>
+                  <Press variant="row" style={styles.aSheetItem} onPress={() => { setDetailMenuOpen(false); /* TODO wire mute */ }}>
                     <View style={styles.aSheetIcon}>
                       <Icon name="🔕" size={16}/>
                     </View>
                     <Text style={styles.aSheetText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Mute this author</Text>
-                  </Pressable>
+                  </Press>
                   {onReportPost && (
-                    <Pressable style={[styles.aSheetItem, styles.aSheetItemLast]} onPress={() => { setDetailMenuOpen(false); onReportPost(openPost.id, openPost.authorPubkey); }}>
+                    <Press variant="row" style={[styles.aSheetItem, styles.aSheetItemLast]} onPress={() => { setDetailMenuOpen(false); onReportPost(openPost.id, openPost.authorPubkey); }}>
                       <View style={styles.aSheetIcon}>
                         <Icon name="🚩" size={16}/>
                       </View>
                       <Text style={[styles.aSheetText, styles.aSheetDanger]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Report</Text>
-                    </Pressable>
+                    </Press>
                   )}
                 </View>
-                <Pressable style={styles.aSheetCancel} onPress={() => setDetailMenuOpen(false)}>
+                <Press style={styles.aSheetCancel} onPress={() => setDetailMenuOpen(false)}>
                   <Text style={styles.aSheetCancelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-                </Pressable>
-              </Pressable>
-            </Pressable>
+                </Press>
+              </Press>
+            </Press>
           </Modal>
           {/* ── Author's-note edit-history dialog — scrollable list of every version ──
               AUTHOR_NOTE_ENABLED (config.ts): its only entry point ("view prior edits" above)
@@ -3126,8 +3119,8 @@ export function MainScreen({
               is also gated directly as defense-in-depth so no trace of the surface remains. */}
           {AUTHOR_NOTE_ENABLED && (
           <Modal visible={historyModalOpen} transparent animationType="fade" onRequestClose={() => setHistoryModalOpen(false)}>
-            <Pressable style={styles.histBack} onPress={() => setHistoryModalOpen(false)}>
-              <Pressable style={styles.histSheet} onPress={() => {}}>
+            <Press variant="bare" style={styles.histBack} onPress={() => setHistoryModalOpen(false)} accessibilityRole="none">
+              <Press variant="bare" style={styles.histSheet} onPress={() => {}} accessibilityRole="none">
                 <View style={styles.histHead}>
                   <Text style={styles.histHeadTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>AUTHOR'S NOTE · PRIOR EDITS</Text>
                   <Text style={styles.histHeadNum} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
@@ -3150,11 +3143,11 @@ export function MainScreen({
                     </View>
                   ))}
                 </ScrollView>
-                <Pressable style={styles.histDone} onPress={() => setHistoryModalOpen(false)}>
+                <Press style={styles.histDone} onPress={() => setHistoryModalOpen(false)}>
                   <Text style={styles.histDoneText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Done</Text>
-                </Pressable>
-              </Pressable>
-            </Pressable>
+                </Press>
+              </Press>
+            </Press>
           </Modal>
           )}
         </View>
@@ -3186,9 +3179,8 @@ export function MainScreen({
                   {key: 'private', label: 'Private'},
                   {key: 'group',   label: 'Group'},
                 ] as const).map(({key, label}) => (
-                  <Pressable
+                  <Press
                     key={key}
-                    accessibilityRole="button"
                     accessibilityLabel={`Filter ${label}`}
                     style={[styles.channelFilterChip, channelFilter === key && styles.channelFilterChipActive]}
                     onPress={() => setChannelFilter(key)}>
@@ -3197,7 +3189,7 @@ export function MainScreen({
                       maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                       {label}
                     </Text>
-                  </Pressable>
+                  </Press>
                 ))}
               </ScrollView>
             </View>
@@ -3216,12 +3208,12 @@ export function MainScreen({
                   <Rect x="0" y="0" width="100%" height="100%" fill="url(#chActFade)" />
                 </Svg>
               </View>
-              <Pressable style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
+              <Press style={styles.channelNewDmBtn} onPress={() => setShowNewMessage(true)} accessibilityLabel="new-message">
                 <Text style={styles.channelNewDmIcon} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✏️</Text>
-              </Pressable>
-              <Pressable style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
+              </Press>
+              <Press style={styles.newChannelBtn} onPress={() => setShowCreateChannel(true)}>
                 <Text style={styles.newChannelText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>+ New</Text>
-              </Pressable>
+              </Press>
             </View>
           </View>
 
@@ -3250,18 +3242,18 @@ export function MainScreen({
                   </View>
                 </View>
                 <View style={styles.invActions}>
-                  <Pressable
+                  <Press
                     style={styles.invAccept}
                     onPress={() => onAcceptSpaceInvite?.(inv.groupId)}
                     accessibilityLabel={`accept-invite-${inv.groupId}`}>
                     <Text style={styles.invAcceptText}>Accept</Text>
-                  </Pressable>
-                  <Pressable
+                  </Press>
+                  <Press
                     style={styles.invDecline}
                     onPress={() => onDismissSpaceInvite?.(inv.groupId)}
                     accessibilityLabel={`dismiss-invite-${inv.groupId}`}>
                     <Text style={styles.invDeclineText}>Not now</Text>
-                  </Pressable>
+                  </Press>
                 </View>
                 <Text style={styles.invCaption}>Nothing is shared with the space until you accept.</Text>
               </View>
@@ -3586,7 +3578,7 @@ export function MainScreen({
           transparent
           animationType="slide"
           onRequestClose={() => setChannelDetailOpen(false)}>
-          <Pressable style={styles.sheetBackdrop} onPress={() => setChannelDetailOpen(false)} />
+          <Press variant="bare" style={styles.sheetBackdrop} onPress={() => setChannelDetailOpen(false)} accessibilityRole="none" />
           <View style={styles.sheet}>
             <View style={styles.sheetHandle} />
             <ChannelDetail
@@ -3733,9 +3725,9 @@ export function MainScreen({
             return (
               <>
                 <View style={styles.pvHeader}>
-                  <Pressable onPress={() => setJoinReq(null)} hitSlop={8} accessibilityLabel="preview-back">
+                  <Press onPress={() => setJoinReq(null)} accessibilityLabel="preview-back">
                     <Text style={styles.pvBack}>‹ Back</Text>
-                  </Pressable>
+                  </Press>
                 </View>
                 <ScrollView contentContainerStyle={styles.pvScroll} keyboardShouldPersistTaps="handled">
                   <View style={styles.pvHead}>
@@ -3769,7 +3761,7 @@ export function MainScreen({
                         maxLength={500}
                         accessibilityLabel="join-note"
                       />
-                      <Pressable
+                      <Press
                         style={styles.pvRequestBtn}
                         accessibilityLabel="request-to-join"
                         onPress={() => {
@@ -3779,7 +3771,7 @@ export function MainScreen({
                           setJoinReqSent(true);
                         }}>
                         <Text style={styles.pvRequestBtnText}>Request to join</Text>
-                      </Pressable>
+                      </Press>
                       <Text style={styles.pvCaption}>
                         Your display name and npub go with the request — nothing else.
                       </Text>
@@ -3790,17 +3782,17 @@ export function MainScreen({
                       <Text style={styles.pvPendingBody}>
                         An admin has to approve you. You'll be notified here when you're in.
                       </Text>
-                      <Pressable
+                      <Press
                         accessibilityLabel="withdraw-request"
                         onPress={() => {
                           onWithdrawJoinRequest?.(joinReq.groupId);
                           setJoinReqSent(false);
                         }}>
                         <Text style={styles.pvWithdraw}>Withdraw request</Text>
-                      </Pressable>
+                      </Press>
                     </View>
                   ) : (
-                    <Pressable
+                    <Press
                       style={styles.pvRequestBtn}
                       accessibilityLabel="open-space"
                       onPress={() => {
@@ -3812,7 +3804,7 @@ export function MainScreen({
                         setOpenGroupId(gid);
                       }}>
                       <Text style={styles.pvRequestBtnText}>You're in — open it</Text>
-                    </Pressable>
+                    </Press>
                   )}
                 </ScrollView>
               </>
@@ -4080,7 +4072,8 @@ const ChannelList = React.memo(function ChannelList({
     }
     const isRun = item.section === 'run';
     return (
-      <Pressable
+      <Press
+        variant="row"
         style={styles.channelRow}
         onPress={item.onPress}>
         <GradientAvatar gradient={item.gradient} seed={item.seed} size={44} shape={item.shape} />
@@ -4109,7 +4102,7 @@ const ChannelList = React.memo(function ChannelList({
             </>
           )}
         </View>
-      </Pressable>
+      </Press>
     );
   }, []);
 
@@ -4238,9 +4231,9 @@ function SearchBar({
         />
       </View>
       {showTimeFrame && <SearchTimeButton selection={timeSel} onPress={onOpenTimeSheet} />}
-      <Pressable onPress={onCancel} hitSlop={8} accessibilityLabel="cancel-search">
+      <Press onPress={onCancel} accessibilityLabel="cancel-search">
         <Text style={styles.sCancel} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Cancel</Text>
-      </Pressable>
+      </Press>
     </Animated.View>
   );
 }

@@ -8088,8 +8088,12 @@ export class AppRuntime {
       return;
     }
     // Optimistic local echo — we can't read our own outgoing wrap back, so track it ourselves.
+    const localEchoId = `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const echo: DirectMessage = {
-      id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: localEchoId,
+      // Keeps the bubble's React key stable when `echo.id` adopts the real wrap id below —
+      // the thread keys on `localId ?? id`, so the just-sent row never remounts mid-send.
+      localId: localEchoId,
       rumorId: '', // filled from the seal below, so a reaction to my own message can target it
       sender: this.myPubkey ?? '',
       text,
@@ -9709,6 +9713,24 @@ export class AppRuntime {
   }
 
   /**
+   * LOCAL-ONLY, session-only map: real signed event id → the `local-…` placeholder id it replaced
+   * (recorded at the swap in signPendingWrite, for EVERY write type in the union). Powers
+   * {@link stableListKey}: a list keyed through it keeps the SAME React key across the
+   * optimistic-placeholder → real-event id swap, so your just-sent comment / channel message /
+   * group reply never unmounts+remounts (the visible "flicker" the feed already fixed via
+   * FeedList.feedItemKey/sortAt — this is the same cure for every other list). Bounded like
+   * _ownPostOrder; an evicted entry re-keys a row once, hundreds of items back, unnoticed.
+   */
+  private readonly _swapKeys = new Map<string, string>();
+
+  /**
+   * Stable React list key for an event id: the placeholder id this event replaced (if it was one of
+   * our own optimistic writes) or the id itself. Arrow property so the function identity is stable
+   * for the life of the runtime — safe to hand straight to keyExtractor-deriving props.
+   */
+  readonly stableListKey = (id: string): string => this._swapKeys.get(id) ?? id;
+
+  /**
    * Render an optimistic placeholder Event from an unsigned template so the feed shows the write
    * INSTANTLY — before the (possibly seconds-long, Tor-bound) blind draw+sign. Authored by my pubkey
    * with a PLACEHOLDER signature: store.save renders it and `awaitingSign` drives its send ring, but
@@ -10137,6 +10159,13 @@ export class AppRuntime {
       if (seq !== undefined) {
         this._ownPostOrder.set(event.id, seq);
         this._ownPostOrder.delete(intent.id);
+      }
+      // Remember which placeholder this real id replaced so list keys survive the swap (see
+      // stableListKey) — for every write type, not just feed posts.
+      this._swapKeys.set(event.id, intent.id);
+      if (this._swapKeys.size > 512) {
+        const oldest = this._swapKeys.keys().next().value;
+        if (oldest !== undefined) this._swapKeys.delete(oldest);
       }
       // Queue this write's media blobs FIRST and make the post's delivery DEPEND on theirs (see
       // publishOptimistic's `dependsOn` + deliver()'s gate): the post is not sent to the relay until
