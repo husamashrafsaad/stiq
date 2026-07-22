@@ -1210,6 +1210,125 @@ export class AppRuntime {
   private _tokenKeysSync: Promise<boolean> | null = null;
   /** Last time a background key re-sync was scheduled off a C5 advisory, for throttling. */
   private _lastKeyResyncAt = 0;
+
+  // ── Perf instrumentation (T-G1, permanent + cheap) ──────────────────────────────────────────────
+  // Every line below rides the existing `log` ring (scope prefixed 'perf:...') so `adb logcat | grep
+  // perf` reconstructs a timeline: wallet spend-from-hand vs on-demand draw (feedSigner/
+  // spendSpaceTokens/drawForWallet), one line per durable write's queue→sign→outbox→relay-OK
+  // lifecycle (queuePendingWrite/signPendingWrite/publishOptimistic/deliver), and epoch-unlock attempt
+  // cadence (noteLockedEpochs). Diagnostic only — never gates behavior, never throws, bounded memory.
+
+  /**
+   * Per-write lifecycle timestamps (T-G1b), keyed transiently by the write's id — the PLACEHOLDER id
+   * (intent.id) until signPendingEvent resolves, then re-keyed to the REAL signed event.id (the two
+   * differ: the placeholder is a local compose id, the real id is the computed event hash). Logged as
+   * one line per terminal outcome (accepted / rejected / a bounded few pending updates), then dropped.
+   * A hard cap guards against an entry surviving forever (e.g. a write silently abandoned mid-drought
+   * across many app lifetimes) — diagnostics must never be the thing that leaks memory.
+   */
+  private _writeTimeline = new Map<
+    string,
+    {queueAt: number; signAt?: number; outboxAt?: number; kind: string}
+  >();
+  private static readonly WRITE_TIMELINE_CAP = 300;
+
+  /** Start a write's perf timeline at the moment it's queued (queuePendingWrite). */
+  private noteWriteQueued(id: string, kind: string): void {
+    if (this._writeTimeline.size >= AppRuntime.WRITE_TIMELINE_CAP) {
+      const oldest = this._writeTimeline.keys().next().value;
+      if (oldest !== undefined) this._writeTimeline.delete(oldest);
+    }
+    this._writeTimeline.set(id, {queueAt: Date.now(), kind});
+  }
+
+  /** Re-key a write's timeline entry from its placeholder id to the real signed event id, logging the
+   *  queue→sign delta (the portion that may have included an on-demand draw). */
+  private noteWriteSigned(placeholderId: string, realId: string): void {
+    const t = this._writeTimeline.get(placeholderId);
+    if (!t) return;
+    this._writeTimeline.delete(placeholderId);
+    t.signAt = Date.now();
+    this._writeTimeline.set(realId, t);
+    log.info('perf:write', `${t.kind} id=${realId.slice(0, 8)} queue→sign=${t.signAt - t.queueAt}ms`);
+  }
+
+  /** Mark the moment a write's real event landed in the outbox (publishOptimistic). */
+  private noteWriteOutboxed(eventId: string): void {
+    const t = this._writeTimeline.get(eventId);
+    if (t && t.outboxAt === undefined) t.outboxAt = Date.now();
+  }
+
+  /** Log + drop this write's timeline on a terminal outcome (deliver()'s accepted/rejected/failed
+   *  branches). `outcome` is folded into the line so a `grep perf:write` scan also shows WHY a write
+   *  took as long as it did. No-op (silent) for an id with no tracked entry — every write but a
+   *  PendingWrite (votes/reactions/DMs/moderation actions) never gets one, by design. */
+  private noteWriteTerminal(eventId: string, outcome: string): void {
+    const t = this._writeTimeline.get(eventId);
+    if (!t) return;
+    this._writeTimeline.delete(eventId);
+    const now = Date.now();
+    const signAt = t.signAt ?? now;
+    const outboxAt = t.outboxAt ?? signAt;
+    log.info(
+      'perf:write',
+      `${t.kind} id=${eventId.slice(0, 8)} ${outcome} queue→sign=${signAt - t.queueAt}ms ` +
+        `sign→outbox=${outboxAt - signAt}ms outbox→relay=${now - outboxAt}ms total=${now - t.queueAt}ms`,
+    );
+  }
+
+  /** Epoch-unlock attempt cadence (T-G1d): count per rolling ~60s window, one summary line per
+   *  window — cheap enough to call on every noteLockedEpochs attempt start without flooding the ring. */
+  private _unlockAttemptsWindowStart = 0;
+  private _unlockAttemptsThisWindow = 0;
+  private noteUnlockAttempt(): void {
+    const now = Date.now();
+    if (this._unlockAttemptsWindowStart === 0) this._unlockAttemptsWindowStart = now;
+    this._unlockAttemptsThisWindow++;
+    const elapsed = now - this._unlockAttemptsWindowStart;
+    if (elapsed >= 60_000) {
+      log.info('perf:unlock', `attempts=${this._unlockAttemptsThisWindow} in ${Math.round(elapsed / 1000)}s`);
+      this._unlockAttemptsWindowStart = now;
+      this._unlockAttemptsThisWindow = 0;
+    }
+  }
+
+  /**
+   * Per-purpose in-flight draw coalescing for the auxiliary (pool) token domains — churn cap (T-G3a):
+   * a channel broadcast + a DM + a group message can all find the space-write wallet dry in the same
+   * tick; each independently calling {@link drawForWallet} would stack multiple concurrent Tor
+   * round-trips for the IDENTICAL purpose on the one SOCKS circuit. Concurrent callers instead
+   * coalesce onto ONE draw and all await its outcome — mirrors the posting wallet's App.tsx-level
+   * `drawInFlight` coalescing and {@link maybeRefillWallet}'s `_lowWaterRefillInFlight` latch,
+   * generalized per pooled purpose so the same protection covers space-write and media-write without a
+   * bespoke flag per purpose. Also logs perf:draw start/end/duration for every ACTUAL draw (not the
+   * callers that merely coalesced onto one already running).
+   */
+  private _auxDrawInFlight = new Map<PoolPurpose, Promise<{ok: boolean; drawn: number; error?: string}>>();
+
+  private drawForWalletDeduped(
+    connect: () => RelaySocket,
+    wallet: EpochWallet,
+    purpose: PoolPurpose,
+    count: number,
+  ): Promise<{ok: boolean; drawn: number; error?: string}> {
+    const existing = this._auxDrawInFlight.get(purpose);
+    if (existing) return existing;
+    const startedAt = Date.now();
+    log.info('perf:draw', `purpose=${purpose} start`);
+    const promise = this.drawForWallet(connect, wallet, purpose, count).then(res => {
+      log.info(
+        'perf:draw',
+        `purpose=${purpose} end ok=${res.ok} drawn=${res.drawn} ms=${Date.now() - startedAt}`,
+      );
+      return res;
+    });
+    this._auxDrawInFlight.set(purpose, promise);
+    void promise.finally(() => {
+      if (this._auxDrawInFlight.get(purpose) === promise) this._auxDrawInFlight.delete(purpose);
+    });
+    return promise;
+  }
+
   /**
    * Sealed-epoch AUTO-unlock state (invisible members-only reads): epoch → retry bookkeeping. The
    * feature is deliberately not user-visible — a sealed item on screen triggers a background
@@ -2653,6 +2772,8 @@ export class AppRuntime {
         if (!getActiveCommunityKey() && this._policyLoad) await this._policyLoad.catch(() => {});
         try {
           const event = await inner.sign(unsigned);
+          // T-G1a: tokens were already in hand — no draw on this write's critical path at all.
+          log.info('perf:wallet', 'spend purpose=post source=hand');
           this.maybeRefillWallet(drawNow); // fire-and-forget low-water top-up; never blocks the write
           return event;
         } catch (e) {
@@ -2664,14 +2785,22 @@ export class AppRuntime {
           if (e instanceof SealKeyUnavailable) {
             const connect = this.deps.connectForDraw;
             if (!connect) throw e;
+            const t0 = Date.now();
+            log.info('perf:draw', 'purpose=read trigger=seal-key start');
             await this.ensureWriteEpoch(connect);
+            log.info('perf:draw', `purpose=read trigger=seal-key end ms=${Date.now() - t0}`);
             return inner.sign(unsigned);
           }
           // Top up behind the scenes, then retry exactly once. A second exhaustion (draw yielded
           // nothing — offline, or the organizer's per-epoch cap is genuinely hit) propagates. No
           // maybeRefillWallet here — drawNow() just topped the wallet up as part of handling the
           // exhaustion itself, so an immediate low-water re-check would be redundant.
+          // T-G1a: this IS the rare on-demand draw safety net (background from the composer's point of
+          // view — every caller of feedSigner.sign is itself fire-and-forget from the UI, see post()).
+          const t0 = Date.now();
+          log.info('perf:draw', 'purpose=post trigger=on-demand start');
           const drew = await drawNow();
+          log.info('perf:draw', `purpose=post trigger=on-demand end ok=${drew} ms=${Date.now() - t0}`);
           if (!drew) throw e;
           return inner.sign(unsigned);
         }
@@ -3020,7 +3149,10 @@ export class AppRuntime {
         if (!wallet) continue;
         try {
           if ((await wallet.count()) >= AppRuntime.AUX_LOW_WATER) continue;
-          await this.drawForWallet(connect, wallet, job.purpose, job.batch);
+          // T-G3a: routed through the same per-purpose dedup as the on-demand path (spendSpaceTokens)
+          // so a proactive sweep and a concurrent write-triggered drought for the SAME purpose share
+          // one draw instead of racing two.
+          await this.drawForWalletDeduped(connect, wallet, job.purpose, job.batch);
         } catch {
           // best-effort per domain — a later sweep retries
         }
@@ -3028,6 +3160,24 @@ export class AppRuntime {
     } finally {
       this._auxStockInFlight = false;
     }
+  }
+
+  /**
+   * App-foreground low-water kick (T-G4). The host's AppState 'active' handler calls this when the
+   * connection rode straight through backgrounding (no reconnect happened, so onRelayConnected's own
+   * post-connect top-ups never reran) — the one foreground moment otherwise left uncovered between a
+   * background drought and the next write finding a dry wallet. Tops up the posting wallet via the
+   * SAME host-provided on-demand draw the write path's safety net uses (deps.drawTokensNow — watermark-
+   * gated + single-flighted at the host, see App.tsx's `drawInFlight`) and sweeps every auxiliary
+   * domain below its low-water line (stockAuxiliaryWallets — whole-sweep + per-purpose deduped).
+   * Both are best-effort background top-ups: never throws, never awaited by anything that would turn
+   * this into a foreground wait, and a free no-op when the wallet/pools are already warm.
+   */
+  async foregroundLowWaterRefill(): Promise<void> {
+    const drawNow = this.deps.drawTokensNow;
+    if (drawNow) void drawNow().catch(() => {});
+    const connect = this.deps.connectForDraw;
+    if (connect) void this.stockAuxiliaryWallets(connect).catch(() => {});
   }
 
   /**
@@ -3131,14 +3281,19 @@ export class AppRuntime {
   private async spendSpaceTokens(need: number): Promise<Token[]> {
     if (!this.tokenPool) throw new Error('space wallet unavailable');
     let tokens = await this.tokenPool.get(Purpose.SpaceWrite).spendMany(need);
-    if (!tokens) {
+    if (tokens) {
+      log.info('perf:wallet', `spend purpose=space-write source=hand need=${need}`);
+    } else {
       // Wallet short: draw a fresh batch over a dedicated Tor socket, then retry the spend once. The
       // connect factory throws when the relay isn't up yet — treat that as "couldn't draw" (the
       // exhaustion error below then surfaces the failed send) rather than crashing the sign path.
+      // T-G3a: drawForWalletDeduped coalesces this with any OTHER concurrent space-write drought
+      // (a channel post + a DM landing in the same tick) onto ONE Tor round-trip.
       try {
         const connect = this.deps.connectForDraw;
         if (connect) {
-          await this.drawForWallet(connect, this.tokenPool.get(Purpose.SpaceWrite), Purpose.SpaceWrite, AppRuntime.SPACE_DRAW_BATCH);
+          log.info('perf:wallet', `spend purpose=space-write source=draw need=${need}`);
+          await this.drawForWalletDeduped(connect, this.tokenPool.get(Purpose.SpaceWrite), Purpose.SpaceWrite, AppRuntime.SPACE_DRAW_BATCH);
           tokens = await this.tokenPool.get(Purpose.SpaceWrite).spendMany(need);
         }
       } catch {
@@ -3572,6 +3727,7 @@ export class AppRuntime {
       st.inFlight = true;
       this._epochUnlock.set(epoch, st);
       log.info('unlock', `epoch ${epoch} requested (attempt ${st.attempts + 1})`);
+      this.noteUnlockAttempt(); // perf: epoch-unlock attempt cadence (count/minute)
       // SEQUENTIAL, never parallel: each unlock spends from the ONE read wallet, and concurrent
       // spend()s on the same EpochWallet race its read-modify-write persistence (observed to strand
       // the whole balance). One Tor round-trip at a time also mirrors stockAuxiliaryWallets'
@@ -4287,6 +4443,11 @@ export class AppRuntime {
    * Retries a pending bind event that survived a previous crash or connectivity failure.
    */
   async onRelayConnected(): Promise<void> {
+    // T-G1c: this whole method re-runs on EVERY (re)connect, not just the first — verified (T-G3b)
+    // by tracing every teardown/reconnect path in App.tsx (community switch, network bounce, dormancy
+    // exit) back to a fresh `startRelay()`, which always calls this unconditionally. Logged here so a
+    // field logcat session can see exactly when a reconnect happened and how much was queued for it.
+    log.info('perf:tor', `onRelayConnected fired — flushing ${this.outbox.unsent().length} unsent write(s)`);
     // 0. Publish-durability FIX — re-attempt any post that couldn't be SIGNED at compose time
     // because the blind wallet was still exhausted after feedSigner's own draw-and-retry (see
     // post()'s catch). A relay (re)connect is exactly when a proactive token top-up would have
@@ -4347,6 +4508,11 @@ export class AppRuntime {
         // C5 — re-verify domain separation now that caps are known (the first resolution ran before
         // this fetch, so this is where a mis-provisioned invite is actually caught on cold start).
         this.verifyCommunityProvisioning();
+        log.info(
+          'perf:tor',
+          `caps re-negotiated on reconnect: contentEncryption=${this._relayCaps.enforcedFlags.contentEncryption} ` +
+            `blindRequired=${this._relayCaps.enforcedFlags.blindRequired} spaceTokensRequired=${this._relayCaps.enforcedFlags.spaceTokensRequired}`,
+        );
       } catch (err) {
         log.warn('caps', 'relay capability fetch failed; keeping fallback', err);
       }
@@ -4448,6 +4614,7 @@ export class AppRuntime {
   private async publishOptimistic(event: Event, dependsOn?: readonly string[]): Promise<void> {
     this.deps.store.save(event); // optimistic; dedupes if the relay echoes it back
     await this.outbox.add(event, dependsOn);
+    this.noteWriteOutboxed(event.id); // perf: sign→outbox timestamp (no-op for a non-tracked write)
     this.emit();
     void this.deliver(event);
   }
@@ -4611,6 +4778,7 @@ export class AppRuntime {
         // for an id the outbox has already confirmed and dropped.
         await this.confirmDelivery(event.id);
         await this.syncDmEcho(event, 'sent');
+        this.noteWriteTerminal(event.id, 'accepted'); // perf: full queue→sign→outbox→relay-OK line
       } else if (result?.offline) {
         // The relay isn't connected yet (Tor still establishing the onion circuit, or the socket
         // dropped). The write wasn't sent OR rejected — it's just waiting for a relay. Keep it
@@ -4649,6 +4817,7 @@ export class AppRuntime {
           await this.outbox.markFailed(event.id);
         } else {
           await this.outbox.markRejected(event.id, result.message);
+          this.noteWriteTerminal(event.id, 'rejected'); // perf: permanent — no further retry to time
         }
         await this.syncDmEcho(event, 'failed', result.message);
       } else {
@@ -10796,6 +10965,7 @@ export class AppRuntime {
    * media) and reuses it here rather than paying to rebuild an identical one.
    */
   private async queuePendingWrite(intent: PendingWrite, unsigned?: UnsignedEvent): Promise<void> {
+    this.noteWriteQueued(intent.id, intent.type ?? 'post'); // perf: lifecycle timeline starts here
     this.renderPlaceholder(intent.id, unsigned ?? this.unsignedForPending(intent));
     await this.signPendingWrite(intent);
   }
@@ -10844,6 +11014,7 @@ export class AppRuntime {
       // switch can land here just as easily as during the post's own draw below. Bail before signing
       // the post rather than spending B's identity on A's write; the same guard body runs below.
       if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) {
+        this._writeTimeline.delete(intent.id); // perf: write abandoned (silo switch) — nothing to time
         this.dropMintedBlobs(intent);
         this.discardPlaceholder(intent.id);
         this.removeRecoveryIntent(intent.id);
@@ -10852,8 +11023,10 @@ export class AppRuntime {
         return;
       }
       const event = await this.signPendingEvent(intent);
+      this.noteWriteSigned(intent.id, event.id); // perf: queue→sign delta, re-keyed to the real event id
       // Silo guard — re-check the captured (community, account) is still active after the draw.
       if (intent.cid !== this.activeCid || intent.slotId !== this.activeSlotId) {
+        this._writeTimeline.delete(event.id); // perf: write abandoned (silo switch) — nothing to time
         this.dropMintedBlobs(intent); // never leave A's media bytes sitting in B's store
         // Switched away mid-draw: drop the write. clearComposePlaceholders already purged the
         // placeholder from A's (swapped-away) store; this remove is a no-op on the new store (belt-
@@ -10973,6 +11146,7 @@ export class AppRuntime {
         // Any OTHER error (empty content, community-key mismatch, …) is not a token issue: drop the
         // optimistic placeholder and propagate exactly as before. Any blob minted before the throw
         // goes with it — nothing will ever reference it now, and none of them were published.
+        this._writeTimeline.delete(intent.id); // perf: write truly abandoned — nothing to time
         this.dropMintedBlobs(intent);
         this.discardPlaceholder(intent.id);
         this.removeRecoveryIntent(intent.id);
