@@ -30,6 +30,7 @@ import {
   type TextInputSelectionChangeEventData,
 } from 'react-native';
 import {Press} from '../../ui/Press';
+import {hasBlockMarkdown} from '../plainText';
 import {colors} from '../../ui/theme';
 import {Icon, hasIcon} from '../../ui/icons';
 import {dirAlign, firstStrongDir, splitParagraphs} from '../../ui/textDirection';
@@ -104,8 +105,24 @@ export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>
     onChangeText(value.trim() ? `${value.trimEnd()}\n${url}` : url);
   };
 
+  // A draft written in the expanded editor comes BACK here as markdown (Done syncs the body; the ↑
+  // below is what sends it), so a table or a collapsible block sits in this compact input as raw
+  // pipes and colons. Rather than hide it — hiding would mean the writer can no longer see or edit
+  // what they are about to send — say what it is and offer the way back to the editor that can
+  // actually render it. Only shown when the caller wired `onExpand`, since otherwise there is
+  // nowhere to go.
+  const richDraft = !!onExpand && hasBlockMarkdown(value);
+
   return (
     <View style={s.wrap}>
+      {richDraft && (
+        <Press style={s.richChip} onPress={onExpand} accessibilityLabel="composer-rich-draft">
+          <Text style={s.richGlyph}>▦</Text>
+          <Text style={s.richLabel} numberOfLines={1}>
+            Formatted draft — tap to open the editor
+          </Text>
+        </Press>
+      )}
       <View style={s.bubble}>
         <Press
           style={s.roundBtn}
@@ -216,6 +233,24 @@ const s = StyleSheet.create({
     justifyContent: 'center',
   },
   plusIcon: {fontSize: 20, color: colors.textSecondary, marginTop: -1},
+  // "Formatted draft" affordance — a quiet strip above the bubble, not a badge on it: it belongs to
+  // the draft, not to the send action.
+  richChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    alignSelf: 'flex-start',
+    maxWidth: '100%',
+    marginBottom: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+    backgroundColor: colors.surfaceAlt,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  richGlyph: {fontSize: 12, color: colors.accent},
+  richLabel: {flexShrink: 1, fontSize: 12, color: colors.textSecondary},
   input: {
     flex: 1,
     paddingHorizontal: 6,

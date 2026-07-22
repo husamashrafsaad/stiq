@@ -1,4 +1,4 @@
-import {stripBlockMarkdown} from './plainText';
+import {hasBlockMarkdown, stripBlockMarkdown} from './plainText';
 import {inlineMediaSummary} from './inlineMedia';
 
 /**
@@ -66,5 +66,48 @@ describe('inlineMediaSummary — rich bodies preview as prose', () => {
 
   it('leaves a plain message exactly as it was', () => {
     expect(inlineMediaSummary('see you at six')).toBe('see you at six');
+  });
+});
+
+/**
+ * Powers the composer bubble's "Formatted draft" affordance: a body written in the expanded editor
+ * comes back to the compact input as raw markdown, and this is what decides whether to offer the way
+ * back to the editor that can actually render it.
+ */
+describe('hasBlockMarkdown', () => {
+  it.each([
+    ['a table', '| a | b |\n|---|---|\n| 1 | 2 |'],
+    ['a collapsible block', ':::Spoiler\nhidden\n:::'],
+    ['a heading', '## Title'],
+    ['a quote', '> quoted'],
+    ['a pullquote', '>> emphasised'],
+    ['a footer', '-# small print'],
+    ['a task list', '- [ ] todo'],
+    ['a bullet list', '- one\n- two'],
+    ['a numbered list', '1. first'],
+    ['a divider', 'before\n---\nafter'],
+    ['a block after ordinary prose', 'here you go\n\n| a | b |\n|---|---|'],
+  ])('detects %s', (_label, body) => {
+    expect(hasBlockMarkdown(body)).toBe(true);
+  });
+
+  it.each([
+    ['plain prose', 'see you at six'],
+    ['an empty draft', ''],
+    ['inline marks only', 'that is **important** and _urgent_'],
+    ['a bare link', 'https://example.com'],
+    ['a markdown link', 'read the [Docs](https://example.com)'],
+    ['an em dash mid-sentence', 'it was fine - mostly'],
+    ['a snowman', '☃'],
+  ])('does not flag %s', (_label, body) => {
+    expect(hasBlockMarkdown(body)).toBe(false);
+  });
+
+  it('agrees with stripBlockMarkdown: anything it flags actually reduces', () => {
+    // If a construct is flagged, the reduction must have something to do — otherwise the chip would
+    // appear for a body that renders identically either way.
+    const body = '## Title\n\n- one\n- two';
+    expect(hasBlockMarkdown(body)).toBe(true);
+    expect(stripBlockMarkdown(body)).not.toBe(body);
   });
 });

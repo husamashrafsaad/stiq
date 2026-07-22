@@ -30,6 +30,23 @@
  * (the composer's `previewText`) or strips them first (`inlineMediaSummary`), because the two want
  * different answers for the same token.
  */
+/**
+ * Whether a body carries any BLOCK construct — the things that need the real editor to write and a
+ * renderer to read, and that look like debris in a one-line chat input: a table, a collapsible
+ * `:::` block, a heading, a quote, a pullquote, a footer, a task item, a list, or a divider.
+ *
+ * Inline marks (`**bold**`, `_italic_`, a link) are deliberately NOT block constructs. They read
+ * perfectly well as plain text in a compact composer, and flagging them would light up on almost
+ * every message that happens to contain an underscore.
+ */
+export function hasBlockMarkdown(md: string): boolean {
+  return BLOCK_LINE.test(md);
+}
+
+// One line-anchored alternation over the block openers. `m` so `^` means "start of any line".
+const BLOCK_LINE =
+  /^(?:\|.*\||:::|#{1,3}\s|>{1,2}\s?|-#\s|-\s+\[[ xX]\]\s|[-*]\s+|\d+\.\s+|(?:---|\*\*\*)\s*$)/m;
+
 export function stripBlockMarkdown(md: string): string {
   return md
     .replace(/^\|(?:\s*:?-{2,}:?\s*\|)+\s*$/gm, '') // table separator row → nothing
