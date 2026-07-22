@@ -358,11 +358,64 @@ func TestPostRulesMediaExemptAndCapped(t *testing.T) {
 	}
 }
 
+// embedTok builds a valid `stiq:<kind>:` embed token with a `payloadLen`-char base64url payload.
+func embedTok(kind string, payloadLen int) string {
+	return "stiq:" + kind + ":" + strings.Repeat("A", payloadLen)
+}
+
+// TestPostRulesEmbedsExemptFromLength pins the other half of the exemption: an embedded CARD (event,
+// space, private post, draft, or a nostr reference) is a machine payload the reader only ever sees as
+// a card, so it must not count toward the note character / article word limit either. The composer
+// stopped counting it (client/src/feed/embedTokens.ts); if the relay still counted it, a note with one
+// event card — ~2 KB of base64 — would be hard-rejected right after the composer accepted it.
+func TestPostRulesEmbedsExemptFromLength(t *testing.T) {
+	h := NewConfigHolder([]string{orgPK})
+	// note: max 20 chars of prose, at most 1 media. article: max 3 words.
+	body := `{"note":{"mn":0,"mx":20,"mm":1,"lr":false},"article":{"mn":0,"mx":3,"mm":2,"lr":false}}`
+	if reject, msg := h.RejectEvent(context.Background(), appData(orgPK, dPostRules, body)); reject {
+		t.Fatalf("post-rules event rejected: %s", msg)
+	}
+
+	for _, kind := range []string{"event", "space", "msg", "draft"} {
+		if reject, msg := h.RejectEvent(context.Background(), note("member", "come along "+embedTok(kind, 2000))); reject {
+			t.Fatalf("note with a %s card must be exempt from the length limit: %s", kind, msg)
+		}
+	}
+	// A long run of the same characters is prose, not a token, and is still measured.
+	if reject, _ := h.RejectEvent(context.Background(), note("member", "see "+strings.Repeat("q", 300))); !reject {
+		t.Fatal("long prose must still be rejected when it carries no token")
+	}
+	// A nostr reference is a card too.
+	if reject, msg := h.RejectEvent(context.Background(), note("member", "this: nostr:nevent1"+strings.Repeat("q", 400))); reject {
+		t.Fatalf("note with a nostr reference must be exempt: %s", msg)
+	}
+	// An embed does NOT count against the media cap (it is not media): 1 picture + 3 cards is fine.
+	// Tokens are separated as a real body has them — see the glued-token case in
+	// TestInlineMediaStripMatchesClient for what both sides do when they are not.
+	if reject, msg := h.RejectEvent(context.Background(), note("member", picTok(500)+" "+embedTok("event", 500)+" "+embedTok("space", 500)+" "+embedTok("draft", 500))); reject {
+		t.Fatalf("cards must not count against the media cap: %s", msg)
+	}
+	// Prose beyond the cap is still rejected, card or no card.
+	if reject, _ := h.RejectEvent(context.Background(), note("member", strings.Repeat("x", 21)+embedTok("event", 500))); !reject {
+		t.Fatal("over-max PROSE must still be rejected even with an embed present")
+	}
+	// Articles measure words the same way: 2 words + 3 cards passes a 3-word cap.
+	if reject, msg := h.RejectEvent(context.Background(), article("member", "look here "+embedTok("event", 900)+" "+embedTok("msg", 900)+" "+embedTok("draft", 900))); reject {
+		t.Fatalf("article cards must not count as words: %s", msg)
+	}
+	// An unknown scheme is NOT a card — it stays prose and is measured.
+	if reject, _ := h.RejectEvent(context.Background(), note("member", "stiq:unknown:"+strings.Repeat("A", 100))); !reject {
+		t.Fatal("an unrecognized stiq: scheme must be measured as prose, not exempted")
+	}
+}
+
 // TestInlineMediaStripMatchesClient pins the cross-language contract: for each body, the relay's
 // prose length + media count MUST equal the client's (client/src/feed/inlineMedia.test.ts uses the
 // SAME body list and the SAME expected numbers). A media token can be nested inside the other type's
-// frame, so the strip order matters; both sides strip voice-then-pic. If either side changes, the
-// mirrored test on the other side must change too — that is the whole point of pinning it twice.
+// frame — and an embed token nested in a media frame invalidates that frame — so the strip order
+// matters; both sides strip voice, then pictures, then embed/reference tokens. If either side
+// changes, the mirrored test on the other side must change too — that is the whole point of pinning
+// it twice.
 func TestInlineMediaStripMatchesClient(t *testing.T) {
 	cases := []struct {
 		body    string
@@ -381,9 +434,25 @@ func TestInlineMediaStripMatchesClient(t *testing.T) {
 		{"[[voice:audio/x;1;[[pic:8;4;AAAA]]QQ]]", 22, 1},
 		// Double-nested.
 		{"[[pic:8;4;[[voice:audio/x;1;[[pic:2;2;ZZ]]QQ]]AA]]", 36, 1},
+		// Embed/reference cards: a card is not prose and is not media — 0 length, 0 media count.
+		{"stiq:event:AAAA", 0, 0},
+		{"look stiq:event:AAAA", 5, 0},
+		{"stiq:msg:AA stiq:draft:BB", 1, 0},
+		// Two tokens GLUED together with no separator: the token charset covers letters, so the first
+		// match swallows the second's "stiq" and leaves ":space:BB" behind as prose. That is the shared
+		// grammar's behaviour — the renderers draw one card and literal text here too — and both sides
+		// land on the identical residue, which is all this contract requires.
+		{"stiq:event:AAstiq:space:BB", 9, 0},
+		{"nostr:nevent1qqqq", 0, 0},
+		{"[[pic:2;2;AAAA]] stiq:event:ZZZZ", 1, 1},
+		// An embed inside a pic frame: the frame is INVALID while it still holds the ':'-bearing token,
+		// so media-then-embeds leaves the (now well-formed) frame as prose. Stripping embeds first
+		// would reveal the frame to the media pass and measure 0 instead of 14 — the divergence the
+		// fixed order rules out. Both sides make one pass each, in this order.
+		{"[[pic:8;4;AAstiq:event:BB]]", 14, 0},
 	}
 	for _, c := range cases {
-		if n := len([]rune(stripInlineMedia(c.body))); n != c.proseLn {
+		if n := len([]rune(bodyForMeasure(c.body))); n != c.proseLn {
 			t.Errorf("prose length for %q = %d, want %d (must match client bodyForMeasure)", c.body, n, c.proseLn)
 		}
 		if n := countInlineMedia(c.body); n != c.media {
