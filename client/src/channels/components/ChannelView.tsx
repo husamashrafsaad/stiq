@@ -294,9 +294,12 @@ export function ChannelView({
 
   // Per-message emoji tallies in one pass: fetch the store's reactions-by-target bucket once, then
   // tally each message against the channel's configured set. Recomputes per snapshot, not on typing.
+  // No early-out on an empty `reactionEmojis`: an unconfigured channel legitimately has none (it shows
+  // no zero-count chip row — see resolveReactionPalette), but reactions people ALREADY cast, e.g.
+  // before the owner cleared the set, must still tally through the off-palette union. GroupView's
+  // equivalent pass has never had such an early-out; skipping here would drift the two surfaces.
   const reactionTallies = useMemo(() => {
     const map = new Map<string, EmojiTally[]>();
-    if (reactionEmojis.length === 0) return map;
     const byTarget = onGetReactionsByTarget?.() ?? new Map<string, Event[]>();
     for (const m of messages) {
       map.set(m.id, tallyEmojiReactions(byTarget.get(m.id) ?? [], reactionEmojis, currentUserPubkey));

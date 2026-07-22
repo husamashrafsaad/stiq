@@ -39,33 +39,35 @@ export function spaceSettingsDTag(spaceId: string): string {
 }
 
 /**
- * Standard emoji palette — doubles as (1) the seed list for the reaction-CONFIGURATION UI
- * (ReactionPicker's `ReactionBar` groups/DMs picker, channel/group create+edit reaction pickers) and
- * (2) the LIVE one-tap chip set a broadcast-type space falls back to when its owner has never
- * configured one (see {@link resolveReactionPalette}). It used to be suggestion-only — an unconfigured
- * space showed NO one-tap chips at all, just a bare emoji-picker with no quick affordance — which made
- * "react to a broadcast" a two-tap action (open picker → pick) for every space that never got
- * specifically configured, i.e. almost all of them. A sensible standard default fixes that without
- * taking away an owner's own configured set, which still wins outright.
+ * SUGGESTION-ONLY emoji palette: the seed list offered by the reaction-CONFIGURATION UI — the
+ * groups/DMs ⋯ any-emoji picker (`ReactionBar`), where it's a shortcut row a member picks FROM, not a
+ * set anyone imposed on the space.
+ *
+ * It is deliberately NOT a live default for a space's one-tap chips. A space that never configured a
+ * reaction set briefly (2026-07-22) fell back to this list, so every fresh channel shipped seven
+ * emojis its owner never chose; owner directive is that an unconfigured space shows NO reaction chips
+ * at all. See {@link resolveReactionPalette} — do not reintroduce a fallback here.
  */
 export const DEFAULT_SPACE_REACTIONS: readonly string[] = ['👍', '❤️', '🔥', '😂', '🙏', '🎉', '👀'];
 
-/** The SAME array reference every time {@link resolveReactionPalette} falls back to it — a fresh
- *  copy per call would defeat ChannelView's/GroupView's reaction-tally `useMemo`, which keys on this
- *  value staying referentially stable across renders while "no configured set" hasn't changed. */
-const STANDARD_REACTION_SET: string[] = [...DEFAULT_SPACE_REACTIONS];
+/** The SAME array reference every time {@link resolveReactionPalette} resolves "nothing configured" —
+ *  a fresh `[]` per call would defeat ChannelView's/GroupView's reaction-tally `useMemo`, which keys
+ *  on this value staying referentially stable across renders while "no configured set" hasn't changed. */
+const NO_REACTIONS: string[] = [];
 
 /**
  * The live one-tap reaction palette for a broadcast-type space (public channel, group broadcast/
  * private channel): `configured` (the owner's set, passed through AS-IS — same reference in, same
- * reference out) when non-empty, else the standard default — never an empty palette. Real reactions
- * people actually sent still render via the off-palette union (tallyEmojiReactions' second pass)
- * regardless of what this returns; this only decides the ALWAYS-SHOWN zero-count chip row. Shared by
- * ChannelView (via MainScreen) and GroupView so the two broadcast surfaces can never drift on what
- * "no configured set" renders as.
+ * reference out) when non-empty, else EMPTY — a space whose owner never set emojis shows no chips.
+ * Reactions are an owner-configured affordance; nothing is invented on their behalf.
+ *
+ * Real reactions people actually sent still render via the off-palette union (tallyEmojiReactions'
+ * second pass) regardless of what this returns — clearing a palette hides the zero-count chip row, it
+ * never erases votes already cast. Shared by ChannelView (via MainScreen) and GroupView so the two
+ * broadcast surfaces can never drift on what "no configured set" renders as.
  */
 export function resolveReactionPalette(configured: string[] | undefined): string[] {
-  return configured && configured.length > 0 ? configured : STANDARD_REACTION_SET;
+  return configured && configured.length > 0 ? configured : NO_REACTIONS;
 }
 
 /** Who may post top-level messages in a space. Informational (relay enforces the real permission). */

@@ -123,9 +123,18 @@ describe('getSpaceSettings', () => {
 });
 
 describe('resolveReactionPalette', () => {
-  it('falls back to the standard default set when nothing is configured', () => {
-    expect(resolveReactionPalette(undefined)).toEqual(DEFAULT_SPACE_REACTIONS);
-    expect(resolveReactionPalette([])).toEqual(DEFAULT_SPACE_REACTIONS);
+  // Owner directive (2026-07-22): a space whose owner never set reaction emojis shows NONE. The
+  // short-lived fallback to DEFAULT_SPACE_REACTIONS put seven emojis on every fresh channel that
+  // nobody chose; that list is now suggestion-only (the groups/DMs ⋯ picker seeds from it).
+  it('resolves to an EMPTY palette when nothing is configured — never a default set', () => {
+    expect(resolveReactionPalette(undefined)).toEqual([]);
+    expect(resolveReactionPalette([])).toEqual([]);
+  });
+
+  it('never resolves to the suggestion palette (no default emojis leak into a space)', () => {
+    for (const emoji of DEFAULT_SPACE_REACTIONS) {
+      expect(resolveReactionPalette(undefined)).not.toContain(emoji);
+    }
   });
 
   it("an owner's configured set wins outright, unchanged", () => {
