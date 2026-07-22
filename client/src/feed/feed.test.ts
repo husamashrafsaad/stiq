@@ -2,6 +2,7 @@ import {generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
 import {nip19} from 'nostr-tools';
 import {buildFeed, toFeedItem, itemsWithTag} from './feed';
 import {InMemoryEventStore} from '../nostr/store';
+import {setEpochUnlockUnavailable, clearEpochUnlockDisplay} from '../blind/unlockState';
 
 function post(id: string, createdAt: number, tags: string[][] = []): Event {
   return {id, pubkey: 'a'.repeat(64), created_at: createdAt, kind: 1, tags, content: id, sig: 's'};
@@ -158,5 +159,46 @@ describe('toFeedItem sealed-content lock flow', () => {
     expect(item.locked).toBe(true);
     expect(item.lockedEpoch).toBeUndefined();
     expect(item.content).toBe('');
+  });
+});
+
+// PostCard is React.memo'd on the CACHED FeedItem's identity (buildFeed → scoreFeedItem → _itemCache),
+// so the pending→terminal (unlockUnavailable) flip driven by AppRuntime.noteLockedEpochs/markEpochTerminal
+// must change the cache key (2026-07-22 fix: the terminal state added there is the SAME 'Lx' bit this
+// key already carried for a plain organizer refusal) — otherwise the card would never repaint off a
+// stable item reference even though isEpochUnlockUnavailable flipped underneath it.
+describe('buildFeed item-cache key vs auto-unlock terminal state ("L" vs "Lx")', () => {
+  afterEach(() => clearEpochUnlockDisplay());
+
+  it('a still-locked item gets a NEW object identity when its epoch flips pending -> unavailable', () => {
+    const store = new InMemoryEventStore();
+    const ev: Event = {
+      id: 'sealed-locked-1',
+      pubkey: 'c'.repeat(64),
+      created_at: 10,
+      kind: 1,
+      tags: [['stiq_token', 'AA'], ['stiq_sig', 'BB'], ['encrypted', 'nip44'], ['ke', '7']],
+      content: 'ciphertext-not-decryptable-in-this-test',
+      sig: 's',
+    };
+    store.save(ev);
+
+    const before = buildFeed(store).items.find(i => i.id === ev.id)!;
+    expect(before.locked).toBe(true);
+    expect(before.lockedEpoch).toBe(7);
+
+    // Same underlying event, same store, same build inputs — a cache HIT would return the identical
+    // object were it not for the lock-state bit in the key.
+    const stillPending = buildFeed(store).items.find(i => i.id === ev.id)!;
+    expect(stillPending).toBe(before); // nothing changed yet -> cache hit, same reference
+
+    setEpochUnlockUnavailable(7, true); // AppRuntime.markEpochTerminal's render-facing flip
+    const afterTerminal = buildFeed(store).items.find(i => i.id === ev.id)!;
+    expect(afterTerminal).not.toBe(before); // key bumped 'L' -> 'Lx' -> new object -> PostCard repaints
+
+    // And it flips back to a fresh identity again on revival (reviveStuckEpochUnlocks/retryEpochUnlock).
+    setEpochUnlockUnavailable(7, false);
+    const afterRevive = buildFeed(store).items.find(i => i.id === ev.id)!;
+    expect(afterRevive).not.toBe(afterTerminal);
   });
 });

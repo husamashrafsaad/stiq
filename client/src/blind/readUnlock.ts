@@ -33,6 +33,7 @@ import {reqMessage, eventMessage, closeMessage, parseRelayMessage} from '../nost
 import {KIND_UNLOCK_REQUEST, KIND_UNLOCK_RESPONSE, MAILBOX_TTL_SECONDS} from '../contracts';
 import {CONTENT_KEY_BYTES} from './contentKey';
 import type {Token} from './wallet';
+import {log} from '../util/log';
 
 // Unlock request/response kinds are owned by the contract module; re-exported for existing importers.
 export {KIND_UNLOCK_REQUEST, KIND_UNLOCK_RESPONSE};
@@ -125,7 +126,12 @@ async function prepareSession(opts: ReadUnlockOptions): Promise<UnlockSession> {
 }
 
 /** One attempt over one socket: subscribe, (re)send the request on open, settle on the first terminal event. */
-function runOneAttempt(session: UnlockSession, socket: RelaySocket, timeoutMs: number): Promise<AttemptOutcome> {
+function runOneAttempt(
+  session: UnlockSession,
+  socket: RelaySocket,
+  timeoutMs: number,
+  attemptNo: number,
+): Promise<AttemptOutcome> {
   return new Promise<AttemptOutcome>(resolve => {
     let settled = false;
     const subId = `unlock:${session.replyPubkey.slice(0, 16)}`;
@@ -157,6 +163,7 @@ function runOneAttempt(session: UnlockSession, socket: RelaySocket, timeoutMs: n
       }
       if (data.error) {
         // An organizer-signed error (spent token, unknown epoch) won't change on retry — fatal.
+        log.warn('unlock', `epoch ${session.epoch} refusal received (attempt ${attemptNo}): ${data.error}`);
         return done({kind: 'error', error: data.error});
       }
       if (!data.key) return; // malformed — keep waiting
@@ -176,6 +183,7 @@ function runOneAttempt(session: UnlockSession, socket: RelaySocket, timeoutMs: n
       if (key.length !== CONTENT_KEY_BYTES) {
         return done({kind: 'error', error: 'organizer returned a wrong-length content key'});
       }
+      log.info('unlock', `epoch ${session.epoch} answer received (attempt ${attemptNo}) — K_E delivered`);
       done({kind: 'ok', key});
     };
 
@@ -184,6 +192,7 @@ function runOneAttempt(session: UnlockSession, socket: RelaySocket, timeoutMs: n
       if (msg.type === 'EVENT' && msg.subId === subId && msg.event.kind === KIND_UNLOCK_RESPONSE) {
         handleResponse(msg.event);
       } else if (msg.type === 'OK' && msg.id === session.requestEvent.id && !msg.accepted) {
+        log.warn('unlock', `epoch ${session.epoch} request rejected by relay (attempt ${attemptNo}): ${msg.message}`);
         done({kind: 'error', error: `relay rejected the unlock request: ${msg.message}`});
       }
     });
@@ -193,6 +202,7 @@ function runOneAttempt(session: UnlockSession, socket: RelaySocket, timeoutMs: n
     socket.onOpen(() => {
       socket.send(reqMessage(subId, [{kinds: [KIND_UNLOCK_RESPONSE], '#p': [session.replyPubkey]}]));
       socket.send(eventMessage(session.requestEvent));
+      log.info('unlock', `epoch ${session.epoch} request sent over Tor (attempt ${attemptNo})`);
     });
   });
 }
@@ -202,7 +212,10 @@ function runOneAttempt(session: UnlockSession, socket: RelaySocket, timeoutMs: n
  * The caller stores the key via contentKey.setContentEpochKey/storeContentEpochKey on success.
  */
 export async function runReadUnlock(opts: ReadUnlockOptions): Promise<ReadUnlockResult> {
-  if (!opts.organizerPubkey) return {ok: false, error: 'this community has no organizer mailbox'};
+  if (!opts.organizerPubkey) {
+    log.warn('unlock', `epoch ${opts.epoch} unlock skipped — no organizer mailbox for this community`);
+    return {ok: false, error: 'this community has no organizer mailbox'};
+  }
 
   const timeoutMs = opts.timeoutMs ?? DEFAULT_ATTEMPT_TIMEOUT_MS;
   const attempts = Math.max(1, opts.attempts ?? DEFAULT_ATTEMPTS);
@@ -217,13 +230,20 @@ export async function runReadUnlock(opts: ReadUnlockOptions): Promise<ReadUnlock
     try {
       socket = opts.connect();
     } catch (e) {
+      // No live relay socket to send on at all — this is the "dropped on the floor while Tor/WS is
+      // still connecting" case the 2026-07-21 incident review flagged: it is NOT silently swallowed
+      // (logged + retried within this same call), but with `opts.connect` unavailable across every
+      // sub-attempt here, this whole runReadUnlock call returns a transient failure and the OUTER
+      // caller (AppRuntime.noteLockedEpochs) is what must keep the retry alive past this call's own
+      // bounded attempts — see its own reconnect/foreground revival.
       lastError = `could not open a relay connection: ${(e as Error)?.message ?? e}`;
+      log.warn('unlock', `epoch ${opts.epoch} sub-attempt ${i + 1}/${attempts}: ${lastError}`);
       if (i < attempts - 1) await sleep(backoffMs);
       continue;
     }
     let outcome: AttemptOutcome;
     try {
-      outcome = await runOneAttempt(session, socket, timeoutMs);
+      outcome = await runOneAttempt(session, socket, timeoutMs, i + 1);
     } finally {
       try {
         socket.close();
@@ -236,5 +256,6 @@ export async function runReadUnlock(opts: ReadUnlockOptions): Promise<ReadUnlock
     lastError = outcome.error;
     if (i < attempts - 1) await sleep(backoffMs);
   }
+  log.warn('unlock', `epoch ${opts.epoch} exhausted ${attempts} sub-attempt(s) in this call: ${lastError}`);
   return {ok: false, error: lastError, timedOut: true};
 }
