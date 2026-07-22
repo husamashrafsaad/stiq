@@ -213,10 +213,13 @@ export const RELAY_SUPPORTS_NIP29 = true as boolean;
  * value is the blocked-ms threshold above which a JS-thread stall gets logged via
  * `global.nativeLoggingHook` (falls back to `console.warn`) with a `[STIQ-LONGTASK]` marker — set
  * it to e.g. 120 on-device to catch >120ms stalls and name which of A1/A2/A3/B1/B2/B3 (see the
- * diagnosis doc) actually dominates before committing to the larger P1 refactors. Flip back to 0
- * before shipping.
+ * diagnosis doc) actually dominates before committing to the larger P1 refactors.
+ *
+ * UI smoothness overhaul (PLAN_UI_SMOOTHNESS_OVERHAUL_2026-07-22.md, Phase 0): default ON in
+ * dev builds at 250ms so any smoothness regression introduced during the migration is caught
+ * immediately on-device. Release builds stay OFF (0) — `__DEV__` is compile-time false there.
  */
-export const LONGTASK_WATCHDOG_MS = 0 as number;
+export const LONGTASK_WATCHDOG_MS = (__DEV__ ? 250 : 0) as number;
 
 /**
  * Hard invariant: the client never opens a clearnet connection to the relay.
