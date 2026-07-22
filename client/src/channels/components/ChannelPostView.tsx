@@ -12,7 +12,8 @@
  * the spec'd layout lives here rather than mutating shared code.
  */
 import React, {useState} from 'react';
-import {Alert, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Alert, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../ui/Press';
 import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../../feed/thread';
 import {countComments} from '../../feed/thread';
@@ -179,17 +180,17 @@ function Comment({
           <View style={s.controlsRow}>
             <Text style={s.controlReply} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Reply</Text>
             {!reply && childCount > 0 && (
-              <Pressable onPress={() => setExpanded(v => !v)} hitSlop={6}>
+              <Press onPress={() => setExpanded(v => !v)}>
                 <Text style={s.controlToggle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                   {expanded ? '▾' : '▸'} {childCount} {childCount === 1 ? 'reply' : 'replies'}
                 </Text>
-              </Pressable>
+              </Press>
             )}
             <View style={s.controlsSpacer} />
             <SendProgress status={status} reason={reason} queuedOffline={queuedOffline} onRetry={onRetry} onCancel={onCancel} />
-            <Pressable onPress={onMenu} hitSlop={6} accessibilityLabel="comment-more">
+            <Press onPress={onMenu} accessibilityLabel="comment-more">
               <Text style={s.controlMore} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>⋯</Text>
-            </Pressable>
+            </Press>
           </View>
           {!reply && expanded && childCount > 0 && (
             <View style={s.replies}>

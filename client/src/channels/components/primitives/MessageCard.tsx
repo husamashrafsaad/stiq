@@ -8,7 +8,8 @@
  * the same shell with its own content and behaviour.
  */
 import React from 'react';
-import {Pressable, StyleSheet} from 'react-native';
+import {StyleSheet} from 'react-native';
+import {Press} from '../../../ui/Press';
 import type {GradientSpec} from '../../../media/gradient';
 import {colors, ctRadius, ctSpace, ctAvatar} from '../../tokens';
 import {AuthorHeader} from './AuthorHeader';
@@ -38,7 +39,8 @@ export function MessageCard({
   children: React.ReactNode;
 }): React.JSX.Element {
   return (
-    <Pressable
+    <Press
+      variant="row"
       style={[s.card, frameColor ? {borderColor: frameColor, borderWidth: 1.5} : null]}
       onPress={onPress}
       disabled={!onPress}>
@@ -52,7 +54,7 @@ export function MessageCard({
         />
       ) : null}
       {children}
-    </Pressable>
+    </Press>
   );
 }
 

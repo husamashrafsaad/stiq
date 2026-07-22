@@ -4,7 +4,8 @@
  * button). One header visual for every space type; the avatar shape encodes the social type.
  */
 import React from 'react';
-import {Pressable, StyleSheet, Text, View} from 'react-native';
+import {StyleSheet, Text, View} from 'react-native';
+import {Press} from '../../../ui/Press';
 import type {GradientSpec} from '../../../media/gradient';
 import {GradientAvatar, type AvatarShape} from '../../../ui/GradientAvatar';
 import {colors, ctType, ctRadius, ctAvatar, ctWeight, DENSE_MAX_FONT_SCALE} from '../../tokens';
@@ -35,10 +36,9 @@ export function SpaceHeader({
   return (
     <View style={s.row}>
       {leading}
-      <Pressable
+      <Press
         style={s.body}
         onPress={onPressBody}
-        hitSlop={6}
         disabled={!onPressBody}
         accessibilityLabel={bodyAccessibilityLabel}>
         <GradientAvatar gradient={gradient} seed={seed} size={avatarSize} shape={shape} radius={ctRadius.avatarMd} />
@@ -46,7 +46,7 @@ export function SpaceHeader({
           <Text style={s.name} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{name}</Text>
           <Text style={s.sub} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{subtitle}</Text>
         </View>
-      </Pressable>
+      </Press>
       {trailing}
     </View>
   );
@@ -75,9 +75,9 @@ const s = StyleSheet.create({
  */
 export function SpaceBackButton({onPress}: {onPress: () => void}): React.JSX.Element {
   return (
-    <Pressable onPress={onPress} accessibilityLabel="back" style={back.btn} hitSlop={6}>
+    <Press onPress={onPress} accessibilityLabel="back" style={back.btn}>
       <Text style={back.glyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>‹</Text>
-    </Pressable>
+    </Press>
   );
 }
 
