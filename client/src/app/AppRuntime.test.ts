@@ -744,12 +744,12 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
   const orgHex = getPublicKey(orgSK);
   const orgNpub = nip19.npubEncode(orgHex);
 
-  async function enrolledRuntime(store: InMemoryEventStore) {
+  async function enrolledRuntime(store: InMemoryEventStore, autoLockMs = 60_000) {
     const runtime = new AppRuntime({
       secureStorage: new InMemorySecureStorage(),
       store,
       hash: identityHash,
-      autoLockMs: 60_000,
+      autoLockMs,
       organizerNpub: orgNpub,
       publish: async () => ({accepted: true, message: 'ok'}),
     });
@@ -973,7 +973,11 @@ describe('AppRuntime getSnapshot() version-keyed derived caches', () => {
   //    multiple macrotasks (instead of rebuilding the whole feed in one synchronous shot) ─────────
   it('chunks the scored item-cache warm across macrotasks and lands an identical, fully-scored feed', async () => {
     const store = new InMemoryEventStore();
-    const runtime = await enrolledRuntime(store);
+    // Idle-lock OFF for this test: the pending-timer waves below fire EVERY pending timer, and the
+    // fixture's 60s autolock is pending from enrollment — firing it locks the app and blanks the
+    // snapshot mid-assert (the failure mode the runAllTimersAsync note below describes). This test
+    // is about chunk-warm equivalence, not lock gating, so it must not arm an idle timer at all.
+    const runtime = await enrolledRuntime(store, Infinity);
 
     // More than one item-warm chunk of posts, each with a single upvote, so the scored pass must
     // span ≥2 chunks and yield a real setTimeout(0) macrotask between them.
