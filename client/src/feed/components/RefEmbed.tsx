@@ -44,12 +44,17 @@ export interface RefEmbedView {
    */
   owner?: string;
   /**
-   * Render variant. `'identityForward'` (Phase 6, draft cards with a KNOWN author) leads with
-   * `[GradientAvatar] · {name} · Draft` at the TOP, then title/excerpt below — instead of the
-   * generic eyebrow-first / author-last layout every other embed kind (and an author-less draft)
-   * uses. Omitted (undefined) ⇒ the existing generic layout.
+   * Render variant. `'identityForward'` (draft cards with a KNOWN author, and every comment card)
+   * leads with `[GradientAvatar] {name} · {identityLabel}` at the TOP, then where/title/excerpt
+   * below — instead of the generic eyebrow-first / author-last layout the other embed kinds (and an
+   * author-less draft) use. Omitted (undefined) ⇒ the existing generic layout.
    */
   variant?: 'identityForward';
+  /**
+   * `'identityForward'` only: the kind chip trailing the name in the identity row ("Draft",
+   * "Comment"). It replaces the generic eyebrow, so the card still says WHAT it is.
+   */
+  identityLabel?: string;
 }
 
 function shortNpub(pubkey: string): string {
@@ -109,14 +114,19 @@ export function embedFromSummary(summary: NostrEventSummary | null): RefEmbedVie
     };
   }
   if (isComment) {
+    // A comment IS its author saying something — so it gets the identity-forward layout: gradient +
+    // name lead, the thread it lives in follows, and the comment's own words are the body. The old
+    // generic layout put the author name in BOTH the title line and the bottom "by" row, which read
+    // as a stutter (and, before the attribution fix in AppRuntime.getEvent, as a bare npub twice).
     return {
       kind: 'Referenced comment',
       where: isRawRef(summary.rootTitle) ? undefined : truncate(summary.rootTitle ?? '', 48) || undefined,
-      title: author,
-      snip: truncate(summary.content, 140) || undefined,
+      title: truncate(summary.content, 140) || 'Tap to open',
       name: author,
       gradient: summary.gradient,
       seed: summary.pubkey,
+      variant: 'identityForward',
+      identityLabel: 'Comment',
     };
   }
   // A real title wins; else a clean content excerpt; else a generic label — never the raw URI.
@@ -202,6 +212,7 @@ export function embedFromDraftRef(ref: DraftRef | 'legacy'): RefEmbedView {
     gradient: ref.authorGradient,
     seed: ref.author || ref.title || 'draft',
     variant: hasIdentity ? 'identityForward' : undefined,
+    identityLabel: 'Draft',
   };
 }
 
@@ -238,10 +249,10 @@ export interface RefEmbedProps {
 }
 
 export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
-  // Phase 6: an identified draft leads with the author's identity instead of the generic
-  // eyebrow-first / author-last layout every other embed kind uses (see RefEmbedView.variant doc +
-  // embedFromDraftRef). Every other kind — and an author-less draft — falls through to the
-  // untouched generic branch below.
+  // An identified draft and a comment both lead with the AUTHOR's identity instead of the generic
+  // eyebrow-first / author-last layout the other embed kinds use (see RefEmbedView.variant doc +
+  // embedFromDraftRef/embedFromSummary). Every other kind — and an author-less draft — falls through
+  // to the untouched generic branch below.
   if (view.variant === 'identityForward') {
     return (
       <Press
@@ -252,8 +263,10 @@ export function RefEmbed({view, onPress}: RefEmbedProps): React.JSX.Element {
         <View style={s.identityTop}>
           <GradientAvatar gradient={view.gradient} seed={view.seed ?? view.name} size={20} shape={view.shape} />
           <Text style={s.identityName} numberOfLines={1}>{view.name}</Text>
-          <Text style={s.identityDot}>{' · Draft'}</Text>
+          <Text style={s.identityDot}>{` · ${view.identityLabel ?? view.kind}`}</Text>
         </View>
+        {/* A comment carries the thread it lives in; a draft lives in no space and has no `where`. */}
+        {view.where ? <Text style={s.identityWhere} numberOfLines={1}>{`in ${view.where}`}</Text> : null}
         <Text style={[s.title, paragraphAlign(view.title)]} numberOfLines={2}>{view.title}</Text>
         {view.snip ? <Text style={[s.snip, paragraphAlign(view.snip)]} numberOfLines={2}>{view.snip}</Text> : null}
       </Press>
@@ -319,4 +332,7 @@ const s = StyleSheet.create({
   identityTop: {flexDirection: 'row', alignItems: 'center', gap: 7, marginBottom: 8},
   identityName: {fontSize: 13, fontWeight: '600', color: colors.textPrimary, flexShrink: 1},
   identityDot: {fontSize: 12, color: colors.textMuted},
+  // "in <thread>" under the identity row (comments only) — same muted weight as the generic
+  // layout's `where`, but on its own line since the identity row already fills the first one.
+  identityWhere: {fontSize: 11, color: colors.textMuted, fontWeight: '400', marginTop: -4, marginBottom: 6},
 });

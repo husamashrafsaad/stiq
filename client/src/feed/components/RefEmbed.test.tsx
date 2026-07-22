@@ -69,6 +69,62 @@ describe('embedFromSummary SPACE_KINDS branch', () => {
   });
 });
 
+/**
+ * A referenced COMMENT is identity-forward: the commenter's gradient + display name lead the card
+ * (the same treatment a shared draft gets). The bug this pins: the card used to print the author in
+ * BOTH the title line and the bottom "by" row — and, because AppRuntime.getEvent attributed to the
+ * raw signer rather than the resolved author, both lines read as a throwaway npub with a gradient
+ * seeded from a key nobody owns.
+ */
+describe('embedFromSummary comment branch — identity-forward', () => {
+  const gradient = {type: 'linear' as const, angle: 135, stops: ['#ff0000', '#0000ff']};
+  const commentSummary: NostrEventSummary = {
+    pubkey: 'f'.repeat(64),
+    kind: 1111,
+    content: 'I think the epoch rotation should be organizer-driven.',
+    name: 'Alice',
+    rootTitle: 'How we handle keys',
+    gradient,
+  };
+
+  it('leads with the commenter and carries their gradient; the body becomes the card content', () => {
+    const view = embedFromSummary(commentSummary)!;
+    expect(view.variant).toBe('identityForward');
+    expect(view.identityLabel).toBe('Comment');
+    expect(view.name).toBe('Alice');
+    expect(view.gradient).toBe(gradient);
+    expect(view.seed).toBe(commentSummary.pubkey);
+    expect(view.where).toBe('How we handle keys');
+    expect(view.title).toBe(commentSummary.content); // the comment's own words, not the author again
+  });
+
+  it('renders the author ONCE (identity row), above the thread line and the body', () => {
+    const view = embedFromSummary(commentSummary)!;
+    let tree!: renderer.ReactTestRenderer;
+    act(() => { tree = renderer.create(<RefEmbed view={view} />); });
+
+    const texts = tree.root.findAll(n => n.type === Text).map(n => n.props.children).flat();
+    expect(texts.filter(t => t === 'Alice')).toHaveLength(1); // no title/by-row stutter
+    expect(texts.indexOf('Alice')).toBeLessThan(texts.indexOf(' · Comment'));
+    expect(texts.indexOf(' · Comment')).toBeLessThan(texts.indexOf('in How we handle keys'));
+    expect(texts.indexOf('in How we handle keys')).toBeLessThan(texts.indexOf(commentSummary.content));
+    expect(texts).not.toContain('REFERENCED COMMENT'); // the identity row replaces the eyebrow
+  });
+
+  it('passes the resolved gradient (not just a seed) to the avatar', () => {
+    const view = embedFromSummary(commentSummary)!;
+    let tree!: renderer.ReactTestRenderer;
+    act(() => { tree = renderer.create(<RefEmbed view={view} />); });
+    const avatar = tree.root.findAll(n => n.props?.accessibilityLabel === 'identity gradient')[0];
+    expect(avatar).toBeDefined();
+  });
+
+  it('falls back to a short npub when the author has no known display name', () => {
+    const view = embedFromSummary({...commentSummary, name: undefined})!;
+    expect(view.name).toMatch(/^npub1/);
+  });
+});
+
 describe('RefEmbed rendering (spoof-hardening: owner npub + title clamp)', () => {
   it('renders an owner npub line for a SPACE card view (distinguishes a spoof from the real space)', () => {
     const owner = 'a'.repeat(64);

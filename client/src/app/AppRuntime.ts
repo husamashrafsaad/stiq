@@ -6699,8 +6699,14 @@ export class AppRuntime {
       }
       return null;
     }
-    const name = this.displayNames.nameFor(ev.pubkey) ?? undefined;
-    const gradient = this.gradientFor(ev.pubkey);
+    // Attribution goes through the ONE shared resolver (resolveIdentity → displayIdentityFor), NOT
+    // the raw `ev.pubkey`: content published blind is signed by a PER-POST THROWAWAY key, so the
+    // signer has no phonebook name and seeds a gradient belonging to nobody. The resolver decrypts
+    // the carried attestation to the real npub, teaches the phonebook from it, then reads back the
+    // arbitrated name — the same chain ThreadView/feed cards already render a comment's author
+    // through. Without it an EMBEDDED comment rendered a throwaway npub and a stranger's gradient
+    // while the very same comment in the thread rendered the member's name.
+    const identity = this.resolveIdentity(ev);
     const titleOf = (e: typeof ev): string | undefined =>
       e.tags.find(t => (t[0] === 'subject' || t[0] === 'title') && t[1])?.[1];
     // The quoted/referenced event itself may be sealed (a post/article/comment riding the blind
@@ -6730,12 +6736,12 @@ export class AppRuntime {
     }
     return {
       id: ev.id,
-      pubkey: ev.pubkey,
+      pubkey: identity.pubkey,
       content: decodeNameHeader(body.text).text,
-      name,
+      name: identity.name,
       kind: ev.kind,
       title: titleOf(ev),
-      gradient,
+      gradient: identity.gradient,
       rootTitle,
       rootId,
     };

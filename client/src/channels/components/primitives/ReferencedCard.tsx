@@ -181,13 +181,36 @@ export function ReferencedCard({
       disabled={!tappable}
       onPress={tappable ? () => onOpenRef!(openId!) : undefined}
       accessibilityLabel={tappable ? 'open referenced event' : undefined}>
-      <Text style={s.label} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
+      {/* A comment (identity-forward, see RefEmbed) leads with WHO said it — the gradient + name row
+          replaces the eyebrow, matching the same card in the feed. Everything else keeps the
+          eyebrow-first / author-last order. */}
+      {view?.variant === 'identityForward' ? (
+        <>
+          <View style={s.identityTop}>
+            <GradientAvatar gradient={view.gradient} seed={npub || view.seed} size={ctAvatar.refAuthor} shape={view.shape} />
+            <Text style={s.identityName} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{authorName}</Text>
+            <Text style={s.identityDot} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              {` · ${view.identityLabel ?? view.kind}`}
+            </Text>
+          </View>
+          {view.where ? (
+            <Text style={s.identityWhere} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+              {`in ${view.where}`}
+            </Text>
+          ) : null}
+        </>
+      ) : (
+        <Text style={s.label} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{label}</Text>
+      )}
       {/* TITLE + SNIPPET are user content → align each to its own first-strong direction. */}
       <Text style={[s.title, paragraphAlign(title)]} numberOfLines={2}>{title}</Text>
       {snippet ? <Text style={[s.snippet, paragraphAlign(snippet)]} numberOfLines={2}>{snippet}</Text> : null}
-      {authorPubkey ? (
+      {authorPubkey && view?.variant !== 'identityForward' ? (
         <View style={s.authorRow}>
-          <GradientAvatar seed={npub} size={ctAvatar.refAuthor} />
+          {/* The RESOLVED gradient (a member's claimed one) when the lookup carried it — passing only
+              a seed silently rendered the deterministic fallback instead, so an embedded post/comment
+              showed different colours than the same author's avatar everywhere else on screen. */}
+          <GradientAvatar gradient={view?.gradient} seed={npub} size={ctAvatar.refAuthor} />
           <Text style={s.author} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{authorName}</Text>
         </View>
       ) : null}
@@ -231,5 +254,11 @@ const s = StyleSheet.create({
   },
   authorRow: {flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8},
   author: {color: colors.textMuted, fontSize: ctType.refAuthor.fontSize},
+  // Identity-forward header (comments): avatar · name · kind chip, then the thread it lives in —
+  // the RefEmbed layout at this surface's denser type scale.
+  identityTop: {flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6},
+  identityName: {color: colors.textPrimary, fontSize: ctType.refTitle.fontSize, fontWeight: ctWeight.semibold, flexShrink: 1},
+  identityDot: {color: colors.textMuted, fontSize: ctType.refAuthor.fontSize},
+  identityWhere: {color: colors.textMuted, fontSize: ctType.refAuthor.fontSize, marginBottom: 5},
   cta: {color: colors.accent, fontSize: 12.5, fontWeight: '600', marginTop: 9},
 });

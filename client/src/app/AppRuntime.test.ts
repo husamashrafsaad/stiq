@@ -85,7 +85,7 @@ import {
   ORGANIZER_D_MOD_LIMITS,
   type ModActionLimits,
 } from '../moderation/organizerConfig';
-import {encodeGradient} from '../media/gradient';
+import {decodeGradient, encodeGradient, gradientFromSeed} from '../media/gradient';
 import {encodeIdentityHeader, decodeGradientHeader} from '../profile/displayName';
 import {buildIdentityBeacon, encodeProfilePayload, D_IDENTITY_BEACON, D_IDENTITY_PROFILE} from '../profile/identityDoc';
 import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
@@ -3282,6 +3282,46 @@ describe('AppRuntime — shared attribution resolver (F-attribution)', () => {
     expect(viaDetailResolver?.name).toBe('Bo');
     // The two surfaces must agree — this is what used to diverge (post "anonymous", comment named).
     expect(viaDetailResolver?.name).toBe(viaFeedItemFor?.authorName);
+
+    runtime.dispose();
+  });
+
+  it('getEvent (embed cards) attributes a blind COMMENT to its real author — name + claimed gradient, never the throwaway signer', async () => {
+    const store = new InMemoryEventStore();
+    const runtime = new AppRuntime({
+      secureStorage: new InMemorySecureStorage(),
+      store,
+      hash: identityHash,
+      autoLockMs: 60_000,
+      publish: async () => ({accepted: true, message: 'ok'}),
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await blindSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+
+    const communityKeyBytes = decodeCommunityKey(runtime.getActiveCommunityKey()!)!;
+    const authorSk = generateSecretKey();
+    const authorPk = getPublicKey(authorSk);
+    const claimed = 'L135:ff0000,0000ff';
+    const comment = toBlindEvent(
+      {kind: Kind.Comment, created_at: Math.floor(Date.now() / 1000), tags: [], content: 'good point'},
+      [makeToken()],
+      authorSk,
+      communityKeyBytes,
+      {name: 'Bo', gradient: claimed},
+    );
+    store.save(comment);
+    expect(comment.pubkey).not.toBe(authorPk); // signed by a per-post throwaway key
+
+    const summary = runtime.getEvent(comment.id);
+    expect(summary).not.toBeNull();
+    // The embed card renders WHOEVER this says — so it must be the member, not the throwaway.
+    expect(summary!.pubkey).toBe(authorPk);
+    expect(summary!.pubkey).not.toBe(comment.pubkey);
+    expect(summary!.name).toBe('Bo');
+    // ...and their gradient, not one seeded from a key nobody owns.
+    expect(summary!.gradient).toEqual(decodeGradient(claimed));
+    expect(summary!.gradient).not.toEqual(gradientFromSeed(nip19.npubEncode(comment.pubkey)));
 
     runtime.dispose();
   });
