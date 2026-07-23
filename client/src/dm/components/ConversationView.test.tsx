@@ -64,6 +64,51 @@ it('renders every message body through the transcript', () => {
   expect(json).toContain('another from me');
 });
 
+// ── finding #dms: an ambiguous publish timeout now self-drives a bounded local resend instead of
+//    going straight to 'failed' — the thread must keep showing the quiet '·' affordance while it
+//    auto-retries, and only flip to the hard '✕' + Retry once the local ladder is exhausted. ──
+describe("DmBubble delivery-status affordance ('sending' stays quiet, 'failed' shows ✕ + Retry)", () => {
+  function conversationWithMyStatus(status: DirectMessage['status']): Conversation {
+    const messages = [msg('1', peer, 'hi', 1), {...msg('2', self, 'my dm', 2), status}];
+    return {peer, peerNpub: nip19.npubEncode(peer), messages, lastAt: 2, preview: 'my dm'};
+  }
+
+  it("an auto-retrying own message ('sending') renders the quiet dot, never the hard ✕ or a Retry link", () => {
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ConversationView
+          conversation={conversationWithMyStatus('sending')}
+          selfPubkey={self}
+          onSend={() => undefined}
+          onRetry={() => undefined}
+        />,
+      );
+    });
+    const json = JSON.stringify(tree!.toJSON());
+    expect(json).toContain('·'); // the quiet queued affordance
+    expect(json).not.toContain('✕');
+    expect(json).not.toContain('Retry');
+  });
+
+  it("a ladder-exhausted own message ('failed') renders the hard ✕ and a Retry link", () => {
+    let tree: renderer.ReactTestRenderer | undefined;
+    act(() => {
+      tree = renderer.create(
+        <ConversationView
+          conversation={conversationWithMyStatus('failed')}
+          selfPubkey={self}
+          onSend={() => undefined}
+          onRetry={() => undefined}
+        />,
+      );
+    });
+    const json = JSON.stringify(tree!.toJSON());
+    expect(json).toContain('✕ failed');
+    expect(json).toContain('Retry');
+  });
+});
+
 it('isolates composer keystrokes — typing a draft does NOT re-render/re-parse the bubbles', async () => {
   // decodeNameHeader runs once per bubble body (and its quote) on render. If a composer keystroke
   // re-rendered the transcript, its call count would climb; with the draft isolated inside the

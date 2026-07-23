@@ -8,7 +8,7 @@
  * factory only builds Tor-routed sockets (see torSocket.ts).
  */
 import {verifyEvent, type Event} from 'nostr-tools/pure';
-import {SUBSCRIBED_KINDS, GROUP_KINDS, FETCH_ONLY_KINDS} from './events';
+import {SUBSCRIBED_KINDS, GROUP_KINDS, FETCH_ONLY_KINDS, Kind} from './events';
 import {
   parseRelayMessage,
   reqMessage,
@@ -244,6 +244,18 @@ function isBlindPublish(event: Event): boolean {
   return event.tags.some(t => t[0] === TAG_TOKEN && !!t[1]);
 }
 
+/**
+ * A DM gift wrap (kind 1059) carries no `stiq_token` tag under default config, so isBlindPublish()
+ * alone never catches it — every DM's EVENT publish fell onto the shared identity socket, with none
+ * of the dedicated-circuit fast-retry treatment a blind post gets (finding #dms). Isolating it here
+ * doesn't cost anything anonymity-wise either: the DM inbox REQ ('#p:[myNpub]') already rides the
+ * shared socket, so moving just the WRITE off it is a strict improvement, the same reasoning that
+ * motivates isBlindPublish in the first place.
+ */
+function isDmPublish(event: Event): boolean {
+  return event.kind === Kind.GiftWrap;
+}
+
 const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
 /**
  * Total dedicated-circuit attempts for a blind publish before giving up and reporting `offline`
@@ -255,6 +267,17 @@ const MAX_PUBLISH_CIRCUIT_ATTEMPTS = 3;
 /** Backoff before each fresh-circuit retry (attempt 2, then attempt 3) — short, since a warmed
  * circuit (torSocket's pool) usually resolves the very next attempt fast. */
 const PUBLISH_RETRY_BACKOFF_MS: readonly number[] = [800, 1_500];
+/**
+ * Consecutive SHARED-socket publish timeouts (no OK, ambiguous), with no OK/EVENT activity landing in
+ * between, before the shared socket is treated as suspect and force-closed (bounded stall detection —
+ * finding #dms). A merely congested-but-alive circuit is never torn down by publishShared()'s own
+ * timeout, the app's connection watchdog is one-shot and disarmed after the session's first sync, and
+ * the native transport auto-answers server pings independent of the JS layer — so nothing else in this
+ * codebase ever notices a stalled-but-not-dead shared socket. Closing it here hands recovery to the
+ * SAME reconnect + outbox walk every other transport failure already gets. Requiring TWO consecutive
+ * misses (not one) keeps a single slow-but-fine round-trip from ever tearing down a healthy socket.
+ */
+const SHARED_PUBLISH_STALL_STREAK = 2;
 /** Default incremental overlap: re-request the last 5 minutes to cover relay lag. */
 const DEFAULT_OVERLAP_SECONDS = 300;
 /**
@@ -389,6 +412,9 @@ export class RelayClient {
   /** Fires for every relay NOTICE frame (NIP-01) — never silently dropped. */
   private readonly noticeListeners = new Set<(message: string) => void>();
   private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
+  /** Bounded stall detection (see {@link SHARED_PUBLISH_STALL_STREAK}): consecutive publishShared()
+   *  timeouts with no intervening OK/EVENT frame on this socket. Reset by noteSharedSocketActivity(). */
+  private sharedPublishStallStreak = 0;
   private readonly pendingCounts = new Map<string, (count: number) => void>();
   private countSeq = 0;
   /** One-off id-scoped fetches (e.g. quoted posts). subId → cleanup. */
@@ -509,14 +535,17 @@ export class RelayClient {
    * Publish an event to the relay and resolve with its OK frame. On acceptance the event is also
    * cached locally so the feed updates immediately.
    *
-   * A BLIND post (throwaway-signed, `stiq_token`-tagged) is routed over a DEDICATED Tor circuit when
-   * the injected socket supports it (anonymity finding #1): its EVENT must never share a circuit with
-   * this socket's identity-scoped REQs, or the relay could correlate the blind write to the real
-   * npub. Everything else — normal npub-signed writes, and blind posts on a transport without circuit
-   * isolation (tests / isolation disabled) — publishes on the shared socket exactly as before.
+   * A BLIND post (throwaway-signed, `stiq_token`-tagged) or a DM gift wrap (kind 1059, finding #dms)
+   * is routed over a DEDICATED Tor circuit when the injected socket supports it (anonymity finding
+   * #1): its EVENT must never share a circuit with this socket's identity-scoped REQs, or the relay
+   * could correlate the write to the real npub — and, for a DM, this also earns it the isolated path's
+   * fast bounded fresh-circuit retry (publishIsolated) instead of one 60s shared-socket wait with no
+   * local retry at all. Everything else — normal npub-signed writes, and either of the above on a
+   * transport without circuit isolation (tests / isolation disabled) — publishes on the shared socket
+   * exactly as before.
    */
   publish(event: Event): Promise<PublishResult> {
-    if (isBlindPublish(event) && hasPublishCircuit(this.socket)) {
+    if ((isBlindPublish(event) || isDmPublish(event)) && hasPublishCircuit(this.socket)) {
       return this.publishIsolated(event, this.socket);
     }
     return this.publishShared(event);
@@ -527,6 +556,7 @@ export class RelayClient {
     return new Promise<PublishResult>(resolve => {
       const timer = setTimeout(() => {
         this.pendingPublishes.delete(event.id);
+        this.noteSharedPublishTimeout();
         resolve({accepted: false, message: PUBLISH_TIMEOUT_MESSAGE});
       }, this.publishTimeoutMs);
 
@@ -539,6 +569,31 @@ export class RelayClient {
       });
       this.socket.send(eventMessage(event));
     });
+  }
+
+  /**
+   * Bounded stall detection (see {@link SHARED_PUBLISH_STALL_STREAK}): count this ambiguous timeout
+   * and, once two land back-to-back with no OK/EVENT frame in between, force-close the shared socket.
+   * The close is the ONLY thing that matters here — App.tsx's `socket.onClose(onRelayDown)` already
+   * drives the reconnect + backoff cascade, and `onRelayConnected` already re-delivers every unsent
+   * outbox entry (including 'failed') once the new connection is up, so this is all that's needed to
+   * turn "stalled forever" into "bounded by one extra reconnect".
+   */
+  private noteSharedPublishTimeout(): void {
+    this.sharedPublishStallStreak++;
+    if (this.sharedPublishStallStreak < SHARED_PUBLISH_STALL_STREAK) return;
+    this.sharedPublishStallStreak = 0; // this close is about to tear the socket (and this streak) down
+    try {
+      this.socket.close();
+    } catch {
+      /* already closing/closed */
+    }
+  }
+
+  /** Any OK/EVENT frame proves the shared socket is still answering — clears the stall streak so only
+   *  a genuinely repeated run of timeouts, with nothing landing in between, is ever treated as suspect. */
+  private noteSharedSocketActivity(): void {
+    this.sharedPublishStallStreak = 0;
   }
 
   /**
@@ -1341,6 +1396,7 @@ export class RelayClient {
   private handleMessageUnsafe(data: string, ingestBatch?: PendingIngestBatch): void {
     const msg = parseRelayMessage(data);
     if (msg.type === 'EVENT' && this.knownSubIds.has(msg.subId)) {
+      this.noteSharedSocketActivity(); // this socket is answering — clear the stall streak
       const result = this.ingestEvent(msg.event, ingestBatch);
       this.recordPagedEvent(msg.subId, msg.event, result);
     } else if (msg.type === 'EOSE' && this.pendingSubs.has(msg.subId)) {
@@ -1373,6 +1429,7 @@ export class RelayClient {
     } else if (msg.type === 'NOTICE') {
       this.handleNotice(msg.message);
     } else if (msg.type === 'OK') {
+      this.noteSharedSocketActivity(); // this socket is answering — clear the stall streak
       const pending = this.pendingPublishes.get(msg.id);
       if (pending) {
         this.pendingPublishes.delete(msg.id);

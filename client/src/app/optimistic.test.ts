@@ -220,38 +220,58 @@ describe('optimistic writes', () => {
     runtime.dispose();
   });
 
-  it('keeps an ambiguous timeout retryable (failed + auto-resent) — only a real OK-rejection is terminal', async () => {
+  it('keeps an ambiguous timeout retryable (self-resends locally, then still auto-resent on reconnect) — only a real OK-rejection is terminal', async () => {
     // A publishShared timeout returns {accepted:false, message:'timeout'} with no OK frame: we don't
-    // know if the relay got it, so it must stay 'failed' (retryable + auto-resent), NOT terminal.
-    const published: string[] = [];
-    const runtime = new AppRuntime({
-      secureStorage: new InMemorySecureStorage(),
-      store: new InMemoryEventStore(),
-      hash: identityHash,
-      autoLockMs: 60_000,
-      publish: async event => {
-        published.push(event.id);
-        return {accepted: false, message: PUBLISH_TIMEOUT_MESSAGE};
-      },
-    });
-    await runtime.init();
-    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
-    await runtime.submitPin('1234');
+    // know if the relay got it, so it must stay retryable — NEVER terminal like a genuine OK-rejection.
+    // It now self-drives the same bounded local backoff ladder every other ambiguous/offline write
+    // gets (finding #dms), showing the quiet 'sending' affordance while attempts remain, and only
+    // settles to 'failed' once that ladder is exhausted — at which point a reconnect sweep still
+    // resends it, same as before.
+    jest.useFakeTimers();
+    try {
+      const published: string[] = [];
+      const runtime = new AppRuntime({
+        secureStorage: new InMemorySecureStorage(),
+        store: new InMemoryEventStore(),
+        hash: identityHash,
+        autoLockMs: 60_000,
+        publish: async event => {
+          published.push(event.id);
+          return {accepted: false, message: PUBLISH_TIMEOUT_MESSAGE};
+        },
+      });
+      await runtime.init();
+      await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+      await runtime.submitPin('1234');
 
-    await runtime.post('timed out post', []);
-    await flush();
+      await runtime.post('timed out post', []);
+      const item = runtime.getSnapshot().feed.items.find(i => i.content === 'timed out post');
+      // The FIRST ambiguous timeout self-schedules a local resend rather than going straight to
+      // 'failed' — the quiet '·' affordance, not a hard '✕', while retries remain.
+      expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('sending');
+      expect(runtime.getSnapshot().sendReasons.has(item!.id)).toBe(false); // no rejection reason
+      expect(published.filter(id => id === item!.id).length).toBe(1);
 
-    const snap = runtime.getSnapshot();
-    const item = snap.feed.items.find(i => i.content === 'timed out post');
-    expect(snap.sendStatus.get(item!.id)).toBe('failed'); // ambiguous, not 'rejected'
-    expect(snap.sendReasons.has(item!.id)).toBe(false); // no rejection reason for a timeout
+      // Walk the whole local backoff ladder (4/8/16/32s) — every attempt is still ambiguous.
+      await jest.advanceTimersByTimeAsync(4_000);
+      await jest.advanceTimersByTimeAsync(8_000);
+      await jest.advanceTimersByTimeAsync(16_000);
+      await jest.advanceTimersByTimeAsync(32_000);
+      expect(published.filter(id => id === item!.id).length).toBe(5); // original + 4 local resends
+      // Ladder exhausted — settles to 'failed' (still retryable, not 'rejected').
+      expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('failed');
+      expect(runtime.getSnapshot().sendReasons.has(item!.id)).toBe(false);
 
-    const before = published.filter(id => id === item!.id).length;
-    await runtime.resendUnsent();
-    await flush();
-    expect(published.filter(id => id === item!.id).length).toBe(before + 1); // auto-resent
+      // A reconnect sweep still resends it — an ambiguous miss is never permanent like a rejection.
+      const before = published.filter(id => id === item!.id).length;
+      await runtime.resendUnsent();
+      await jest.advanceTimersByTimeAsync(0);
+      expect(published.filter(id => id === item!.id).length).toBe(before + 1); // auto-resent
 
-    runtime.dispose();
+      runtime.dispose();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('keeps a post composed while the relay is offline QUEUED (not failed), then delivers on reconnect', async () => {
