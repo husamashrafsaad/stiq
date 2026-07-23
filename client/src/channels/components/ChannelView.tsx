@@ -40,6 +40,7 @@ import type {DraftStoreApi, DraftLocation} from '../../feed/drafts';
 import {useInProgressDraft} from '../../feed/useInProgressDraft';
 import type {PostInteractions} from '../interactions';
 import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
+import {EmptyState} from '../../ui/EmptyState';
 import {tallyEmojiReactions, type EmojiTally} from '../reactions';
 import {
   ensureSavedEmbedsLoaded,
@@ -639,9 +640,11 @@ export function ChannelView({
         historyPending ? (
           <View style={s.empty} />
         ) : (
-        <View style={s.empty}>
-          <Text style={s.emptyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No broadcasts yet.</Text>
-        </View>
+          <EmptyState
+            icon="💬"
+            title="No broadcasts yet"
+            subtitle="New posts to this channel will show up here."
+          />
         )
       ) : (
         <View style={s.feedWrap}>
@@ -851,7 +854,6 @@ const s = StyleSheet.create({
   feedWrap: {flex: 1},
   list: {paddingBottom: space.lg},
   empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
-  emptyText: {color: colors.textSecondary, fontSize: typeScale.label},
   // ── bottom sheets (⋯ action sheet + saved picker): two cards over a scrim, 16px radius ──
   sheetBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.55)'},
   sheetWrap: {position: 'absolute', left: 10, right: 10, bottom: 14},

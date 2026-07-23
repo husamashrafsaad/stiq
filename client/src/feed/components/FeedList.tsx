@@ -2,7 +2,7 @@
  * FeedList — the main community feed (PLAN.md §2 / Step 12). Renders feed items as cards.
  */
 import React, {forwardRef, useCallback, useMemo, useRef} from 'react';
-import {FlatList, RefreshControl, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
+import {FlatList, RefreshControl, StyleSheet, View, type NativeScrollEvent, type NativeSyntheticEvent} from 'react-native';
 import {colors} from '../../ui/theme';
 import {BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {isOnline, type ConnectionState} from '../../connection';
@@ -10,6 +10,7 @@ import type {FeedItem} from '../feed';
 import type {VoteDirection} from '../voting';
 import type {SendStatus} from '../../nostr/outbox';
 import {DEFAULT_LABELS, type LabelConfig, type PostLabel} from '../labels';
+import {EmptyState} from '../../ui/EmptyState';
 import {PostCard} from './PostCard';
 
 /**
@@ -262,9 +263,11 @@ export const FeedList = forwardRef<FlatList<FeedItem>, FeedListProps>(function F
       ListEmptyComponent={
         connection !== undefined && !isOnline(connection)
           ? <FeedSkeleton />
-          : <View style={styles.empty}>
-              <Text style={styles.emptyText}>Your community is quiet right now.</Text>
-            </View>
+          : <EmptyState
+              icon="💬"
+              title="Your community is quiet right now"
+              subtitle="Be the first to share an idea — start with the box above."
+            />
       }
       renderItem={renderItem}
       // Centring the just-read post on Back can target an index not yet measured (no
@@ -286,8 +289,6 @@ const styles = StyleSheet.create({
   // Cards carry their own side inset + top gap; the tail reserves room for the floating bottom nav
   // dock so the last card scrolls clear of it (was a plain 28px edge before the dock existed).
   content: {paddingBottom: BOTTOM_DOCK_CLEARANCE},
-  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24},
-  emptyText: {color: '#8a8a8a', fontSize: 14, fontWeight: '400'},
   // Static loading silhouettes (see FeedSkeleton) — dimmed neutral blocks, no animation.
   skeleton: {paddingTop: 8},
   skelCard: {

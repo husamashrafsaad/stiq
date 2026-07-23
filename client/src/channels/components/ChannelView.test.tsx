@@ -343,7 +343,7 @@ describe('stale-first empty state (Phase 5)', () => {
         <ChannelView channel={channel} messages={[]} historyPending isOwner={false} onBroadcast={() => undefined} />,
       );
     });
-    expect(allText(tree!)).not.toContain('No broadcasts yet.');
+    expect(allText(tree!)).not.toContain('No broadcasts yet');
   });
 
   it('shows the genuine empty state once history has settled (and by default, prop omitted)', () => {
@@ -353,7 +353,7 @@ describe('stale-first empty state (Phase 5)', () => {
         <ChannelView channel={channel} messages={[]} historyPending={false} isOwner={false} onBroadcast={() => undefined} />,
       );
     });
-    expect(allText(tree!)).toContain('No broadcasts yet.');
+    expect(allText(tree!)).toContain('No broadcasts yet');
 
     let tree2: renderer.ReactTestRenderer | undefined;
     act(() => {
@@ -361,7 +361,7 @@ describe('stale-first empty state (Phase 5)', () => {
         <ChannelView channel={channel} messages={[]} isOwner={false} onBroadcast={() => undefined} />,
       );
     });
-    expect(allText(tree2!)).toContain('No broadcasts yet.');
+    expect(allText(tree2!)).toContain('No broadcasts yet');
   });
 
   it('historyPending never hides REAL messages — the stale-first rule only gates the empty claim', () => {
@@ -373,6 +373,6 @@ describe('stale-first empty state (Phase 5)', () => {
     });
     const text = allText(tree!);
     expect(text).toContain('first broadcast');
-    expect(text).not.toContain('No broadcasts yet.');
+    expect(text).not.toContain('No broadcasts yet');
   });
 });

@@ -9,6 +9,7 @@ import {useBackDismiss} from '../../ui/back';
 import type {Conversation} from '../conversations';
 import {colors, space, radius, type as typeScale, weight, DENSE_MAX_FONT_SCALE} from '../../ui/theme';
 import {GradientAvatar} from '../../ui/GradientAvatar';
+import {EmptyState} from '../../ui/EmptyState';
 import type {GradientSpec} from '../../media/gradient';
 import {shortenNpub} from '../../util/npub';
 
@@ -64,9 +65,12 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
       </View>
 
       {conversations.length === 0 ? (
-        <View style={s.empty}>
-          <Text style={s.emptyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No messages yet.</Text>
-        </View>
+        <EmptyState
+          icon="✏️"
+          title="No messages yet"
+          subtitle="Start a private conversation — paste someone's npub to begin."
+          action={onNewConversation ? {label: 'New message', onPress: () => setNewPeerModal(true)} : undefined}
+        />
       ) : (
         <FlatList
           data={conversations}
@@ -144,8 +148,6 @@ const s = StyleSheet.create({
   heading: {fontSize: typeScale.subheading, fontWeight: weight.bold, color: colors.textPrimary},
   newBtn: {backgroundColor: colors.tagBg, borderRadius: radius.pill, paddingHorizontal: space.md, paddingVertical: 6},
   newBtnText: {fontSize: typeScale.label, color: colors.accent, fontWeight: weight.semibold},
-  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
-  emptyText: {color: colors.textSecondary, fontSize: 14},
   row: {
     flexDirection: 'row',
     alignItems: 'center',

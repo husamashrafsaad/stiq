@@ -42,7 +42,10 @@ export const darkColors = {
 
   textPrimary: '#f5f5f7',
   textSecondary: '#98989e',
-  textMuted: '#6c6c70',
+  // Muted meta (timestamps, npubs, tag separators, captions). Raised from #6c6c70 — which measured
+  // only ~3.6:1 on bg #111111, below WCAG AA (4.5:1) — to #7c7c82 (~4.6:1) so the ~360 small-size
+  // meta labels that use it are legible, while staying clearly dimmer than textSecondary (#98989e).
+  textMuted: '#7c7c82',
 
   link: '#9ec6ff',
   tagBg: '#203149',

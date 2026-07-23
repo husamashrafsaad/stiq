@@ -449,7 +449,7 @@ describe('tone="onAccent" repaints the block chrome for an accent surface', () =
 
   // The feed inks that must never SURVIVE onto an accent fill: textPrimary, textSecondary,
   // textMuted, and the surface/border greys used for card fills and rules.
-  const FEED_INKS = ['#f5f5f7', '#98989e', '#6c6c70', '#3a3a3c', '#2c2c2e', '#161618'];
+  const FEED_INKS = ['#f5f5f7', '#98989e', '#7c7c82', '#3a3a3c', '#2c2c2e', '#161618'];
 
   /**
    * Every colour this body actually PAINTS with. A tone override is applied as `[base, override]`,

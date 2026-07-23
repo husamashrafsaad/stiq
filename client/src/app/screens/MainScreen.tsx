@@ -56,6 +56,8 @@ import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
+import {EmptyState} from '../../ui/EmptyState';
+import {ProgressBar} from '../../ui/ProgressBar';
 import {TabRailTouchContext, useTabSwipe} from '../../ui/useTabSwipe';
 import {dockDefaultTab, setDockDefaultTab} from '../dockPrefs';
 import {feedSortPref, setFeedSortPref} from '../feedSortPrefs';
@@ -2950,6 +2952,9 @@ export function MainScreen({
           style={[styles.banner, styles.bannerOff]}
           onPress={() => setSettingsOpen(true)}>
           <Text style={styles.bannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
+          {/* Determinate Tor-bootstrap line under the label: forward motion during the 30–90s cold
+              connect. Renders null once the percent clears on a dead circuit, so it never looks hung. */}
+          <ProgressBar percent={torBootstrap?.percent} style={styles.bannerProgress} />
         </Press>
       )}
       {/* Primary Current/Spaces/Updates navigation now lives in the floating <BottomDock> (rendered near the
@@ -3762,6 +3767,8 @@ export function MainScreen({
               if (conv) void markSeen(dmSeenId(peer), conv.lastAt).then(adv => { if (adv) setReadVersion(v => v + 1); });
               setOpenPeer(peer);
             }}
+            onNewChannel={() => setShowCreateChannel(true)}
+            onNewDm={() => setShowNewMessage(true)}
             onGetProfile={onGetProfile}
             onScroll={e => { channelsScrollYRef.current = e.nativeEvent.contentOffset.y; }}
             restoreOffset={channelsScrollYRef.current}
@@ -4408,6 +4415,8 @@ const ChannelList = React.memo(function ChannelList({
   onOpenChannel,
   onOpenGroup,
   onOpenDm,
+  onNewChannel,
+  onNewDm,
   onGetProfile,
   onScroll,
   restoreOffset,
@@ -4430,6 +4439,9 @@ const ChannelList = React.memo(function ChannelList({
   onOpenChannel: (id: string) => void;
   onOpenGroup: (id: string) => void;
   onOpenDm: (peer: string) => void;
+  /** Empty-state primary actions — open the create-channel / new-message flows. */
+  onNewChannel?: () => void;
+  onNewDm?: () => void;
   onGetProfile?: (pubkey: string) => {name?: string; gradient?: GradientSpec | null} | null;
   onScroll?: (e: NativeSyntheticEvent<NativeScrollEvent>) => void;
   /** Tab-switch scroll restore (FIX 2): offset (px) to jump back to, ONCE, the first time this
@@ -4619,12 +4631,20 @@ const ChannelList = React.memo(function ChannelList({
   }, [restoreOffset]);
 
   if (items.length === 0) {
-    return (
-      <View style={styles.empty}>
-        <Text style={styles.emptyText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-          {filter === 'dms' ? 'No direct messages yet.' : 'No channels yet. Tap + New to create one.'}
-        </Text>
-      </View>
+    return filter === 'dms' ? (
+      <EmptyState
+        icon="✏️"
+        title="No direct messages yet"
+        subtitle="Reach someone privately from their profile, or start a new message."
+        action={onNewDm ? {label: 'New message', onPress: onNewDm} : undefined}
+      />
+    ) : (
+      <EmptyState
+        icon="🌐"
+        title="No channels yet"
+        subtitle="Channels are spaces your community can follow. Create the first one."
+        action={onNewChannel ? {label: '+ New channel', onPress: onNewChannel} : undefined}
+      />
     );
   }
 
@@ -4772,6 +4792,9 @@ const styles = StyleSheet.create({
   banner: {paddingVertical: 4, alignItems: 'center'},
   bannerOff: {backgroundColor: colors.dangerBg},
   bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf', fontWeight: '400'},
+  // Determinate Tor line under the label — a slim rounded pill, inset from the edges and centred by
+  // the banner's own alignItems, so it reads as a progress meter rather than a raw edge rule.
+  bannerProgress: {marginTop: 5, width: '72%', borderRadius: 999},
   dmOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 15},
 
   // Log full-post modal (Overlay B) — fills the window; LogPostView's absolute fill sits inside.
@@ -5068,8 +5091,6 @@ const styles = StyleSheet.create({
   channelFilterTextActive: {color: colors.onAccent},
   // Tail so the channel list's last row clears the floating bottom nav dock.
   channelListContent: {paddingBottom: BOTTOM_DOCK_CLEARANCE},
-  empty: {flex: 1, alignItems: 'center', justifyContent: 'center', padding: space.xl},
-  emptyText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
 
   // Profile overlay
   profileOverlay: {

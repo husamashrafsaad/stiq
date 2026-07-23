@@ -12,6 +12,7 @@
  */
 import React, {useCallback, useRef, useState, useEffect} from 'react';
 import {Modal, StyleSheet, Text, View} from 'react-native';
+import Animated, {Easing, useAnimatedStyle, useSharedValue, withSequence, withSpring, withTiming} from 'react-native-reanimated';
 import {Press} from '../../ui/Press';
 import Clipboard from '@react-native-clipboard/clipboard';
 import type {FeedItem} from '../feed';
@@ -96,6 +97,70 @@ export interface PostCardProps {
    *  the relay advertises content encryption AND the organizer seals posts, so this never renders
    *  today. Tapping the members-only placeholder invokes it. */
   onUnlockContent?: () => void;
+}
+
+/**
+ * VotePill — the ✦ spark + score, with a cast micro-interaction.
+ *
+ * Voting is the app's signature act, so casting one earns a moment: the spark pops (a quick
+ * over-scale that springs back) while a second ✦ blooms outward and fades behind it. Retracting is
+ * quiet — the colour just drops back to muted. Everything runs on the reanimated UI thread, so it
+ * stays smooth under the feed's frequent re-renders. (Reduced-motion suppression is deferred to the
+ * app-wide reduce-motion pass.)
+ */
+function VotePill({
+  voted,
+  scoreText,
+  onVote,
+}: {
+  voted: boolean;
+  scoreText: string;
+  onVote?: (direction: VoteDirection) => void;
+}): React.JSX.Element {
+  const pop = useSharedValue(1);
+  const spark = useSharedValue(0);
+  const prevVoted = useRef(voted);
+
+  useEffect(() => {
+    // Fire the flourish only on a fresh up-cast (false → true), never on retract or a re-render that
+    // merely re-supplies the same `voted`.
+    if (voted && !prevVoted.current) {
+      pop.value = withSequence(
+        withTiming(1.35, {duration: 110, easing: Easing.out(Easing.quad)}),
+        withSpring(1, {damping: 9, stiffness: 260, mass: 0.5}),
+      );
+      spark.value = withSequence(
+        withTiming(1, {duration: 10}),
+        withTiming(0, {duration: 300, easing: Easing.out(Easing.quad)}),
+      );
+    }
+    prevVoted.current = voted;
+  }, [voted, pop, spark]);
+
+  const glyphStyle = useAnimatedStyle(() => ({transform: [{scale: pop.value}]}));
+  // At rest spark=0 → opacity 0, so the bloom is invisible until a cast drives it 0→1→0.
+  const sparkStyle = useAnimatedStyle(() => ({
+    opacity: spark.value,
+    transform: [{scale: 1 + (1 - spark.value) * 0.9}],
+  }));
+
+  return (
+    <Press style={s.votePill} onPress={() => onVote?.('up')} accessibilityLabel="upvote">
+      <View style={s.voteGlyphWrap}>
+        {/* Decorative bloom — a plain Text inside the Press never intercepts the tap, so it needs no
+            pointerEvents (which reanimated's Animated.Text doesn't type anyway). */}
+        <Animated.Text
+          style={[s.vglyph, s.vOn, s.vSpark, sparkStyle]}
+          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+          ✦
+        </Animated.Text>
+        <Animated.Text style={[s.vglyph, voted && s.vOn, glyphStyle]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+          ✦
+        </Animated.Text>
+      </View>
+      <Text style={[s.vsc, voted && s.vOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{scoreText}</Text>
+    </Press>
+  );
 }
 
 export const PostCard = React.memo(function PostCard({
@@ -219,15 +284,7 @@ export const PostCard = React.memo(function PostCard({
   }, [item, cwRevealed, onLookupEvent, onOpenNostrPost]);
 
   // ── Shared footer pieces ──
-  const votePill = (
-    <Press
-      style={s.votePill}
-      onPress={() => onVote?.('up')}
-      accessibilityLabel="upvote">
-      <Text style={[s.vglyph, voted && s.vOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>✦</Text>
-      <Text style={[s.vsc, voted && s.vOn]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{scoreText}</Text>
-    </Press>
-  );
+  const votePill = <VotePill voted={voted} scoreText={scoreText} onVote={onVote} />;
   const moreBtn = (
     <Press style={s.more} onPress={() => setMenuOpen(true)} accessibilityLabel="more">
       <Text style={s.moreDots} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{copied ? '✓' : '⋯'}</Text>
@@ -473,6 +530,10 @@ const s = StyleSheet.create({
   vglyph: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', includeFontPadding: false},
   vsc: {fontSize: 13, lineHeight: 16, color: colors.textSecondary, fontWeight: '600', fontVariant: ['tabular-nums'], includeFontPadding: false},
   vOn: {color: colors.accent},
+  // Positioning context for the cast-spark: sized to the main glyph so the absolute bloom overlays it.
+  voteGlyphWrap: {alignItems: 'center', justifyContent: 'center'},
+  // The blooming ✦ laid exactly over the main glyph (identical vglyph box → exact overlay).
+  vSpark: {position: 'absolute', left: 0, top: 0},
   replies: {fontSize: 13.5, lineHeight: 16, fontWeight: '600', color: colors.textPrimary, includeFontPadding: false},
   when: {fontSize: 12, color: colors.textMuted, flexShrink: 0, fontWeight: '400'},
   more: {paddingHorizontal: 5, paddingVertical: 2},
