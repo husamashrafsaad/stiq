@@ -545,6 +545,9 @@ export interface MainScreenProps {
     note?: string;
     invited: boolean;
   }[];
+  /** Outcome of the most recent approve/deny publish for a pending pubkey — see
+   *  AppRuntime.getRosterActionStatus's doc. */
+  onGetRosterActionStatus?: (groupId: string, pubkey: string) => {status?: SendStatus; reason?: string} | undefined;
   /** Send accept-first invites (DM frame + shared invited-set doc) — never a direct add. */
   onInvitePeople?: (groupId: string, pubkeys: string[]) => void;
   /** Revoke an outstanding invite (any admin may revoke any inviter's). */
@@ -806,6 +809,7 @@ export function MainScreen({
   onPreviewSpace,
   onGetSpacePreview,
   onGetJoinRequestQueue,
+  onGetRosterActionStatus,
   onInvitePeople,
   onRevokeInvite,
   onGetInvited,
@@ -3818,6 +3822,7 @@ export function MainScreen({
           onKick={pubkey => onKickGroupMember?.(openGroupId, pubkey)}
           onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
           joinQueue={onGetJoinRequestQueue?.(openGroupId)}
+          onGetRosterActionStatus={onGetRosterActionStatus ? pk => onGetRosterActionStatus(openGroupId, pk) : undefined}
           invited={onGetInvited?.(openGroupId)}
           onInvitePeople={onInvitePeople ? pks => onInvitePeople(openGroupId, pks) : undefined}
           onRevokeInvite={onRevokeInvite ? pk => onRevokeInvite(openGroupId, pk) : undefined}

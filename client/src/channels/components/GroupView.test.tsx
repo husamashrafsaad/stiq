@@ -349,7 +349,11 @@ it('declining shows the quiet-resolution card and never a rejection word', () =>
   expect(allText(tree)).toContain('never shown a rejection');
 });
 
-it('an invited accept never renders in the visible queue (it lives on the invited strip)', () => {
+// M32 field fix (Olene's incident): an invited+pending requester used to be unconditionally dropped
+// from the review queue on the assumption the background auto-approve sweep always catches it — it
+// doesn't always (see AppRuntime.sweepInvitedAfterKeys's doc), so it must render as its own row with
+// a WORKING manual Approve, never silently vanish.
+it('an invited+pending requester renders as a distinct row with a working manual Approve (never silently hidden)', () => {
   const props = {
     ...base(),
     closed: true,
@@ -360,9 +364,84 @@ it('an invited accept never renders in the visible queue (it lives on the invite
   };
   const tree = render(props);
   openManage(tree);
-  expect(tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`)).toHaveLength(0);
+  // Still absent from "No pending requests." — the requester IS visible.
+  expect(allText(tree)).not.toContain('No pending requests.');
+  expect(allText(tree)).toContain('Invited · waiting to be let in');
+  // The invited MEMBERS strip (a different section) still shows its own INVITED tag/caption.
   expect(allText(tree)).toContain('INVITED');
   expect(allText(tree)).toContain('Waiting for them to accept');
+  // And the row's Approve action actually works.
+  const approveBtn = tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`);
+  expect(approveBtn.length).toBeGreaterThan(0);
+  act(() => { approveBtn[0]!.props.onPress(); });
+  expect(props.onApprove).toHaveBeenCalledWith(CAROL);
+});
+
+it('an invited+pending requester can also be declined from the review queue', () => {
+  const props = {
+    ...base(),
+    closed: true,
+    pending: [CAROL],
+    joinQueue: [{pubkey: CAROL, invited: true}],
+    invited: [{p: CAROL, by: ME, at: 1}],
+    onInvitePeople: jest.fn(),
+  };
+  const tree = render(props);
+  openManage(tree);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === `deny-${CAROL}`)[0]!.props.onPress();
+  });
+  expect(props.onDeny).toHaveBeenCalledWith(CAROL);
+});
+
+// Incidental (in scope): a silently-bounced approve would recreate this whole incident invisibly.
+it('a rejected approve un-freezes the resolved card back into a live, retryable row', () => {
+  const onGetRosterActionStatus = jest.fn().mockReturnValue(undefined);
+  const props = {
+    ...base(),
+    closed: true,
+    pending: [CAROL],
+    joinQueue: [{pubkey: CAROL, at: 1234, invited: false}],
+    onGetRosterActionStatus,
+  };
+  const tree = render(props);
+  openManage(tree);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`)[0]!.props.onPress();
+  });
+  // Optimistic: shows resolved immediately, no bounce signal yet.
+  expect(allText(tree)).toContain('Approved — added to members');
+  expect(tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`)).toHaveLength(0);
+
+  // The relay terminally rejected the publish (AppRuntime.getRosterActionStatus now reports it).
+  onGetRosterActionStatus.mockReturnValue({status: 'rejected', reason: 'blocked: not an admin'});
+  act(() => { tree.update(<GroupView {...props} />); });
+
+  // The false "✓ Approved" is gone; the row is back, live and actionable, with a visible hint.
+  expect(allText(tree)).not.toContain('Approved — added to members');
+  expect(allText(tree)).toContain("Didn't go through last time");
+  const approveAgain = tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`);
+  expect(approveAgain.length).toBeGreaterThan(0);
+  act(() => { approveAgain[0]!.props.onPress(); });
+  expect(props.onApprove).toHaveBeenCalledTimes(2);
+});
+
+it('a non-terminal (failed/retrying) approve keeps showing resolved, no false bounce', () => {
+  const onGetRosterActionStatus = jest.fn().mockReturnValue({status: 'failed'});
+  const props = {
+    ...base(),
+    closed: true,
+    pending: [CAROL],
+    joinQueue: [{pubkey: CAROL, invited: false}],
+    onGetRosterActionStatus,
+  };
+  const tree = render(props);
+  openManage(tree);
+  act(() => {
+    tree.root.findAll(n => n.props.accessibilityLabel === `approve-${CAROL}`)[0]!.props.onPress();
+  });
+  expect(allText(tree)).toContain('Approved — added to members');
+  expect(allText(tree)).not.toContain("Didn't go through last time");
 });
 
 it('the invited strip revoke ✕ calls onRevokeInvite', () => {
