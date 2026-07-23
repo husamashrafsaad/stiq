@@ -16,13 +16,17 @@
  * - `bare`: no feedback. Escape hatch for call sites that draw their own pressed state a
  *   different way — must be justified at the call site.
  *
- * Press-in delay (2026-07-23): inside a scroll/swipe region a parent sets PressDelayContext, and
- * Press then holds the pressed feedback for a beat (SCROLL_PRESS_DELAY_MS) so a starting scroll or
- * tab-swipe cancels the highlight before it ever shows — exactly how a native scroll view suppresses
- * the highlight while you scroll (delaysContentTouches). RN's own `unstable_pressDelay` does the
- * cancelling: if the touch is terminated (the tab-swipe claims it) or moves off before the delay
- * elapses, onPressIn never fires. Outside such a region the context is 0, so standalone buttons
- * (the dock, dialog CTAs) stay instant. A caller's explicit `unstable_pressDelay` always wins.
+ * Press-in delay (2026-07-23, retuned): inside a scroll/swipe region a parent sets PressDelayContext,
+ * and Press holds the pressed feedback for a SHORT beat (SCROLL_PRESS_DELAY_MS) so a starting scroll or
+ * tab-swipe cancels the highlight before it shows — like a native scroll view suppressing the highlight
+ * while you scroll (delaysContentTouches). RN's own `unstable_pressDelay` does the cancelling: if the
+ * touch is terminated (the tab-swipe claims it) or moves off before the delay elapses, onPressIn never
+ * fires. The delay is a knife-edge: too long and a *tap* feels dead, because RN only fires onPressIn at
+ * RELEASE for a sub-delay tap (so the button reacts after your finger has already lifted) and onPressIn
+ * not at all until the delay elapses on a press-and-hold. So this is tuned SNAPPY — just long enough to
+ * swallow the first ~40ms of a real drag, short enough that a tap still feels immediate. Outside such a
+ * region the context is 0, so standalone buttons (the dock, dialog CTAs) stay instant. A caller's
+ * explicit `unstable_pressDelay` always wins.
  *
  * Defaults baked in so migration is subtraction, not addition:
  * - `hitSlop` 8 on `button` unless the caller passes one (most small targets in the audit
@@ -65,10 +69,14 @@ const DISABLED_OPACITY = 0.45;
 const RELEASE_SPRING = {damping: 14, stiffness: 220, mass: 0.6} as const;
 
 /** How long a scroll/swipe region asks its descendant Press-es to hold the pressed feedback, so a
- *  drag that turns into a scroll or a tab-swipe cancels the highlight before it shows. ~130ms is the
- *  long-standing native figure (iOS delaysContentTouches ≈ 0.15s); short enough to be invisible on a
- *  deliberate press, long enough to cover the window before the tab-swipe claims a horizontal drag. */
-export const SCROLL_PRESS_DELAY_MS = 130;
+ *  drag that turns into a scroll or a tab-swipe cancels the highlight before it shows. Deliberately
+ *  SNAPPY: a real drag crosses the tab-swipe's 12px claim (or the native scroll slop) within a few
+ *  tens of ms, so ~40ms is enough to swallow the flash on all but the slowest crawl of a drag, while
+ *  keeping a genuine tap feeling immediate. The old native-scroll figure (~130ms, iOS
+ *  delaysContentTouches ≈ 0.15s) was too long here — it made every button in the tabs feel dead,
+ *  because RN fires onPressIn only at RELEASE for a sub-delay tap and not until the delay elapses on a
+ *  hold. If a slow drag ever flashes the thing under the thumb, nudge this up a little. */
+export const SCROLL_PRESS_DELAY_MS = 40;
 
 /** Press-in delay for descendant Press-es. 0 (the default, outside any provider) = instant, for
  *  standalone buttons that have no competing scroll/swipe. A scroll/swipe region provides
