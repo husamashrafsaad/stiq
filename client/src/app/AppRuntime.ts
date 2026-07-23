@@ -516,7 +516,7 @@ import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '.
 import {buildProfile, type Profile, type ProfileIdea} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
-import {PUBLISH_TIMEOUT_MESSAGE, classifyRejection} from '../nostr/RelayClient';
+import {PUBLISH_TIMEOUT_MESSAGE, classifyRejection, FETCH_TIMEOUT_MS} from '../nostr/RelayClient';
 import {loadPinEnabled, savePinEnabled} from '../lock/pinPrefs';
 import {
   notifyDm,
@@ -6867,6 +6867,14 @@ export class AppRuntime {
    * `{kind, author, '#d'}` coordinate. De-duped per coordinate so re-rendering an unresolved
    * embed doesn't re-issue the query; the article streams into the store and the next snapshot
    * re-render resolves it.
+   *
+   * Un-blacklist on failure: `deps.fetchByFilter` is fire-and-forget (no success/failure callback),
+   * so `requestedNaddrs` would otherwise dedupe this coordinate FOREVER the instant one attempt
+   * fails/times out — the same defect RelayClient.fetchByFilter's own cleanup fixes one layer down,
+   * mirrored here since this dedupe is a separate Set above it. Give the relay's own REQ window to
+   * resolve it (RelayClient self-closes the underlying fetch at FETCH_TIMEOUT_MS) and drop the key
+   * if the coordinate still isn't cached, so the next getEvent() render (or an explicit retry)
+   * re-issues the fetch instead of it staying permanently unresolved for the rest of the session.
    */
   private fetchNaddr(ref: string): void {
     let decoded;
@@ -6881,6 +6889,13 @@ export class AppRuntime {
     if (this.requestedNaddrs.has(key)) return;
     this.requestedNaddrs.add(key);
     this.deps.fetchByFilter?.([{kinds: [kind], authors: [pubkey], '#d': [identifier]}]);
+    const timer = setTimeout(() => {
+      const resolved = this.deps.store
+        .query({kinds: [kind], authors: [pubkey]})
+        .some(e => e.tags.some(t => t[0] === 'd' && t[1] === identifier));
+      if (!resolved) this.requestedNaddrs.delete(key);
+    }, FETCH_TIMEOUT_MS);
+    (timer as unknown as {unref?: () => void}).unref?.();
   }
 
   /** Aggregate reaction score + the viewer's own vote for any event (used by comment likes). */
