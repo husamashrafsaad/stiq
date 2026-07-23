@@ -10,25 +10,38 @@ npm run verify-deps        # MUST print "✓ … resolves the blind-RSA sub-path
 ```
 
 If it fails, the node_modules tree has drifted — **fix it before building** (see the trap below).
-Then build the debug APK (Metro-less; the JS bundle is embedded because `bundleInDebug=true`):
+
+**Field/distribution builds are `assembleRelease`** (since 2026-07-23 — smoke-tested on device:
+launch, Tor connect, relay traffic, interactive UI). Debug-variant APKs carry
+`android:debuggable=true`, which forces ART into debug mode and slows the ENTIRE native layer
+(SQLCipher, Tor service, the RN bridge, rendering) on every phone that installs one — this was a
+root cause of the fleet-wide "glitchy and heavy" reports on non-flagship devices. Release is R8-
+minified + `shrinkResources` (64 MB vs 95 MB arm64) and is deliberately signed with the SAME debug
+keystore (see `build.gradle`), so it installs cleanly over any previously distributed APK.
 
 ```sh
 cd client/android
 # JAVA_HOME must point at a JDK 17 (Android Studio's JBR works):
 #   export JAVA_HOME="/c/Program Files/Android/Android Studio/jbr"   (git-bash)
-#   $env:JAVA_HOME="C:\Program Files\Android\Android Studio\jbr"     (PowerShell)
-./gradlew assembleDebug          # or gradlew.bat on Windows
+#   $env:JAVA_HOME="C:\Users\...paths with spaces...\jbr" → use PowerShell on Windows; running
+#   gradlew.bat via git-bash's `cmd //c` mangles paths (MSYS) and fails with "not recognized".
+./gradlew assembleRelease        # FIELD build. assembleDebug = Metro-less dev/test build only.
 ```
 
-**APK outputs (per-ABI splits are enabled — see below):** the build now emits, under
-`client/android/app/build/outputs/apk/debug/`:
-- `app-arm64-v8a-debug.apk`   ← **install this on any modern phone** (a fraction of the old size)
-- `app-armeabi-v7a-debug.apk` ← only for old 32-bit ARM devices
-- `app-universal-debug.apk`   ← all ABIs in one (the old `app-debug.apk`); for CI / unknown targets
+**Bump `versionCode` AND `versionName` (app/build.gradle) on every fleet-distributed build** —
+versionCode gates upgrades and the in-app update repo; versionName is the only version a user can
+read back from App info. Every pre-2026-07-23 APK said 1.0/1, which is how the fleet silently
+drifted onto stale builds.
+
+**APK outputs (per-ABI splits are enabled — see below):** under
+`client/android/app/build/outputs/apk/release/` (same names with `-debug` under `.../debug/`):
+- `app-arm64-v8a-release.apk`   ← **distribute this to any modern phone**
+- `app-armeabi-v7a-release.apk` ← only for old 32-bit ARM devices
+- `app-universal-release.apk`   ← all ABIs in one; for CI / unknown targets
 
 ```sh
 # Install the slim arm64 APK on a physical phone (use -d if plain -r errors, per the handoffs):
-adb install -r app/build/outputs/apk/debug/app-arm64-v8a-debug.apk
+adb install -r app/build/outputs/apk/release/app-arm64-v8a-release.apk
 ```
 
 Key gradle flags in `gradle.properties`: `bundleInDebug=true`, `hermesEnabled=true`,
@@ -38,9 +51,11 @@ emulator dev overrides per-build: `./gradlew assembleDebug -PreactNativeArchitec
 splits (`app/build.gradle → splits.abi`) then emit one slim APK per ABI so a device ships only its own
 `.so`. SDK path is in `android/local.properties`.
 
-For a real distribution build, produce a minified **release** (`assembleRelease`: R8 + `shrinkResources`
-+ non-debuggable in-place native libs) with a real signing key — see `LAUNCH_PERF_AUDIT_2026-07-04.md`
-(P6). The release variant has not yet been smoke-tested; keep `assembleDebug` for field builds until it is.
+R8 keeps for reflection/JNI entry points live in `app/proguard-rules.pro` — a NEW native module,
+worker, or JNI-loaded class may need a keep there or release will crash where debug works (the
+`com.stiq.client.**Module`/`**Package` rules already cover conventionally-named RN modules). Before
+any PUBLIC (Play) distribution, swap the debug-keystore signing for a real upload key — see
+`LAUNCH_PERF_AUDIT_2026-07-04.md` (P6).
 
 ## THE @noble/hashes trap (this WILL silently break onboarding if ignored)
 
