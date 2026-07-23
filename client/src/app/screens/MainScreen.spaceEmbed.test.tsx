@@ -278,6 +278,56 @@ describe('openEmbedTarget — stiq:space: private group token', () => {
     expect(safeStringify(tree)).toContain('Request to join');
   });
 
+  // CONFIRMED root cause (Olene's field incident): the invite DM carries an admin-signed grant, but
+  // it also contains a plain `stiq:space:` embed card in the message body with no grant attached —
+  // tapping THAT card must not silently discard the grant and fall to a bare request-to-join.
+  it('a non-member with an outstanding invite sees "Accept invite", never "Request to join"', () => {
+    const owner = OWNER;
+    const token = encodeSpaceEmbed({kind: 39000, owner, identifier: 'g4', name: 'Invited Room', private: true});
+    const onAcceptSpaceInvite = jest.fn();
+    const onRequestToJoin = jest.fn();
+    const inviter = 'b'.repeat(64);
+
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={emptyFeed}
+          inbox={[]}
+          channels={[]}
+          groups={[]}
+          onGetChannelMessages={() => []}
+          onAcceptSpaceInvite={onAcceptSpaceInvite}
+          onRequestToJoin={onRequestToJoin}
+          spaceInvites={[
+            {groupId: 'g4', name: 'Invited Room', kindWord: 'Group chat', memberCount: 1, inviter, at: 100},
+          ]}
+        />,
+      );
+    });
+
+    const feedList = tree.root.findByType(FeedList);
+    act(() => {
+      (feedList.props.onOpenNostrPost as (id: string) => void)(token);
+    });
+
+    expect(
+      tree.root.findAll(n => typeof n.children?.[0] === 'string' && n.children[0] === 'Request to join'),
+    ).toHaveLength(0);
+    const acceptButton = tree.root.findAll(
+      n => typeof n.children?.[0] === 'string' && n.children[0] === 'Accept invite',
+    )[0]!;
+    let btn: renderer.ReactTestInstance | null = acceptButton;
+    while (btn && typeof btn.props.onPress !== 'function') btn = btn.parent;
+    act(() => {
+      (btn!.props.onPress as () => void)();
+    });
+
+    expect(onAcceptSpaceInvite).toHaveBeenCalledWith('g4');
+    expect(onRequestToJoin).not.toHaveBeenCalled();
+  });
+
   it('the dialog\'s button fires the join path and flips to a Requested confirmation', () => {
     const owner = OWNER;
     const token = encodeSpaceEmbed({kind: 39000, owner, identifier: 'g3', name: 'Locked Room', private: true});
