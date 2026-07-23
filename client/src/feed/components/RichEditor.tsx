@@ -193,12 +193,22 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
   const lastMd = useRef<string>(value);
   // A one-shot callback awaiting the next 'flushed' reply (set by requestMarkdown, on Send/Publish).
   const pendingFlush = useRef<((md: string) => void) | null>(null);
+  // Bumped every time the PAGE reports content ('change' or 'flushed') — see the push-back effect
+  // below. Distinct from `lastMd` (the content itself): this is a monotonic counter used only to
+  // detect whether a newer report has arrived since a given render was committed.
+  const recvGen = useRef(0);
+  // Commands issued before the page has announced 'ready' (WebView still loading, or reloaded after
+  // a crash) — send() queues them here instead of silently dropping them; flushed in order the
+  // instant 'ready' arrives (see below). Without this, a command fired the moment the composer opens
+  // (e.g. an eager "Add link" tap) would postMessage into a bridge nothing is listening to yet.
+  const pendingSends = useRef<Record<string, unknown>[]>([]);
   const [height, setHeight] = useState(minHeight);
 
   const html = useMemo(() => richEditorHtml(mergeTheme(theme)), [theme]);
 
   const send = useCallback((msg: Record<string, unknown>): void => {
     if (!ready.current) {
+      pendingSends.current.push(msg);
       return;
     }
     // postMessage delivers a string to the page's message listener.
@@ -240,13 +250,22 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
           if (autoFocus) {
             webRef.current?.postMessage(JSON.stringify({type: 'focus'}));
           }
+          // Flush anything issued while the page was still loading (see send()) — in the order it
+          // was queued, so a command fired the instant the composer opened still lands.
+          if (pendingSends.current.length) {
+            const queued = pendingSends.current;
+            pendingSends.current = [];
+            for (const m of queued) webRef.current?.postMessage(JSON.stringify(m));
+          }
           break;
         case 'change':
           lastMd.current = msg.md;
+          recvGen.current += 1;
           onChange(msg.md);
           break;
         case 'flushed': {
           lastMd.current = msg.md;
+          recvGen.current += 1;
           onChange(msg.md);
           const cb = pendingFlush.current;
           pendingFlush.current = null;
@@ -287,14 +306,30 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
     [autoFocus, maxHeight, minHeight, onChange, onRequestLink, onRequestBlockSheet, onBlockState, placeholder, pushValue, send, value],
   );
 
+  // Snapshot 'how many times the page has reported new content, as of THIS render' — a plain number
+  // read fresh on every render (unlike `recvGen.current` read live inside the effect below, which
+  // reflects whatever is true at the moment the effect actually RUNS, possibly later).
+  const recvGenAtRender = recvGen.current;
+
   // Push the controlled value in whenever the parent changes it to something the editor isn't
   // already showing (avoids clobbering the user's own edits, which round-trip via lastMd). Runs
   // after commit so we never postMessage during render. The 'ready' handler does the first seed.
+  //
+  // Stale-push race (root cause): the page debounces DOM->markdown serialization and can post a
+  // 'change' message at any time, including in the gap between this render committing and this very
+  // effect actually running (useEffect is scheduled, not synchronous with commit). If a NEWER 'change'
+  // arrives in that gap, `lastMd.current` has already moved past what `value` (captured by this
+  // render's closure) reflects — the naive `value !== lastMd.current` check would then read as "the
+  // parent has something new to push" for the WRONG reason (render lag, not a real external change),
+  // and pushValue would overwrite the page's newer content — and everything the user typed since —
+  // with this render's now-stale value. Comparing the LIVE recvGen (as of when the effect runs)
+  // against the snapshot taken when `value` was rendered catches exactly that gap: if a report landed
+  // since, skip — the page already has content at least as new as anything this render knows about.
   useEffect(() => {
-    if (ready.current && value !== lastMd.current) {
+    if (ready.current && value !== lastMd.current && recvGen.current === recvGenAtRender) {
       pushValue(value);
     }
-  }, [value, pushValue]);
+  }, [value, pushValue, recvGenAtRender]);
 
   useImperativeHandle(
     ref,
@@ -327,15 +362,32 @@ export const RichEditor = forwardRef<RichEditorHandle, RichEditorProps>(function
           return;
         }
         let done = false;
+        let retryTimer: ReturnType<typeof setTimeout> | undefined;
         const finish = (md: string): void => {
           if (done) return;
           done = true;
+          if (retryTimer) clearTimeout(retryTimer);
           cb(md);
         };
         pendingFlush.current = finish;
+        // Ask the page to flush now, then keep re-asking on a bounded retry instead of racing a
+        // single fixed timeout. flushNow() is O(document) (richEditorHtml.ts's domToMarkdown walks +
+        // regexes the whole DOM), so on a slow phone the FIRST request can still genuinely be in
+        // flight past a short window — giving up there published `lastMd.current`, which is missing
+        // whatever was typed in the gap right before Send. flushNow() always answers (even when
+        // unchanged), so re-asking is harmless, never duplicated work the page wasn't already doing.
         send({type: 'flush'});
-        // Safety net: if the page never answers (shouldn't happen), resolve with the last value.
-        setTimeout(() => finish(lastMd.current), 250);
+        let attempt = 0;
+        const RETRY_MS = 300;
+        const MAX_ATTEMPTS = 6; // ~1.8s total bound — generous for a slow phone, still well under user patience
+        const retry = (): void => {
+          if (done) return;
+          attempt += 1;
+          if (attempt >= MAX_ATTEMPTS) { finish(lastMd.current); return; } // last resort, not the default path
+          send({type: 'flush'});
+          retryTimer = setTimeout(retry, RETRY_MS);
+        };
+        retryTimer = setTimeout(retry, RETRY_MS);
       },
     }),
     [send],
