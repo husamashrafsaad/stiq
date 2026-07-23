@@ -359,7 +359,7 @@ describe('New dialect blocks — pullquote / footer / task / details / table', (
         act(() => { tree = renderer.create(<RichText content={content} />); });
         return tree!.root
           .findAll(n => {
-            if (n.type !== 'View') return false;
+            if ((n.type as unknown as string) !== 'View') return false;
             const flat = StyleSheet.flatten(n.props?.style) as Record<string, unknown> | undefined;
             return !!flat && flat.paddingVertical === 9 && flat.paddingHorizontal === 12;
           })
@@ -393,7 +393,7 @@ describe('New dialect blocks — pullquote / footer / task / details / table', (
         let tree: renderer.ReactTestRenderer | undefined;
         act(() => { tree = renderer.create(<RichText content={'| A |\n|---|\n| ' + 'a'.repeat(500) + ' |'} />); });
         const cells = tree!.root.findAll(n => {
-          if (n.type !== 'View') return false;
+          if ((n.type as unknown as string) !== 'View') return false;
           const flat = StyleSheet.flatten(n.props?.style) as Record<string, unknown> | undefined;
           return !!flat && flat.paddingVertical === 9 && flat.paddingHorizontal === 12;
         });
