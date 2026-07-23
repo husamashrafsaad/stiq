@@ -3798,6 +3798,25 @@ export class AppRuntime {
     opts: DrawOptions,
     rebuild: () => Promise<DrawOptions | null>,
   ): Promise<DrawResult> {
+    const res = await this.healedTokenDrawInner(opts, rebuild);
+    // A draw that just completed is live proof the organizer-mailbox pipe works END-TO-END (Tor
+    // circuit up, mailbox answering, response delivered) — exactly the moment a parked auto-unlock
+    // deserves its retry. Field case (2026-07-23, Samsung M31 on a slow circuit): a fresh enroll's
+    // four unlock attempts all timed out racing the proactive wallet draws through one cold Tor
+    // pipe and flipped terminal; the draws then landed minutes later, but with reconnect/
+    // foreground/tap (the only revival triggers) never firing, the sealed backlog stayed gray
+    // bars for the rest of the session. The epoch a read-draw is currently unlocking is in-flight
+    // and skipped by the revive, so this can't re-enter its own unlock.
+    if (res.ok) this.reviveStuckEpochUnlocks('draw success (mailbox pipe proven)');
+    return res;
+  }
+
+  /** The draw + stale-key heal itself — split out so {@link healedTokenDraw} (the only caller) has
+   *  one exit to hang the draw-success unlock revival on. */
+  private async healedTokenDrawInner(
+    opts: DrawOptions,
+    rebuild: () => Promise<DrawOptions | null>,
+  ): Promise<DrawResult> {
     const first = await runTokenDraw(opts);
     if (first.ok || !isStaleKeyDrawFailure(first)) return first;
     log.warn(
@@ -3896,6 +3915,7 @@ export class AppRuntime {
             log.warn('unlock', `epoch ${epoch} refused by organizer: ${res.error} — terminal (unlockUnavailable)`);
             this.markEpochTerminal(epoch, st);
           }
+          this.armEpochUnlockTimer(); // honor the schedule this failure just set (see the method doc)
         })
         .catch(err => {
           st.inFlight = false;
@@ -3909,6 +3929,7 @@ export class AppRuntime {
           } else {
             st.nextAt = Date.now() + 60_000;
           }
+          this.armEpochUnlockTimer();
         });
     }
   }
@@ -4000,6 +4021,42 @@ export class AppRuntime {
 
   /** Serializes every auto-unlock (see noteLockedEpochs) — settled links only, never rejects. */
   private _epochUnlockChain: Promise<void> = Promise.resolve();
+
+  /** The ladder's scheduler (see {@link armEpochUnlockTimer}) — undefined when nothing is scheduled. */
+  private _epochUnlockTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * One timer that honors the ladder's OWN schedule (`st.nextAt`). Without it, a scheduled retry —
+   * the 15-45s transient backoff or the 30-minute terminal backoff — only ever fired if something
+   * ELSE called noteLockedEpochs again (a feed-cache miss) or a reconnect/foreground/tap revival
+   * landed. A session that stays connected and foregrounded on a quiet feed honors NONE of those
+   * (the 2026-07-23 M31 field report: sealed backlog stayed gray bars for a whole session), so
+   * "retries every UNLOCK_FATAL_BACKOFF_MS" was documentation, not behavior. Re-armed after every
+   * attempt settles; cleared on community/account switch (clearSwitchCaches) and dispose().
+   */
+  private armEpochUnlockTimer(): void {
+    if (this._epochUnlockTimer !== undefined) {
+      clearTimeout(this._epochUnlockTimer);
+      this._epochUnlockTimer = undefined;
+    }
+    let soonest = Infinity;
+    for (const st of this._epochUnlock.values()) {
+      if (!st.inFlight && st.nextAt > 0 && st.nextAt < soonest) soonest = st.nextAt;
+    }
+    if (!Number.isFinite(soonest)) return;
+    // Min 1s so a nextAt that's already past (armed late, after a long-settling attempt) can never
+    // hot-loop; each firing either kicks attempts (which re-arm on settle) or re-arms further out.
+    this._epochUnlockTimer = setTimeout(() => {
+      this._epochUnlockTimer = undefined;
+      const now = Date.now();
+      const due: number[] = [];
+      for (const [epoch, st] of this._epochUnlock) {
+        if (!st.inFlight && st.nextAt > 0 && now >= st.nextAt) due.push(epoch);
+      }
+      if (due.length > 0) this.noteLockedEpochs(due);
+      this.armEpochUnlockTimer(); // anything scheduled but not yet due gets the next window
+    }, Math.max(1_000, soonest - Date.now()));
+  }
 
   /**
    * How a still-locked epoch should render: 'pending' (an unlock is in flight / will retry — show a
@@ -4379,6 +4436,10 @@ export class AppRuntime {
     // Auto-unlock bookkeeping is per-(community, account) — epochs are community-scoped and the read
     // budget is per-account — so a switch starts it fresh (a denial there isn't a denial here).
     this._epochUnlock.clear();
+    if (this._epochUnlockTimer !== undefined) {
+      clearTimeout(this._epochUnlockTimer);
+      this._epochUnlockTimer = undefined;
+    }
     clearEpochUnlockDisplay();
     // Keep the active onion-auth reach credential (lever 2) in lock-step with the ACTIVE community
     // too, so the Tor manager reconnects to the members-only onion with the current community's key.
@@ -12518,6 +12579,10 @@ export class AppRuntime {
     if (this._scorePassTimer !== undefined) {
       clearTimeout(this._scorePassTimer);
       this._scorePassTimer = undefined;
+    }
+    if (this._epochUnlockTimer !== undefined) {
+      clearTimeout(this._epochUnlockTimer);
+      this._epochUnlockTimer = undefined;
     }
     // Bump the generation so an in-flight reaction-bucket/item-cache score-pass warm can't flip
     // _feedScored or emit() after this runtime is torn down (mirrors the switch guard above).
