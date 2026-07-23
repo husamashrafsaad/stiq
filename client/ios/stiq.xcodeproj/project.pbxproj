@@ -31,6 +31,8 @@
 		C7890003DC7777995C3F41DD /* StiqTor.m in Sources */ = {isa = PBXBuildFile; fileRef = 1310BAD25EA0769DC45402D6 /* StiqTor.m */; };
 		D6C440BA2863B0C01F837C4B /* StiqSocket.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67474110804A82DBF6D41A0F /* StiqSocket.swift */; };
 		DAB214470DF1C68F1DB0F2BC /* StiqPow.m in Sources */ = {isa = PBXBuildFile; fileRef = F86697D787098CA85A5DA34D /* StiqPow.m */; };
+		F11E5B0100000000000000B1 /* StiqFiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = F11E5F0100000000000000F1 /* StiqFiles.swift */; };
+		F11E5B0100000000000000B2 /* StiqFiles.m in Sources */ = {isa = PBXBuildFile; fileRef = F11E5F0100000000000000F2 /* StiqFiles.m */; };
 		FB3FA25A67FEB5B571B88563 /* StiqTor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 187DC820ED83F7547A769550 /* StiqTor.swift */; };
 		FD7E5055EC9AC25983747AA3 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 13B07FB81A68108700A75B9A /* PrivacyInfo.xcprivacy */; };
 /* End PBXBuildFile section */
@@ -82,6 +84,8 @@
 		E28E1083CA3E516AFC414B42 /* StiqKeystore.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqKeystore.m; path = stiq/StiqKeystore.m; sourceTree = "<group>"; };
 		ED16A03148F28B77AD42CE95 /* StiqImage.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqImage.swift; path = stiq/StiqImage.swift; sourceTree = "<group>"; };
 		ED297162215061F000B7C4FE /* JavaScriptCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = JavaScriptCore.framework; path = System/Library/Frameworks/JavaScriptCore.framework; sourceTree = SDKROOT; };
+		F11E5F0100000000000000F1 /* StiqFiles.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = StiqFiles.swift; path = stiq/StiqFiles.swift; sourceTree = "<group>"; };
+		F11E5F0100000000000000F2 /* StiqFiles.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqFiles.m; path = stiq/StiqFiles.m; sourceTree = "<group>"; };
 		F86697D787098CA85A5DA34D /* StiqPow.m */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.c.objc; name = StiqPow.m; path = stiq/StiqPow.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -140,6 +144,8 @@
 				E28E1083CA3E516AFC414B42 /* StiqKeystore.m */,
 				358DE28547AEB364DC5D70AC /* StiqPow.swift */,
 				F86697D787098CA85A5DA34D /* StiqPow.m */,
+				F11E5F0100000000000000F1 /* StiqFiles.swift */,
+				F11E5F0100000000000000F2 /* StiqFiles.m */,
 				196F160F0201BEA5B6FEA7BA /* stiq-Bridging-Header.h */,
 				E136C504D146EC59C67D9704 /* StiqHttp.swift */,
 				ED16A03148F28B77AD42CE95 /* StiqImage.swift */,
@@ -462,6 +468,8 @@
 				AD40BD017322A77E3D34C661 /* StiqKeystore.m in Sources */,
 				ADD7CC3570B8460AA75C024C /* StiqPow.swift in Sources */,
 				DAB214470DF1C68F1DB0F2BC /* StiqPow.m in Sources */,
+				F11E5B0100000000000000B1 /* StiqFiles.swift in Sources */,
+				F11E5B0100000000000000B2 /* StiqFiles.m in Sources */,
 				ABA8E14CFB5EAA0ED1014A5E /* StiqHttp.swift in Sources */,
 				B8E066839E68A6D465F8385A /* StiqImage.swift in Sources */,
 				231C495D20E0CF67E88758D9 /* StiqWebProxy.swift in Sources */,

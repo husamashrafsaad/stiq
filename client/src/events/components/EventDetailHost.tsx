@@ -9,7 +9,7 @@
  * MainScreen owns `coordinate` (which event is open); everything else is host-internal.
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {Linking, Modal, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Linking, Modal, Platform, ScrollView, StyleSheet, Text, View} from 'react-native';
 import Clipboard from '@react-native-clipboard/clipboard';
 import {Press} from '../../ui/Press';
 import {colors, radius, weight} from '../../ui/theme';
@@ -214,7 +214,12 @@ export function EventDetailHost({
                 onOpenSource: vm.event.externalLink ? () => openSafeLink(vm!.event.externalLink!) : undefined,
                 onOpenMap: () => {
                   const addr = rsvp?.reveal?.exactAddress;
-                  if (addr) void Linking.openURL(`geo:0,0?q=${encodeURIComponent(addr)}`);
+                  if (!addr) return;
+                  const q = encodeURIComponent(addr);
+                  // `geo:` is Android-only — iOS has no handler for it, so route to Apple Maps there.
+                  // Swallow rejection so an unresolvable handler never surfaces as an unhandled rejection.
+                  const url = Platform.OS === 'ios' ? `http://maps.apple.com/?q=${q}` : `geo:0,0?q=${q}`;
+                  void Linking.openURL(url).catch(() => {});
                 },
                 onCopyAddress: () => {
                   const addr = rsvp?.reveal?.exactAddress;

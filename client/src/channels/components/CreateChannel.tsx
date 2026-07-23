@@ -12,7 +12,7 @@
  * Group chat are NIP-29 managed groups — selectable only when the relay supports NIP-29.
  */
 import React, {useState} from 'react';
-import {ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Platform, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import type {ChannelMetadata} from '../channels';
 import {GradientMaker} from '../../ui/GradientMaker';
@@ -145,7 +145,10 @@ export function CreateChannel({onCreate, managedAvailable = false, onBack}: Crea
         </View>
       )}
 
-      <ScrollView contentContainerStyle={s.root} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        contentContainerStyle={s.root}
+        keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}>
         <Text style={s.title}>New channel</Text>
         <Text style={s.subtitle}>
           Anyone can start a channel. Pick how open it should be — its shape tells the community what kind it is.

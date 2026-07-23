@@ -12,7 +12,7 @@
  * the spec'd layout lives here rather than mutating shared code.
  */
 import React, {useState} from 'react';
-import {Alert, Modal, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
+import {Alert, KeyboardAvoidingView, Modal, Platform, SafeAreaView, ScrollView, StyleSheet, Text, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import type {Event} from 'nostr-tools/pure';
 import type {CommentNode} from '../../feed/thread';
@@ -280,6 +280,10 @@ export function ChannelPostView({
     // SafeAreaView (not View): ChannelPostView renders inside MainScreen's post-detail overlay,
     // which is position:absolute top:0 and covers the app's root SafeAreaView — so this screen must
     // re-apply the top inset itself, or the back row flanks the Dynamic Island. Single inset here.
+    <KeyboardAvoidingView
+      style={s.root}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
     <SafeAreaView style={s.root}>
       <View style={s.backRow}>
         <BackButton label={channelName} onPress={onBack} size="sm" style={s.backNav} />
@@ -391,6 +395,7 @@ export function ChannelPostView({
         />
       )}
     </SafeAreaView>
+    </KeyboardAvoidingView>
   );
 }
 

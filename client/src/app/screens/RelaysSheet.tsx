@@ -11,7 +11,7 @@
  * re-read after every mutation) so the parent only has to hand it the runtime handlers.
  */
 import React, {useCallback, useEffect, useState} from 'react';
-import {Modal, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Modal, Platform, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {DENSE_MAX_FONT_SCALE, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
@@ -217,7 +217,10 @@ export function RelaysSheet({
             </Press>
           </View>
 
-          <ScrollView style={s.list} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            style={s.list}
+            showsVerticalScrollIndicator={false}
+            automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}>
             <Text style={[s.intro, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
               Relays carry this community’s posts. You receive from all of them at once. Your organizer
               can publish trusted relays, and you can add your own or close ones you don’t want.

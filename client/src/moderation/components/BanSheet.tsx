@@ -4,7 +4,7 @@
  * is reversible (a later unban lifts it).
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {KeyboardAvoidingView, Modal, Platform, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {colors, radius, space, type as typeScale} from '../../ui/theme';
 
@@ -40,6 +40,10 @@ export function BanSheet({visible, onConfirm, onCancel}: BanSheetProps): React.J
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
       <Press variant="bare" style={s.backdrop} onPress={onCancel} accessibilityRole="none">
+        {/* iOS doesn't resize for the keyboard (Android's adjustResize does) — lift the sheet. */}
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
         <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <Text style={s.title}>Ban user</Text>
           <Text style={s.hint}>Their posts are hidden and logged with your message while the ban is active.</Text>
@@ -71,6 +75,7 @@ export function BanSheet({visible, onConfirm, onCancel}: BanSheetProps): React.J
             </Press>
           </View>
         </Press>
+        </KeyboardAvoidingView>
       </Press>
     </Modal>
   );

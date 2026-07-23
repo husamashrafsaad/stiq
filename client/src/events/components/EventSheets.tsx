@@ -14,7 +14,7 @@
  * props and fall back to the generic phrasing when the host has neither.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {KeyboardAvoidingView, Modal, Platform, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {colors, radius, space, type as typeScale, weight} from '../../ui/theme';
 import type {ApplySheetProps, ShareSheetProps} from '../types';
@@ -40,6 +40,10 @@ export function ApplySheet({visible, onClose, onSend, hostName, autoAddLabel}: A
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close">
+        {/* iOS doesn't resize for the keyboard (Android's adjustResize does) — lift the card. */}
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
         <Press variant="bare" style={s.card} onPress={() => {}} accessibilityRole="none">
           <Grabber />
           <Text style={s.title} accessibilityRole="header">
@@ -83,6 +87,7 @@ export function ApplySheet({visible, onClose, onSend, hostName, autoAddLabel}: A
             <Text style={s.cancelText}>Cancel</Text>
           </Press>
         </Press>
+        </KeyboardAvoidingView>
       </Press>
     </Modal>
   );

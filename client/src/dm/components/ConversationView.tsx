@@ -8,7 +8,7 @@
  * `ChatBubble` primitive so DMs and group chats share exactly one bubble implementation.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, FlatList, Modal, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Alert, FlatList, KeyboardAvoidingView, Modal, Platform, SafeAreaView, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {decodeNameHeader} from '../../profile/displayName';
 import {ensureSavedEmbedsLoaded, listSavedEmbeds, savedEmbedIsPrivate, savedEmbedUri, toSavedEmbedRow, type SavedEmbed, type SavedEmbedRow} from '../../channels/savedEmbeds';
@@ -297,6 +297,10 @@ export function ConversationView({
     // SafeAreaView (not View): ConversationView renders inside MainScreen's DM overlay, which is
     // position:absolute top:0 and covers the app's root SafeAreaView — so this screen must re-apply
     // the top inset itself, or the header flanks the Dynamic Island. This is the single top inset.
+    <KeyboardAvoidingView
+      style={s.root}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
     <SafeAreaView style={s.root}>
       {/* Header — back chevron + tappable identity block + ⋯, both open the detail sheet */}
       <View style={s.header}>
@@ -548,6 +552,7 @@ export function ConversationView({
         onApply={setTimeSel}
       />
     </SafeAreaView>
+    </KeyboardAvoidingView>
   );
 }
 

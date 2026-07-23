@@ -25,7 +25,7 @@
  */
 
 import React, {useMemo} from 'react';
-import {StyleSheet, Text, View} from 'react-native';
+import {KeyboardAvoidingView, Platform, StyleSheet, Text, View} from 'react-native';
 import type {Event} from 'nostr-tools/pure';
 
 import type {CommentNode} from '../../feed/thread';
@@ -234,7 +234,10 @@ export function LogPostView({
   );
 
   return (
-    <View style={s.root}>
+    <KeyboardAvoidingView
+      style={s.root}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
       {/* ── Header bar ────────────────────────────────────────────────────── */}
       <View style={s.header}>
         {/* ‹ back button — accent, 24px */}
@@ -289,7 +292,7 @@ export function LogPostView({
           picturesSpentBytes={composer.picturesSpentBytes}
         />
       )}
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 

@@ -14,7 +14,9 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -498,7 +500,10 @@ export function SettingsScreen({
           <View style={s.backBtn} />
         </View>
 
-        <ScrollView showsVerticalScrollIndicator={false} style={s.scroll}>
+        <ScrollView
+          showsVerticalScrollIndicator={false}
+          style={s.scroll}
+          automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}>
 
           {/* ── Account hero card ─────────────────────── */}
           <Press
@@ -1072,43 +1077,48 @@ export function SettingsScreen({
         {/* Backdrop scrim — tap outside to dismiss. */}
         <Press variant="bare" style={s.pinOverlay} onPress={() => setPinDialogVisible(false)} accessibilityRole="none">
           {/* Inner event-swallowing wrapper so a tap inside the dialog doesn't bubble to the scrim. */}
-          <Press variant="bare" style={[s.pinDialog, {backgroundColor: c.surface}]} onPress={() => {}} accessibilityRole="none">
-            <Text style={[s.pinDialogTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-              Confirm your PIN
-            </Text>
-            <Text style={[s.pinDialogSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-              Enter your current PIN to disable the lock screen.
-            </Text>
-            <TextInput
-              style={[s.pinInput, {color: c.textPrimary, borderColor: pinError ? colors.danger : c.border}]}
-              value={pinInput}
-              onChangeText={v => { setPinInput(v); setPinError(false); }}
-              placeholder="PIN"
-              placeholderTextColor={c.textMuted}
-              secureTextEntry
-              keyboardType="number-pad"
-              autoFocus
-              onSubmitEditing={() => { void confirmPinDisable(); }}
-              returnKeyType="done"
-            />
-            {pinError && (
-              <Text style={s.pinErrorText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                Incorrect PIN. Try again.
+          <KeyboardAvoidingView
+            style={{width: '100%', alignItems: 'center'}}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
+            <Press variant="bare" style={[s.pinDialog, {backgroundColor: c.surface}]} onPress={() => {}} accessibilityRole="none">
+              <Text style={[s.pinDialogTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Confirm your PIN
               </Text>
-            )}
-            <View style={s.pinDialogActions}>
-              <Press style={[s.pinDialogBtn, {backgroundColor: c.surfaceAlt}]} onPress={() => setPinDialogVisible(false)}>
-                <Text style={[s.pinDialogBtnText, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                  Cancel
+              <Text style={[s.pinDialogSub, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                Enter your current PIN to disable the lock screen.
+              </Text>
+              <TextInput
+                style={[s.pinInput, {color: c.textPrimary, borderColor: pinError ? colors.danger : c.border}]}
+                value={pinInput}
+                onChangeText={v => { setPinInput(v); setPinError(false); }}
+                placeholder="PIN"
+                placeholderTextColor={c.textMuted}
+                secureTextEntry
+                keyboardType="number-pad"
+                autoFocus
+                onSubmitEditing={() => { void confirmPinDisable(); }}
+                returnKeyType="done"
+              />
+              {pinError && (
+                <Text style={s.pinErrorText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                  Incorrect PIN. Try again.
                 </Text>
-              </Press>
-              <Press style={[s.pinDialogBtn, {backgroundColor: colors.danger}]} onPress={() => { void confirmPinDisable(); }}>
-                <Text style={[s.pinDialogBtnText, {color: '#fff'}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                  Disable PIN
-                </Text>
-              </Press>
-            </View>
-          </Press>
+              )}
+              <View style={s.pinDialogActions}>
+                <Press style={[s.pinDialogBtn, {backgroundColor: c.surfaceAlt}]} onPress={() => setPinDialogVisible(false)}>
+                  <Text style={[s.pinDialogBtnText, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    Cancel
+                  </Text>
+                </Press>
+                <Press style={[s.pinDialogBtn, {backgroundColor: colors.danger}]} onPress={() => { void confirmPinDisable(); }}>
+                  <Text style={[s.pinDialogBtnText, {color: '#fff'}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                    Disable PIN
+                  </Text>
+                </Press>
+              </View>
+            </Press>
+          </KeyboardAvoidingView>
         </Press>
       </Modal>
       )}
