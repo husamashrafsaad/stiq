@@ -11,7 +11,7 @@ import {FakeRelaySocket} from './socket.fake';
 import {sharedInboundBudget} from './inboundBudget';
 import {Negentropy, NegentropyStorage} from './negentropy';
 import {defaultRelayCapabilities} from './capabilities';
-import {SUBSCRIBED_KINDS} from '../contracts';
+import {SUBSCRIBED_KINDS, Kind} from '../contracts';
 import {clearRecentLogs, getRecentLogs} from '../util/log';
 
 function makePost(content: string, createdAt: number): Event {
@@ -39,6 +39,12 @@ function makeBlindPost(content: string, createdAt: number): Event {
     },
     sk,
   );
+}
+
+/** A DM gift wrap: kind 1059, no `stiq_token` tag (a normal DM under default config never carries one). */
+function makeDmWrap(content: string, createdAt: number): Event {
+  const sk = generateSecretKey();
+  return finalizeEvent({kind: Kind.GiftWrap, created_at: createdAt, tags: [], content}, sk);
 }
 
 /** A transport that exposes torSocket's `openPublishCircuit`, spawning a fresh tracked sibling socket. */
@@ -412,6 +418,51 @@ describe('RelayClient', () => {
 
     const result = await pending;
     expect(result.accepted).toBe(true);
+  });
+
+  // ── finding #dms: a DM gift wrap (kind 1059, no `stiq_token` under default config) gets the SAME
+  //    isolated-circuit treatment as a blind post — off the identity-scoped shared socket, and onto
+  //    the fast bounded fresh-circuit retry ladder, instead of one 60s shared-socket wait. ──
+  it('routes a DM gift wrap over a dedicated sibling circuit, not the shared feed socket', async () => {
+    const socket = new IsolatingFakeSocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen(); // the DM REQ (identity-scoped, '#p:[myNpub]') opens on the shared socket
+    const feedSends = socket.sent.length;
+
+    const event = makeDmWrap('sealed rumor', 5000);
+    const pending = client.publish(event);
+
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(false);
+    expect(socket.sent.length).toBe(feedSends);
+    expect(socket.siblings).toHaveLength(1);
+
+    const sib = socket.siblings[0]!;
+    sib.simulateOpen();
+    expect(sib.sent.some(s => s.startsWith('["EVENT"'))).toBe(true);
+
+    sib.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+    const result = await pending;
+
+    expect(result.accepted).toBe(true);
+    expect(store.has(event.id)).toBe(true);
+    expect(sib.closed).toBe(true); // dedicated circuit torn down after the publish
+  });
+
+  it('publishes a DM gift wrap on the shared socket when the transport lacks circuit isolation', async () => {
+    const socket = new FakeRelaySocket(); // plain fake: no openPublishCircuit — behavior unchanged
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen();
+
+    const event = makeDmWrap('sealed rumor', 5000);
+    const pending = client.publish(event);
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(true);
+    socket.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+
+    const result = await pending;
+    expect(result.accepted).toBe(true);
+    expect(store.has(event.id)).toBe(true);
   });
 
   it('reports a blind publish as offline (queued, never leaked) after exhausting every circuit retry', async () => {

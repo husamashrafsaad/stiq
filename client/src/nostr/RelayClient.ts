@@ -8,7 +8,7 @@
  * factory only builds Tor-routed sockets (see torSocket.ts).
  */
 import {verifyEvent, type Event} from 'nostr-tools/pure';
-import {SUBSCRIBED_KINDS, GROUP_KINDS, FETCH_ONLY_KINDS} from './events';
+import {SUBSCRIBED_KINDS, GROUP_KINDS, FETCH_ONLY_KINDS, Kind} from './events';
 import {
   parseRelayMessage,
   reqMessage,
@@ -242,6 +242,18 @@ function hasPublishCircuit(socket: RelaySocket): socket is RelaySocket & Publish
  */
 function isBlindPublish(event: Event): boolean {
   return event.tags.some(t => t[0] === TAG_TOKEN && !!t[1]);
+}
+
+/**
+ * A DM gift wrap (kind 1059) carries no `stiq_token` tag under default config, so isBlindPublish()
+ * alone never catches it — every DM's EVENT publish fell onto the shared identity socket, with none
+ * of the dedicated-circuit fast-retry treatment a blind post gets (finding #dms). Isolating it here
+ * doesn't cost anything anonymity-wise either: the DM inbox REQ ('#p:[myNpub]') already rides the
+ * shared socket, so moving just the WRITE off it is a strict improvement, the same reasoning that
+ * motivates isBlindPublish in the first place.
+ */
+function isDmPublish(event: Event): boolean {
+  return event.kind === Kind.GiftWrap;
 }
 
 const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
@@ -509,14 +521,17 @@ export class RelayClient {
    * Publish an event to the relay and resolve with its OK frame. On acceptance the event is also
    * cached locally so the feed updates immediately.
    *
-   * A BLIND post (throwaway-signed, `stiq_token`-tagged) is routed over a DEDICATED Tor circuit when
-   * the injected socket supports it (anonymity finding #1): its EVENT must never share a circuit with
-   * this socket's identity-scoped REQs, or the relay could correlate the blind write to the real
-   * npub. Everything else — normal npub-signed writes, and blind posts on a transport without circuit
-   * isolation (tests / isolation disabled) — publishes on the shared socket exactly as before.
+   * A BLIND post (throwaway-signed, `stiq_token`-tagged) or a DM gift wrap (kind 1059, finding #dms)
+   * is routed over a DEDICATED Tor circuit when the injected socket supports it (anonymity finding
+   * #1): its EVENT must never share a circuit with this socket's identity-scoped REQs, or the relay
+   * could correlate the write to the real npub — and, for a DM, this also earns it the isolated path's
+   * fast bounded fresh-circuit retry (publishIsolated) instead of one 60s shared-socket wait with no
+   * local retry at all. Everything else — normal npub-signed writes, and either of the above on a
+   * transport without circuit isolation (tests / isolation disabled) — publishes on the shared socket
+   * exactly as before.
    */
   publish(event: Event): Promise<PublishResult> {
-    if (isBlindPublish(event) && hasPublishCircuit(this.socket)) {
+    if ((isBlindPublish(event) || isDmPublish(event)) && hasPublishCircuit(this.socket)) {
       return this.publishIsolated(event, this.socket);
     }
     return this.publishShared(event);
