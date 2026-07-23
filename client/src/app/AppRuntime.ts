@@ -9348,6 +9348,23 @@ export class AppRuntime {
   }
 
   /**
+   * Outcome of the most recent admin roster action (promote/demote/kick/approve/deny) taken on
+   * `pubkey` in `groupId` this session — straight off the outbox, the SAME signal a message bubble's
+   * "sending…/failed" ring reads (see `sendStatus`/`sendReasons`). `getJoinRequestQueue` already
+   * reverts a terminally-rejected approve/deny back into the live queue on its own (rosterOverlayApplies),
+   * but a UI that separately remembers "I already resolved this row" (GroupView's `resolvedReqs`)
+   * needs its OWN signal to know a resolution it rendered didn't actually stick — otherwise a bounced
+   * approve keeps showing a false "✓ Approved" forever, silently recreating this exact incident.
+   * Undefined once no admin action has been taken on this pubkey this session, or after the overlay
+   * entry is reconciled away (the relay confirmed it) or GC'd (see `ROSTER_OVERLAY_TTL_MS`).
+   */
+  getRosterActionStatus(groupId: string, pubkey: string): {status?: SendStatus; reason?: string} | undefined {
+    const entry = this._rosterOverlay.get(groupId)?.get(pubkey);
+    if (!entry) return undefined;
+    return {status: this.outbox.statuses().get(entry.eventId), reason: this.outbox.reasons().get(entry.eventId)};
+  }
+
+  /**
    * Reconcile a group's overlay against fresh relay state (called from handleIncomingEvent on an
    * incoming 39001/39002/39004): drop each entry whose semantic outcome the relay now reflects, plus
    * opportunistic GC of entries older than {@link ROSTER_OVERLAY_TTL_MS}. No emit needed — the state
