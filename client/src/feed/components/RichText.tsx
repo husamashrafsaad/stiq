@@ -283,10 +283,14 @@ function splitTableRow(line: string): string[] {
   return inner.split(/(?<!\\)\|/).map(cell => cell.replace(/\\\|/g, '|').trim());
 }
 
-/** Pad a short row with '' or truncate a long one so every row has exactly `count` cells. */
+/**
+ * Pad a short row with '' so it has exactly `count` cells. NEVER truncates — a body row longer than
+ * the header used to have its extra cells silently dropped; groupBlocks now derives `count` as the
+ * WIDEST row (header included), so a long body row instead grows every other row (including the
+ * header) out to meet it, and no cell a user typed is ever discarded.
+ */
 function padTableRow(cells: string[], count: number): string[] {
-  if (cells.length === count) return cells;
-  return cells.length > count ? cells.slice(0, count) : [...cells, ...Array(count - cells.length).fill('')];
+  return cells.length >= count ? cells : [...cells, ...Array(count - cells.length).fill('')];
 }
 
 /**
@@ -319,12 +323,21 @@ export function groupBlocks(lines: string[]): Block[] {
       flushText();
       const header = splitTableRow(trimmed);
       i += 2; // skip the header row + the separator row
-      const rows: string[][] = [];
+      const rawRows: string[][] = [];
       while (i < lines.length && TABLE_ROW.test((lines[i] ?? '').trimEnd())) {
-        rows.push(padTableRow(splitTableRow((lines[i] ?? '').trimEnd()), header.length));
+        rawRows.push(splitTableRow((lines[i] ?? '').trimEnd()));
         i++;
       }
-      blocks.push({kind: 'table', header, rows});
+      // Column count follows the WIDEST row, not the header: a body row with more cells than the
+      // header used to have its extras truncated away. Padding the header (and every shorter row) up
+      // to that width instead means a user's data always survives — the header just grows an extra
+      // blank column rather than eating the overflow.
+      const width = rawRows.reduce((w, r) => Math.max(w, r.length), header.length);
+      blocks.push({
+        kind: 'table',
+        header: padTableRow(header, width),
+        rows: rawRows.map(r => padTableRow(r, width)),
+      });
       continue;
     }
 
@@ -480,21 +493,26 @@ function renderBlock(
       // Collapsible details needs its own open/closed state, so it's a real component rather than a
       // static element (see DetailsBlock below).
       return <DetailsBlock key={key} summary={block.summary} body={block.body} onLinkPress={onLinkPress} selectable={selectable} t={t} />;
-    case 'table':
+    case 'table': {
       // Table (design .table-wrap): a bordered grid inside a horizontal ScrollView so a wide table
-      // scrolls in place rather than clipping or squeezing every column unreadably thin.
+      // scrolls in place rather than clipping or squeezing every column unreadably thin. The column
+      // widths are computed ONCE, shared by every row (see tableColumnWidths) — without that, header
+      // and body rows were independent flex rows that sized column N off only THEIR OWN cell's text,
+      // so columns drifted out of alignment row to row.
+      const colWidths = tableColumnWidths(block.header, block.rows);
       return (
         <View key={key} style={[s.tableWrap, t.tableWrap]}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+          <ScrollView horizontal showsHorizontalScrollIndicator>
             <View>
-              {renderTableRow(block.header, `${key}h`, true, block.rows.length === 0, onLinkPress, selectable, t)}
+              {renderTableRow(block.header, `${key}h`, true, block.rows.length === 0, onLinkPress, selectable, t, colWidths)}
               {block.rows.map((row, ri) =>
-                renderTableRow(row, `${key}r${ri}`, false, ri === block.rows.length - 1, onLinkPress, selectable, t),
+                renderTableRow(row, `${key}r${ri}`, false, ri === block.rows.length - 1, onLinkPress, selectable, t, colWidths),
               )}
             </View>
           </ScrollView>
         </View>
       );
+    }
     default:
       return (
         <Text key={key} style={style} selectable={selectable}>
@@ -506,6 +524,38 @@ function renderBlock(
   }
 }
 
+// Column sizing constants for tableColumnWidths — a deterministic, content-length model (not a
+// measured/onLayout one) so header and body cells can be given the SAME width in one pass, before
+// anything renders, and so the model stays a plain pure function that's trivial to assert on in a
+// test (no waiting on a native layout pass).
+const TABLE_CELL_MIN = 104; // matches the old flat minWidth — short cells still get a comfortable floor
+const TABLE_CELL_MAX = 220; // cap so one huge cell can't blow the whole table out; it wraps instead
+const TABLE_CELL_CHAR_PX = 7.2; // rough advance width per character at the table's font size
+const TABLE_CELL_PAD = 24; // paddingHorizontal(12) * 2 — RN sizes width/maxWidth as the outer box
+
+/**
+ * One width per column, shared by the header AND every body row — the fix for the misalignment bug:
+ * previously each row was an independent flex row, so column N's rendered width came from only THAT
+ * row's own cell text, and header/body columns drifted apart whenever their cell N text lengths
+ * differed. Sizing off the widest cell in each column (clamped to [MIN, MAX]) means every row's
+ * cell N is IDENTICAL in width, and a cell whose text still exceeds the cap wraps (via the cell's
+ * `maxWidth`) instead of clipping mid-word or only being reachable by scrolling.
+ */
+export function tableColumnWidths(header: string[], rows: string[][]): number[] {
+  const cols = header.length;
+  const widths = new Array<number>(cols).fill(TABLE_CELL_MIN);
+  const consider = (cells: string[]): void => {
+    for (let ci = 0; ci < cols; ci++) {
+      const text = cells[ci] ?? '';
+      const w = Math.min(TABLE_CELL_MAX, Math.max(TABLE_CELL_MIN, Math.ceil(text.length * TABLE_CELL_CHAR_PX) + TABLE_CELL_PAD));
+      if (w > (widths[ci] ?? 0)) widths[ci] = w;
+    }
+  };
+  consider(header);
+  rows.forEach(consider);
+  return widths;
+}
+
 /** Render one table row (header or body) — a cell per column, bordered on every side but the last. */
 function renderTableRow(
   cells: string[],
@@ -515,6 +565,7 @@ function renderTableRow(
   onLinkPress: (url: string, title: string) => void,
   selectable: boolean,
   t: ToneOverrides,
+  colWidths: number[],
 ): React.ReactNode {
   return (
     <View key={key} style={s.tableRow}>
@@ -523,6 +574,10 @@ function renderTableRow(
           key={ci}
           style={[
             s.tableCell,
+            // The shared per-column width (see tableColumnWidths) — every row's cell `ci` gets the
+            // exact same width/maxWidth, so header and body columns can never drift apart, and text
+            // that overflows the cap wraps instead of clipping.
+            {width: colWidths[ci] ?? TABLE_CELL_MIN, maxWidth: colWidths[ci] ?? TABLE_CELL_MIN},
             isHeader && [s.tableCellHead, t.tableCellHead],
             ci < cells.length - 1 && [s.tableCellBorderRight, t.tableCellBorder],
             !isLastRow && [s.tableCellBorderBottom, t.tableCellBorder],
@@ -938,7 +993,9 @@ const s = StyleSheet.create({
   // in place instead of clipping or squeezing every column unreadably thin.
   tableWrap: {borderWidth: 1, borderColor: colors.border, borderRadius: 12, marginVertical: 8, overflow: 'hidden'},
   tableRow: {flexDirection: 'row'},
-  tableCell: {paddingVertical: 9, paddingHorizontal: 12, minWidth: 104},
+  // width/maxWidth are set per-cell inline (see renderTableRow / tableColumnWidths) — a shared
+  // per-column model so header and body rows can never drift apart.
+  tableCell: {paddingVertical: 9, paddingHorizontal: 12},
   tableCellHead: {backgroundColor: colors.surfaceAlt},
   tableCellBorderRight: {borderRightWidth: 1, borderRightColor: colors.border},
   tableCellBorderBottom: {borderBottomWidth: 1, borderBottomColor: colors.border},

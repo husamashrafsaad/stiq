@@ -1,8 +1,8 @@
 import 'react-native';
 import React from 'react';
 import renderer, {act} from 'react-test-renderer';
-import {Pressable, StyleSheet} from 'react-native';
-import {RichText, groupBlocks, parseRichText, previewCompactLines} from './RichText';
+import {Pressable, ScrollView, StyleSheet} from 'react-native';
+import {RichText, groupBlocks, parseRichText, previewCompactLines, tableColumnWidths} from './RichText';
 import * as displayName from '../../profile/displayName';
 import {encodeSpaceEmbed} from '../../channels/spaceEmbed';
 
@@ -281,14 +281,13 @@ describe('New dialect blocks — pullquote / footer / task / details / table', (
       expect(blocks).toEqual([{kind: 'text', lines: [':::summary with no closer', 'more text']}]);
     });
 
-    it('parses a table: header + separator + rows, "\\|" unescapes, short rows pad, long rows truncate', () => {
+    it('parses a table: header + separator + rows, "\\|" unescapes, short rows pad', () => {
       const blocks = groupBlocks([
         '|a|b|c|',
         '|---|---|---|',
         '|1|2|3|',
         '|x\\|y|z|', // an escaped pipe inside a cell
         '|only one|', // short row → padded with ''
-        '|1|2|3|4|', // long row → truncated to 3 columns
       ]);
       expect(blocks).toEqual([
         {
@@ -298,8 +297,25 @@ describe('New dialect blocks — pullquote / footer / task / details / table', (
             ['1', '2', '3'],
             ['x|y', 'z', ''],
             ['only one', '', ''],
-            ['1', '2', '3'],
           ],
+        },
+      ]);
+    });
+
+    it('a long row (more cells than the header) grows the header instead of truncating the row', () => {
+      // Bug: padTableRow used to silently DROP a body row's extra cells beyond the header's column
+      // count. It must now pad the HEADER (and every other row) out to the widest row instead, so no
+      // cell the user typed is ever discarded.
+      const blocks = groupBlocks([
+        '|a|b|c|',
+        '|---|---|---|',
+        '|1|2|3|4|', // long row → header grows to 4 columns, not truncated to 3
+      ]);
+      expect(blocks).toEqual([
+        {
+          kind: 'table',
+          header: ['a', 'b', 'c', ''],
+          rows: [['1', '2', '3', '4']],
         },
       ]);
     });
@@ -331,6 +347,69 @@ describe('New dialect blocks — pullquote / footer / task / details / table', (
       expect(text).toContain('Age');
       expect(text).toContain('Ada');
       expect(text).toContain('30');
+    });
+
+    describe('table column alignment (Bug: header/body cells sized independently, columns drifted)', () => {
+      // Every rendered table cell (header or body) carries this exact padding — used below to find
+      // the cell Views in the tree and read their declared width off StyleSheet.flatten. Restricted
+      // to type === 'View' (the host instance) because findAll also walks the composite `View`
+      // wrapper carrying the identical style prop, which would otherwise double-count every cell.
+      function cellWidths(content: string): number[] {
+        let tree: renderer.ReactTestRenderer | undefined;
+        act(() => { tree = renderer.create(<RichText content={content} />); });
+        return tree!.root
+          .findAll(n => {
+            if ((n.type as unknown as string) !== 'View') return false;
+            const flat = StyleSheet.flatten(n.props?.style) as Record<string, unknown> | undefined;
+            return !!flat && flat.paddingVertical === 9 && flat.paddingHorizontal === 12;
+          })
+          .map(n => (StyleSheet.flatten(n.props.style) as {width: number}).width);
+      }
+
+      it('gives every row’s cell N the SAME width, even when a body cell is much longer than the header', () => {
+        const widths = cellWidths('| A | B |\n|---|---|\n| Population 3,200,000 | X |');
+        // 2 header cells + 2 body cells.
+        expect(widths).toHaveLength(4);
+        const [headA, headB, bodyA, bodyB] = widths;
+        expect(headA).toBe(bodyA); // column 0: 'A' (header) vs the long cell (body) — same width
+        expect(headB).toBe(bodyB); // column 1: 'B' (header) vs 'X' (body) — same width
+        // The long cell actually widened its column past the bare floor.
+        expect(headA).toBeGreaterThan(104);
+      });
+
+      it('matches tableColumnWidths, the pure per-column model, directly — deterministic + test-assertable, no onLayout wait', () => {
+        const widths = tableColumnWidths(['A', 'B'], [['Population 3,200,000', 'X']]);
+        expect(widths).toHaveLength(2);
+        expect(widths[0]).toBeGreaterThan(widths[1]!); // the long cell's column is wider than 'X''s
+      });
+
+      it('caps a column width so one huge cell cannot blow out the whole table — long words wrap, not clip', () => {
+        const huge = 'a'.repeat(500);
+        const widths = tableColumnWidths(['A'], [[huge]]);
+        expect(widths[0]).toBeLessThanOrEqual(220);
+      });
+
+      it('every table cell View carries a maxWidth (so overflow text wraps instead of clipping mid-word)', () => {
+        let tree: renderer.ReactTestRenderer | undefined;
+        act(() => { tree = renderer.create(<RichText content={'| A |\n|---|\n| ' + 'a'.repeat(500) + ' |'} />); });
+        const cells = tree!.root.findAll(n => {
+          if ((n.type as unknown as string) !== 'View') return false;
+          const flat = StyleSheet.flatten(n.props?.style) as Record<string, unknown> | undefined;
+          return !!flat && flat.paddingVertical === 9 && flat.paddingHorizontal === 12;
+        });
+        expect(cells.length).toBeGreaterThan(0);
+        for (const c of cells) {
+          const flat = StyleSheet.flatten(c.props.style) as {maxWidth?: number};
+          expect(typeof flat.maxWidth).toBe('number');
+        }
+      });
+
+      it('the horizontal scroll affordance is visible (was showsHorizontalScrollIndicator={false})', () => {
+        let tree: renderer.ReactTestRenderer | undefined;
+        act(() => { tree = renderer.create(<RichText content={'| A | B |\n|---|---|\n| 1 | 2 |'} />); });
+        const scroller = tree!.root.findByType(ScrollView);
+        expect(scroller.props.showsHorizontalScrollIndicator).toBe(true);
+      });
     });
 
     it('details renders the summary but NOT the body text until the header is pressed (starts collapsed)', () => {

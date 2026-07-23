@@ -308,4 +308,116 @@ describe('richEditorHtml', () => {
     // eslint-disable-next-line no-new-func -- compile-only syntax check of our own static template
     expect(() => new Function(body)).not.toThrow();
   });
+
+  /**
+   * Bug: a document ending in a table/details left the editor's DOM ending in a non-editable
+   * `.np-tablewrap`/`.np-details` island (contenteditable="false") — there was no editable node after
+   * it, so the caret had nowhere to go and Enter/tap-below did nothing. insertBlockHTML already
+   * guarded a FRESH toolbar insert with a trailing `<p><br /></p>`, but markdownToHtml (the ONLY path
+   * a markdown round-trip goes through — autosave/reopen, any setMarkdown) didn't.
+   *
+   * markdownToHtml() and everything it transitively calls (lineToHtml/inlineMd/chipHtml/chipParts/
+   * tableRowsToHtml/splitTableRow) are pure STRING functions with no DOM dependency, so it's exercised
+   * here directly by actually RUNNING the page's own script (not just string-matching its source, as
+   * the rest of this file does) in a minimal stubbed sandbox — just enough `document`/`window` surface
+   * for the IIFE's one-time setup (element lookups + event-listener registration) to finish without
+   * throwing. `window.__markdownToHtml` is the same debug/test export `__domToMarkdown` already uses.
+   */
+  describe('markdownToHtml (executed): a document-final table/details gets a trailing empty paragraph', () => {
+    function stubEl(): Record<string, unknown> {
+      return {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        classList: {contains: () => false, add: () => {}, remove: () => {}},
+        contains: () => false,
+        closest: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        setAttribute: () => {},
+        getAttribute: () => null,
+        getBoundingClientRect: () => ({left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0}),
+        style: {},
+        focus: () => {},
+        scrollHeight: 0,
+      };
+    }
+    function extractMarkdownToHtml(src: string): (md: string) => string {
+      const m = src.match(/<script>([\s\S]*?)<\/script>/);
+      const body = m?.[1] ?? '';
+      expect(body.length).toBeGreaterThan(0);
+      const ed = stubEl();
+      const bar = stubEl();
+      const doc: Record<string, unknown> = {
+        getElementById: (id: string) => (id === 'ed' ? ed : id === 'bar' ? bar : stubEl()),
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        createElement: () => stubEl(),
+        createRange: () => ({selectNodeContents: () => {}, collapse: () => {}}),
+        body: {scrollHeight: 0},
+        documentElement: {clientWidth: 0, clientHeight: 0},
+      };
+      const win: Record<string, unknown> = {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        getSelection: () => ({rangeCount: 0}),
+        innerWidth: 0,
+        innerHeight: 0,
+      };
+      // Executing the page's own (self-contained, non-user) script in a stubbed sandbox to reach
+      // markdownToHtml, which is otherwise private to the page.
+      // eslint-disable-next-line no-new-func
+      const fn = new Function('window', 'document', body);
+      fn(win, doc);
+      const impl = (win as {__markdownToHtml?: unknown}).__markdownToHtml;
+      expect(typeof impl).toBe('function');
+      return impl as (md: string) => string;
+    }
+    const md2html = extractMarkdownToHtml(html);
+
+    it('a document ending in a table gets a trailing empty <p> — the caret has somewhere to go', () => {
+      const out = md2html('| A | B |\n|---|---|\n| 1 | 2 |');
+      expect(out).toContain('np-tablewrap');
+      expect(out.trim().endsWith('<p><br /></p>')).toBe(true);
+    });
+
+    it('a document ending in a details block gets the same trailing empty <p>', () => {
+      const out = md2html('::: summary\nbody\n:::');
+      expect(out).toContain('np-details');
+      expect(out.trim().endsWith('<p><br /></p>')).toBe(true);
+    });
+
+    it('a trailing blank line after a document-final table still counts as document-final', () => {
+      const out = md2html('| A | B |\n|---|---|\n| 1 | 2 |\n');
+      expect(out.trim().endsWith('<p><br /></p>')).toBe(true);
+    });
+
+    it('a table is NOT last: no trailing-paragraph guard fires, only the real following content', () => {
+      const out = md2html('| A | B |\n|---|---|\n| 1 | 2 |\n\nmore text');
+      expect(out.trim().endsWith('<p>more text</p>')).toBe(true);
+      // Exactly one <p> from "more text" — no extra empty <p><br /></p> inserted before it.
+      expect((out.match(/<p><br \/><\/p>/g) ?? []).length).toBe(0);
+    });
+
+    it('a document NOT ending in an island is unaffected (no spurious trailing empty paragraph)', () => {
+      expect(md2html('just a plain paragraph')).toBe('<p>just a plain paragraph</p>');
+    });
+
+    it('a heading after a table is not swallowed by the island guard', () => {
+      const out = md2html('| A | B |\n|---|---|\n| 1 | 2 |\n\n## after');
+      expect(out.trim().endsWith('<h2>after</h2>')).toBe(true);
+    });
+  });
+
+  it('Enter in the LAST cell of a document-final table escapes to a trailing paragraph (reuses ' +
+    'escapeIsland — the SAME rescue insertBlockHTML uses for a fresh insert)', () => {
+    // The keydown listener now handles two island escapes: the pre-existing dt-sum → dt-body one,
+    // and this new td/th → trailing-<p> one. Asserting the exact guards (not just "contains
+    // escapeIsland", already pinned generically elsewhere) ties this to the real implementation.
+    expect(html).toContain("e.target.closest('td, th')");
+    expect(html).toContain('wrap.nextElementSibling');   // bails when the table isn't document-final
+    expect(html).toContain('cell !== cells[cells.length - 1]'); // only the very last cell escapes
+    expect(html).toMatch(/cell !== cells\[cells\.length - 1\][^]*?escapeIsland\(\);/);
+    // The pre-existing details-summary rescue is preserved in the SAME listener, unchanged.
+    expect(html).toContain(".closest('.dt-sum')");
+  });
 });

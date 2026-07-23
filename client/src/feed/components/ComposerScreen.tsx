@@ -738,7 +738,22 @@ export function ComposerScreen({
     let url = linkUrl.trim();
     if (!url) return;
     if (!/^(https?:\/\/|stiq:)/i.test(url)) url = `https://${url}`;
-    edRef.current?.insertLink(linkTitle.trim() || url, url);
+    const text = linkTitle.trim() || url;
+    // The user-reported "Add link says click to add and it won't do anything" bug: `edRef.current?.`
+    // used to silently no-op whenever the ref was unavailable, dropping the link with no trace. The
+    // ref itself is basically always set here (RichEditor is mounted unconditionally on this screen —
+    // there is no non-rich/plain-TextInput fallback body to worry about), but a `?.` guard can still
+    // paper over a genuine miss (e.g. an unmount race), so treat "ref missing" the same as "ref wedged"
+    // and never let the link vanish: fall back to inserting the markdown form straight into the body.
+    // (Ref PRESENT but the WebView not yet 'ready', or its bridge stalled by the delete-then-rewrite
+    // race — see RichEditor.tsx — is handled at that lower layer: send() now QUEUES an eager command
+    // instead of dropping it, so a normal "tap the instant the composer opens" no longer needs this
+    // fallback at all.)
+    if (edRef.current) {
+      edRef.current.insertLink(text, url);
+    } else {
+      setContent(c => (c.trim() ? `${c}\n\n[${text}](${url})` : `[${text}](${url})`));
+    }
     setLinkDialogOpen(false);
     setLinkTitle('');
     setLinkUrl('');
