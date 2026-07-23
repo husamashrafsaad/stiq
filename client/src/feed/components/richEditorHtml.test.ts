@@ -363,8 +363,9 @@ describe('richEditorHtml', () => {
         innerWidth: 0,
         innerHeight: 0,
       };
-      // eslint-disable-next-line no-new-func -- executing the page's own (self-contained, non-user)
-      // script in a stubbed sandbox to reach markdownToHtml, which is otherwise private to the page.
+      // Executing the page's own (self-contained, non-user) script in a stubbed sandbox to reach
+      // markdownToHtml, which is otherwise private to the page.
+      // eslint-disable-next-line no-new-func
       const fn = new Function('window', 'document', body);
       fn(win, doc);
       const impl = (win as {__markdownToHtml?: unknown}).__markdownToHtml;
