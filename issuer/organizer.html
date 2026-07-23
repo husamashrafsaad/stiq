@@ -731,7 +731,7 @@ input.lim:focus{border-color:var(--acc)}
   <div id="lp-seeded-note" class="info" style="display:none">This form was pre-filled from your old <strong>Guide</strong> + <strong>Featured</strong> settings. Publishing once migrates them into the new Log Page — nothing changes for members until you do.</div>
 
   <h3 style="font-size:13px;margin:18px 0 0">🖊 A note from you</h3>
-  <p class="sub" style="margin-top:4px">A warm, first-person letter shown in serif at the top of the Log tab. Members can tuck it away — it only re-opens for everyone when you change its <strong>text</strong> (the server bumps its version then; edits elsewhere on this page never do). Leave the body empty to show no note at all.</p>
+  <p class="sub" style="margin-top:4px">A warm, first-person letter at the top of the Log tab, set in the app's own font. Members can tuck it away — it only re-opens for everyone when you change its <strong>text</strong> (the server bumps its version then; edits elsewhere on this page never do). Leave the body empty to show no note at all.</p>
   <label style="margin-top:0">Title <span style="color:var(--mu);font-size:11px">— blank uses "A note from &lt;your display name&gt;"</span></label>
   <input type="text" id="lp-note-title" placeholder="A note from your display name" style="width:100%;height:36px;padding:0 11px;font-size:13px">
   <label>Sub-line <span style="color:var(--mu);font-size:11px">— blank uses "started this community · npub…"</span></label>
@@ -761,6 +761,26 @@ input.lim:focus{border-color:var(--acc)}
     </label>
     <input type="color" id="lp-grad-c3" value="#b89aff" oninput="updateLpGradPreview()" style="width:44px;height:34px;padding:0;border:1px solid var(--bdr);border-radius:6px;background:none;cursor:pointer">
     <span id="lp-grad-preview" style="width:42px;height:42px;border-radius:50%;display:inline-block;vertical-align:middle;border:1px solid var(--bdr)"></span>
+  </div>
+
+  <h3 style="font-size:13px;margin:26px 0 0">👋 Welcome message <span style="color:var(--mu);font-weight:normal;font-size:11px">— a first greeting, then it hands over to your note</span></h3>
+  <p class="sub" style="margin-top:4px">Shown when a member <strong>first enters</strong> the community. After the time below — counted per member, from their own first entry — it's replaced by the note above. Leave the body empty to show no welcome (members go straight to the note). Uses your profile gradient for its avatar.</p>
+  <label style="margin-top:0">Title <span style="color:var(--mu);font-size:11px">— blank uses "A welcome from &lt;your display name&gt;"</span></label>
+  <input type="text" id="lp-wel-title" placeholder="Welcome!" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Sub-line</label>
+  <input type="text" id="lp-wel-sub" placeholder="glad you're here" style="width:100%;height:36px;padding:0 11px;font-size:13px">
+  <label>Welcome body <span style="color:var(--mu);font-size:11px">— empty = no welcome shown</span></label>
+  <textarea id="lp-wel-body" rows="6" placeholder="Welcome to the community. Here's what to check out first…" style="width:100%;padding:11px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
+  <label>Signature</label>
+  <input type="text" id="lp-wel-sig" placeholder="— the organizers" style="width:260px;height:36px;padding:0 11px;font-size:13px">
+  <label style="margin-top:14px">Shows for</label>
+  <div class="row" style="align-items:center;gap:8px">
+    <input type="number" id="lp-wel-dur-n" min="1" value="2" style="width:80px;height:34px;padding:0 8px;font-size:13px">
+    <select id="lp-wel-dur-u" style="height:34px;padding:0 10px;font-size:13px;background:var(--surf);border:1px solid var(--bdr);color:var(--tx);border-radius:6px;outline:none">
+      <option value="days">days</option>
+      <option value="hours">hours</option>
+    </select>
+    <span style="color:var(--mu);font-size:12px">from each member's first entry</span>
   </div>
 
   <h3 style="font-size:13px;margin:26px 0 0">📜 Standing rules <span style="color:var(--mu);font-weight:normal;font-size:11px">— shown inside the note, behind a toggle</span></h3>

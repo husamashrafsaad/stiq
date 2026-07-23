@@ -26,6 +26,7 @@ import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, publishWithRetry, fetchEvents, encodeNpub, decodeNpub, verifyReaderAuth} from './organizer-nostr.mjs';
 import {buildArchive, collectArtifactPaths} from './archive.mjs';
 import {SPACE_OFFER_D_PREFIX, latestOffersByGid, newestOfferOf, resolveOfferedGroup, offeredGroupFromOffer} from './log-offer.mjs';
+import {sanitizeLogPage} from './log-page.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = parseInt(process.argv[2] ?? '7799', 10);
@@ -959,122 +960,10 @@ function saveFeatured(f) { writeJsonAtomic(FEATURED_PATH, f); }
 // moderation log itself is NOT here — it is the append-only record, never organizer-editable.
 // The stored file IS the compact wire (published verbatim); caps mirror the client parser in
 // client/src/moderation/organizerConfig.ts currentLogPage() — keep the two in lockstep.
-const MAX_LOG_PICKS = 8;
-const MAX_LOG_PEOPLE = 12;
-const MAX_LOG_NOTE_BODY = 2000;
-const MAX_LOG_RULES_BODY = 8000;
-const MAX_LOG_BLURB = 140;
-const MAX_LOG_ROLE = 40;
-const MAX_LOG_TEXT = 160;
-
-function logText(v, max) {
-  const t = typeof v === 'string' ? v.trim() : '';
-  return t ? t.slice(0, max || MAX_LOG_TEXT) : '';
-}
-
-/**
- * Sanitize a dashboard POST into the wire doc. `prev` is the previously saved doc: the note
- * VERSION is managed here — it bumps ONLY when the note's text/signature actually changes, so an
- * unrelated edit (a blurb, a header) can never re-expand every member's tucked-away note; and
- * `rules.at` bumps only when the rules text changes, so the app's "updated Xd ago" stays honest.
- */
-function sanitizeLogPage(body, prev) {
-  const now = Math.floor(Date.now() / 1000);
-  const doc = {v: 1};
-
-  // Owner's note — absent body ⇒ no note (the app hides the card AND the strip).
-  const noteB = typeof body?.note?.b === 'string' ? body.note.b.trim().slice(0, MAX_LOG_NOTE_BODY) : '';
-  if (noteB) {
-    const sig = logText(body?.note?.sig, 80);
-    const prevB = typeof prev?.note?.b === 'string' ? prev.note.b : '';
-    const prevSig = typeof prev?.note?.sig === 'string' ? prev.note.sig : '';
-    let ver = logText(prev?.note?.ver, 64);
-    if (!ver || noteB !== prevB || sig !== prevSig) ver = 'n' + now;
-    const note = {ver, b: noteB};
-    const t = logText(body?.note?.t); if (t) note.t = t;
-    const s = logText(body?.note?.s); if (s) note.s = s;
-    if (sig) note.sig = sig;
-    // The note's own avatar gradient (encodeGradient wire form) — purely cosmetic, so it is
-    // deliberately NOT part of the `ver` comparison above: changing only the gradient must never
-    // bump the version and re-expand every member's tucked-away note.
-    const gRaw = typeof body?.note?.g === 'string' ? body.note.g.trim() : '';
-    if (/^[LR]\d{0,3}:[0-9a-fA-F]{3,6}(,[0-9a-fA-F]{3,6}){1,2}$/.test(gRaw)) note.g = gRaw.slice(0, MAX_FEATURED_GRADIENT);
-    doc.note = note;
-  }
-
-  // Standing rules — absent body ⇒ no rules (the note's toggle row hides).
-  const rulesB = typeof body?.rules?.b === 'string' ? body.rules.b.trim().slice(0, MAX_LOG_RULES_BODY) : '';
-  if (rulesB) {
-    const prevRulesB = typeof prev?.rules?.b === 'string' ? prev.rules.b : '';
-    const prevAt = Number.isFinite(prev?.rules?.at) ? prev.rules.at : 0;
-    const rules = {b: rulesB, at: rulesB !== prevRulesB || !prevAt ? now : prevAt};
-    const e = logText(body?.rules?.e); if (e) rules.e = e;
-    const m = logText(body?.rules?.m); if (m) rules.m = m;
-    if (body?.rules?.x === true) rules.x = true;
-    doc.rules = rules;
-  }
-
-  // Picked channels/groups — validated like the featured rail (share links → coordinates).
-  const picks = [];
-  const seenPicks = new Set();
-  for (const it of Array.isArray(body?.picks) ? body.picks : []) {
-    if (!it || typeof it !== 'object') continue;
-    let a = typeof it.a === 'string' ? it.a.trim() : '';
-    if (!a) continue;
-    let t = it.t;
-    let n = typeof it.n === 'string' ? it.n : '';
-    let g = typeof it.g === 'string' ? it.g : '';
-    if (a.startsWith(SPACE_EMBED_PREFIX)) {
-      const dec = decodeSpaceLink(a);
-      if (!dec) continue;
-      a = dec.a; t = dec.t;
-      if (dec.n) n = dec.n;
-      if (dec.g) g = dec.g;
-    }
-    if (t !== 'channel' && t !== 'group') continue;
-    if (seenPicks.has(a)) continue;
-    seenPicks.add(a);
-    const pick = {a, t};
-    const bl = logText(it.bl, MAX_LOG_BLURB); if (bl) pick.bl = bl;
-    const c = logText(it.c, 24); if (c) pick.c = c;
-    if (n) pick.n = n.slice(0, 80);
-    if (g) pick.g = g.slice(0, MAX_FEATURED_GRADIENT);
-    picks.push(pick);
-    if (picks.length >= MAX_LOG_PICKS) break;
-  }
-  doc.picks = picks;
-
-  // People worth knowing — hex pubkeys only (a malformed ref would dead-end the profile route).
-  const people = [];
-  const seenPeople = new Set();
-  for (const it of Array.isArray(body?.people) ? body.people : []) {
-    if (!it || typeof it !== 'object') continue;
-    const p = typeof it.p === 'string' ? it.p.trim().toLowerCase() : '';
-    if (!HEX64.test(p) || seenPeople.has(p)) continue;
-    seenPeople.add(p);
-    const person = {p};
-    const r = logText(it.r, MAX_LOG_ROLE); if (r) person.r = r;
-    const n = typeof it.n === 'string' && it.n.trim() ? it.n.trim().slice(0, 80) : '';
-    if (n) person.n = n;
-    people.push(person);
-    if (people.length >= MAX_LOG_PEOPLE) break;
-  }
-  doc.people = people;
-
-  // Copy overrides — only non-empty slots are carried; the app falls back to the design copy.
-  const copyKeys = ['ph', 'pph', 'dt', 'ds', 'mo', 'rs', 'rh', 'tk', 'ro'];
-  const copy = {};
-  for (const k of copyKeys) {
-    const v = logText(body?.copy?.[k]);
-    if (v) copy[k] = v;
-  }
-  doc.copy = copy;
-
-  // Tweaks — both default ON.
-  doc.sp = body?.sp !== false;
-  doc.au = body?.au !== false;
-  return doc;
-}
+//
+// The pure wire sanitizer (caps + note/welcome version discipline) lives in ./log-page.mjs so
+// issuer/log_page_test.mjs can exercise it without booting the dashboard — the POST handler calls
+// sanitizeLogPage(body, prev, {decodeSpaceLink}). Only the file I/O (load seed / save) stays here.
 
 /**
  * Load the saved log-page doc. When none exists yet, SEED it from the legacy guide + featured
@@ -3154,7 +3043,7 @@ const server = createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/log-page') {
     try {
       const prevSaved = existsSync(LOG_PAGE_PATH) ? loadLogPage() : null;
-      const doc = sanitizeLogPage(JSON.parse(await readBody(req)), prevSaved);
+      const doc = sanitizeLogPage(JSON.parse(await readBody(req)), prevSaved, {decodeSpaceLink});
       saveLogPage(doc);
       const event  = signConfig('stiq:log-page', [], JSON.stringify(doc));
       const result = await publish(event, RELAY_WS);

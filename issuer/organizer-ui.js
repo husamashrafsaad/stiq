@@ -1158,6 +1158,20 @@ async function loadLogPage() {
   document.getElementById('lp-note-sig').value = note.sig || '';
   lpGradToControls(note.g || '');
 
+  var wel = d.welcome || {};
+  document.getElementById('lp-wel-title').value = wel.t || '';
+  document.getElementById('lp-wel-sub').value = wel.s || '';
+  document.getElementById('lp-wel-body').value = wel.b || '';
+  document.getElementById('lp-wel-sig').value = wel.sig || '';
+  var welDur = Number(wel.dur) || 0;
+  if (welDur && welDur % 86400 === 0) {
+    document.getElementById('lp-wel-dur-n').value = welDur / 86400;
+    document.getElementById('lp-wel-dur-u').value = 'days';
+  } else if (welDur) {
+    document.getElementById('lp-wel-dur-n').value = Math.max(1, Math.round(welDur / 3600));
+    document.getElementById('lp-wel-dur-u').value = 'hours';
+  }
+
   var rules = d.rules || {};
   document.getElementById('lp-rules-eyebrow').value = rules.e || '';
   document.getElementById('lp-rules-body').value = rules.b || '';
@@ -1197,6 +1211,14 @@ function publishLogPage() {
       b: document.getElementById('lp-note-body').value,
       sig: document.getElementById('lp-note-sig').value,
       g: lpGradFromControls(),
+    },
+    welcome: {
+      t: document.getElementById('lp-wel-title').value,
+      s: document.getElementById('lp-wel-sub').value,
+      b: document.getElementById('lp-wel-body').value,
+      sig: document.getElementById('lp-wel-sig').value,
+      durN: document.getElementById('lp-wel-dur-n').value,
+      durU: document.getElementById('lp-wel-dur-u').value,
     },
     rules: {
       b: document.getElementById('lp-rules-body').value,
