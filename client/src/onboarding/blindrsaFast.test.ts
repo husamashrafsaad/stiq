@@ -215,7 +215,9 @@ describe('FastBlindRsa', () => {
     const client = new FastBlindRsa(jsRsaMathOps, scripted);
     const token = nodeRandom(32);
     const {prepared, blinded, state} = await client.blind(issuerPubB64, token);
-    expect(rCalls).toBe(3); // two rejected draws + the accepted one
+    // Two scripted rejections + at least one accepted draw. NOT exactly 3: a random tail draw can
+    // itself legitimately land ≥ n (probability up to ~1/2 per draw depending on the modulus).
+    expect(rCalls).toBeGreaterThanOrEqual(3);
 
     const blindSig = await rawBlindSign(privNative, blinded, kLen);
     const sig = await client.finalize(state, blindSig);

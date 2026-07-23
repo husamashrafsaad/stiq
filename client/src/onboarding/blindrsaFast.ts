@@ -42,9 +42,12 @@ import {isNativeRsaMathAvailable, nativeRsaMathOps, type RsaMathOps} from './rsa
 /** RSABSSA-SHA384-PSS-Deterministic salt length — matches the issuer and the relay's verifier. */
 const SALT_LEN = 48;
 
-/** Attempts at drawing an invertible blinding factor r ∈ [1, n). Rejection has probability ≈ 2⁻¹⁰²⁴
- *  per draw with a real modulus; hitting this cap means the key material itself is broken. */
-const MAX_R_ATTEMPTS = 8;
+/** Sanity bound on drawing a blinding factor r ∈ [1, n). A uniform k-byte draw lands ≥ n with
+ *  probability up to ~1/2 (an RSA modulus can sit just above 2^(bits-1)), so range rejections are
+ *  ROUTINE — the bound exists only so broken key material can't loop forever. 128 straight
+ *  rejections has probability ≤ 2⁻¹²⁸ with any real modulus; non-invertible r (gcd ≠ 1) is rarer
+ *  still (≈ 2⁻¹⁰²⁴). */
+const MAX_R_ATTEMPTS = 128;
 
 interface ParsedKey {
   n: bigint;
