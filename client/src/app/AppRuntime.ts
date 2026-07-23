@@ -532,6 +532,7 @@ import {
 } from '../notifications/notifications';
 import {setLogPagePrefsSlot, ensureLogPagePrefsLoaded} from './logPagePrefs';
 import {setDockPrefsSlot, ensureDockPrefsLoaded} from './dockPrefs';
+import {setFeedSortPrefsSlot, ensureFeedSortPrefsLoaded} from './feedSortPrefs';
 import {
   ensurePrefsLoaded,
   getPrefs,
@@ -2658,6 +2659,12 @@ export class AppRuntime {
     // persisted state synchronously — no flash of the wrong tab or a wrongly-open dock.
     setDockPrefsSlot(slotId);
     await ensureDockPrefsLoaded();
+    // Feed sort (Rising/New) follows the same contract: switch the slot + eager-load so MainScreen's
+    // sort bar reads the remembered choice synchronously on its very first paint — no flash of the
+    // default 'new' before the stored value loads (the async in-component load this replaces did
+    // flash, presenting as "the app forgot my sort" on a cold, contended start).
+    setFeedSortPrefsSlot(slotId);
+    await ensureFeedSortPrefsLoaded();
     // The remaining ~11 hydrations read disjoint keystore keys into disjoint in-memory fields, so run
     // them concurrently instead of as a serial await chain (the splash is held for this whole block via
     // init()'s first emit()). Two real ordering constraints are preserved:

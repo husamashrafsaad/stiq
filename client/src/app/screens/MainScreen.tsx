@@ -10,7 +10,6 @@ import React, {useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const TAGS_STORAGE_KEY = 'stiq_selected_tags';
-const SORT_STORAGE_KEY = 'stiq_sort_mode';
 import {
   Alert,
   Animated,
@@ -59,6 +58,7 @@ import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
 import {useTabSwipe} from '../../ui/useTabSwipe';
 import {dockDefaultTab, setDockDefaultTab} from '../dockPrefs';
+import {feedSortPref, setFeedSortPref} from '../feedSortPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET, resolveReactionPalette} from '../../channels/spaceRules';
@@ -879,16 +879,15 @@ export function MainScreen({
   useLayoutEffect(() => {
     if (tab === 'feed') feedScroll.syncOffset(feedScrollYRef.current);
   }, [tab, feedScroll]);
-  const [sort, setSort] = useState<SortMode>('new');
-  // Persist the chosen sort across restarts (the active mode is always the LEFT chip).
-  useEffect(() => {
-    void AsyncStorage.getItem(SORT_STORAGE_KEY).then(v => {
-      if (v === 'hot' || v === 'new') setSort(v);
-    });
-  }, []);
+  // Feed sort (Rising/New). The remembered choice is hydrated synchronously from feedSortPrefs —
+  // AppRuntime.loadWorkspaceState eager-loads it before the splash lifts — so the lazy initializer
+  // reads it on the very first render. No async in-component load, so no flash of the default 'new'
+  // before the stored 'hot' arrives (the bug that read as "the app forgot my sort" on a cold start).
+  const [sort, setSort] = useState<SortMode>(() => feedSortPref());
   const changeSort = useCallback((m: SortMode) => {
     setSort(m);
-    void AsyncStorage.setItem(SORT_STORAGE_KEY, m);
+    // Only 'hot'/'new' are ever passed here (the feed bar); 'top' is search-only and never persisted.
+    if (m === 'hot' || m === 'new') setFeedSortPref(m);
   }, []);
   // 'Top' is a SEARCH-ONLY sort: it lives in its own (non-persisted) state so it can never leak into
   // the feed sort, which is constrained to New/Rising and remembered across restarts.
