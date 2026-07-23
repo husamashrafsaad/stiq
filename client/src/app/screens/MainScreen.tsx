@@ -38,7 +38,7 @@ import {useLazyModalMount} from '../../ui/useLazyModalMount';
 import {TabLayer} from '../../ui/TabLayer';
 import {SubScreen, subScreenEntering} from '../../ui/SubScreen';
 import {BACK_PRIORITY, useBackAction} from '../../ui/back';
-import {Press} from '../../ui/Press';
+import {Press, PressDelayContext, SCROLL_PRESS_DELAY_MS} from '../../ui/Press';
 import {BackButton} from '../../ui/BackButton';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {relTime, relTimeShort} from '../../ui/relTime';
@@ -56,7 +56,7 @@ import {resolveAuthorPubkey} from '../../blind/identity';
 import {arrangeFeed, feedTags, DEFAULT_RANKING, type SortMode, type RankingConfig} from '../../feed/sort';
 import {FeedList} from '../../feed/components/FeedList';
 import {BottomDock, BOTTOM_DOCK_CLEARANCE} from '../../ui/BottomDock';
-import {useTabSwipe} from '../../ui/useTabSwipe';
+import {TabRailTouchContext, useTabSwipe} from '../../ui/useTabSwipe';
 import {dockDefaultTab, setDockDefaultTab} from '../dockPrefs';
 import {feedSortPref, setFeedSortPref} from '../feedSortPrefs';
 import {isTweetLike} from '../../feed/components/PostCard';
@@ -867,6 +867,24 @@ export function MainScreen({
   const feedScrollYRef = useRef(0);
   const channelsScrollYRef = useRef(0);
   const logHearthScrollYRef = useRef(0);
+
+  // A horizontal chip rail (feed sort/tag row, Spaces filter, hearth people rail) scrolls natively
+  // and would otherwise be stolen by the stage swipe — a native horizontal ScrollView doesn't join
+  // JS responder negotiation, so the stage's grant would win and switch tab instead of the rail
+  // scrubbing. While a finger is down on such a rail this flag is set (each rail spreads
+  // railTouchHandlers directly, or reads them from TabRailTouchContext when it lives in a child
+  // component); the stage swipe reads it via isExcluded and stands down so the rail scrolls instead.
+  // Declared up here with the other scroll refs because renderQuietBar (built into feedChrome above
+  // the swipe hook) closes over it — a later declaration would be a temporal-dead-zone ReferenceError.
+  const railTouchRef = useRef(false);
+  const railTouchHandlers = useMemo(
+    () => ({
+      onTouchStart: () => { railTouchRef.current = true; },
+      onTouchEnd: () => { railTouchRef.current = false; },
+      onTouchCancel: () => { railTouchRef.current = false; },
+    }),
+    [],
+  );
   const handleFeedScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>): void => {
     feedScrollYRef.current = e.nativeEvent.contentOffset.y;
     feedScroll.onScroll(e);
@@ -2267,6 +2285,9 @@ export function MainScreen({
       horizontal
       showsHorizontalScrollIndicator={false}
       keyboardShouldPersistTaps="handled"
+      // Dragging this sort/tag rail scrolls it, rather than switching tab (the stage swipe stands
+      // down while a finger is on it). Its chips stay tappable — a tap never claims the swipe.
+      {...railTouchHandlers}
       style={styles.qbar}
       contentContainerStyle={styles.qbarContent}>
       <View style={styles.qsortGroup}>
@@ -2516,9 +2537,11 @@ export function MainScreen({
 
   // A sideways flick across the stage steps one tab along TAB_ORDER. Deliberately NON-wrapping:
   // swiping past either end does nothing, so the row's two edges stay felt rather than looping the
-  // reader around to the far side. Disabled while anything opaque covers the stage.
+  // reader around to the far side. Disabled while anything opaque covers the stage, and it stands
+  // down for a touch that began on a chip rail (isExcluded) so that rail scrolls under the finger.
   const tabSwipeHandlers = useTabSwipe({
     enabled: !tabsCovered,
+    isExcluded: () => railTouchRef.current,
     onSwipe: direction => {
       const next = TAB_ORDER[TAB_ORDER.indexOf(tab) + direction];
       if (next) selectTab(next, direction);
@@ -3059,6 +3082,13 @@ export function MainScreen({
           dead. Default ("auto") lets the stage claim the horizontal drag while its TabLayer children,
           which fill it and manage their own pointer events, still receive every tap and vertical
           scroll. */}
+      {/* Scoped press-in delay: inside the scrolling tab bodies, Press holds its highlight for a
+          beat so a starting scroll or tab-swipe cancels it before it shows (no more flashing the
+          post/chat/row under the thumb). The dock and modals sit OUTSIDE this provider, so their
+          buttons stay instant. TabRailTouchContext hands the rail opt-out down to rails in child
+          components (the hearth people rail); the two inline rails use railTouchHandlers directly. */}
+      <PressDelayContext.Provider value={SCROLL_PRESS_DELAY_MS}>
+      <TabRailTouchContext.Provider value={railTouchHandlers}>
       <Reanimated.View
         testID="tab-stage"
         style={[styles.flex, stageAnim]}
@@ -3586,6 +3616,9 @@ export function MainScreen({
               <ScrollView
                 horizontal
                 showsHorizontalScrollIndicator={false}
+                // Dragging the filter chips scrolls them instead of switching tab (stage swipe
+                // stands down while touched); tapping a chip still selects the filter.
+                {...railTouchHandlers}
                 style={styles.channelFilterScroll}
                 contentContainerStyle={styles.channelFilterRow}>
                 {([
@@ -4062,6 +4095,8 @@ export function MainScreen({
         </View>
       </TabLayer>
       </Reanimated.View>
+      </TabRailTouchContext.Provider>
+      </PressDelayContext.Provider>
       {/* ── end of tab stage ── */}
 
       {/* ── Log full-post view (Overlay B): the original post behind a mod-log entry.

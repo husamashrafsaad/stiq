@@ -16,6 +16,14 @@
  * - `bare`: no feedback. Escape hatch for call sites that draw their own pressed state a
  *   different way — must be justified at the call site.
  *
+ * Press-in delay (2026-07-23): inside a scroll/swipe region a parent sets PressDelayContext, and
+ * Press then holds the pressed feedback for a beat (SCROLL_PRESS_DELAY_MS) so a starting scroll or
+ * tab-swipe cancels the highlight before it ever shows — exactly how a native scroll view suppresses
+ * the highlight while you scroll (delaysContentTouches). RN's own `unstable_pressDelay` does the
+ * cancelling: if the touch is terminated (the tab-swipe claims it) or moves off before the delay
+ * elapses, onPressIn never fires. Outside such a region the context is 0, so standalone buttons
+ * (the dock, dialog CTAs) stay instant. A caller's explicit `unstable_pressDelay` always wins.
+ *
  * Defaults baked in so migration is subtraction, not addition:
  * - `hitSlop` 8 on `button` unless the caller passes one (most small targets in the audit
  *   lacked it). Rows/bare get none by default — full-width rows sit flush against their
@@ -27,7 +35,7 @@
  * function form). Sites that changed styles while pressed pass those extras via `pressedStyle`;
  * Press applies them while the finger is down. Everything else passes through untouched.
  */
-import React, {useMemo, useState} from 'react';
+import React, {useContext, useMemo, useState} from 'react';
 import {
   Pressable,
   StyleSheet,
@@ -55,6 +63,17 @@ const PRESSED_SCALE = 0.97;
 const DISABLED_OPACITY = 0.45;
 /** Light-damping spring for the release bounce-back. */
 const RELEASE_SPRING = {damping: 14, stiffness: 220, mass: 0.6} as const;
+
+/** How long a scroll/swipe region asks its descendant Press-es to hold the pressed feedback, so a
+ *  drag that turns into a scroll or a tab-swipe cancels the highlight before it shows. ~130ms is the
+ *  long-standing native figure (iOS delaysContentTouches ≈ 0.15s); short enough to be invisible on a
+ *  deliberate press, long enough to cover the window before the tab-swipe claims a horizontal drag. */
+export const SCROLL_PRESS_DELAY_MS = 130;
+
+/** Press-in delay for descendant Press-es. 0 (the default, outside any provider) = instant, for
+ *  standalone buttons that have no competing scroll/swipe. A scroll/swipe region provides
+ *  SCROLL_PRESS_DELAY_MS so the highlight is suppressed when the touch turns into a drag. */
+export const PressDelayContext = React.createContext(0);
 
 export interface PressProps extends Omit<PressableProps, 'style' | 'children'> {
   variant?: 'button' | 'row' | 'bare';
@@ -86,6 +105,11 @@ export function Press({
   const [pressed, setPressed] = useState(false);
 
   const feedback = disabled ? 'none' : variant;
+
+  // Inside a scroll/swipe region, hold the pressed feedback for a beat so a starting scroll or
+  // tab-swipe cancels it before it shows (see the header). A caller's explicit delay still wins.
+  const scrollPressDelay = useContext(PressDelayContext);
+  const pressDelay = rest.unstable_pressDelay ?? scrollPressDelay;
 
   const buttonAnim = useAnimatedStyle(() => ({
     transform: [{scale: scale.value}],
@@ -144,6 +168,7 @@ export function Press({
     return (
       <AnimatedPressable
         {...rest}
+        unstable_pressDelay={pressDelay}
         disabled={disabled}
         hitSlop={hitSlop ?? 8}
         accessibilityRole={accessibilityRole ?? 'button'}
@@ -161,6 +186,7 @@ export function Press({
   return (
     <Pressable
       {...rest}
+      unstable_pressDelay={pressDelay}
       disabled={disabled}
       hitSlop={hitSlop}
       accessibilityRole={accessibilityRole ?? 'button'}
