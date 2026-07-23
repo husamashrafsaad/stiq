@@ -96,7 +96,7 @@ import {
   StiqDom,
   isSpaceContentKind,
 } from '../contracts';
-import {RealBlindRsa} from '../onboarding/blindrsaReal';
+import {createBlindRsa} from '../onboarding/blindrsaFast';
 import type {RelaySocket} from '../nostr/socket';
 import {
   CAPS_SCHEMA_PURPOSE_FINGERPRINTS,
@@ -3033,7 +3033,7 @@ export class AppRuntime {
         postIssuerPublicKey: c.postIssuerPublicKey,
         readIssuerPublicKey: c.readIssuerPublicKey,
       },
-      blindRsa: new RealBlindRsa(),
+      blindRsa: createBlindRsa(),
       credential,
       epoch,
       count,
@@ -3103,7 +3103,7 @@ export class AppRuntime {
     try {
       const res = await resumeTokenDraw(marker, {
         connect,
-        blindRsa: new RealBlindRsa(),
+        blindRsa: createBlindRsa(),
         capsSchemaVersion: this._relayCaps.schemaVersion,
       });
       if (!res.ok) {
@@ -3348,7 +3348,7 @@ export class AppRuntime {
         spaceWriteIssuerPublicKey: c.spaceWriteIssuerPublicKey,
       },
       purpose,
-      blindRsa: new RealBlindRsa(),
+      blindRsa: createBlindRsa(),
       credential,
       epoch,
       count,
@@ -3622,7 +3622,7 @@ export class AppRuntime {
         // C5 read-gate: fail cleanly if the relay advertises a read fingerprint but this invite has no
         // `rk` (would otherwise mis-blind under the enroll/posting key). Absent → no gate (dark path).
         readFingerprint: this._relayCaps.purposeKeyFingerprints.read,
-        blindRsa: new RealBlindRsa(),
+        blindRsa: createBlindRsa(),
         credential,
         epoch: drawEpoch,
         count: AppRuntime.READ_DRAW_BATCH,

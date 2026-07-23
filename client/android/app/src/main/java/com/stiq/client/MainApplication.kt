@@ -30,6 +30,7 @@ class MainApplication : Application(), ReactApplication {
               add(StiqPowPackage())
               add(StiqKdfPackage())
               add(StiqSchnorrPackage())
+              add(StiqRsaMathPackage())
               add(StiqAudioPackage())
               add(StiqBiometricPackage())
               add(StiqPowerPackage())

@@ -25,21 +25,25 @@
  * The unlinkable blinding math stays in the audited cloudflare library; this only supplies the host
  * primitives it calls. getRandomValues is left to react-native-get-random-values (loaded earlier in
  * polyfills.js); this shim never needs randomness.
+ *
+ * Several primitives (SPKI DER parse, I2OSP/OS2IP, MGF1, EMSA-PSS-VERIFY) are exported for reuse by
+ * blindrsaFast.ts — the native-accelerated blind-RSA client — so both blind-RSA paths share this one
+ * implementation of the byte-level RSA plumbing rather than growing a divergent copy.
  */
 import {sha1} from '@noble/hashes/sha1';
 import {sha256} from '@noble/hashes/sha256';
 import {sha384, sha512} from '@noble/hashes/sha512';
 import {bytesToBase64} from '../util/base64';
 
-type HashName = 'SHA-1' | 'SHA-256' | 'SHA-384' | 'SHA-512';
+export type HashName = 'SHA-1' | 'SHA-256' | 'SHA-384' | 'SHA-512';
 type HashFn = (msg: Uint8Array) => Uint8Array;
 
-interface HashInfo {
+export interface HashInfo {
   fn: HashFn;
   hLen: number;
 }
 
-const HASHES: Record<HashName, HashInfo> = {
+export const HASHES: Record<HashName, HashInfo> = {
   'SHA-1': {fn: sha1, hLen: 20},
   'SHA-256': {fn: sha256, hLen: 32},
   'SHA-384': {fn: sha384, hLen: 48},
@@ -80,7 +84,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return out;
 }
 
-function bytesToBigInt(bytes: Uint8Array): bigint {
+export function bytesToBigInt(bytes: Uint8Array): bigint {
   let x = 0n;
   for (const b of bytes) {
     x = (x << 8n) | BigInt(b);
@@ -89,7 +93,7 @@ function bytesToBigInt(bytes: Uint8Array): bigint {
 }
 
 /** Big-endian, fixed `len` bytes (I2OSP). Throws if the integer does not fit. */
-function bigIntToBytes(x: bigint, len: number): Uint8Array {
+export function bigIntToBytes(x: bigint, len: number): Uint8Array {
   const out = new Uint8Array(len);
   let v = x;
   for (let i = len - 1; i >= 0; i--) {
@@ -192,7 +196,7 @@ function readTlv(buf: Uint8Array, offset: number): Tlv {
  *
  *   SEQUENCE { AlgorithmIdentifier, BIT STRING { SEQUENCE { INTEGER n, INTEGER e } } }
  */
-function parseSpkiRsa(der: Uint8Array): {n: bigint; e: bigint; nBytes: Uint8Array; eBytes: Uint8Array} {
+export function parseSpkiRsa(der: Uint8Array): {n: bigint; e: bigint; nBytes: Uint8Array; eBytes: Uint8Array} {
   const outer = readTlv(der, 0);
   if (outer.tag !== 0x30) {
     throw new Error('SPKI: expected outer SEQUENCE');
@@ -232,7 +236,7 @@ function parseSpkiRsa(der: Uint8Array): {n: bigint; e: bigint; nBytes: Uint8Arra
 // EMSA-PSS-VERIFY (RFC 8017 §9.1.2) + MGF1
 // ---------------------------------------------------------------------------
 
-function mgf1(seed: Uint8Array, maskLen: number, h: HashInfo): Uint8Array {
+export function mgf1(seed: Uint8Array, maskLen: number, h: HashInfo): Uint8Array {
   const out = new Uint8Array(maskLen);
   const counter = new Uint8Array(4);
   let written = 0;
@@ -265,7 +269,7 @@ function concat(...parts: Uint8Array[]): Uint8Array {
   return out;
 }
 
-function emsaPssVerify(
+export function emsaPssVerify(
   message: Uint8Array,
   em: Uint8Array,
   emBits: number,

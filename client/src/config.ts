@@ -122,6 +122,17 @@ export const APK_UPDATES = false as boolean;
 export const NATIVE_SCHNORR_VERIFY = true as boolean;
 
 /**
+ * Native modular arithmetic for the blind-RSA token pathway (StiqRsaMath module, backed by Android
+ * BigInteger → BoringSSL BIGNUM). A wallet refill blinds/unblinds DRAW_BATCH=100 tokens; the
+ * per-token 2048-bit modexp/inverse in pure JS (sjcl + BigInt) is seconds of JS-thread work on a
+ * mid-range phone — the 2026-07-23 "insane actions delay" field report. ON = FastBlindRsa
+ * (onboarding/blindrsaFast.ts) when the native module is present; a missing module falls back to
+ * RealBlindRsa automatically, byte-identical to before, so flipping this can never brick a draw.
+ * Durable draw markers interop across both clients in both directions (same RFC 9474 `inv` bytes).
+ */
+export const NATIVE_BLIND_RSA = true as boolean;
+
+/**
  * T10 — Tor-tuned negentropy sync: higher initiator branching factor (SYNC_TOR_BUCKETS) + larger
  * bounded outbound frames (SYNC_TOR_FRAME_BYTES) + a per-community watermark reconcile window, to
  * cut reconciliation round-trips over Tor. OFF = buckets 16 / unlimited frame / buildFeedFilter.
