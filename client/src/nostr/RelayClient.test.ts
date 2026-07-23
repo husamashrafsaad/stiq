@@ -593,6 +593,135 @@ describe('RelayClient', () => {
     });
   });
 
+  // ── finding #dms: nothing else in the app notices a shared socket that stays open but stops
+  //    answering publishes — publishShared()'s own timeout never touches the transport, the app's
+  //    connection watchdog is one-shot, and the native layer keeps auto-answering server pings
+  //    regardless. Bounded stall detection closes forces the issue after TWO consecutive misses with
+  //    nothing landing in between, handing recovery to the existing reconnect + outbox walk. ──
+  describe('bounded shared-socket stall detection', () => {
+    it('does not close the socket after a single publish timeout', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const client = new RelayClient(socket, new InMemoryEventStore(), {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const event = makePost('one stall', 5000);
+        const pending = client.publish(event);
+        await jest.advanceTimersByTimeAsync(1000);
+        const result = await pending;
+
+        expect(result.accepted).toBe(false);
+        expect(socket.closed).toBe(false);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('force-closes the shared socket after two consecutive publish timeouts with no OK in between', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const client = new RelayClient(socket, new InMemoryEventStore(), {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const first = client.publish(makePost('first stall', 5000));
+        await jest.advanceTimersByTimeAsync(1000);
+        await first;
+        expect(socket.closed).toBe(false); // one miss alone is never enough
+
+        const second = client.publish(makePost('second stall', 5001));
+        await jest.advanceTimersByTimeAsync(1000);
+        await second;
+        expect(socket.closed).toBe(true); // two in a row, nothing in between → treated as suspect
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('resets the stall streak when an OK lands between two timeouts, so the socket stays open', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const client = new RelayClient(socket, new InMemoryEventStore(), {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const first = client.publish(makePost('stall one', 5000));
+        await jest.advanceTimersByTimeAsync(1000);
+        await first;
+        expect(socket.closed).toBe(false);
+
+        // A second publish lands successfully in between — proves the socket is still answering and
+        // resets the streak.
+        const okEvent = makePost('lands fine', 5001);
+        const landed = client.publish(okEvent);
+        socket.emit(JSON.stringify(['OK', okEvent.id, true, 'stored']));
+        await landed;
+
+        const third = client.publish(makePost('stall two', 5002));
+        await jest.advanceTimersByTimeAsync(1000);
+        await third;
+        expect(socket.closed).toBe(false); // streak was reset — this is only the FIRST timeout again
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('resets the stall streak on any EVENT frame between two timeouts, so the socket stays open', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const store = new InMemoryEventStore();
+        const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const first = client.publish(makePost('stall one', 5000));
+        await jest.advanceTimersByTimeAsync(1000);
+        await first;
+        expect(socket.closed).toBe(false);
+
+        // Ordinary feed traffic arrives on the standing REQ — the socket is clearly still alive.
+        socket.emitEvent('feed', makePost('unrelated live post', 5002));
+
+        const second = client.publish(makePost('stall two', 5001));
+        await jest.advanceTimersByTimeAsync(1000);
+        await second;
+        expect(socket.closed).toBe(false); // streak was reset by the EVENT frame — not suspect (yet)
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('never closes a healthy socket that has no publishes in flight at all', () => {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      new RelayClient(socket, store, {kinds: [1]});
+      socket.simulateOpen();
+      for (let i = 0; i < 10; i++) socket.emitEvent('feed', makePost(`live-${i}`, 5000 + i));
+      expect(socket.closed).toBe(false);
+    });
+
+    it('a successfully-accepted publish never counts toward the stall streak', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const client = new RelayClient(socket, new InMemoryEventStore(), {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        // Two publishes in a row, both accepted immediately (no timeout ever fires) — never suspect.
+        for (let i = 0; i < 2; i++) {
+          const event = makePost(`ok-${i}`, 5000 + i);
+          const pending = client.publish(event);
+          socket.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+          await pending;
+        }
+        expect(socket.closed).toBe(false);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
   it('cooperatively drains inbound frames in bounded JS-thread batches', () => {
     jest.useFakeTimers();
     try {
