@@ -82,6 +82,25 @@ class ScriptedPublishCircuitSocket extends FakeRelaySocket {
   }
 }
 
+/**
+ * A socket whose `send()` throws on demand (call `failNextSend()` before the send you want to
+ * fail) — simulates the "socket not open yet" moment a send can race, e.g. right after a channel
+ * view mounts while Tor is still settling. Every other send behaves exactly like FakeRelaySocket.
+ */
+class ThrowOnceSocket extends FakeRelaySocket {
+  private failNext = false;
+  failNextSend(): void {
+    this.failNext = true;
+  }
+  override send(data: string): void {
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error('socket not open');
+    }
+    super.send(data);
+  }
+}
+
 describe('RelayClient', () => {
   it('subscribes to the configured kinds when the socket opens', () => {
     const socket = new FakeRelaySocket();
@@ -1416,6 +1435,120 @@ describe('RelayClient fetchById (chunking + un-blacklist on cleanup)', () => {
   });
 });
 
+describe('RelayClient fetchByFilter (order-insensitive dedupe + un-blacklist on cleanup)', () => {
+  it('re-requests a filter that never matched an event after the fetch cleanup fires (no permanent blacklist)', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const client = new RelayClient(socket, new InMemoryEventStore());
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      const filter = [{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}];
+      client.fetchByFilter(filter);
+      expect(socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ')).toHaveLength(1);
+
+      // Re-requesting while the fetch is still in flight is a no-op.
+      socket.sent.length = 0;
+      client.fetchByFilter(filter);
+      expect(socket.sent).toHaveLength(0);
+
+      // Nothing ever arrives — let the 12s cleanup fire with zero matching events ingested.
+      jest.advanceTimersByTime(12_001);
+
+      // A later call must go out as a fresh REQ instead of being silently swallowed forever.
+      socket.sent.length = 0;
+      client.fetchByFilter(filter);
+      const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('stays deduped once a matching event actually lands before cleanup (no wasted re-request)', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store);
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      const filter = [{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}];
+      client.fetchByFilter(filter);
+      const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      const subId = reqs[0]![1];
+
+      const article = finalizeEvent(
+        {kind: 30023, created_at: 1000, tags: [['d', 'article-1']], content: 'the article'},
+        generateSecretKey(),
+      );
+      socket.emitEvent(subId, article);
+      expect(store.has(article.id)).toBe(true);
+
+      jest.advanceTimersByTime(12_001);
+
+      socket.sent.length = 0;
+      client.fetchByFilter(filter);
+      expect(socket.sent).toHaveLength(0); // still deduped — the coordinate genuinely resolved
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a synchronous send throw rolls back the dedupe key immediately (not just at the 12s cleanup)', () => {
+    const socket = new ThrowOnceSocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    const filter = [{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}];
+    socket.failNextSend();
+    client.fetchByFilter(filter); // send throws — must not permanently blacklist the filter
+    // cleanup() harmlessly attempts a CLOSE for the never-opened subId (same as fetchById's), but
+    // no REQ ever went out.
+    expect(socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ')).toHaveLength(0);
+
+    socket.sent.length = 0;
+    client.fetchByFilter(filter); // this time the send succeeds
+    const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+    expect(reqs).toHaveLength(1);
+  });
+
+  it('dedupes filters that differ only in object key order (order-insensitive dedupe key)', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.fetchByFilter([{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}]);
+    expect(socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ')).toHaveLength(1);
+
+    socket.sent.length = 0;
+    // Same filter, keys written in a different order (as two independent call sites building the
+    // "same" filter object plausibly would) — must still dedupe as the identical request.
+    client.fetchByFilter([{authors: ['author-a'], '#d': ['article-1'], kinds: [30023]}]);
+    expect(socket.sent).toHaveLength(0);
+  });
+
+  it('dedupes a filter carrying an explicit `undefined` field the same as one that omits it', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.fetchByFilter([{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}]);
+    expect(socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ')).toHaveLength(1);
+
+    socket.sent.length = 0;
+    client.fetchByFilter([
+      {kinds: [30023], authors: ['author-a'], '#d': ['article-1'], since: undefined},
+    ]);
+    expect(socket.sent).toHaveLength(0);
+  });
+});
+
 describe('RelayClient requestOlder (shared scroll-back pagination primitive, bug #3)', () => {
   it('opens a one-shot older-page REQ with until/limit applied on top of the caller filter', () => {
     const socket = new FakeRelaySocket();
@@ -2109,5 +2242,108 @@ describe('RelayClient scoped subs across (re)connect (onSubscribed)', () => {
 
     expect(reached).toBe(true);
     expect(client.isSynced()).toBe(false); // connection unharmed, still awaiting EOSE
+  });
+});
+
+describe('RelayClient subscribeScoped — retry on a failed send', () => {
+  // The empty-channel-that-does-open bug: a scoped-sub send that races the socket not being open
+  // yet (a channel view mounts while Tor is still settling) used to just roll back knownSubIds and
+  // give up — nothing re-issued the REQ until the NEXT genuine reconnect fired resubscribeChannels,
+  // which may never happen while the socket stays "nominally up" for the rest of that session.
+
+  it('retries a failed send under the SAME subId on a short backoff, and it survives', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new ThrowOnceSocket();
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store, {kinds: [1]});
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      socket.failNextSend();
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      expect(socket.sent).toHaveLength(0); // the send threw — nothing went out yet
+
+      jest.advanceTimersByTime(250); // first retry backoff
+      const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+      expect(reqs[0]![1]).toBe('channel:c1'); // re-issued under the identical subId
+
+      // The sub is genuinely live now — an EVENT for it ingests.
+      const msg = makePost('hello channel', 1000);
+      socket.emitEvent('channel:c1', msg);
+      expect(store.has(msg.id)).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('gives up after the bounded retries are exhausted, without throwing or looping forever', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new ThrowOnceSocket();
+      const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      // Fail every attempt (initial send + every retry).
+      socket.failNextSend();
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      socket.failNextSend();
+      jest.advanceTimersByTime(250); // retry 1 — also fails
+      socket.failNextSend();
+      jest.advanceTimersByTime(1_000); // retry 2 — also fails, and the backoff budget is spent
+
+      // No further timer is pending — advancing well past any further backoff sends nothing.
+      jest.advanceTimersByTime(60_000);
+      expect(socket.sent).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('closeSub cancels a pending retry — a channel closed mid-backoff never resurrects its sub', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new ThrowOnceSocket();
+      const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      socket.failNextSend();
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      client.closeSub('channel:c1'); // user navigated away before the retry ever fired
+
+      jest.advanceTimersByTime(60_000);
+      // No REQ (the cancelled retry never fired) — the CLOSE attempted by closeSub is swallowed
+      // (knownSubIds never held this subId, since the original send failed), so nothing is sent.
+      expect(socket.sent).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a fresh subscribeScoped call for the same subId supersedes a stale pending retry (no duplicate REQ)', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new ThrowOnceSocket();
+      const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      socket.failNextSend();
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      // A genuine reconnect (or any fresh caller) re-issues immediately, before the 250ms retry —
+      // this must cancel the stale retry rather than leaving both eventually firing.
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      let reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+
+      jest.advanceTimersByTime(60_000); // the cancelled retry must never also fire
+      reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
