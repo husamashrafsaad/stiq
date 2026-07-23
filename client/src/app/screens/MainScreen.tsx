@@ -230,6 +230,37 @@ function navDestinationsEqual(a: NavDestination, b: NavDestination): boolean {
   }
 }
 
+/**
+ * Resolve a channel's own 30311 metadata by coordinate when `channels` doesn't hold it yet —
+ * purely for VIEWING (a tap must never silently mutate the user's subscriptions/auto-follow).
+ * Reuses the same naddr filter-fetch path getEvent() already runs for an unresolved embed
+ * (AppRuntime.fetchNaddr, de-duped per coordinate) rather than adding new plumbing. Shared by
+ * every entry point that can hand `openChannelId` a coordinate not yet in `channels`
+ * (openEmbedTarget's spaceRef branch, a profile's "message channel" link, a resumed channel
+ * draft) so none of them leave the "Opening channel…" placeholder with nothing ever requesting
+ * the metadata (incidental finding: those call sites used to set openChannelId with no fallback
+ * at all, worse than a Tor-timing-dependent hang — a GUARANTEED one).
+ */
+function fetchChannelIfUnknown(
+  channelId: string,
+  channels: readonly {id: string}[],
+  onGetEvent?: (ref: string) => NostrEventSummary | null,
+): void {
+  if (channels.some(c => c.id === channelId)) return;
+  // coord = 30311:<owner>:<d> (see channels.ts channelCoord) — owner is a fixed-length hex
+  // pubkey, so parts[1] is always the owner even if the identifier itself contains a colon.
+  const parts = channelId.split(':');
+  const owner = parts[1];
+  const identifier = parts.slice(2).join(':');
+  if (!owner || !identifier) return;
+  try {
+    const naddr = nip19.naddrEncode({kind: 30311, pubkey: owner, identifier});
+    onGetEvent?.(naddr);
+  } catch {
+    /* malformed coordinate — nothing to fetch */
+  }
+}
+
 const NAV_STACK_DEPTH = 5;
 
 export interface MainScreenProps {
@@ -1086,6 +1117,7 @@ export function MainScreen({
       setChannelDetailOpen(false);
       if (loc.channelType === 'public') {
         setOpenGroupId(null);
+        fetchChannelIfUnknown(loc.channelId, channels, onGetEvent);
         setOpenChannelId(loc.channelId);
       } else {
         setOpenChannelId(null);
@@ -1498,26 +1530,15 @@ export function MainScreen({
     if (spaceRef) {
       if (spaceRef.kind === 30311) {
         // Public channel: coordinate === Channel.id. Joinable by anyone, no key required.
-        const known = channels.find(c => c.id === spaceRef.coordinate);
+        // fetchChannelIfUnknown resolves the channel's own 30311 metadata by coordinate when it
+        // isn't cached yet, purely for VIEWING (never auto-follows) — the fetched event lands in
+        // the store and `channels` picks it up on the next relay snapshot; until then the
+        // "channel not yet loaded" branch below shows a placeholder instead of a blank screen.
         pushIfOrigin({kind: 'channel', channelId: spaceRef.coordinate}, 'channels');
         setTab('channels');
         setOpenGroupId(null);
         setChannelDetailOpen(false);
-        if (!known) {
-          // A tap must never silently mutate the user's subscriptions (no auto-follow-on-tap) —
-          // resolve the channel's own 30311 metadata by coordinate instead, purely for VIEWING.
-          // Reuses the same naddr filter-fetch path getEvent() already runs for an unresolved
-          // embed (AppRuntime.fetchNaddr, de-duped per coordinate) rather than adding new plumbing.
-          // The fetched event lands in the store and `channels` picks it up on the next relay
-          // snapshot; until then the "channel not yet loaded" branch below shows a placeholder
-          // instead of a blank screen.
-          try {
-            const naddr = nip19.naddrEncode({kind: spaceRef.kind, pubkey: spaceRef.owner, identifier: spaceRef.identifier});
-            onGetEvent?.(naddr);
-          } catch {
-            /* malformed coordinate — nothing to fetch */
-          }
-        }
+        fetchChannelIfUnknown(spaceRef.coordinate, channels, onGetEvent);
         setOpenChannelId(spaceRef.coordinate);
         return;
       }
@@ -1759,6 +1780,15 @@ export function MainScreen({
     setOpenPeer(pubkey);
   };
   const openChannel = channels.find(c => c.id === openChannelId) ?? null;
+
+  // UX safety net: an unresolved openChannelId (see fetchChannelIfUnknown) usually resolves within
+  // a second or two, but a fetch that genuinely never lands (send raced a not-yet-open socket, a
+  // slow/blocked circuit) must not leave the "Opening channel…" placeholder offering nothing but
+  // Back. retryOpenChannel re-issues the metadata fetch on demand — see the placeholder below.
+  const retryOpenChannel = (): void => {
+    if (!openChannelId) return;
+    fetchChannelIfUnknown(openChannelId, channels, onGetEvent);
+  };
 
   // These delegate to the runtime and do full store scans producing fresh objects. Memoise them on
   // [open-id, storeVersions.*] — NOT `feed` (bug #6): channel/group content kinds (LiveChat/
@@ -2413,6 +2443,7 @@ export function MainScreen({
             pushNavOrigin({kind: 'profile', pubkey: openProfile.pubkey, tab}, {kind: 'channel', channelId: id});
             setOpenProfile(null);
             setTab('channels');
+            fetchChannelIfUnknown(id, channels, onGetEvent);
             setOpenChannelId(id);
           }}
           onOpenPost={item => {
@@ -3933,15 +3964,22 @@ export function MainScreen({
           list above is suppressed by `!openChannelId`, and the ChannelView branch below requires a
           resolved `openChannel` — a blank tab. Show a lightweight loading placeholder instead; once
           the metadata event lands, `channels` picks it up on the next snapshot and this gives way
-          to the real ChannelView below. */}
+          to the real ChannelView below. A Retry action rides alongside it from the start (rather
+          than a delayed "stuck" timer — a bare setTimeout here would outlive an unmounted screen
+          and fire into a torn-down tree) so a fetch that genuinely never lands never leaves Back
+          as the only way out. */}
       {tab === 'channels' && openChannelId && !openChannel && !showCreateChannel && !showNewMessage && (
         <SubScreen>
           <View style={styles.channelHeader}>
             <BackButton label="Back" onPress={closeOpenChannelView} size="sm" />
           </View>
-          <View style={styles.channelLoadingWrap}>
-            <Text style={styles.channelLoadingText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Opening channel…</Text>
-          </View>
+          <EmptyState
+            icon="🌐"
+            title="Opening channel…"
+            subtitle="This can take a moment on a slow connection. Taking too long? Try again."
+            action={{label: 'Retry', onPress: retryOpenChannel}}
+            style={styles.channelLoadingWrap}
+          />
         </SubScreen>
       )}
       {tab === 'channels' && openChannelId && openChannel && !channelDetailOpen && (
@@ -5005,7 +5043,6 @@ const styles = StyleSheet.create({
   // Placeholder shown while an unresolved channel-embed coordinate is being fetched (finding 1) —
   // never a blank screen while `openChannel` hasn't resolved yet.
   channelLoadingWrap: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: space.lg},
-  channelLoadingText: {color: colors.textSecondary, fontSize: 14, fontWeight: '400'},
   // Opaque (not transparent) so the fade below reads as a true fade-to-solid rather than a fade
   // onto whatever happens to render behind it (Task C).
   channelHeaderActions: {flexDirection: 'row', alignItems: 'center', gap: space.sm, backgroundColor: colors.bg},
