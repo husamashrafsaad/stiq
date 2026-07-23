@@ -19,6 +19,7 @@ import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-
 import {nip19} from 'nostr-tools';
 import {v2 as nip44} from 'nostr-tools/nip44';
 import {AppRuntime, type AppSnapshot} from './AppRuntime';
+import {FETCH_TIMEOUT_MS} from '../nostr/RelayClient';
 import {InMemorySecureStorage, namespacedSkItem} from '../keys/keystore';
 import {KeyRing} from '../keys/keyRing';
 import {communityId} from '../communities/communityStore';
@@ -3100,6 +3101,74 @@ describe('getEvent — sealed quoted/referenced post embed (members-only invisib
     setContentEpochKey(5, key);
     const unlocked = runtime.getEvent(ev.id);
     expect(unlocked!.content).toBe('members only body');
+  });
+});
+
+describe('fetchNaddr — un-blacklist on failure (channel-open hang root cause)', () => {
+  // requestedNaddrs used to be a permanent, session-long blacklist: fetchNaddr added a coordinate
+  // to it before the underlying fetchByFilter dep was known to have succeeded, and nothing ever
+  // removed it on failure — one attempt that raced a not-yet-open socket, or simply timed out over
+  // Tor, meant that coordinate (a tapped channel embed's own 30311 metadata, e.g.) could never be
+  // re-fetched for the rest of the session. Mirrors RelayClient.fetchByFilter's own un-blacklist.
+
+  it('re-issues fetchByFilter for a naddr that never resolved, once the fetch window elapses', () => {
+    jest.useFakeTimers();
+    try {
+      const store = new InMemoryEventStore();
+      const fetchByFilter = jest.fn();
+      const runtime = new AppRuntime({secureStorage: null, store, fetchByFilter});
+
+      const owner = getPublicKey(generateSecretKey());
+      const naddr = nip19.naddrEncode({kind: 30311, pubkey: owner, identifier: 'chan-1'});
+
+      expect(runtime.getEvent(naddr)).toBeNull();
+      expect(fetchByFilter).toHaveBeenCalledTimes(1);
+
+      // Re-rendering the same unresolved embed while the first attempt is still "in flight" must
+      // stay a no-op (the existing de-dupe behavior this fix must not regress).
+      expect(runtime.getEvent(naddr)).toBeNull();
+      expect(fetchByFilter).toHaveBeenCalledTimes(1);
+
+      // Nothing ever lands in the store — simulate the underlying fetch never landing an event by
+      // letting fetchNaddr's own un-blacklist window elapse with the coordinate still uncached.
+      jest.advanceTimersByTime(FETCH_TIMEOUT_MS);
+
+      // A later render (or an explicit retry) now re-issues the fetch instead of staying silently
+      // stuck for the rest of the session.
+      expect(runtime.getEvent(naddr)).toBeNull();
+      expect(fetchByFilter).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('never re-issues once the coordinate genuinely resolves before the window elapses', () => {
+    jest.useFakeTimers();
+    try {
+      const store = new InMemoryEventStore();
+      const fetchByFilter = jest.fn();
+      const runtime = new AppRuntime({secureStorage: null, store, fetchByFilter});
+
+      const sk = generateSecretKey();
+      const owner = getPublicKey(sk);
+      const naddr = nip19.naddrEncode({kind: 30311, pubkey: owner, identifier: 'chan-2'});
+
+      expect(runtime.getEvent(naddr)).toBeNull();
+      expect(fetchByFilter).toHaveBeenCalledTimes(1);
+
+      const channelDef = finalizeEvent(
+        {kind: 30311, created_at: 1000, tags: [['d', 'chan-2'], ['title', 'General']], content: ''},
+        sk,
+      );
+      store.save(channelDef);
+
+      jest.advanceTimersByTime(FETCH_TIMEOUT_MS);
+
+      expect(runtime.getEvent(naddr)).not.toBeNull();
+      expect(fetchByFilter).toHaveBeenCalledTimes(1); // never re-issued — it genuinely resolved
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });
 

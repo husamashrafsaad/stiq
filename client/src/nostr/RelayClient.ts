@@ -278,6 +278,14 @@ const PUBLISH_RETRY_BACKOFF_MS: readonly number[] = [800, 1_500];
  * misses (not one) keeps a single slow-but-fine round-trip from ever tearing down a healthy socket.
  */
 const SHARED_PUBLISH_STALL_STREAK = 2;
+/**
+ * Backoff before re-issuing a scoped-sub REQ (subscribeScoped) whose send failed synchronously —
+ * the socket wasn't open at the exact instant a channel/group view opened. Short and bounded: this
+ * covers only that same-tick socket-readiness race, not an offline retry — a genuine reconnect
+ * already re-issues every open scoped sub via onSubscribed (resubscribeChannels/resubscribeGroups),
+ * which is what heals a socket that's actually down for a while.
+ */
+const SCOPED_SUB_RETRY_BACKOFF_MS: readonly number[] = [250, 1_000];
 /** Default incremental overlap: re-request the last 5 minutes to cover relay lag. */
 const DEFAULT_OVERLAP_SECONDS = 300;
 /**
@@ -384,6 +392,32 @@ function addBoundedDedupe(set: Set<string>, value: string): void {
   }
 }
 
+/**
+ * Order-insensitive dedupe key for a fetchByFilter call. Plain `JSON.stringify(filters)` treats
+ * two logically-identical filter objects as different requests whenever their keys were built in
+ * a different order, or one carries an explicit `undefined` field the other omits — a real gap
+ * (two call sites building the "same" `{kinds, authors, '#d'}` filter object in different field
+ * order would silently defeat the dedupe and double-request). Recursing key-sort into nested
+ * values only reorders object KEYS; array element order (kinds/authors/ids/tag lists) is left
+ * exactly as given, since callers may reasonably build those in a meaningful order.
+ */
+function stableFilterKey(filters: ReqFilter[]): string {
+  const sortKeys = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sortKeys);
+    if (value !== null && typeof value === 'object') {
+      const sorted: Record<string, unknown> = {};
+      for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+        const v = (value as Record<string, unknown>)[k];
+        if (v === undefined) continue; // an explicit `undefined` field must dedupe like an omitted one
+        sorted[k] = sortKeys(v);
+      }
+      return sorted;
+    }
+    return value;
+  };
+  return JSON.stringify(sortKeys(filters));
+}
+
 export class RelayClient {
   private readonly subId: string;
   private readonly kinds: number[];
@@ -420,6 +454,9 @@ export class RelayClient {
   /** One-off id-scoped fetches (e.g. quoted posts). subId → cleanup. */
   private readonly fetchSubs = new Map<string, () => void>();
   private fetchSeq = 0;
+  /** fetchByFilter subId → whether a genuinely matching event has arrived on it yet, so cleanup
+   *  can tell a real result apart from an empty timeout (see fetchByFilter's un-blacklist). */
+  private readonly fetchFilterMatches = new Map<string, {value: boolean}>();
   /** Missing-id chunks drain one at a time; opening all chunks together recreates a firehose. */
   private readonly fetchQueue: string[][] = [];
   private activeIdFetchSubId?: string;
@@ -441,6 +478,10 @@ export class RelayClient {
   private droppedFrames = 0;
   /** Sub ids opened by the last plan (used to route EVENT/EOSE for any of them). */
   private knownSubIds = new Set<string>();
+  /** Pending backoff retries for a scoped-sub REQ whose send failed. subId → timer, so a fresh
+   *  subscribeScoped/closeSub call for the same subId cancels a stale retry instead of resending a
+   *  stale filter or resurrecting a sub the caller already closed (see subscribeScoped). */
+  private readonly scopedSubRetries = new Map<string, ReturnType<typeof setTimeout>>();
   /** Sub ids still awaiting their EOSE; synced once empty. */
   private pendingSubs = new Set<string>();
   /** Root/page sub ids point to their shared historical pagination state. */
@@ -713,18 +754,48 @@ export class RelayClient {
    * Open a long-lived, caller-named scoped subscription (e.g. a NIP-29 group's chat + state).
    * Events ingest into the store like any other; the sub stays open until closeSub or reconnect.
    * Filters must be relay-acceptable (group queries must be scoped by #h/#d/authors/ids).
+   *
+   * A send that fails synchronously (the socket isn't open at this exact instant — e.g. a channel
+   * view mounts while Tor is still settling) is retried a few times under the SAME subId on a short
+   * backoff (SCOPED_SUB_RETRY_BACKOFF_MS) rather than just being dropped. A genuine reconnect still
+   * re-issues every open scoped sub via onSubscribed (resubscribeChannels/resubscribeGroups) — that
+   * self-heals a socket that's down for a while — but it never fires again for a socket that stays
+   * "nominally up" without a fresh open/close cycle, which is exactly the case this covers: without
+   * it, a subscribeScoped call that raced the socket wouldn't be retried until the NEXT real
+   * reconnect, which may never come while the caller is still on that channel/group view.
    */
   subscribeScoped(subId: string, filters: ReqFilter[]): void {
+    this.subscribeScopedAttempt(subId, filters, 0);
+  }
+
+  private subscribeScopedAttempt(subId: string, filters: ReqFilter[], attempt: number): void {
+    this.cancelScopedSubRetry(subId);
     this.knownSubIds.add(subId);
     try {
       this.socket.send(reqMessage(subId, filters));
     } catch {
       this.knownSubIds.delete(subId);
+      if (attempt >= SCOPED_SUB_RETRY_BACKOFF_MS.length) return; // a genuine reconnect will still re-issue it
+      const delay = SCOPED_SUB_RETRY_BACKOFF_MS[attempt]!;
+      const timer = setTimeout(() => {
+        this.scopedSubRetries.delete(subId);
+        this.subscribeScopedAttempt(subId, filters, attempt + 1);
+      }, delay);
+      (timer as unknown as {unref?: () => void}).unref?.();
+      this.scopedSubRetries.set(subId, timer);
     }
+  }
+
+  private cancelScopedSubRetry(subId: string): void {
+    const timer = this.scopedSubRetries.get(subId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.scopedSubRetries.delete(subId);
   }
 
   /** Close a subscription opened with subscribeScoped. */
   closeSub(subId: string): void {
+    this.cancelScopedSubRetry(subId);
     if (!this.knownSubIds.delete(subId)) return;
     try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
   }
@@ -797,18 +868,32 @@ export class RelayClient {
    * Fetch events by arbitrary filter (e.g. a NIP-19 `naddr` addressable article, which has no
    * single id and must be queried by `{kinds, authors, '#d'}`). Like fetchById, this opens a
    * short one-shot REQ that ingests matches into the store and closes on EOSE (or a timeout).
-   * De-duped on the serialized filter set, so re-rendering an unresolved naddr embed is a no-op.
+   * De-duped on the (order-insensitive) serialized filter set, so re-rendering an unresolved
+   * naddr embed is a no-op.
+   *
+   * Un-blacklist on cleanup: the key is added to `fetchedFilters` up front (so re-renders don't
+   * re-request an in-flight filter), but at cleanup — EOSE, timeout, or a synchronous send throw —
+   * it is REMOVED from `fetchedFilters` unless a genuinely matching event was actually ingested for
+   * this sub. Otherwise a single failed attempt (a send that races a not-yet-open socket, or a
+   * relay that never answers within FETCH_TIMEOUT_MS) would blacklist that coordinate for the rest
+   * of the session — every later render/retry recomputes the same key and fetchByFilter silently
+   * no-ops, so the content never arrives until an app restart. Mirrors fetchById/pumpFetchQueue's
+   * own "drop ids that never ingested" cleanup above.
    */
   fetchByFilter(filters: ReqFilter[]): void {
     if (filters.length === 0) return;
-    const key = JSON.stringify(filters);
+    const key = stableFilterKey(filters);
     if (this.fetchedFilters.has(key)) return;
     addBoundedDedupe(this.fetchedFilters, key);
     const subId = `fetch:${this.fetchSeq++}`;
     this.knownSubIds.add(subId);
+    const matched = {value: false};
+    this.fetchFilterMatches.set(subId, matched);
     const cleanup = (): void => {
       if (!this.fetchSubs.delete(subId)) return;
       this.knownSubIds.delete(subId);
+      this.fetchFilterMatches.delete(subId);
+      if (!matched.value) this.fetchedFilters.delete(key);
       try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
     };
     this.fetchSubs.set(subId, cleanup);
@@ -1289,6 +1374,14 @@ export class RelayClient {
     }
   }
 
+  /** Flag a fetchByFilter sub as having matched a real event, so its cleanup keeps the dedupe key
+   *  (see fetchByFilter's un-blacklist-on-cleanup) instead of treating this as a failed attempt. */
+  private recordFetchFilterEvent(subId: string, result: IngestResult): void {
+    if (result === 'rejected') return;
+    const state = this.fetchFilterMatches.get(subId);
+    if (state) state.value = true;
+  }
+
   /**
    * Advance a paginated history subscription after EOSE. The root sub remains live; older pages
    * use unique short-lived ids so backfilling never replaces the live subscription.
@@ -1399,6 +1492,7 @@ export class RelayClient {
       this.noteSharedSocketActivity(); // this socket is answering — clear the stall streak
       const result = this.ingestEvent(msg.event, ingestBatch);
       this.recordPagedEvent(msg.subId, msg.event, result);
+      this.recordFetchFilterEvent(msg.subId, result);
     } else if (msg.type === 'EOSE' && this.pendingSubs.has(msg.subId)) {
       if (!this.handlePagedEose(msg.subId)) {
         this.pendingSubs.delete(msg.subId);
