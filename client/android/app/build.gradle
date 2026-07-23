@@ -90,8 +90,14 @@ android {
         applicationId "com.stiq.client"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        // Bump BOTH on every fleet-distributed build: versionCode gates upgrades (adb/package
+        // installer refuses downgrades; the T9-S6 in-app update repo offers an update only when the
+        // repo's versionCode is higher) and versionName is the only thing a user can read back to us
+        // from Settings → Apps → STIQ, so it is the fleet's version beacon. Every build before
+        // 2026-07-23 shipped as 1.0/1 — indistinguishable in the field, which is how the fleet
+        // silently drifted onto months-stale APKs.
+        versionCode 2
+        versionName "1.1"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *
