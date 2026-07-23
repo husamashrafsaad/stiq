@@ -18,7 +18,7 @@
  * Navigation state that other surfaces depend on lives in MainScreen (logOpen hides the chrome
  * like every sub-screen; openEntryKey lets the full-post modal orchestrate with the sheet).
  */
-import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import React, {useCallback, useContext, useEffect, useMemo, useRef, useState} from 'react';
 import {
   AccessibilityInfo,
   Animated,
@@ -35,6 +35,7 @@ import {
 } from 'react-native';
 import Svg, {Defs, LinearGradient, RadialGradient, Rect, Stop} from 'react-native-svg';
 import {Press} from '../../ui/Press';
+import {TabRailTouchContext} from '../../ui/useTabSwipe';
 import {safeNpubEncode, shortenNpub} from '../../util/npub';
 import {
   type ModLogEntry,
@@ -603,10 +604,14 @@ function PickCard({pick, onOpen}: {pick: LogPickRow; onOpen?: () => void}): Reac
 }
 
 function PeopleRail({people, onOpen}: {people: LogPersonRow[]; onOpen?: (pubkey: string) => void}): React.JSX.Element {
+  // Dragging this people rail scrolls it instead of switching tab — the stage swipe (MainScreen)
+  // reads this shared flag and stands down while the rail is touched. No-op outside that host.
+  const railTouch = useContext(TabRailTouchContext);
   return (
     <ScrollView
       horizontal
       showsHorizontalScrollIndicator={false}
+      {...railTouch}
       contentContainerStyle={s.peopleRail}>
       {people.map(p => (
         <Press

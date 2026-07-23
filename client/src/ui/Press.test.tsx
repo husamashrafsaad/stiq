@@ -8,7 +8,7 @@
 import React from 'react';
 import {StyleSheet, Text} from 'react-native';
 import renderer, {act, type ReactTestRenderer} from 'react-test-renderer';
-import {Press} from './Press';
+import {Press, PressDelayContext, SCROLL_PRESS_DELAY_MS} from './Press';
 
 function flatStyle(node: {props: {style?: unknown}}): Record<string, unknown> {
   return StyleSheet.flatten(node.props.style as never) || {};
@@ -112,6 +112,47 @@ describe('Press', () => {
     });
     expect(onPressIn).toHaveBeenCalledTimes(1);
     expect(onPressOut).toHaveBeenCalledTimes(1);
+  });
+
+  it('press-in delay: instant by default, held inside a PressDelayContext, caller override wins', () => {
+    // Default — no provider — stays instant so standalone buttons feel immediate.
+    const plain = render(
+      <Press testID="p" onPress={() => {}}>
+        <Text>Tap</Text>
+      </Press>,
+    );
+    expect(findPressRoot(plain, 'p').props.unstable_pressDelay).toBe(0);
+
+    // Inside a scroll/swipe region the highlight is held for the region's delay, so a starting
+    // scroll or tab-swipe cancels it before it shows (the tap-flash fix).
+    const scoped = render(
+      <PressDelayContext.Provider value={SCROLL_PRESS_DELAY_MS}>
+        <Press testID="p" onPress={() => {}}>
+          <Text>Tap</Text>
+        </Press>
+      </PressDelayContext.Provider>,
+    );
+    expect(findPressRoot(scoped, 'p').props.unstable_pressDelay).toBe(SCROLL_PRESS_DELAY_MS);
+
+    // Row variant carries it too — full-width list rows are the main flash offenders.
+    const scopedRow = render(
+      <PressDelayContext.Provider value={SCROLL_PRESS_DELAY_MS}>
+        <Press testID="r" variant="row" onPress={() => {}}>
+          <Text>Row</Text>
+        </Press>
+      </PressDelayContext.Provider>,
+    );
+    expect(findPressRoot(scopedRow, 'r').props.unstable_pressDelay).toBe(SCROLL_PRESS_DELAY_MS);
+
+    // A caller that explicitly wants instant feedback overrides the region.
+    const override = render(
+      <PressDelayContext.Provider value={SCROLL_PRESS_DELAY_MS}>
+        <Press testID="p" unstable_pressDelay={0} onPress={() => {}}>
+          <Text>Tap</Text>
+        </Press>
+      </PressDelayContext.Provider>,
+    );
+    expect(findPressRoot(override, 'p').props.unstable_pressDelay).toBe(0);
   });
 
   it('row variant: paints a highlight layer under the content that adopts the row radius', () => {
