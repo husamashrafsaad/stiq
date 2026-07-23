@@ -16,6 +16,7 @@ import {InMemoryEventStore} from '../nostr/store';
 import {Enrollment} from '../onboarding/enrollment';
 import {MockBlindRsa} from '../onboarding/blindrsa';
 import {Kind} from '../nostr/events';
+import {PUBLISH_TIMEOUT_MESSAGE} from '../nostr/RelayClient';
 import {BlindTokensExhausted} from '../blind/blindSigner';
 import type {AppRuntimeDeps} from './AppRuntime';
 import type {Session} from '../onboarding/enrollment';
@@ -258,6 +259,91 @@ describe('DM send path (offline queue + retry)', () => {
     await flush();
     expect(sentStatus(runtime, 'seal failed once')).toBe('sent');
     expect(sentCount(runtime, 'seal failed once')).toBe(1);
+    runtime.dispose();
+  });
+});
+
+/**
+ * finding #dms: a DM gift wrap's publish() call takes the SHARED socket's single 60s wait-for-OK
+ * (no `stiq_token` under default config). An ambiguous timeout (no OK, no rejection — publishShared's
+ * `{accepted:false, message:'timeout'}`) used to go straight to 'failed' (✕) with only a genuine relay
+ * reconnect able to auto-resend it — an UNBOUNDED wait, since nothing forces a merely
+ * congested-but-alive socket closed on its own. It now self-drives the SAME bounded local backoff
+ * ladder (RESEND_BACKOFF_MS) every other ambiguous/offline write already gets, keeping the thread
+ * honest with the quiet '·' (sending) affordance instead of a hard '✕' while attempts remain.
+ */
+describe('DM send path (ambiguous publish timeout — bounded local auto-resend)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('keeps a DM auto-retrying (·, not ✕) through an ambiguous timeout, then delivers once a later attempt lands', async () => {
+    let gate = false;
+    let callCount = 0;
+    const runtime = makeRuntime(new InMemorySecureStorage(), new InMemoryEventStore(), async () => {
+      if (!gate) return {accepted: true, message: 'ok'}; // enrollment's own binding-event publish
+      callCount++;
+      // 1st attempt: ambiguous timeout (no OK, no rejection). 2nd (the local ~4s backoff resend): lands.
+      return callCount === 1
+        ? {accepted: false, message: PUBLISH_TIMEOUT_MESSAGE}
+        : {accepted: true, message: 'ok'};
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    stubSeal(runtime);
+    gate = true;
+    const peerPk = getPublicKey(generateSecretKey());
+
+    await runtime.sendDM(peerPk, 'stalled circuit');
+    // The FIRST ambiguous timeout must not flash the hard '✕' — it self-schedules a local resend and
+    // keeps showing the quiet queued affordance while retries remain.
+    expect(sentStatus(runtime, 'stalled circuit')).toBe('sending');
+    expect(callCount).toBe(1);
+
+    // The local ~4s backoff resend fires on its own — no reconnect, no manual Retry tap.
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(callCount).toBe(2);
+    expect(sentStatus(runtime, 'stalled circuit')).toBe('sent');
+    expect(sentCount(runtime, 'stalled circuit')).toBe(1); // no duplicate echo left behind
+    runtime.dispose();
+  });
+
+  it('settles a DM to failed only once the local resend ladder is exhausted on repeated ambiguous timeouts, and a reconnect still resends it', async () => {
+    let gate = false;
+    let callCount = 0;
+    let accept = false;
+    const runtime = makeRuntime(new InMemorySecureStorage(), new InMemoryEventStore(), async () => {
+      if (!gate) return {accepted: true, message: 'ok'}; // enrollment's own binding-event publish
+      callCount++;
+      return accept
+        ? {accepted: true, message: 'ok'}
+        : {accepted: false, message: PUBLISH_TIMEOUT_MESSAGE};
+    });
+    await runtime.init();
+    await runtime.completeEnrollment(await makeSession(), '1234', '9999');
+    await runtime.submitPin('1234');
+    stubSeal(runtime);
+    gate = true;
+    const peerPk = getPublicKey(generateSecretKey());
+
+    await runtime.sendDM(peerPk, 'never lands locally');
+    expect(sentStatus(runtime, 'never lands locally')).toBe('sending');
+    expect(callCount).toBe(1);
+
+    // Walk the whole local backoff ladder (4/8/16/32s) — every attempt is still ambiguous.
+    await jest.advanceTimersByTimeAsync(4_000);
+    await jest.advanceTimersByTimeAsync(8_000);
+    await jest.advanceTimersByTimeAsync(16_000);
+    await jest.advanceTimersByTimeAsync(32_000);
+    expect(callCount).toBe(5); // original send + 4 local resends
+    // Ladder exhausted — settles to 'failed' (✕ + Retry), still auto-resent on a genuine reconnect.
+    expect(sentStatus(runtime, 'never lands locally')).toBe('failed');
+
+    accept = true;
+    await runtime.onRelayConnected();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(sentStatus(runtime, 'never lands locally')).toBe('sent');
+    expect(sentCount(runtime, 'never lands locally')).toBe(1);
     runtime.dispose();
   });
 });

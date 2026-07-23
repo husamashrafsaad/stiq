@@ -5010,10 +5010,20 @@ export class AppRuntime {
           this.noteWriteTerminal(event.id, 'rejected'); // perf: permanent — no further retry to time
         }
         await this.syncDmEcho(event, 'failed', result.message);
+      } else if (attempt < AppRuntime.RESEND_BACKOFF_MS.length) {
+        // Ambiguous: the publish timed out with no OK frame (we don't know if the relay got it). This
+        // used to wait SOLELY on a genuine relay reconnect to retry — but nothing forces a merely
+        // congested-but-alive socket closed on its own (RelayClient's bounded stall detection is the
+        // conservative backstop for THAT), so that wait was unbounded (finding #dms). Self-drive the
+        // SAME bounded local backoff every other ambiguous/offline write already gets above, and keep
+        // showing the quiet "sending" affordance (·) rather than a hard "failed" ✕ while attempts
+        // remain — a fresh attempt may well land, unlike a genuine rejection.
+        await this.outbox.markSending(event.id);
+        await this.syncDmEcho(event, 'sending');
+        this.scheduleResend(event, attempt);
       } else {
-        // Ambiguous: the publish timed out with no OK frame (we don't know if the relay got it). Keep
-        // it retryable ("failed / Retry / Cancel") and let a reconnect auto-resend, since a fresh
-        // attempt may well land — unlike a genuine rejection above.
+        // The local backoff ladder is exhausted. Settle to "failed / Retry / Cancel" — a genuine relay
+        // reconnect (onRelayConnected) still auto-resends it from here, and a manual Retry stays live.
         await this.outbox.markFailed(event.id);
         await this.syncDmEcho(event, 'failed');
       }

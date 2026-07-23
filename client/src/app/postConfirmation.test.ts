@@ -123,22 +123,38 @@ describe('postsDelivered counts relay-confirmed posts — and nothing else', () 
     runtime.dispose();
   });
 
-  it('does NOT count a FAILED post — not on the failure, and not on any later timer', async () => {
-    const runtime = await runtimeWith(async () => ({accepted: false, message: PUBLISH_TIMEOUT_MESSAGE}));
-    await runtime.post('timed out post', []);
-    await flush();
+  it('does NOT count a FAILED post — not on the failure, not on any local resend, and not on any later timer', async () => {
+    jest.useFakeTimers();
+    try {
+      const runtime = await runtimeWith(async () => ({accepted: false, message: PUBLISH_TIMEOUT_MESSAGE}));
+      await runtime.post('timed out post', []);
 
-    const snap = runtime.getSnapshot();
-    const item = snap.feed.items.find(i => i.content === 'timed out post');
-    expect(snap.sendStatus.get(item!.id)).toBe('failed');
-    expect(snap.postsDelivered).toBe(0);
+      // The first ambiguous timeout self-schedules a local resend (finding #dms) rather than settling
+      // straight to 'failed' — still not delivered either way.
+      const item = runtime.getSnapshot().feed.items.find(i => i.content === 'timed out post');
+      expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('sending');
+      expect(runtime.getSnapshot().postsDelivered).toBe(0);
 
-    // The delivered counter is not a delayed reflex on the publish tap: letting time pass (the old
-    // overlay's POST_DELAY_MS floor was 900ms) must not turn a failure into a confirmation.
-    await new Promise(r => setTimeout(r, 50));
-    await flush();
-    expect(delivered(runtime)).toBe(0);
-    runtime.dispose();
+      // Walk the whole local backoff ladder (4/8/16/32s) — every attempt is still ambiguous, so it
+      // eventually settles to genuinely 'failed'. Not delivered at any point along the way.
+      await jest.advanceTimersByTimeAsync(4_000);
+      expect(delivered(runtime)).toBe(0);
+      await jest.advanceTimersByTimeAsync(8_000);
+      expect(delivered(runtime)).toBe(0);
+      await jest.advanceTimersByTimeAsync(16_000);
+      expect(delivered(runtime)).toBe(0);
+      await jest.advanceTimersByTimeAsync(32_000);
+      expect(runtime.getSnapshot().sendStatus.get(item!.id)).toBe('failed');
+      expect(delivered(runtime)).toBe(0);
+
+      // The delivered counter is not a delayed reflex on the publish tap: letting more time pass (the
+      // old overlay's POST_DELAY_MS floor was 900ms) must not turn a failure into a confirmation.
+      await jest.advanceTimersByTimeAsync(50);
+      expect(delivered(runtime)).toBe(0);
+      runtime.dispose();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('does NOT count a post queued while the relay is offline — until the reconnect lands it', async () => {
