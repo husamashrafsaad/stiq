@@ -271,6 +271,56 @@ describe('optimistic roster overlay — revert on relay rejection', () => {
   });
 });
 
+// Incidental (in scope): a silently-bounced approve would recreate this whole incident invisibly —
+// GroupView's resolved-request card reads getRosterActionStatus to notice its own optimistic
+// "✓ Approved" didn't actually stick, the same outbox signal a message bubble's send-status ring reads.
+describe('getRosterActionStatus — the UI-facing signal a bounced approve/deny didn\'t stick', () => {
+  it('is undefined before any admin action has been taken on the pubkey', async () => {
+    const h = await enrolledRuntime();
+    const me = h.runtime.getSnapshot().currentUserPubkey!;
+    seedRoster(h, me);
+    expect(h.runtime.getRosterActionStatus(GID, CAROL)).toBeUndefined();
+  });
+
+  it('reports a landed (accepted → confirmed) status once an approve succeeds', async () => {
+    const h = await enrolledRuntime();
+    const me = h.runtime.getSnapshot().currentUserPubkey!;
+    seedRoster(h, me);
+    await h.runtime.approveJoin(GID, CAROL);
+    await flush();
+    // deliver() marks 'accepted' then immediately confirms (the relay's OK IS delivery) — by the
+    // time flush() returns, the status has already advanced to 'confirmed'.
+    expect(h.runtime.getRosterActionStatus(GID, CAROL)?.status).toBe('confirmed');
+  });
+
+  it('reports rejected + the relay reason once a terminally rejected approve settles', async () => {
+    const h = await enrolledRuntime();
+    const me = h.runtime.getSnapshot().currentUserPubkey!;
+    seedRoster(h, me);
+    h.reject.on = true;
+    await h.runtime.approveJoin(GID, CAROL);
+    await flush();
+    const status = h.runtime.getRosterActionStatus(GID, CAROL);
+    expect(status?.status).toBe('rejected');
+    expect(status?.reason).toBe('blocked: rejected');
+  });
+
+  it('a fresh retry (a new approve on the same pubkey) reports the new attempt, not the old rejection', async () => {
+    const h = await enrolledRuntime();
+    const me = h.runtime.getSnapshot().currentUserPubkey!;
+    seedRoster(h, me);
+    h.reject.on = true;
+    await h.runtime.approveJoin(GID, CAROL);
+    await flush();
+    expect(h.runtime.getRosterActionStatus(GID, CAROL)?.status).toBe('rejected');
+
+    h.reject.on = false; // the retry succeeds this time
+    await h.runtime.approveJoin(GID, CAROL);
+    await flush();
+    expect(h.runtime.getRosterActionStatus(GID, CAROL)?.status).toBe('confirmed');
+  });
+});
+
 describe('optimistic roster overlay — cleared on identity/community switch', () => {
   it('clearSwitchCaches empties the overlay (no admin intent bleeds across communities/accounts)', async () => {
     const h = await enrolledRuntime();

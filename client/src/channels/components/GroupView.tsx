@@ -125,6 +125,10 @@ export interface GroupViewProps {
   onSaveReactions?: (reactions: string[]) => void;
   onApprove?: (pubkey: string) => void;
   onDeny?: (pubkey: string) => void;
+  /** Outcome of the most recent approve/deny publish for a pending pubkey (AppRuntime.
+   *  getRosterActionStatus) — lets a resolved request card notice its own publish bounced instead of
+   *  freezing on a false "✓ Approved"/"Declined" forever. Undefined = nothing bounced (or unknown). */
+  onGetRosterActionStatus?: (pubkey: string) => {status?: SendStatus; reason?: string} | undefined;
   onDelete?: () => void;
   onTransfer?: (pubkey: string) => void;
   /** Owner-only: this group's current log offer (the community log picker's consent gate), or null/
@@ -688,7 +692,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const {
     groupId, name, about, closed, isPrivate, gradient, broadcast = false, members, admins,
     pending = [], messages, historyPending, currentUserPubkey, isMember, isAdmin, isOwner,
-    onJoin, onLeave, onKick, onAddMember, onEditGroup, onApprove, onDeny, onDelete, onTransfer,
+    onJoin, onLeave, onKick, onAddMember, onEditGroup, onApprove, onDeny, onGetRosterActionStatus,
+    onDelete, onTransfer,
     logOffer, onSetLogOffer, onRevokeLogOffer,
     joinQueue, invited = [], onInvitePeople, onRevokeInvite, shareToken,
     onPostChat, getMessageInteractions, onSetMessageInteractions, onBack,
@@ -1189,13 +1194,28 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   );
 
   // ── Membership handoff: derived review-queue / invited-strip / manage-page values ────────────
-  // Queue = live pending entries (invited accepts route to the strip + auto-approve, not the
-  // visible queue) plus this session's resolved cards, which outlive their pending entry.
+  // Queue = live pending entries plus this session's resolved cards, which outlive their pending
+  // entry. An invited+pending entry — someone `autoApproveInvited`'s background sweep SHOULD have
+  // silently promoted — used to be unconditionally dropped here on the assumption the sweep always
+  // catches it. It doesn't always (a private space's key not hydrated yet, a bounced publish, …:
+  // see AppRuntime.sweepInvitedAfterKeys's doc — this is the exact stuck state Olene's field incident
+  // traced to), so it renders as its own distinct, still-actionable row instead — a missed auto-
+  // approve must always be human-recoverable.
   const queueSource: {pubkey: string; at?: number; name?: string; note?: string; invited: boolean}[] =
     joinQueue ?? pending.map(pk => ({pubkey: pk, invited: false}));
-  const liveQueue = queueSource.filter(rq => !rq.invited && !resolvedReqs[rq.pubkey]);
-  const resolvedCards = Object.entries(resolvedReqs).map(([pk, r]) => ({pubkey: pk, ...r}));
-  const pendingReqCount = liveQueue.length;
+  // A resolved (approved/declined) entry whose publish actually bounced (the relay terminally
+  // rejected it — see AppRuntime.getRosterActionStatus) must not keep claiming success forever: a
+  // silently-bounced approve is exactly what stranded Olene invisibly. Re-derived every render (no
+  // effect/setState needed) — once the publish is confirmed rejected, the row simply falls back OUT
+  // of "resolved" and re-enters its live list with working Approve/Decline again.
+  const bounced = (pk: string): boolean => onGetRosterActionStatus?.(pk)?.status === 'rejected';
+  const isResolved = (pk: string): boolean => !!resolvedReqs[pk] && !bounced(pk);
+  const liveQueue = queueSource.filter(rq => !rq.invited && !isResolved(rq.pubkey));
+  const invitedPendingQueue = queueSource.filter(rq => rq.invited && !isResolved(rq.pubkey));
+  const resolvedCards = Object.entries(resolvedReqs)
+    .filter(([pk]) => isResolved(pk))
+    .map(([pk, r]) => ({pubkey: pk, ...r}));
+  const pendingReqCount = liveQueue.length + invitedPendingQueue.length;
   // Requests exist only for CLOSED spaces; reviewing needs relay admin rights (a non-admin's 9000
   // would be rejected), so the section renders for admins only.
   const showRequests = isAdmin && !!closed;
@@ -1214,7 +1234,16 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   const MEMBER_PREVIEW_COUNT = 8;
   const visibleMembers = membersExpanded ? orderedMembers : orderedMembers.slice(0, MEMBER_PREVIEW_COUNT);
   const hiddenMemberCount = orderedMembers.length - visibleMembers.length;
-  const requestCard = (rq: {pubkey: string; at?: number; name?: string; note?: string}, resolved?: 'approved' | 'declined'): React.JSX.Element => (
+  const requestCard = (
+    rq: {pubkey: string; at?: number; name?: string; note?: string},
+    resolved?: 'approved' | 'declined',
+    invitedPending?: boolean,
+  ): React.JSX.Element => {
+    // A row still sitting in resolvedReqs but excluded from `resolved` (isResolved() said no, because
+    // bounced() said yes) is a request we thought we'd handled — it needs a visible "that didn't
+    // work" hint, not a silent, unexplained reappearance in the live list.
+    const justBounced = !resolved && !!resolvedReqs[rq.pubkey];
+    return (
     <View key={rq.pubkey} style={s.reqCard}>
       <View style={s.reqHead}>
         <GradientAvatar seed={npubFor(rq.pubkey)} size={34} radius={17} />
@@ -1224,7 +1253,17 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         </View>
         {rq.at ? <Text style={s.reqWhen}>{relTimeShort(rq.at)}</Text> : null}
       </View>
+      {invitedPending && (
+        <Text style={s.reqInvitedNote}>
+          ✉️ Invited · waiting to be let in — the auto-approve may have missed them.
+        </Text>
+      )}
       {rq.note ? <Text style={s.reqNote}>{rq.note}</Text> : null}
+      {justBounced && (
+        <Text style={s.reqBounced} accessibilityLabel={`bounced-${rq.pubkey}`}>
+          Didn't go through last time — try again.
+        </Text>
+      )}
       {!resolved ? (
         <View style={s.reqActions}>
           <Press style={s.reqApprove} onPress={() => resolveReq(rq, 'approved')} accessibilityLabel={`approve-${rq.pubkey}`}>
@@ -1240,7 +1279,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         <Text style={s.reqDeclined}>Declined quietly — they'll keep seeing "pending".</Text>
       )}
     </View>
-  );
+    );
+  };
 
   // Member ⋯ menu (Manage page): every action closes the sheet first, then runs — mirrors the
   // `act()` close-then-run idiom the message-row ⋯ menus use (BroadcastCard / MessageItem above).
@@ -1298,11 +1338,12 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
                   <View style={s.reqBadge}><Text style={s.reqBadgeText}>{pendingReqCount}</Text></View>
                 )}
               </View>
-              {liveQueue.length === 0 && resolvedCards.length === 0 ? (
+              {liveQueue.length === 0 && invitedPendingQueue.length === 0 && resolvedCards.length === 0 ? (
                 <View style={s.reqEmpty}><Text style={s.reqEmptyText}>No pending requests.</Text></View>
               ) : (
                 <>
                   {liveQueue.map(rq => requestCard(rq))}
+                  {invitedPendingQueue.map(rq => requestCard(rq, undefined, true))}
                   {resolvedCards.map(rq => requestCard(rq, rq.state))}
                   <Text style={s.reqFooter}>
                     Any admin can approve. Declining is silent — the requester is never shown a rejection.
@@ -1922,6 +1963,8 @@ const s = StyleSheet.create({
   reqNpub: {color: colors.link, fontSize: 11, fontFamily: 'monospace', marginTop: 1},
   reqWhen: {color: colors.textMuted, fontSize: 11.5},
   reqNote: {backgroundColor: colors.surfaceAlt, borderLeftWidth: 2, borderLeftColor: colors.borderLight, borderTopRightRadius: 8, borderBottomRightRadius: 8, paddingHorizontal: 11, paddingVertical: 8, color: colors.textSecondary, fontSize: 13, lineHeight: 19, marginTop: 9},
+  reqInvitedNote: {color: colors.textSecondary, fontSize: 12, lineHeight: 17, fontWeight: weight.semibold, marginTop: 8},
+  reqBounced: {color: colors.danger, fontSize: 12, fontWeight: weight.semibold, marginTop: 8},
   reqActions: {flexDirection: 'row', gap: 8, marginTop: 11},
   reqApprove: {flex: 1, backgroundColor: colors.accent, borderRadius: 999, paddingVertical: 8, alignItems: 'center'},
   reqApproveText: {color: colors.onAccent, fontSize: 13, fontWeight: weight.semibold},

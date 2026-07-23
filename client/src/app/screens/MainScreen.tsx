@@ -576,6 +576,9 @@ export interface MainScreenProps {
     note?: string;
     invited: boolean;
   }[];
+  /** Outcome of the most recent approve/deny publish for a pending pubkey — see
+   *  AppRuntime.getRosterActionStatus's doc. */
+  onGetRosterActionStatus?: (groupId: string, pubkey: string) => {status?: SendStatus; reason?: string} | undefined;
   /** Send accept-first invites (DM frame + shared invited-set doc) — never a direct add. */
   onInvitePeople?: (groupId: string, pubkeys: string[]) => void;
   /** Revoke an outstanding invite (any admin may revoke any inviter's). */
@@ -837,6 +840,7 @@ export function MainScreen({
   onPreviewSpace,
   onGetSpacePreview,
   onGetJoinRequestQueue,
+  onGetRosterActionStatus,
   onInvitePeople,
   onRevokeInvite,
   onGetInvited,
@@ -1552,7 +1556,13 @@ export function MainScreen({
         setOpenGroupId(spaceRef.identifier);
       } else {
         // Non-member: opens the locked-preview join dialog, which has no NavDestination shape of
-        // its own (it isn't a "surface" the stack tracks) — no push.
+        // its own (it isn't a "surface" the stack tracks) — no push. The dialog itself (not this
+        // call site) checks `spaceInvites` for an outstanding admin-signed invite to this exact
+        // group and offers "Accept invite" (the grant-forwarding, admin-independent instant-admit
+        // path) instead of a bare "Request to join" whenever one exists — a single check point that
+        // also covers the Log-hearth featured-pick entry point below, not just this embed-card tap.
+        // Without it, tapping the plain `stiq:space:` embed card in an invite DM's body (as opposed
+        // to the invitation card itself) silently discarded the grant — Olene's field incident.
         setJoinReqSent(false);
         setJoinNote('');
         embedPreviewSpaceRef.current?.(spaceRef.identifier);
@@ -3849,6 +3859,7 @@ export function MainScreen({
           onKick={pubkey => onKickGroupMember?.(openGroupId, pubkey)}
           onAddMember={onAddGroupMember ? (pk, asAdmin) => onAddGroupMember(openGroupId, pk, asAdmin) : undefined}
           joinQueue={onGetJoinRequestQueue?.(openGroupId)}
+          onGetRosterActionStatus={onGetRosterActionStatus ? pk => onGetRosterActionStatus(openGroupId, pk) : undefined}
           invited={onGetInvited?.(openGroupId)}
           onInvitePeople={onInvitePeople ? pks => onInvitePeople(openGroupId, pks) : undefined}
           onRevokeInvite={onRevokeInvite ? pk => onRevokeInvite(openGroupId, pk) : undefined}
@@ -4260,6 +4271,15 @@ export function MainScreen({
               : 'Invite-only space';
             const state =
               onGetJoinState?.(joinReq.groupId) ?? (joinReqSent ? 'pending' : 'none');
+            // CONFIRMED root cause (Olene's field incident): the invite DM carries an admin-signed
+            // grant, but a tap on the plain `stiq:space:` embed card in the message body (as opposed
+            // to the invitation card itself) lands here with no grant attached, and used to default
+            // straight to a bare request-to-join — discarding the grant and stranding the requester
+            // on the fragile pending+auto-approve path instead of the relay-verified, admin-
+            // independent instant-admit path. `spaceInvites` is keyed by group id and only populated
+            // for a space with a genuine outstanding invite (getIncomingInvites), so this check is
+            // safe for every other space link (no outstanding invite → unchanged behavior below).
+            const outstandingInvite = spaceInvites.find(inv => inv.groupId === joinReq.groupId);
             return (
               <>
                 <View style={styles.pvHeader}>
@@ -4286,34 +4306,55 @@ export function MainScreen({
                     </Text>
                   </View>
                   {state === 'none' ? (
-                    <>
-                      <Text style={styles.pvNoteLabel}>INTRODUCE YOURSELF · OPTIONAL</Text>
-                      <TextInput
-                        style={styles.pvNoteInput}
-                        value={joinNote}
-                        onChangeText={setJoinNote}
-                        placeholder="A line about who you are — only the admins see this."
-                        placeholderTextColor={colors.textMuted}
-                        multiline
-                        numberOfLines={3}
-                        maxLength={500}
-                        accessibilityLabel="join-note"
-                      />
-                      <Press
-                        style={styles.pvRequestBtn}
-                        accessibilityLabel="request-to-join"
-                        onPress={() => {
-                          const note = joinNote.trim() || undefined;
-                          if (onRequestToJoin) onRequestToJoin(joinReq.groupId, note);
-                          else onJoinGroup?.(joinReq.groupId);
-                          setJoinReqSent(true);
-                        }}>
-                        <Text style={styles.pvRequestBtnText}>Request to join</Text>
-                      </Press>
-                      <Text style={styles.pvCaption}>
-                        Your display name and npub go with the request — nothing else.
-                      </Text>
-                    </>
+                    outstandingInvite ? (
+                      <>
+                        <View style={styles.pvLockCard}>
+                          <Text style={styles.pvLockIcon}>✉️</Text>
+                          <Text style={styles.pvLockText}>
+                            You have an invite to this space — accept to join instantly, no admin
+                            approval needed.
+                          </Text>
+                        </View>
+                        <Press
+                          style={styles.pvRequestBtn}
+                          accessibilityLabel="accept-invite-from-preview"
+                          onPress={() => {
+                            onAcceptSpaceInvite?.(joinReq.groupId);
+                            setJoinReqSent(true);
+                          }}>
+                          <Text style={styles.pvRequestBtnText}>Accept invite</Text>
+                        </Press>
+                      </>
+                    ) : (
+                      <>
+                        <Text style={styles.pvNoteLabel}>INTRODUCE YOURSELF · OPTIONAL</Text>
+                        <TextInput
+                          style={styles.pvNoteInput}
+                          value={joinNote}
+                          onChangeText={setJoinNote}
+                          placeholder="A line about who you are — only the admins see this."
+                          placeholderTextColor={colors.textMuted}
+                          multiline
+                          numberOfLines={3}
+                          maxLength={500}
+                          accessibilityLabel="join-note"
+                        />
+                        <Press
+                          style={styles.pvRequestBtn}
+                          accessibilityLabel="request-to-join"
+                          onPress={() => {
+                            const note = joinNote.trim() || undefined;
+                            if (onRequestToJoin) onRequestToJoin(joinReq.groupId, note);
+                            else onJoinGroup?.(joinReq.groupId);
+                            setJoinReqSent(true);
+                          }}>
+                          <Text style={styles.pvRequestBtnText}>Request to join</Text>
+                        </Press>
+                        <Text style={styles.pvCaption}>
+                          Your display name and npub go with the request — nothing else.
+                        </Text>
+                      </>
+                    )
                   ) : state === 'pending' ? (
                     <View style={styles.pvPendingCard}>
                       <Text style={styles.pvPendingTitle}>⏳ Request sent</Text>

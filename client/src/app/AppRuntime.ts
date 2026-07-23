@@ -326,6 +326,7 @@ import {
   loadDeliveredSpaceKeys,
   saveDeliveredSpaceKeys,
   KIND_SPACE_INVITES,
+  SPACE_INVITES_D_PREFIX,
   type InvitePayload,
   type JoinNotePayload,
   type SpaceInvite,
@@ -4747,6 +4748,11 @@ export class AppRuntime {
   private resubscribeGroups(): void {
     for (const groupId of this.joinedGroups) {
       this.deps.subscribeGroup?.(groupId);
+      // A reconnect is exactly the "cold reconnect" moment the M32 field incident traces to — give
+      // every remembered group's invited-accept sweep another chance here too, so a stranded
+      // invited+pending member self-heals on the group LIST refreshing, not only when an admin
+      // happens to open that specific group. See sweepInvitedAfterKeys's doc.
+      this.sweepInvitedAfterKeys(groupId);
     }
   }
 
@@ -9367,6 +9373,23 @@ export class AppRuntime {
   }
 
   /**
+   * Outcome of the most recent admin roster action (promote/demote/kick/approve/deny) taken on
+   * `pubkey` in `groupId` this session — straight off the outbox, the SAME signal a message bubble's
+   * "sending…/failed" ring reads (see `sendStatus`/`sendReasons`). `getJoinRequestQueue` already
+   * reverts a terminally-rejected approve/deny back into the live queue on its own (rosterOverlayApplies),
+   * but a UI that separately remembers "I already resolved this row" (GroupView's `resolvedReqs`)
+   * needs its OWN signal to know a resolution it rendered didn't actually stick — otherwise a bounced
+   * approve keeps showing a false "✓ Approved" forever, silently recreating this exact incident.
+   * Undefined once no admin action has been taken on this pubkey this session, or after the overlay
+   * entry is reconciled away (the relay confirmed it) or GC'd (see `ROSTER_OVERLAY_TTL_MS`).
+   */
+  getRosterActionStatus(groupId: string, pubkey: string): {status?: SendStatus; reason?: string} | undefined {
+    const entry = this._rosterOverlay.get(groupId)?.get(pubkey);
+    if (!entry) return undefined;
+    return {status: this.outbox.statuses().get(entry.eventId), reason: this.outbox.reasons().get(entry.eventId)};
+  }
+
+  /**
    * Reconcile a group's overlay against fresh relay state (called from handleIncomingEvent on an
    * incoming 39001/39002/39004): drop each entry whose semantic outcome the relay now reflects, plus
    * opportunistic GC of entries older than {@link ROSTER_OVERLAY_TTL_MS}. No emit needed — the state
@@ -9468,9 +9491,35 @@ export class AppRuntime {
   /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
   openGroup(groupId: string): void {
     this.deps.subscribeGroup?.(groupId);
-    // Pull this space's E2E keys into the in-memory cache so its messages decrypt on render.
-    // Relay-independent: hydrate for a 39000-private OR a locally-marked encrypted space.
-    if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) void this.hydrateSpaceKeys(groupId);
+    // Pull this space's E2E keys into the in-memory cache (so its messages decrypt on render), then
+    // give the invited-accept auto-approve sweep another chance — see sweepInvitedAfterKeys's doc for
+    // why simply opening the group must be able to heal a stranded invited+pending member.
+    this.sweepInvitedAfterKeys(groupId);
+  }
+
+  /**
+   * Re-run {@link autoApproveInvited} for a group once its E2E key (if it needs one) is available,
+   * so an invited+pending member the arrival-triggered sweep missed still gets promoted (M32 field
+   * fix). `autoApproveInvited` itself already reads live pending/invited state straight from the
+   * local store — never from the event that triggered it — so simply calling it again here is enough
+   * to heal an already-ingested 9021, with no need to wait for (or fabricate) a fresh arrival.
+   *
+   * The gap this closes: for a PRIVATE space, `getSpaceInvited` can't decrypt the invited-set doc
+   * until the space's key is in `_spaceKeyCache`, which is populated only by `hydrateSpaceKeys` —
+   * itself fired only from `openGroup`/here. A pending+invited 9021 arriving in connect-time backfill
+   * (before the admin ever opens the group) reaches the arrival-triggered sweep with the key still
+   * missing, sees an empty invited set, bails, and — since nothing else re-triggers it — is never
+   * retried. Called from `openGroup` (an admin opening the group) and `resubscribeGroups` (a
+   * reconnect refreshing the group list), the two "give it another chance" moments the fix needs.
+   */
+  private sweepInvitedAfterKeys(groupId: string): void {
+    // Relay-independent, same condition hydrateSpaceKeys itself is gated on: a public space's
+    // invited doc is plaintext (no key needed), so the sweep can run immediately, synchronously.
+    if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) {
+      void this.hydrateSpaceKeys(groupId).then(() => this.autoApproveInvited(groupId));
+    } else {
+      this.autoApproveInvited(groupId);
+    }
   }
 
   /** Close a group's scoped subscription. */
@@ -11167,6 +11216,20 @@ export class AppRuntime {
       }
       if (identityD === D_IDENTITY_PROFILE) {
         if (event.pubkey === this.myPubkey) void this.adoptEncryptedProfile(event);
+        return;
+      }
+      // Space-invites doc (kind-30078, d="space-invites:<groupId>" — KIND_SPACE_INVITES is the SAME
+      // numeric kind as the identity docs above, so it lands here too). This doc's own arrival is
+      // exactly the trigger autoApproveInvited was missing (it previously ran only off 9021/39004
+      // arrival): without this, a doc that lands or finally decrypts AFTER the pending event that
+      // would have swept it never gets a second chance. Any admin's device reacts, not just the
+      // author's — every admin needs the invited+pending member promoted, not only whoever sent the
+      // invite.
+      if (identityD?.startsWith(SPACE_INVITES_D_PREFIX)) {
+        const gid = identityD.slice(SPACE_INVITES_D_PREFIX.length);
+        if (gid && this.myPubkey && isGroupAdminOf(this.deps.store, gid, this.myPubkey)) {
+          this.autoApproveInvited(gid);
+        }
         return;
       }
     }
