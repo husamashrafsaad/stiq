@@ -21,6 +21,7 @@ import {Kind} from '../nostr/events';
 import type {GradientSpec} from '../media/gradient';
 import {encodeGradient} from '../media/gradient';
 import {encodeIdentityHeader, decodeNameHeader, decodeGradientHeader} from '../profile/displayName';
+import {KIND_SPACE_INVITES} from '../channels/membership';
 
 const community = {relayUrl: `ws://${'a'.repeat(56)}.onion`, issuerPublicKey: 'aXNz'};
 
@@ -63,6 +64,28 @@ async function enrolledRuntime(): Promise<{
 
 function lastOfKind(published: Event[], kind: number): Event | undefined {
   return [...published].reverse().find(e => e.kind === kind);
+}
+
+let relayStateSeq = 0;
+/** A relay-signed replaceable state event (mirrors AppRuntime.rosterOverlay.test.ts's relayState). */
+function relayState(kind: number, tags: string[][]): Event {
+  relayStateSeq += 1;
+  return {
+    id: (relayStateSeq.toString(36) + 'e'.repeat(64)).slice(0, 64),
+    pubkey: 'f'.repeat(64),
+    created_at: 1000 + relayStateSeq,
+    kind,
+    tags,
+    content: '',
+    sig: 's',
+  } as Event;
+}
+
+/** Typed accessor for the private in-memory space-key cache (mirrors AppRuntime.rosterOverlay.
+ *  test.ts's internals() pattern) — lets a test evict a key from MEMORY while leaving it persisted
+ *  in the keystore, simulating a cold app restart without a second runtime/keystore pair. */
+function internals(runtime: AppRuntime): {_spaceKeyCache: Map<string, Uint8Array>} {
+  return runtime as unknown as {_spaceKeyCache: Map<string, Uint8Array>};
 }
 
 describe('AppRuntime NIP-29 group actions', () => {
@@ -268,6 +291,109 @@ describe('AppRuntime NIP-29 group actions', () => {
     expect(groups.find(g => g.id === 'g1')).toMatchObject({name: 'Seeded', isAdmin: true});
     expect(runtime.isGroupAdmin('g1')).toBe(true);
     expect(runtime.getGroupMembers('g1')).toEqual([me]);
+  });
+});
+
+// ── M32 field fix: invited+pending auto-approve sweep re-runs (Olene's incident) ────────────────
+//
+// Ground truth (verified live): admin invites Olene to a private/closed group; her request-to-join
+// (9021) IS recorded in the relay's Pending set; the admin's JOIN REQUESTS panel never shows it
+// because she's ALSO invited (autoApproveInvited should have silently promoted her, but never ran
+// again once its one arrival-triggered shot bailed with an empty invited set). Root cause: for a
+// PRIVATE space, getSpaceInvited can't decrypt the invited-set doc until the space key is hydrated
+// into `_spaceKeyCache` (openGroup → hydrateSpaceKeys) — a pending 9021 arriving before that (e.g.
+// connect-time backfill on a cold reconnect) sees an empty invited set and, since nothing re-ran the
+// sweep, never got a second chance.
+describe('M32 field fix: invited+pending auto-approve sweep re-runs (Olene repro)', () => {
+  it('opening the group promotes an invited+pending member once its key re-hydrates (exact repro)', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    const olene = 'c'.repeat(64);
+    const rt = runtime as unknown as {sendDM: () => Promise<void>};
+    rt.sendDM = async () => {}; // PoW/crypto mining is exercised by the DM suites, not here.
+    await runtime.inviteToSpace(groupId, [olene]);
+    expect(runtime.getSpaceInvited(groupId).map(i => i.p)).toEqual([olene]); // sanity: invite recorded
+
+    // Simulate the admin's app having restarted: the space key is evicted from MEMORY (it stays
+    // persisted in the keystore — see internals()'s doc). getSpaceInvited can no longer decrypt the
+    // invited-set doc, exactly the state autoApproveInvited's `if (invited.size === 0) return;` sees.
+    internals(runtime)._spaceKeyCache.delete(`${groupId}:0`);
+    expect(runtime.getSpaceInvited(groupId)).toEqual([]);
+
+    // Olene's request WAS recorded on the relay (ground truth: groups.json Pending set) — her real
+    // 9021 is already ingested. This is the ONE historic arrival-triggered sweep; it bails, keyless.
+    const pending = relayState(GroupKind.Pending, [['d', groupId], ['p', olene]]);
+    store.save(pending);
+    runtime.handleIncomingEvent(pending);
+    await new Promise(r => setTimeout(r, 0));
+    expect(runtime.getGroupMembers(groupId)).not.toContain(olene); // reproduces the stuck state
+
+    // The admin simply opens the group — sweepInvitedAfterKeys re-runs the sweep once the key,
+    // recovered from the keystore, is back in memory. No further 9021/39004 arrival is needed: the
+    // sweep re-reads EXISTING pending state straight from the local store.
+    runtime.openGroup(groupId);
+    await new Promise(r => setTimeout(r, 0)); // let hydrateSpaceKeys resolve + the chained sweep run
+
+    const adds = published.filter(e => e.kind === GroupKind.AddUser);
+    expect(adds).toHaveLength(1);
+    expect(adds[0]!.tags).toContainEqual(['p', olene]);
+  });
+
+  it('a reconnect (the group list refreshing) also re-sweeps every joined group, not only an opened one', async () => {
+    const {runtime, store, published} = await enrolledRuntime();
+    const groupId = (await runtime.createGroup({name: 'Secret', private: true, closed: true}))!;
+    const olene = 'd'.repeat(64);
+    const rt = runtime as unknown as {sendDM: () => Promise<void>};
+    rt.sendDM = async () => {};
+    await runtime.inviteToSpace(groupId, [olene]);
+    internals(runtime)._spaceKeyCache.delete(`${groupId}:0`);
+
+    const pending = relayState(GroupKind.Pending, [['d', groupId], ['p', olene]]);
+    store.save(pending);
+    runtime.handleIncomingEvent(pending);
+    expect(runtime.getGroupMembers(groupId)).not.toContain(olene);
+
+    // A reconnect resubscribes every remembered group (onRelaySubscribed → resubscribeGroups) —
+    // this is the "admin's overnight→morning" moment itself, with no explicit group-screen open.
+    runtime.onRelaySubscribed();
+    await new Promise(r => setTimeout(r, 0));
+
+    const adds = published.filter(e => e.kind === GroupKind.AddUser);
+    expect(adds.some(e => e.tags.some(t => t[0] === 'p' && t[1] === olene))).toBe(true);
+  });
+
+  it('a KIND_SPACE_INVITES doc arrival re-runs the sweep for an admin who receives it after the fact', async () => {
+    // Admin A invites Olene to a PUBLIC group (no key machinery — isolates the doc-arrival trigger
+    // from the key-hydration one, already covered above). Admin B is a second admin on a separate
+    // device who has not yet received A's invited-set doc when Olene's Pending state reaches them.
+    const a = await enrolledRuntime();
+    const aPk = a.runtime.getSnapshot().currentUserPubkey!;
+    const groupId = (await a.runtime.createGroup({name: 'Team', closed: true}))!;
+    const olene = 'e'.repeat(64);
+    const rtA = a.runtime as unknown as {sendDM: () => Promise<void>};
+    rtA.sendDM = async () => {};
+    await a.runtime.inviteToSpace(groupId, [olene]);
+    const invitesDoc = lastOfKind(a.published, KIND_SPACE_INVITES)!;
+
+    const b = await enrolledRuntime();
+    const bPk = b.runtime.getSnapshot().currentUserPubkey!;
+    b.store.save(relayState(GroupKind.Metadata, [['d', groupId], ['name', 'Team'], ['owner', aPk], ['closed']]));
+    b.store.save(relayState(GroupKind.Admins, [['d', groupId], ['p', aPk], ['p', bPk]]));
+    b.store.save(relayState(GroupKind.Members, [['d', groupId], ['p', aPk], ['p', bPk]]));
+
+    const pending = relayState(GroupKind.Pending, [['d', groupId], ['p', olene]]);
+    b.store.save(pending);
+    b.runtime.handleIncomingEvent(pending); // arrival-triggered sweep runs; the doc is still unknown
+    expect(b.runtime.getGroupMembers(groupId)).not.toContain(olene);
+
+    // The invited-set doc finally reaches B's device (relay backfill) — its own arrival must be
+    // enough, with no group open and no further 9021/39004 needed.
+    b.store.save(invitesDoc);
+    b.runtime.handleIncomingEvent(invitesDoc);
+    await new Promise(r => setTimeout(r, 0));
+
+    const adds = b.published.filter(e => e.kind === GroupKind.AddUser);
+    expect(adds.some(e => e.tags.some(t => t[0] === 'p' && t[1] === olene))).toBe(true);
   });
 });
 
