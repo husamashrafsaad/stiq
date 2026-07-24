@@ -478,8 +478,9 @@ export interface MainScreenProps {
   onClearEventCache?: () => void;
   /** Preview count of cached deletable events older than `olderThanSeconds` (all ages when omitted). */
   onCountCachedEvents?: (olderThanSeconds?: number) => number;
-  /** Fine-grained delete: purge the selected type(s) of cached data within the chosen date range. */
-  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => void;
+  /** Fine-grained delete: purge the selected type(s) of cached data within the chosen date range.
+   *  Returns the actual counts removed. */
+  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => {events: number; media: number};
   /** Read the user's Tor connection preferences (mode + advanced). */
   onGetConnectionPrefs?: () => import('../../tor/torSettings').TorConnectionPrefs;
   /** Persist new Tor connection prefs AND reconnect under them. */

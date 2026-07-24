@@ -3772,8 +3772,11 @@ function App(): React.JSX.Element {
         // Manage-data sheet: the UI computes olderThanSeconds from the chosen preset (undefined =
         // everything cached). Each type is deleted independently and only the event path is dated —
         // rendered media is a small in-memory cache, so it is always cleared whole when selected.
-        if (media) runtimeRef.current?.clearRenderedMedia();
-        if (events) runtimeRef.current?.clearCachedEvents({olderThanSeconds});
+        // Both clear* calls return the count actually removed, so the sheet can confirm the delete.
+        return {
+          media: media ? (runtimeRef.current?.clearRenderedMedia() ?? 0) : 0,
+          events: events ? (runtimeRef.current?.clearCachedEvents({olderThanSeconds}) ?? 0) : 0,
+        };
       }}
       onGetConnectionPrefs={() => runtimeRef.current?.getTorConnectionPrefs() ?? DEFAULT_TOR_PREFS}
       onApplyConnectionPrefs={prefs => {
