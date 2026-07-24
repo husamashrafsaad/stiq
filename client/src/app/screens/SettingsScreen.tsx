@@ -44,7 +44,13 @@ import {SyncDebugScreen} from './SyncDebugScreen';
 import {TokenStatusScreen} from './TokenStatusScreen';
 import type {TokenEconomyStatus} from '../tokenEconomyStatus';
 import {ReliabilitySheet} from './ReliabilitySheet';
-import {classifyOem, getDeviceVendorInfo, isIgnoringBatteryOptimizations} from '../../power/reliability';
+import {
+  classifyOem,
+  getDeviceVendorInfo,
+  hasAcknowledgedOemSteps,
+  isIgnoringBatteryOptimizations,
+  reliabilityActionNeeded,
+} from '../../power/reliability';
 
 export interface SettingsScreenProps {
   visible: boolean;
@@ -276,12 +282,14 @@ export function SettingsScreen({
   // the row's "OK" / "Action needed" summary.
   useEffect(() => {
     if (!visible) return;
-    void Promise.all([isIgnoringBatteryOptimizations(), getDeviceVendorInfo()]).then(
-      ([exempt, vendor]) => {
-        const aggressive = classifyOem(vendor.manufacturer, vendor.brand) === 'aggressive';
-        setReliabilityExempt(exempt && !aggressive);
-      },
-    );
+    void Promise.all([
+      isIgnoringBatteryOptimizations(),
+      getDeviceVendorInfo(),
+      hasAcknowledgedOemSteps(),
+    ]).then(([exempt, vendor, acked]) => {
+      const tier = classifyOem(vendor.manufacturer, vendor.brand);
+      setReliabilityExempt(!reliabilityActionNeeded(exempt, tier, acked));
+    });
   }, [visible]);
 
   // Load communities (for name lookup) + identity slots (the rows) whenever the modal opens.
