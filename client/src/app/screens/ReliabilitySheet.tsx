@@ -17,8 +17,11 @@ import {
   classifyOem,
   getDeviceVendorInfo,
   getOemGuidance,
+  hasAcknowledgedOemSteps,
   isIgnoringBatteryOptimizations,
+  reliabilityActionNeeded,
   requestIgnoreBatteryOptimizations,
+  setOemStepsAcknowledged,
   type DeviceVendorInfo,
 } from '../../power/reliability';
 
@@ -31,17 +34,20 @@ export interface ReliabilitySheetProps {
 export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): React.JSX.Element {
   const [exempt, setExempt] = useState<boolean | null>(null);
   const [vendor, setVendor] = useState<DeviceVendorInfo | null>(null);
+  const [acked, setAcked] = useState(false);
   const [checking, setChecking] = useState(false);
 
   const recheck = useCallback(async () => {
     setChecking(true);
     try {
-      const [nextExempt, nextVendor] = await Promise.all([
+      const [nextExempt, nextVendor, nextAcked] = await Promise.all([
         isIgnoringBatteryOptimizations(),
         getDeviceVendorInfo(),
+        hasAcknowledgedOemSteps(),
       ]);
       setExempt(nextExempt);
       setVendor(nextVendor);
+      setAcked(nextAcked);
     } finally {
       setChecking(false);
     }
@@ -65,16 +71,42 @@ export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): 
     }, 1200);
   }, [recheck]);
 
+  const handleAcknowledge = useCallback(() => {
+    setAcked(true);
+    void setOemStepsAcknowledged(true);
+  }, []);
+
+  const handleUndoAcknowledge = useCallback(() => {
+    setAcked(false);
+    void setOemStepsAcknowledged(false);
+  }, []);
+
   const tier = vendor ? classifyOem(vendor.manufacturer, vendor.brand) : 'clean';
   const guidance = vendor ? getOemGuidance(vendor.manufacturer, vendor.brand) : null;
   const showOemSteps = vendor !== null && (tier === 'aggressive' || tier === 'moderate');
-  const statusColor = exempt === null ? c.textMuted : exempt ? c.success : c.warning;
-  const statusLabel = exempt === null
-    ? RELIABILITY_COPY.recheckingLabel
-    : exempt
-      ? RELIABILITY_COPY.statusGrantedLabel
-      : RELIABILITY_COPY.statusNotGrantedLabel;
-  const statusSub = exempt === null ? '' : exempt ? RELIABILITY_COPY.statusGrantedSub : RELIABILITY_COPY.statusNotGrantedSub;
+  // Derived from the SAME predicate as the Settings row badge, so the sheet's status card and the
+  // row never disagree (null while the initial check is still in flight).
+  const actionNeeded =
+    exempt !== null && vendor !== null ? reliabilityActionNeeded(exempt, tier, acked) : null;
+  const stepsPending = exempt === true && tier === 'aggressive' && !acked;
+
+  const statusColor = actionNeeded === null ? c.textMuted : actionNeeded ? c.warning : c.success;
+  const statusLabel =
+    actionNeeded === null
+      ? RELIABILITY_COPY.recheckingLabel
+      : exempt === false
+        ? RELIABILITY_COPY.statusNotGrantedLabel
+        : stepsPending
+          ? RELIABILITY_COPY.statusStepsPendingLabel
+          : RELIABILITY_COPY.statusGrantedLabel;
+  const statusSub =
+    actionNeeded === null
+      ? ''
+      : exempt === false
+        ? RELIABILITY_COPY.statusNotGrantedSub
+        : stepsPending
+          ? RELIABILITY_COPY.statusStepsPendingSub
+          : RELIABILITY_COPY.statusGrantedSub;
 
   return (
     <Modal visible={visible} animationType="slide" transparent onRequestClose={onClose}>
@@ -99,8 +131,9 @@ export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): 
               style={[
                 s.statusCard,
                 {
-                  borderColor: exempt === null ? c.border : exempt ? c.success : c.warning,
-                  backgroundColor: exempt === null ? c.surfaceAlt : exempt ? c.successBg : c.warningBg,
+                  borderColor: actionNeeded === null ? c.border : actionNeeded ? c.warning : c.success,
+                  backgroundColor:
+                    actionNeeded === null ? c.surfaceAlt : actionNeeded ? c.warningBg : c.successBg,
                 },
               ]}>
               <Text style={[s.statusTitle, {color: c.textPrimary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
@@ -156,6 +189,33 @@ export function ReliabilitySheet({visible, onClose, c}: ReliabilitySheetProps): 
                     </Text>
                   </View>
                 ))}
+                {tier === 'aggressive' &&
+                  (!acked ? (
+                    <Press
+                      style={[s.ackBtn, {borderColor: c.accent}]}
+                      onPress={handleAcknowledge}>
+                      <Text
+                        style={[s.ackText, {color: c.accent}]}
+                        maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                        {RELIABILITY_COPY.ackButtonLabel}
+                      </Text>
+                    </Press>
+                  ) : (
+                    <View style={s.ackedRow}>
+                      <Text
+                        style={[s.ackedText, {color: c.success}]}
+                        maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                        {RELIABILITY_COPY.ackedLabel}
+                      </Text>
+                      <Press onPress={handleUndoAcknowledge} hitSlop={8}>
+                        <Text
+                          style={[s.ackedUndo, {color: c.textSecondary}]}
+                          maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
+                          {RELIABILITY_COPY.ackedUndoLabel}
+                        </Text>
+                      </Press>
+                    </View>
+                  ))}
               </>
             )}
 
@@ -221,6 +281,19 @@ const s = StyleSheet.create({
   stepBullet: {fontSize: typeScale.caption, fontWeight: weight.semibold, minWidth: 16},
   stepText: {fontSize: typeScale.caption, lineHeight: 18, flex: 1},
   tipBody: {fontSize: typeScale.caption, lineHeight: 18, marginTop: 4},
+
+  ackBtn: {
+    alignSelf: 'flex-start',
+    marginTop: space.sm,
+    borderWidth: 1,
+    borderRadius: radius.sm,
+    paddingHorizontal: space.md,
+    paddingVertical: 8,
+  },
+  ackText: {fontSize: typeScale.label, fontWeight: weight.semibold},
+  ackedRow: {flexDirection: 'row', alignItems: 'center', gap: space.sm, marginTop: space.sm},
+  ackedText: {fontSize: typeScale.label, fontWeight: weight.semibold},
+  ackedUndo: {fontSize: typeScale.caption, fontWeight: weight.semibold, textDecorationLine: 'underline'},
 
   bottomPad: {height: 32},
 });

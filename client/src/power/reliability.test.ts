@@ -24,12 +24,15 @@ import {NativeModules} from 'react-native';
 import {
   classifyOem,
   getOemGuidance,
+  hasAcknowledgedOemSteps,
   hasDismissedReliabilityPrompt,
   hasPowerModule,
   isIgnoringBatteryOptimizations,
   maybePromptReliability,
   oemGuidanceKey,
+  reliabilityActionNeeded,
   requestIgnoreBatteryOptimizations,
+  setOemStepsAcknowledged,
   setReliabilityPromptDismissed,
 } from './reliability';
 
@@ -164,5 +167,45 @@ describe('maybePromptReliability', () => {
     await setReliabilityPromptDismissed(true);
     await expect(hasDismissedReliabilityPrompt()).resolves.toBe(true);
     await expect(maybePromptReliability()).resolves.toBe(false);
+  });
+});
+
+describe('reliabilityActionNeeded', () => {
+  it('is true whenever the exemption is not granted, regardless of OEM tier or acknowledgement', () => {
+    expect(reliabilityActionNeeded(false, 'clean', false)).toBe(true);
+    expect(reliabilityActionNeeded(false, 'clean', true)).toBe(true);
+    expect(reliabilityActionNeeded(false, 'aggressive', true)).toBe(true);
+    expect(reliabilityActionNeeded(false, 'moderate', true)).toBe(true);
+  });
+
+  it('is false once exempt on a clean or moderate OEM (acknowledgement irrelevant)', () => {
+    expect(reliabilityActionNeeded(true, 'clean', false)).toBe(false);
+    expect(reliabilityActionNeeded(true, 'moderate', false)).toBe(false);
+  });
+
+  it('is true once exempt on an aggressive OEM until the user acknowledges the manual steps', () => {
+    expect(reliabilityActionNeeded(true, 'aggressive', false)).toBe(true);
+  });
+
+  it('is false once exempt on an aggressive OEM and the user has acknowledged the manual steps', () => {
+    expect(reliabilityActionNeeded(true, 'aggressive', true)).toBe(false);
+  });
+});
+
+describe('hasAcknowledgedOemSteps / setOemStepsAcknowledged', () => {
+  beforeEach(() => {
+    mockStore = {};
+  });
+
+  it('defaults to false (not acknowledged)', async () => {
+    await expect(hasAcknowledgedOemSteps()).resolves.toBe(false);
+  });
+
+  it('round-trips true and false through AsyncStorage', async () => {
+    await setOemStepsAcknowledged(true);
+    await expect(hasAcknowledgedOemSteps()).resolves.toBe(true);
+
+    await setOemStepsAcknowledged(false);
+    await expect(hasAcknowledgedOemSteps()).resolves.toBe(false);
   });
 });

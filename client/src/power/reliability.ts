@@ -167,8 +167,15 @@ export const RELIABILITY_COPY = {
   statusGrantedSub: "Android won't stop Stiq's connection to save battery.",
   statusNotGrantedSub:
     'Battery optimization can pause or kill the Tor connection while Stiq is in the background.',
+  statusStepsPendingLabel: 'One more step for your device',
+  statusStepsPendingSub:
+    'Background connection is allowed, but this device can still pause Stiq. Follow the steps below, ' +
+    'then mark them done.',
   allowButtonLabel: 'Allow background connection',
   allowButtonSub: 'Opens the Android system dialog — no extra permissions beyond what you approve.',
+  ackButtonLabel: "I've done these steps",
+  ackedLabel: '✓ Steps marked done',
+  ackedUndoLabel: 'Undo',
   recheckingLabel: 'Checking…',
   recentsTipTitle: 'Lock Stiq in your recents screen',
   recentsTipBody:
@@ -276,7 +283,48 @@ export async function setReliabilityPromptDismissed(dismissed: boolean): Promise
   }
 }
 
+// ─── OEM-steps acknowledgement (clears the "Action needed" badge on aggressive OEMs) ────────────
+
+const OEM_STEPS_ACK_KEY = 'stiq.power.oemStepsAcknowledged';
+
+/** Whether the user has told us they've followed the OEM-specific manual steps (aggressive OEMs
+ *  only — see `reliabilityActionNeeded`). Defaults to false (not acknowledged) on any read failure. */
+export async function hasAcknowledgedOemSteps(): Promise<boolean> {
+  try {
+    return (await AsyncStorage.getItem(OEM_STEPS_ACK_KEY)) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/** Persist the user's acknowledgement (or un-acknowledgement, via the sheet's Undo) of the OEM
+ *  manual steps. */
+export async function setOemStepsAcknowledged(acknowledged: boolean): Promise<void> {
+  try {
+    await AsyncStorage.setItem(OEM_STEPS_ACK_KEY, acknowledged ? 'true' : 'false');
+  } catch {
+    // best effort — matches lock/pinPrefs.ts and notifications/prefs.ts
+  }
+}
+
 // ─── Decision authority ───────────────────────────────────────────────────────────────────────────
+
+/**
+ * Whether the reliability row/sheet should still nag. Not exempt at all → always. Aggressive OEM →
+ * until the user acknowledges the manual steps (those OEMs kill background apps even when the stock
+ * exemption is granted). Otherwise clear.
+ *
+ * The SINGLE source of truth for the Settings row badge ("OK" / "Action needed") and the sheet's
+ * status card — both must derive from this predicate so they never disagree, and so the user always
+ * has a way to resolve the warning (grant the exemption, then acknowledge the OEM steps).
+ */
+export function reliabilityActionNeeded(
+  exempt: boolean,
+  tier: OemTier,
+  oemStepsAcknowledged: boolean,
+): boolean {
+  return !exempt || (tier === 'aggressive' && !oemStepsAcknowledged);
+}
 
 /**
  * Whether the one-time reliability nudge should show. True when the device is worth warning about
