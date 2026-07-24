@@ -363,6 +363,13 @@ export interface AppShellProps {
   onInvitePeople?: (groupId: string, pubkeys: string[]) => void;
   onRevokeInvite?: (groupId: string, pubkey: string) => void;
   onGetInvited?: (groupId: string) => {p: string; by: string; at: number}[];
+  /** Outcome of the most recent approve/deny publish for a pending pubkey — see
+   *  AppRuntime.getRosterActionStatus's doc. Lets the Manage page un-freeze a "✓ Approved" card
+   *  whose publish actually bounced instead of silently claiming success. */
+  onGetRosterActionStatus?: (
+    groupId: string,
+    pubkey: string,
+  ) => {status?: import('../nostr/outbox').SendStatus; reason?: string} | undefined;
   spaceInvites?: import('./AppRuntime').IncomingSpaceInvite[];
   /** Spaces the viewer asked to join but isn't a MEMBER of yet (the Accept→39002 gap). */
   joiningSpaces?: import('./AppRuntime').JoiningSpace[];
@@ -603,6 +610,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onPreviewSpace={props.onPreviewSpace}
           onGetSpacePreview={props.onGetSpacePreview}
           onGetJoinRequestQueue={props.onGetJoinRequestQueue}
+          onGetRosterActionStatus={props.onGetRosterActionStatus}
           onInvitePeople={props.onInvitePeople}
           onRevokeInvite={props.onRevokeInvite}
           onGetInvited={props.onGetInvited}

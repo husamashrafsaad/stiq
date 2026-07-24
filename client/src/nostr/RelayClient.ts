@@ -8,7 +8,7 @@
  * factory only builds Tor-routed sockets (see torSocket.ts).
  */
 import {verifyEvent, type Event} from 'nostr-tools/pure';
-import {SUBSCRIBED_KINDS, GROUP_KINDS, FETCH_ONLY_KINDS} from './events';
+import {SUBSCRIBED_KINDS, GROUP_KINDS, FETCH_ONLY_KINDS, Kind} from './events';
 import {
   parseRelayMessage,
   reqMessage,
@@ -244,6 +244,18 @@ function isBlindPublish(event: Event): boolean {
   return event.tags.some(t => t[0] === TAG_TOKEN && !!t[1]);
 }
 
+/**
+ * A DM gift wrap (kind 1059) carries no `stiq_token` tag under default config, so isBlindPublish()
+ * alone never catches it — every DM's EVENT publish fell onto the shared identity socket, with none
+ * of the dedicated-circuit fast-retry treatment a blind post gets (finding #dms). Isolating it here
+ * doesn't cost anything anonymity-wise either: the DM inbox REQ ('#p:[myNpub]') already rides the
+ * shared socket, so moving just the WRITE off it is a strict improvement, the same reasoning that
+ * motivates isBlindPublish in the first place.
+ */
+function isDmPublish(event: Event): boolean {
+  return event.kind === Kind.GiftWrap;
+}
+
 const DEFAULT_PUBLISH_TIMEOUT_MS = 60_000;
 /**
  * Total dedicated-circuit attempts for a blind publish before giving up and reporting `offline`
@@ -255,6 +267,25 @@ const MAX_PUBLISH_CIRCUIT_ATTEMPTS = 3;
 /** Backoff before each fresh-circuit retry (attempt 2, then attempt 3) — short, since a warmed
  * circuit (torSocket's pool) usually resolves the very next attempt fast. */
 const PUBLISH_RETRY_BACKOFF_MS: readonly number[] = [800, 1_500];
+/**
+ * Consecutive SHARED-socket publish timeouts (no OK, ambiguous), with no OK/EVENT activity landing in
+ * between, before the shared socket is treated as suspect and force-closed (bounded stall detection —
+ * finding #dms). A merely congested-but-alive circuit is never torn down by publishShared()'s own
+ * timeout, the app's connection watchdog is one-shot and disarmed after the session's first sync, and
+ * the native transport auto-answers server pings independent of the JS layer — so nothing else in this
+ * codebase ever notices a stalled-but-not-dead shared socket. Closing it here hands recovery to the
+ * SAME reconnect + outbox walk every other transport failure already gets. Requiring TWO consecutive
+ * misses (not one) keeps a single slow-but-fine round-trip from ever tearing down a healthy socket.
+ */
+const SHARED_PUBLISH_STALL_STREAK = 2;
+/**
+ * Backoff before re-issuing a scoped-sub REQ (subscribeScoped) whose send failed synchronously —
+ * the socket wasn't open at the exact instant a channel/group view opened. Short and bounded: this
+ * covers only that same-tick socket-readiness race, not an offline retry — a genuine reconnect
+ * already re-issues every open scoped sub via onSubscribed (resubscribeChannels/resubscribeGroups),
+ * which is what heals a socket that's actually down for a while.
+ */
+const SCOPED_SUB_RETRY_BACKOFF_MS: readonly number[] = [250, 1_000];
 /** Default incremental overlap: re-request the last 5 minutes to cover relay lag. */
 const DEFAULT_OVERLAP_SECONDS = 300;
 /**
@@ -361,6 +392,32 @@ function addBoundedDedupe(set: Set<string>, value: string): void {
   }
 }
 
+/**
+ * Order-insensitive dedupe key for a fetchByFilter call. Plain `JSON.stringify(filters)` treats
+ * two logically-identical filter objects as different requests whenever their keys were built in
+ * a different order, or one carries an explicit `undefined` field the other omits — a real gap
+ * (two call sites building the "same" `{kinds, authors, '#d'}` filter object in different field
+ * order would silently defeat the dedupe and double-request). Recursing key-sort into nested
+ * values only reorders object KEYS; array element order (kinds/authors/ids/tag lists) is left
+ * exactly as given, since callers may reasonably build those in a meaningful order.
+ */
+function stableFilterKey(filters: ReqFilter[]): string {
+  const sortKeys = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(sortKeys);
+    if (value !== null && typeof value === 'object') {
+      const sorted: Record<string, unknown> = {};
+      for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+        const v = (value as Record<string, unknown>)[k];
+        if (v === undefined) continue; // an explicit `undefined` field must dedupe like an omitted one
+        sorted[k] = sortKeys(v);
+      }
+      return sorted;
+    }
+    return value;
+  };
+  return JSON.stringify(sortKeys(filters));
+}
+
 export class RelayClient {
   private readonly subId: string;
   private readonly kinds: number[];
@@ -389,11 +446,17 @@ export class RelayClient {
   /** Fires for every relay NOTICE frame (NIP-01) — never silently dropped. */
   private readonly noticeListeners = new Set<(message: string) => void>();
   private readonly pendingPublishes = new Map<string, (result: PublishResult) => void>();
+  /** Bounded stall detection (see {@link SHARED_PUBLISH_STALL_STREAK}): consecutive publishShared()
+   *  timeouts with no intervening OK/EVENT frame on this socket. Reset by noteSharedSocketActivity(). */
+  private sharedPublishStallStreak = 0;
   private readonly pendingCounts = new Map<string, (count: number) => void>();
   private countSeq = 0;
   /** One-off id-scoped fetches (e.g. quoted posts). subId → cleanup. */
   private readonly fetchSubs = new Map<string, () => void>();
   private fetchSeq = 0;
+  /** fetchByFilter subId → whether a genuinely matching event has arrived on it yet, so cleanup
+   *  can tell a real result apart from an empty timeout (see fetchByFilter's un-blacklist). */
+  private readonly fetchFilterMatches = new Map<string, {value: boolean}>();
   /** Missing-id chunks drain one at a time; opening all chunks together recreates a firehose. */
   private readonly fetchQueue: string[][] = [];
   private activeIdFetchSubId?: string;
@@ -415,6 +478,10 @@ export class RelayClient {
   private droppedFrames = 0;
   /** Sub ids opened by the last plan (used to route EVENT/EOSE for any of them). */
   private knownSubIds = new Set<string>();
+  /** Pending backoff retries for a scoped-sub REQ whose send failed. subId → timer, so a fresh
+   *  subscribeScoped/closeSub call for the same subId cancels a stale retry instead of resending a
+   *  stale filter or resurrecting a sub the caller already closed (see subscribeScoped). */
+  private readonly scopedSubRetries = new Map<string, ReturnType<typeof setTimeout>>();
   /** Sub ids still awaiting their EOSE; synced once empty. */
   private pendingSubs = new Set<string>();
   /** Root/page sub ids point to their shared historical pagination state. */
@@ -509,14 +576,17 @@ export class RelayClient {
    * Publish an event to the relay and resolve with its OK frame. On acceptance the event is also
    * cached locally so the feed updates immediately.
    *
-   * A BLIND post (throwaway-signed, `stiq_token`-tagged) is routed over a DEDICATED Tor circuit when
-   * the injected socket supports it (anonymity finding #1): its EVENT must never share a circuit with
-   * this socket's identity-scoped REQs, or the relay could correlate the blind write to the real
-   * npub. Everything else — normal npub-signed writes, and blind posts on a transport without circuit
-   * isolation (tests / isolation disabled) — publishes on the shared socket exactly as before.
+   * A BLIND post (throwaway-signed, `stiq_token`-tagged) or a DM gift wrap (kind 1059, finding #dms)
+   * is routed over a DEDICATED Tor circuit when the injected socket supports it (anonymity finding
+   * #1): its EVENT must never share a circuit with this socket's identity-scoped REQs, or the relay
+   * could correlate the write to the real npub — and, for a DM, this also earns it the isolated path's
+   * fast bounded fresh-circuit retry (publishIsolated) instead of one 60s shared-socket wait with no
+   * local retry at all. Everything else — normal npub-signed writes, and either of the above on a
+   * transport without circuit isolation (tests / isolation disabled) — publishes on the shared socket
+   * exactly as before.
    */
   publish(event: Event): Promise<PublishResult> {
-    if (isBlindPublish(event) && hasPublishCircuit(this.socket)) {
+    if ((isBlindPublish(event) || isDmPublish(event)) && hasPublishCircuit(this.socket)) {
       return this.publishIsolated(event, this.socket);
     }
     return this.publishShared(event);
@@ -527,6 +597,7 @@ export class RelayClient {
     return new Promise<PublishResult>(resolve => {
       const timer = setTimeout(() => {
         this.pendingPublishes.delete(event.id);
+        this.noteSharedPublishTimeout();
         resolve({accepted: false, message: PUBLISH_TIMEOUT_MESSAGE});
       }, this.publishTimeoutMs);
 
@@ -539,6 +610,31 @@ export class RelayClient {
       });
       this.socket.send(eventMessage(event));
     });
+  }
+
+  /**
+   * Bounded stall detection (see {@link SHARED_PUBLISH_STALL_STREAK}): count this ambiguous timeout
+   * and, once two land back-to-back with no OK/EVENT frame in between, force-close the shared socket.
+   * The close is the ONLY thing that matters here — App.tsx's `socket.onClose(onRelayDown)` already
+   * drives the reconnect + backoff cascade, and `onRelayConnected` already re-delivers every unsent
+   * outbox entry (including 'failed') once the new connection is up, so this is all that's needed to
+   * turn "stalled forever" into "bounded by one extra reconnect".
+   */
+  private noteSharedPublishTimeout(): void {
+    this.sharedPublishStallStreak++;
+    if (this.sharedPublishStallStreak < SHARED_PUBLISH_STALL_STREAK) return;
+    this.sharedPublishStallStreak = 0; // this close is about to tear the socket (and this streak) down
+    try {
+      this.socket.close();
+    } catch {
+      /* already closing/closed */
+    }
+  }
+
+  /** Any OK/EVENT frame proves the shared socket is still answering — clears the stall streak so only
+   *  a genuinely repeated run of timeouts, with nothing landing in between, is ever treated as suspect. */
+  private noteSharedSocketActivity(): void {
+    this.sharedPublishStallStreak = 0;
   }
 
   /**
@@ -658,18 +754,48 @@ export class RelayClient {
    * Open a long-lived, caller-named scoped subscription (e.g. a NIP-29 group's chat + state).
    * Events ingest into the store like any other; the sub stays open until closeSub or reconnect.
    * Filters must be relay-acceptable (group queries must be scoped by #h/#d/authors/ids).
+   *
+   * A send that fails synchronously (the socket isn't open at this exact instant — e.g. a channel
+   * view mounts while Tor is still settling) is retried a few times under the SAME subId on a short
+   * backoff (SCOPED_SUB_RETRY_BACKOFF_MS) rather than just being dropped. A genuine reconnect still
+   * re-issues every open scoped sub via onSubscribed (resubscribeChannels/resubscribeGroups) — that
+   * self-heals a socket that's down for a while — but it never fires again for a socket that stays
+   * "nominally up" without a fresh open/close cycle, which is exactly the case this covers: without
+   * it, a subscribeScoped call that raced the socket wouldn't be retried until the NEXT real
+   * reconnect, which may never come while the caller is still on that channel/group view.
    */
   subscribeScoped(subId: string, filters: ReqFilter[]): void {
+    this.subscribeScopedAttempt(subId, filters, 0);
+  }
+
+  private subscribeScopedAttempt(subId: string, filters: ReqFilter[], attempt: number): void {
+    this.cancelScopedSubRetry(subId);
     this.knownSubIds.add(subId);
     try {
       this.socket.send(reqMessage(subId, filters));
     } catch {
       this.knownSubIds.delete(subId);
+      if (attempt >= SCOPED_SUB_RETRY_BACKOFF_MS.length) return; // a genuine reconnect will still re-issue it
+      const delay = SCOPED_SUB_RETRY_BACKOFF_MS[attempt]!;
+      const timer = setTimeout(() => {
+        this.scopedSubRetries.delete(subId);
+        this.subscribeScopedAttempt(subId, filters, attempt + 1);
+      }, delay);
+      (timer as unknown as {unref?: () => void}).unref?.();
+      this.scopedSubRetries.set(subId, timer);
     }
+  }
+
+  private cancelScopedSubRetry(subId: string): void {
+    const timer = this.scopedSubRetries.get(subId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.scopedSubRetries.delete(subId);
   }
 
   /** Close a subscription opened with subscribeScoped. */
   closeSub(subId: string): void {
+    this.cancelScopedSubRetry(subId);
     if (!this.knownSubIds.delete(subId)) return;
     try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
   }
@@ -742,18 +868,32 @@ export class RelayClient {
    * Fetch events by arbitrary filter (e.g. a NIP-19 `naddr` addressable article, which has no
    * single id and must be queried by `{kinds, authors, '#d'}`). Like fetchById, this opens a
    * short one-shot REQ that ingests matches into the store and closes on EOSE (or a timeout).
-   * De-duped on the serialized filter set, so re-rendering an unresolved naddr embed is a no-op.
+   * De-duped on the (order-insensitive) serialized filter set, so re-rendering an unresolved
+   * naddr embed is a no-op.
+   *
+   * Un-blacklist on cleanup: the key is added to `fetchedFilters` up front (so re-renders don't
+   * re-request an in-flight filter), but at cleanup — EOSE, timeout, or a synchronous send throw —
+   * it is REMOVED from `fetchedFilters` unless a genuinely matching event was actually ingested for
+   * this sub. Otherwise a single failed attempt (a send that races a not-yet-open socket, or a
+   * relay that never answers within FETCH_TIMEOUT_MS) would blacklist that coordinate for the rest
+   * of the session — every later render/retry recomputes the same key and fetchByFilter silently
+   * no-ops, so the content never arrives until an app restart. Mirrors fetchById/pumpFetchQueue's
+   * own "drop ids that never ingested" cleanup above.
    */
   fetchByFilter(filters: ReqFilter[]): void {
     if (filters.length === 0) return;
-    const key = JSON.stringify(filters);
+    const key = stableFilterKey(filters);
     if (this.fetchedFilters.has(key)) return;
     addBoundedDedupe(this.fetchedFilters, key);
     const subId = `fetch:${this.fetchSeq++}`;
     this.knownSubIds.add(subId);
+    const matched = {value: false};
+    this.fetchFilterMatches.set(subId, matched);
     const cleanup = (): void => {
       if (!this.fetchSubs.delete(subId)) return;
       this.knownSubIds.delete(subId);
+      this.fetchFilterMatches.delete(subId);
+      if (!matched.value) this.fetchedFilters.delete(key);
       try { this.socket.send(closeMessage(subId)); } catch { /* socket gone */ }
     };
     this.fetchSubs.set(subId, cleanup);
@@ -1234,6 +1374,14 @@ export class RelayClient {
     }
   }
 
+  /** Flag a fetchByFilter sub as having matched a real event, so its cleanup keeps the dedupe key
+   *  (see fetchByFilter's un-blacklist-on-cleanup) instead of treating this as a failed attempt. */
+  private recordFetchFilterEvent(subId: string, result: IngestResult): void {
+    if (result === 'rejected') return;
+    const state = this.fetchFilterMatches.get(subId);
+    if (state) state.value = true;
+  }
+
   /**
    * Advance a paginated history subscription after EOSE. The root sub remains live; older pages
    * use unique short-lived ids so backfilling never replaces the live subscription.
@@ -1341,8 +1489,10 @@ export class RelayClient {
   private handleMessageUnsafe(data: string, ingestBatch?: PendingIngestBatch): void {
     const msg = parseRelayMessage(data);
     if (msg.type === 'EVENT' && this.knownSubIds.has(msg.subId)) {
+      this.noteSharedSocketActivity(); // this socket is answering — clear the stall streak
       const result = this.ingestEvent(msg.event, ingestBatch);
       this.recordPagedEvent(msg.subId, msg.event, result);
+      this.recordFetchFilterEvent(msg.subId, result);
     } else if (msg.type === 'EOSE' && this.pendingSubs.has(msg.subId)) {
       if (!this.handlePagedEose(msg.subId)) {
         this.pendingSubs.delete(msg.subId);
@@ -1373,6 +1523,7 @@ export class RelayClient {
     } else if (msg.type === 'NOTICE') {
       this.handleNotice(msg.message);
     } else if (msg.type === 'OK') {
+      this.noteSharedSocketActivity(); // this socket is answering — clear the stall streak
       const pending = this.pendingPublishes.get(msg.id);
       if (pending) {
         this.pendingPublishes.delete(msg.id);

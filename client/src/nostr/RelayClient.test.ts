@@ -11,7 +11,7 @@ import {FakeRelaySocket} from './socket.fake';
 import {sharedInboundBudget} from './inboundBudget';
 import {Negentropy, NegentropyStorage} from './negentropy';
 import {defaultRelayCapabilities} from './capabilities';
-import {SUBSCRIBED_KINDS} from '../contracts';
+import {SUBSCRIBED_KINDS, Kind} from '../contracts';
 import {clearRecentLogs, getRecentLogs} from '../util/log';
 
 function makePost(content: string, createdAt: number): Event {
@@ -39,6 +39,12 @@ function makeBlindPost(content: string, createdAt: number): Event {
     },
     sk,
   );
+}
+
+/** A DM gift wrap: kind 1059, no `stiq_token` tag (a normal DM under default config never carries one). */
+function makeDmWrap(content: string, createdAt: number): Event {
+  const sk = generateSecretKey();
+  return finalizeEvent({kind: Kind.GiftWrap, created_at: createdAt, tags: [], content}, sk);
 }
 
 /** A transport that exposes torSocket's `openPublishCircuit`, spawning a fresh tracked sibling socket. */
@@ -79,6 +85,25 @@ class ScriptedPublishCircuitSocket extends FakeRelaySocket {
     const sib = new FakeRelaySocket();
     this.siblings.push(sib);
     return sib;
+  }
+}
+
+/**
+ * A socket whose `send()` throws on demand (call `failNextSend()` before the send you want to
+ * fail) — simulates the "socket not open yet" moment a send can race, e.g. right after a channel
+ * view mounts while Tor is still settling. Every other send behaves exactly like FakeRelaySocket.
+ */
+class ThrowOnceSocket extends FakeRelaySocket {
+  private failNext = false;
+  failNextSend(): void {
+    this.failNext = true;
+  }
+  override send(data: string): void {
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error('socket not open');
+    }
+    super.send(data);
   }
 }
 
@@ -414,6 +439,51 @@ describe('RelayClient', () => {
     expect(result.accepted).toBe(true);
   });
 
+  // ── finding #dms: a DM gift wrap (kind 1059, no `stiq_token` under default config) gets the SAME
+  //    isolated-circuit treatment as a blind post — off the identity-scoped shared socket, and onto
+  //    the fast bounded fresh-circuit retry ladder, instead of one 60s shared-socket wait. ──
+  it('routes a DM gift wrap over a dedicated sibling circuit, not the shared feed socket', async () => {
+    const socket = new IsolatingFakeSocket();
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen(); // the DM REQ (identity-scoped, '#p:[myNpub]') opens on the shared socket
+    const feedSends = socket.sent.length;
+
+    const event = makeDmWrap('sealed rumor', 5000);
+    const pending = client.publish(event);
+
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(false);
+    expect(socket.sent.length).toBe(feedSends);
+    expect(socket.siblings).toHaveLength(1);
+
+    const sib = socket.siblings[0]!;
+    sib.simulateOpen();
+    expect(sib.sent.some(s => s.startsWith('["EVENT"'))).toBe(true);
+
+    sib.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+    const result = await pending;
+
+    expect(result.accepted).toBe(true);
+    expect(store.has(event.id)).toBe(true);
+    expect(sib.closed).toBe(true); // dedicated circuit torn down after the publish
+  });
+
+  it('publishes a DM gift wrap on the shared socket when the transport lacks circuit isolation', async () => {
+    const socket = new FakeRelaySocket(); // plain fake: no openPublishCircuit — behavior unchanged
+    const store = new InMemoryEventStore();
+    const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+    socket.simulateOpen();
+
+    const event = makeDmWrap('sealed rumor', 5000);
+    const pending = client.publish(event);
+    expect(socket.sent.some(s => s.startsWith('["EVENT"'))).toBe(true);
+    socket.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+
+    const result = await pending;
+    expect(result.accepted).toBe(true);
+    expect(store.has(event.id)).toBe(true);
+  });
+
   it('reports a blind publish as offline (queued, never leaked) after exhausting every circuit retry', async () => {
     jest.useFakeTimers();
     try {
@@ -539,6 +609,135 @@ describe('RelayClient', () => {
       expect(result.accepted).toBe(false);
       expect(result.offline).toBeFalsy(); // terminal rejection, not a queued retry
       expect(socket.calls).toBe(1);
+    });
+  });
+
+  // ── finding #dms: nothing else in the app notices a shared socket that stays open but stops
+  //    answering publishes — publishShared()'s own timeout never touches the transport, the app's
+  //    connection watchdog is one-shot, and the native layer keeps auto-answering server pings
+  //    regardless. Bounded stall detection closes forces the issue after TWO consecutive misses with
+  //    nothing landing in between, handing recovery to the existing reconnect + outbox walk. ──
+  describe('bounded shared-socket stall detection', () => {
+    it('does not close the socket after a single publish timeout', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const client = new RelayClient(socket, new InMemoryEventStore(), {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const event = makePost('one stall', 5000);
+        const pending = client.publish(event);
+        await jest.advanceTimersByTimeAsync(1000);
+        const result = await pending;
+
+        expect(result.accepted).toBe(false);
+        expect(socket.closed).toBe(false);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('force-closes the shared socket after two consecutive publish timeouts with no OK in between', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const client = new RelayClient(socket, new InMemoryEventStore(), {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const first = client.publish(makePost('first stall', 5000));
+        await jest.advanceTimersByTimeAsync(1000);
+        await first;
+        expect(socket.closed).toBe(false); // one miss alone is never enough
+
+        const second = client.publish(makePost('second stall', 5001));
+        await jest.advanceTimersByTimeAsync(1000);
+        await second;
+        expect(socket.closed).toBe(true); // two in a row, nothing in between → treated as suspect
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('resets the stall streak when an OK lands between two timeouts, so the socket stays open', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const client = new RelayClient(socket, new InMemoryEventStore(), {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const first = client.publish(makePost('stall one', 5000));
+        await jest.advanceTimersByTimeAsync(1000);
+        await first;
+        expect(socket.closed).toBe(false);
+
+        // A second publish lands successfully in between — proves the socket is still answering and
+        // resets the streak.
+        const okEvent = makePost('lands fine', 5001);
+        const landed = client.publish(okEvent);
+        socket.emit(JSON.stringify(['OK', okEvent.id, true, 'stored']));
+        await landed;
+
+        const third = client.publish(makePost('stall two', 5002));
+        await jest.advanceTimersByTimeAsync(1000);
+        await third;
+        expect(socket.closed).toBe(false); // streak was reset — this is only the FIRST timeout again
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('resets the stall streak on any EVENT frame between two timeouts, so the socket stays open', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const store = new InMemoryEventStore();
+        const client = new RelayClient(socket, store, {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        const first = client.publish(makePost('stall one', 5000));
+        await jest.advanceTimersByTimeAsync(1000);
+        await first;
+        expect(socket.closed).toBe(false);
+
+        // Ordinary feed traffic arrives on the standing REQ — the socket is clearly still alive.
+        socket.emitEvent('feed', makePost('unrelated live post', 5002));
+
+        const second = client.publish(makePost('stall two', 5001));
+        await jest.advanceTimersByTimeAsync(1000);
+        await second;
+        expect(socket.closed).toBe(false); // streak was reset by the EVENT frame — not suspect (yet)
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('never closes a healthy socket that has no publishes in flight at all', () => {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      new RelayClient(socket, store, {kinds: [1]});
+      socket.simulateOpen();
+      for (let i = 0; i < 10; i++) socket.emitEvent('feed', makePost(`live-${i}`, 5000 + i));
+      expect(socket.closed).toBe(false);
+    });
+
+    it('a successfully-accepted publish never counts toward the stall streak', async () => {
+      jest.useFakeTimers();
+      try {
+        const socket = new FakeRelaySocket();
+        const client = new RelayClient(socket, new InMemoryEventStore(), {publishTimeoutMs: 1000});
+        socket.simulateOpen();
+
+        // Two publishes in a row, both accepted immediately (no timeout ever fires) — never suspect.
+        for (let i = 0; i < 2; i++) {
+          const event = makePost(`ok-${i}`, 5000 + i);
+          const pending = client.publish(event);
+          socket.emit(JSON.stringify(['OK', event.id, true, 'stored']));
+          await pending;
+        }
+        expect(socket.closed).toBe(false);
+      } finally {
+        jest.useRealTimers();
+      }
     });
   });
 
@@ -1416,6 +1615,120 @@ describe('RelayClient fetchById (chunking + un-blacklist on cleanup)', () => {
   });
 });
 
+describe('RelayClient fetchByFilter (order-insensitive dedupe + un-blacklist on cleanup)', () => {
+  it('re-requests a filter that never matched an event after the fetch cleanup fires (no permanent blacklist)', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const client = new RelayClient(socket, new InMemoryEventStore());
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      const filter = [{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}];
+      client.fetchByFilter(filter);
+      expect(socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ')).toHaveLength(1);
+
+      // Re-requesting while the fetch is still in flight is a no-op.
+      socket.sent.length = 0;
+      client.fetchByFilter(filter);
+      expect(socket.sent).toHaveLength(0);
+
+      // Nothing ever arrives — let the 12s cleanup fire with zero matching events ingested.
+      jest.advanceTimersByTime(12_001);
+
+      // A later call must go out as a fresh REQ instead of being silently swallowed forever.
+      socket.sent.length = 0;
+      client.fetchByFilter(filter);
+      const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('stays deduped once a matching event actually lands before cleanup (no wasted re-request)', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new FakeRelaySocket();
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store);
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      const filter = [{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}];
+      client.fetchByFilter(filter);
+      const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      const subId = reqs[0]![1];
+
+      const article = finalizeEvent(
+        {kind: 30023, created_at: 1000, tags: [['d', 'article-1']], content: 'the article'},
+        generateSecretKey(),
+      );
+      socket.emitEvent(subId, article);
+      expect(store.has(article.id)).toBe(true);
+
+      jest.advanceTimersByTime(12_001);
+
+      socket.sent.length = 0;
+      client.fetchByFilter(filter);
+      expect(socket.sent).toHaveLength(0); // still deduped — the coordinate genuinely resolved
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a synchronous send throw rolls back the dedupe key immediately (not just at the 12s cleanup)', () => {
+    const socket = new ThrowOnceSocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    const filter = [{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}];
+    socket.failNextSend();
+    client.fetchByFilter(filter); // send throws — must not permanently blacklist the filter
+    // cleanup() harmlessly attempts a CLOSE for the never-opened subId (same as fetchById's), but
+    // no REQ ever went out.
+    expect(socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ')).toHaveLength(0);
+
+    socket.sent.length = 0;
+    client.fetchByFilter(filter); // this time the send succeeds
+    const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+    expect(reqs).toHaveLength(1);
+  });
+
+  it('dedupes filters that differ only in object key order (order-insensitive dedupe key)', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.fetchByFilter([{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}]);
+    expect(socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ')).toHaveLength(1);
+
+    socket.sent.length = 0;
+    // Same filter, keys written in a different order (as two independent call sites building the
+    // "same" filter object plausibly would) — must still dedupe as the identical request.
+    client.fetchByFilter([{authors: ['author-a'], '#d': ['article-1'], kinds: [30023]}]);
+    expect(socket.sent).toHaveLength(0);
+  });
+
+  it('dedupes a filter carrying an explicit `undefined` field the same as one that omits it', () => {
+    const socket = new FakeRelaySocket();
+    const client = new RelayClient(socket, new InMemoryEventStore());
+    socket.simulateOpen();
+    socket.sent.length = 0;
+
+    client.fetchByFilter([{kinds: [30023], authors: ['author-a'], '#d': ['article-1']}]);
+    expect(socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ')).toHaveLength(1);
+
+    socket.sent.length = 0;
+    client.fetchByFilter([
+      {kinds: [30023], authors: ['author-a'], '#d': ['article-1'], since: undefined},
+    ]);
+    expect(socket.sent).toHaveLength(0);
+  });
+});
+
 describe('RelayClient requestOlder (shared scroll-back pagination primitive, bug #3)', () => {
   it('opens a one-shot older-page REQ with until/limit applied on top of the caller filter', () => {
     const socket = new FakeRelaySocket();
@@ -2109,5 +2422,108 @@ describe('RelayClient scoped subs across (re)connect (onSubscribed)', () => {
 
     expect(reached).toBe(true);
     expect(client.isSynced()).toBe(false); // connection unharmed, still awaiting EOSE
+  });
+});
+
+describe('RelayClient subscribeScoped — retry on a failed send', () => {
+  // The empty-channel-that-does-open bug: a scoped-sub send that races the socket not being open
+  // yet (a channel view mounts while Tor is still settling) used to just roll back knownSubIds and
+  // give up — nothing re-issued the REQ until the NEXT genuine reconnect fired resubscribeChannels,
+  // which may never happen while the socket stays "nominally up" for the rest of that session.
+
+  it('retries a failed send under the SAME subId on a short backoff, and it survives', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new ThrowOnceSocket();
+      const store = new InMemoryEventStore();
+      const client = new RelayClient(socket, store, {kinds: [1]});
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      socket.failNextSend();
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      expect(socket.sent).toHaveLength(0); // the send threw — nothing went out yet
+
+      jest.advanceTimersByTime(250); // first retry backoff
+      const reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+      expect(reqs[0]![1]).toBe('channel:c1'); // re-issued under the identical subId
+
+      // The sub is genuinely live now — an EVENT for it ingests.
+      const msg = makePost('hello channel', 1000);
+      socket.emitEvent('channel:c1', msg);
+      expect(store.has(msg.id)).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('gives up after the bounded retries are exhausted, without throwing or looping forever', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new ThrowOnceSocket();
+      const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      // Fail every attempt (initial send + every retry).
+      socket.failNextSend();
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      socket.failNextSend();
+      jest.advanceTimersByTime(250); // retry 1 — also fails
+      socket.failNextSend();
+      jest.advanceTimersByTime(1_000); // retry 2 — also fails, and the backoff budget is spent
+
+      // No further timer is pending — advancing well past any further backoff sends nothing.
+      jest.advanceTimersByTime(60_000);
+      expect(socket.sent).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('closeSub cancels a pending retry — a channel closed mid-backoff never resurrects its sub', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new ThrowOnceSocket();
+      const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      socket.failNextSend();
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      client.closeSub('channel:c1'); // user navigated away before the retry ever fired
+
+      jest.advanceTimersByTime(60_000);
+      // No REQ (the cancelled retry never fired) — the CLOSE attempted by closeSub is swallowed
+      // (knownSubIds never held this subId, since the original send failed), so nothing is sent.
+      expect(socket.sent).toHaveLength(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('a fresh subscribeScoped call for the same subId supersedes a stale pending retry (no duplicate REQ)', () => {
+    jest.useFakeTimers();
+    try {
+      const socket = new ThrowOnceSocket();
+      const client = new RelayClient(socket, new InMemoryEventStore(), {kinds: [1]});
+      socket.simulateOpen();
+      socket.sent.length = 0;
+
+      socket.failNextSend();
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      // A genuine reconnect (or any fresh caller) re-issues immediately, before the 250ms retry —
+      // this must cancel the stale retry rather than leaving both eventually firing.
+      client.subscribeScoped('channel:c1', [{kinds: [1311], '#a': ['30311:owner:c1']}]);
+      let reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+
+      jest.advanceTimersByTime(60_000); // the cancelled retry must never also fire
+      reqs = socket.sent.map(s => JSON.parse(s)).filter(f => f[0] === 'REQ');
+      expect(reqs).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

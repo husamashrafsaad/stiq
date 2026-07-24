@@ -477,6 +477,77 @@ describe('unlock termination + revival (pending -> unlockUnavailable, tap-to-ret
     runtime.dispose();
   });
 
+  it('a successful token draw revives a backed-off epoch — the pipe just proved itself (2026-07-23 M31 field gap)', async () => {
+    const {runtime, secure} = await enrolled(() => ({}));
+    (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () =>
+      ({}) as never;
+    await runtime.onRelayConnected();
+    await seedReadWallet(secure, 10);
+    const unlockSpy = jest.spyOn(readUnlockMod, 'runReadUnlock').mockResolvedValue({
+      ok: false,
+      error: 'the organizer did not respond in time',
+      timedOut: true,
+    });
+
+    const epoch = 26;
+    runtime.noteLockedEpochs([epoch]);
+    await waitFor(() => epochMap(runtime).get(epoch)?.inFlight === false);
+    // Parked well into the future — on a quiet always-foregrounded session nothing would retry it.
+    expect(epochMap(runtime).get(epoch)!.nextAt).toBeGreaterThan(Date.now());
+
+    const key = mintContentKey();
+    unlockSpy.mockResolvedValue({ok: true, epoch, key});
+    jest.spyOn(drawMod, 'runTokenDraw').mockResolvedValue({
+      ok: true,
+      tokens: [{token: new Uint8Array(8), sig: new Uint8Array(4), secret: new Uint8Array(8)}],
+    });
+
+    // A posting draw completes (the wallets stocking once the Tor pipe finally woke up) — the ONLY
+    // trigger from here: no reconnect, no foreground, no tap, no feed rebuild.
+    await expect(runtime.drawTokens(noConnect)).resolves.toMatchObject({ok: true});
+    await waitFor(() => hasContentEpochKey(epoch));
+
+    expect(getContentEpochKey(epoch)).toEqual(key);
+    runtime.dispose();
+  });
+
+  it('a scheduled backoff retry fires by ITSELF once nextAt passes — no external trigger of any kind', async () => {
+    // Shrink the ladder so the timer's real-time wait stays ~1s (the arm clamp's minimum); the
+    // static array is shared, so restore it even if the test throws.
+    const ladder = (AppRuntime as unknown as {UNLOCK_RETRY_BACKOFF_MS: number[]}).UNLOCK_RETRY_BACKOFF_MS;
+    const original = [...ladder];
+    ladder.splice(0, ladder.length, 1_100, 1_100, 1_100);
+    try {
+      const {runtime, secure} = await enrolled(() => ({}));
+      (runtime as unknown as {deps: {connectForDraw?: () => unknown}}).deps.connectForDraw = () =>
+        ({}) as never;
+      await runtime.onRelayConnected();
+      await seedReadWallet(secure, 10);
+      const unlockSpy = jest.spyOn(readUnlockMod, 'runReadUnlock').mockResolvedValue({
+        ok: false,
+        error: 'the organizer did not respond in time',
+        timedOut: true,
+      });
+
+      const epoch = 27;
+      runtime.noteLockedEpochs([epoch]);
+      await waitFor(() => epochMap(runtime).get(epoch)?.inFlight === false);
+      expect(epochMap(runtime).get(epoch)!.nextAt).toBeGreaterThan(Date.now()); // scheduled, not due
+
+      const key = mintContentKey();
+      unlockSpy.mockResolvedValue({ok: true, epoch, key});
+
+      // NOTHING from here — no noteLockedEpochs, no reconnect, no foreground, no tap, no draw. The
+      // armed timer alone must honor the ladder's own schedule.
+      await waitFor(() => hasContentEpochKey(epoch), 6_000);
+
+      expect(getContentEpochKey(epoch)).toEqual(key);
+      runtime.dispose();
+    } finally {
+      ladder.splice(0, ladder.length, ...original);
+    }
+  }, 15_000);
+
   it('a request that cannot reach the wire while offline is retried (queued), never dropped: attempts still accumulate', async () => {
     // connectForDraw itself throws synchronously, exactly like App.tsx's late-bound wrapper before
     // startRelay assigns it (relay socket not live yet) — runReadUnlock is the REAL implementation

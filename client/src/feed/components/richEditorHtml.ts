@@ -762,16 +762,24 @@ export function richEditorHtml(theme: RichEditorTheme): string {
     var rawLines = text.replace(/\\r\\n?/g, '\\n').split('\\n');
     var html = '';
     var i = 0;
+    // Tracks whether the last thing actually EMITTED was a non-editable island (.np-tablewrap /
+    // .np-details) — untouched by a blank line, which emits nothing. Only insertBlockHTML used to
+    // guarantee a trailing paragraph after one of these (for a fresh toolbar insert); a document that
+    // reaches here (any markdown round-trip — autosave/reopen, or setMarkdown generally) had no such
+    // guarantee, so a doc ending in a table/details left the DOM ending in a contenteditable="false"
+    // node with nowhere for the caret to go. See the unconditional append after the loop below.
+    var lastIsland = false;
     while (i < rawLines.length) {
       var line = rawLines[i];
       var trimmed = line.replace(/\\s+$/, '');
       // divider
-      if (/^---\\s*$/.test(trimmed)) { html += '<hr />'; i++; continue; }
+      if (/^---\\s*$/.test(trimmed)) { html += '<hr />'; lastIsland = false; i++; continue; }
       // heading
       var h = /^(#{1,3})\\s+(.*)$/.exec(trimmed);
       if (h) {
         var lvl = h[1].length;
         html += '<h' + lvl + '>' + lineToHtml(h[2]) + '</h' + lvl + '>';
+        lastIsland = false;
         i++; continue;
       }
       // v2 pullquote — consecutive '>>' lines (checked BEFORE the '>' blockquote below)
@@ -782,6 +790,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
           i++;
         }
         html += '<blockquote class="pull">' + plines.map(lineToHtml).join('<br />') + '</blockquote>';
+        lastIsland = false;
         continue;
       }
       // v2 footer small-print — consecutive '-# ' lines
@@ -794,6 +803,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
           i++;
         }
         html += '<p class="np-footer">' + flines.map(lineToHtml).join('<br />') + '</p>';
+        lastIsland = false;
         continue;
       }
       // v2 task list — '- [ ] item' / '- [x] item' (checked BEFORE the generic bullet below)
@@ -807,6 +817,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
           i++;
         }
         html += '</ul>';
+        lastIsland = false;
         continue;
       }
       // v2 collapsible details — an opener ('::: summary', summary may be empty) fenced by a LATER
@@ -827,9 +838,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
             '<div class="dt-sum" contenteditable="true">' + lineToHtml(dsum) + '</div></div>' +
             '<div class="dt-body" contenteditable="true">' + dbodyHtml + '</div></div>';
           i = close + 1;
+          lastIsland = true; // .np-details is contenteditable="false" — an island (see trailing-<p> note above)
           continue;
         }
         html += '<p>' + lineToHtml(line) + '</p>';
+        lastIsland = false;
         i++;
         continue;
       }
@@ -844,9 +857,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
             i++;
           }
           html += tableRowsToHtml(rows);
+          lastIsland = true; // .np-tablewrap is contenteditable="false" — an island (see trailing-<p> note above)
           continue;
         }
         html += '<p>' + lineToHtml(line) + '</p>';
+        lastIsland = false;
         i++;
         continue;
       }
@@ -857,7 +872,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
           html += '<li>' + lineToHtml(rawLines[i].replace(/^-\\s+/, '')) + '</li>';
           i++;
         }
-        html += '</ul>'; continue;
+        html += '</ul>'; lastIsland = false; continue;
       }
       // numbered list
       if (/^\\d+\\.\\s+/.test(trimmed)) {
@@ -866,7 +881,7 @@ export function richEditorHtml(theme: RichEditorTheme): string {
           html += '<li>' + lineToHtml(rawLines[i].replace(/^\\d+\\.\\s+/, '')) + '</li>';
           i++;
         }
-        html += '</ol>'; continue;
+        html += '</ol>'; lastIsland = false; continue;
       }
       // blockquote (consecutive "> " lines → one blockquote of paragraphs)
       if (/^>\\s?/.test(trimmed)) {
@@ -884,9 +899,11 @@ export function richEditorHtml(theme: RichEditorTheme): string {
         for (var q = 0; q < qparas.length; q++) {
           html += '<p>' + qparas[q].map(lineToHtml).join('<br />') + '</p>';
         }
-        html += '</blockquote>'; continue;
+        html += '</blockquote>'; lastIsland = false; continue;
       }
-      // blank line → paragraph break (skip; runs are split below)
+      // blank line → paragraph break (skip; runs are split below). Emits nothing, so it deliberately
+      // leaves lastIsland untouched — a table/details followed only by trailing blank lines is
+      // still, in effect, document-final.
       if (trimmed === '') { i++; continue; }
       // a paragraph: gather consecutive non-blank, non-block lines as <br>-joined lines
       var para = [];
@@ -899,9 +916,16 @@ export function richEditorHtml(theme: RichEditorTheme): string {
         i++;
       }
       html += '<p>' + para.map(lineToHtml).join('<br />') + '</p>';
+      lastIsland = false;
     }
+    // A document-final table/details is a contenteditable="false" island with no editable node after
+    // it — nowhere for the caret to go, and no way to start a new paragraph below it. Only a fresh
+    // toolbar insert (insertBlockHTML) used to guard against this; every OTHER path into the DOM goes
+    // through here (setMarkdown — autosave/reopen, or any markdown round-trip), so make it structural.
+    if (lastIsland) html += '<p><br /></p>';
     return html || '<p><br /></p>';
   }
+  window.__markdownToHtml = markdownToHtml; // exposed for debugging / tests (mirrors __domToMarkdown)
 
   // ── commands ───────────────────────────────────────────────────────────────
   function focusEd() {
@@ -1568,17 +1592,35 @@ export function richEditorHtml(theme: RichEditorTheme): string {
       else wraps[i].classList.remove('live');
     }
   });
-  // Enter in a details summary moves into its body instead of splitting the header row.
+  // Enter escapes an island the browser has no useful default for:
+  //  (1) in a details summary, it moves into the body instead of splitting the header row;
+  //  (2) in the LAST cell of a document-final table, it hops OUT to the trailing paragraph. A table's
+  //      wrapper is contenteditable="false", so a plain Enter inside a cell has nowhere to go once
+  //      the table is the very last thing in the doc — reuses escapeIsland(), the same fix-up
+  //      insertBlockHTML already relies on for a fresh insert (see markdownToHtml's own trailing-<p>
+  //      guarantee above for the OTHER half of this bug: a table/details reached via setMarkdown).
   ed.addEventListener('keydown', function (e) {
-    if (e.key === 'Enter' && e.target && e.target.closest && e.target.closest('.dt-sum')) {
+    if (e.key !== 'Enter') return;
+    var sum = e.target && e.target.closest ? e.target.closest('.dt-sum') : null;
+    if (sum) {
       e.preventDefault();
-      var d = e.target.closest('.np-details');
+      var d = sum.closest('.np-details');
       var b = d ? d.querySelector('.dt-body') : null;
       if (b) {
         d.setAttribute('data-open', '1');
         b.focus();
       }
+      return;
     }
+    var cell = e.target && e.target.closest ? e.target.closest('td, th') : null;
+    if (!cell) return;
+    var wrap = cell.closest('.np-tablewrap');
+    if (!wrap || wrap.nextElementSibling) return;   // not a table, or not document-final
+    var cells = wrap.querySelectorAll('td, th');
+    if (!cells.length || cell !== cells[cells.length - 1]) return;   // only the very last cell
+    e.preventDefault();
+    escapeIsland();
+    scheduleChange();
   });
 
   // Float the bubble centered just ABOVE the selection, flipping BELOW when there's no headroom and

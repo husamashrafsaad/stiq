@@ -326,6 +326,7 @@ import {
   loadDeliveredSpaceKeys,
   saveDeliveredSpaceKeys,
   KIND_SPACE_INVITES,
+  SPACE_INVITES_D_PREFIX,
   type InvitePayload,
   type JoinNotePayload,
   type SpaceInvite,
@@ -516,7 +517,7 @@ import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '.
 import {buildProfile, type Profile, type ProfileIdea} from '../profile/profile';
 import {storePendingBind, loadPendingBind, clearPendingBind} from '../onboarding/pendingBind';
 import {Outbox, type SendStatus} from '../nostr/outbox';
-import {PUBLISH_TIMEOUT_MESSAGE, classifyRejection} from '../nostr/RelayClient';
+import {PUBLISH_TIMEOUT_MESSAGE, classifyRejection, FETCH_TIMEOUT_MS} from '../nostr/RelayClient';
 import {loadPinEnabled, savePinEnabled} from '../lock/pinPrefs';
 import {
   notifyDm,
@@ -3798,6 +3799,25 @@ export class AppRuntime {
     opts: DrawOptions,
     rebuild: () => Promise<DrawOptions | null>,
   ): Promise<DrawResult> {
+    const res = await this.healedTokenDrawInner(opts, rebuild);
+    // A draw that just completed is live proof the organizer-mailbox pipe works END-TO-END (Tor
+    // circuit up, mailbox answering, response delivered) — exactly the moment a parked auto-unlock
+    // deserves its retry. Field case (2026-07-23, Samsung M31 on a slow circuit): a fresh enroll's
+    // four unlock attempts all timed out racing the proactive wallet draws through one cold Tor
+    // pipe and flipped terminal; the draws then landed minutes later, but with reconnect/
+    // foreground/tap (the only revival triggers) never firing, the sealed backlog stayed gray
+    // bars for the rest of the session. The epoch a read-draw is currently unlocking is in-flight
+    // and skipped by the revive, so this can't re-enter its own unlock.
+    if (res.ok) this.reviveStuckEpochUnlocks('draw success (mailbox pipe proven)');
+    return res;
+  }
+
+  /** The draw + stale-key heal itself — split out so {@link healedTokenDraw} (the only caller) has
+   *  one exit to hang the draw-success unlock revival on. */
+  private async healedTokenDrawInner(
+    opts: DrawOptions,
+    rebuild: () => Promise<DrawOptions | null>,
+  ): Promise<DrawResult> {
     const first = await runTokenDraw(opts);
     if (first.ok || !isStaleKeyDrawFailure(first)) return first;
     log.warn(
@@ -3896,6 +3916,7 @@ export class AppRuntime {
             log.warn('unlock', `epoch ${epoch} refused by organizer: ${res.error} — terminal (unlockUnavailable)`);
             this.markEpochTerminal(epoch, st);
           }
+          this.armEpochUnlockTimer(); // honor the schedule this failure just set (see the method doc)
         })
         .catch(err => {
           st.inFlight = false;
@@ -3909,6 +3930,7 @@ export class AppRuntime {
           } else {
             st.nextAt = Date.now() + 60_000;
           }
+          this.armEpochUnlockTimer();
         });
     }
   }
@@ -4000,6 +4022,42 @@ export class AppRuntime {
 
   /** Serializes every auto-unlock (see noteLockedEpochs) — settled links only, never rejects. */
   private _epochUnlockChain: Promise<void> = Promise.resolve();
+
+  /** The ladder's scheduler (see {@link armEpochUnlockTimer}) — undefined when nothing is scheduled. */
+  private _epochUnlockTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * One timer that honors the ladder's OWN schedule (`st.nextAt`). Without it, a scheduled retry —
+   * the 15-45s transient backoff or the 30-minute terminal backoff — only ever fired if something
+   * ELSE called noteLockedEpochs again (a feed-cache miss) or a reconnect/foreground/tap revival
+   * landed. A session that stays connected and foregrounded on a quiet feed honors NONE of those
+   * (the 2026-07-23 M31 field report: sealed backlog stayed gray bars for a whole session), so
+   * "retries every UNLOCK_FATAL_BACKOFF_MS" was documentation, not behavior. Re-armed after every
+   * attempt settles; cleared on community/account switch (clearSwitchCaches) and dispose().
+   */
+  private armEpochUnlockTimer(): void {
+    if (this._epochUnlockTimer !== undefined) {
+      clearTimeout(this._epochUnlockTimer);
+      this._epochUnlockTimer = undefined;
+    }
+    let soonest = Infinity;
+    for (const st of this._epochUnlock.values()) {
+      if (!st.inFlight && st.nextAt > 0 && st.nextAt < soonest) soonest = st.nextAt;
+    }
+    if (!Number.isFinite(soonest)) return;
+    // Min 1s so a nextAt that's already past (armed late, after a long-settling attempt) can never
+    // hot-loop; each firing either kicks attempts (which re-arm on settle) or re-arms further out.
+    this._epochUnlockTimer = setTimeout(() => {
+      this._epochUnlockTimer = undefined;
+      const now = Date.now();
+      const due: number[] = [];
+      for (const [epoch, st] of this._epochUnlock) {
+        if (!st.inFlight && st.nextAt > 0 && now >= st.nextAt) due.push(epoch);
+      }
+      if (due.length > 0) this.noteLockedEpochs(due);
+      this.armEpochUnlockTimer(); // anything scheduled but not yet due gets the next window
+    }, Math.max(1_000, soonest - Date.now()));
+  }
 
   /**
    * How a still-locked epoch should render: 'pending' (an unlock is in flight / will retry — show a
@@ -4379,6 +4437,10 @@ export class AppRuntime {
     // Auto-unlock bookkeeping is per-(community, account) — epochs are community-scoped and the read
     // budget is per-account — so a switch starts it fresh (a denial there isn't a denial here).
     this._epochUnlock.clear();
+    if (this._epochUnlockTimer !== undefined) {
+      clearTimeout(this._epochUnlockTimer);
+      this._epochUnlockTimer = undefined;
+    }
     clearEpochUnlockDisplay();
     // Keep the active onion-auth reach credential (lever 2) in lock-step with the ACTIVE community
     // too, so the Tor manager reconnects to the members-only onion with the current community's key.
@@ -4686,6 +4748,11 @@ export class AppRuntime {
   private resubscribeGroups(): void {
     for (const groupId of this.joinedGroups) {
       this.deps.subscribeGroup?.(groupId);
+      // A reconnect is exactly the "cold reconnect" moment the M32 field incident traces to — give
+      // every remembered group's invited-accept sweep another chance here too, so a stranded
+      // invited+pending member self-heals on the group LIST refreshing, not only when an admin
+      // happens to open that specific group. See sweepInvitedAfterKeys's doc.
+      this.sweepInvitedAfterKeys(groupId);
     }
   }
 
@@ -4949,10 +5016,20 @@ export class AppRuntime {
           this.noteWriteTerminal(event.id, 'rejected'); // perf: permanent — no further retry to time
         }
         await this.syncDmEcho(event, 'failed', result.message);
+      } else if (attempt < AppRuntime.RESEND_BACKOFF_MS.length) {
+        // Ambiguous: the publish timed out with no OK frame (we don't know if the relay got it). This
+        // used to wait SOLELY on a genuine relay reconnect to retry — but nothing forces a merely
+        // congested-but-alive socket closed on its own (RelayClient's bounded stall detection is the
+        // conservative backstop for THAT), so that wait was unbounded (finding #dms). Self-drive the
+        // SAME bounded local backoff every other ambiguous/offline write already gets above, and keep
+        // showing the quiet "sending" affordance (·) rather than a hard "failed" ✕ while attempts
+        // remain — a fresh attempt may well land, unlike a genuine rejection.
+        await this.outbox.markSending(event.id);
+        await this.syncDmEcho(event, 'sending');
+        this.scheduleResend(event, attempt);
       } else {
-        // Ambiguous: the publish timed out with no OK frame (we don't know if the relay got it). Keep
-        // it retryable ("failed / Retry / Cancel") and let a reconnect auto-resend, since a fresh
-        // attempt may well land — unlike a genuine rejection above.
+        // The local backoff ladder is exhausted. Settle to "failed / Retry / Cancel" — a genuine relay
+        // reconnect (onRelayConnected) still auto-resends it from here, and a manual Retry stays live.
         await this.outbox.markFailed(event.id);
         await this.syncDmEcho(event, 'failed');
       }
@@ -6806,6 +6883,14 @@ export class AppRuntime {
    * `{kind, author, '#d'}` coordinate. De-duped per coordinate so re-rendering an unresolved
    * embed doesn't re-issue the query; the article streams into the store and the next snapshot
    * re-render resolves it.
+   *
+   * Un-blacklist on failure: `deps.fetchByFilter` is fire-and-forget (no success/failure callback),
+   * so `requestedNaddrs` would otherwise dedupe this coordinate FOREVER the instant one attempt
+   * fails/times out — the same defect RelayClient.fetchByFilter's own cleanup fixes one layer down,
+   * mirrored here since this dedupe is a separate Set above it. Give the relay's own REQ window to
+   * resolve it (RelayClient self-closes the underlying fetch at FETCH_TIMEOUT_MS) and drop the key
+   * if the coordinate still isn't cached, so the next getEvent() render (or an explicit retry)
+   * re-issues the fetch instead of it staying permanently unresolved for the rest of the session.
    */
   private fetchNaddr(ref: string): void {
     let decoded;
@@ -6820,6 +6905,13 @@ export class AppRuntime {
     if (this.requestedNaddrs.has(key)) return;
     this.requestedNaddrs.add(key);
     this.deps.fetchByFilter?.([{kinds: [kind], authors: [pubkey], '#d': [identifier]}]);
+    const timer = setTimeout(() => {
+      const resolved = this.deps.store
+        .query({kinds: [kind], authors: [pubkey]})
+        .some(e => e.tags.some(t => t[0] === 'd' && t[1] === identifier));
+      if (!resolved) this.requestedNaddrs.delete(key);
+    }, FETCH_TIMEOUT_MS);
+    (timer as unknown as {unref?: () => void}).unref?.();
   }
 
   /** Aggregate reaction score + the viewer's own vote for any event (used by comment likes). */
@@ -9281,6 +9373,23 @@ export class AppRuntime {
   }
 
   /**
+   * Outcome of the most recent admin roster action (promote/demote/kick/approve/deny) taken on
+   * `pubkey` in `groupId` this session — straight off the outbox, the SAME signal a message bubble's
+   * "sending…/failed" ring reads (see `sendStatus`/`sendReasons`). `getJoinRequestQueue` already
+   * reverts a terminally-rejected approve/deny back into the live queue on its own (rosterOverlayApplies),
+   * but a UI that separately remembers "I already resolved this row" (GroupView's `resolvedReqs`)
+   * needs its OWN signal to know a resolution it rendered didn't actually stick — otherwise a bounced
+   * approve keeps showing a false "✓ Approved" forever, silently recreating this exact incident.
+   * Undefined once no admin action has been taken on this pubkey this session, or after the overlay
+   * entry is reconciled away (the relay confirmed it) or GC'd (see `ROSTER_OVERLAY_TTL_MS`).
+   */
+  getRosterActionStatus(groupId: string, pubkey: string): {status?: SendStatus; reason?: string} | undefined {
+    const entry = this._rosterOverlay.get(groupId)?.get(pubkey);
+    if (!entry) return undefined;
+    return {status: this.outbox.statuses().get(entry.eventId), reason: this.outbox.reasons().get(entry.eventId)};
+  }
+
+  /**
    * Reconcile a group's overlay against fresh relay state (called from handleIncomingEvent on an
    * incoming 39001/39002/39004): drop each entry whose semantic outcome the relay now reflects, plus
    * opportunistic GC of entries older than {@link ROSTER_OVERLAY_TTL_MS}. No emit needed — the state
@@ -9382,9 +9491,35 @@ export class AppRuntime {
   /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
   openGroup(groupId: string): void {
     this.deps.subscribeGroup?.(groupId);
-    // Pull this space's E2E keys into the in-memory cache so its messages decrypt on render.
-    // Relay-independent: hydrate for a 39000-private OR a locally-marked encrypted space.
-    if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) void this.hydrateSpaceKeys(groupId);
+    // Pull this space's E2E keys into the in-memory cache (so its messages decrypt on render), then
+    // give the invited-accept auto-approve sweep another chance — see sweepInvitedAfterKeys's doc for
+    // why simply opening the group must be able to heal a stranded invited+pending member.
+    this.sweepInvitedAfterKeys(groupId);
+  }
+
+  /**
+   * Re-run {@link autoApproveInvited} for a group once its E2E key (if it needs one) is available,
+   * so an invited+pending member the arrival-triggered sweep missed still gets promoted (M32 field
+   * fix). `autoApproveInvited` itself already reads live pending/invited state straight from the
+   * local store — never from the event that triggered it — so simply calling it again here is enough
+   * to heal an already-ingested 9021, with no need to wait for (or fabricate) a fresh arrival.
+   *
+   * The gap this closes: for a PRIVATE space, `getSpaceInvited` can't decrypt the invited-set doc
+   * until the space's key is in `_spaceKeyCache`, which is populated only by `hydrateSpaceKeys` —
+   * itself fired only from `openGroup`/here. A pending+invited 9021 arriving in connect-time backfill
+   * (before the admin ever opens the group) reaches the arrival-triggered sweep with the key still
+   * missing, sees an empty invited set, bails, and — since nothing else re-triggers it — is never
+   * retried. Called from `openGroup` (an admin opening the group) and `resubscribeGroups` (a
+   * reconnect refreshing the group list), the two "give it another chance" moments the fix needs.
+   */
+  private sweepInvitedAfterKeys(groupId: string): void {
+    // Relay-independent, same condition hydrateSpaceKeys itself is gated on: a public space's
+    // invited doc is plaintext (no key needed), so the sweep can run immediately, synchronously.
+    if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) {
+      void this.hydrateSpaceKeys(groupId).then(() => this.autoApproveInvited(groupId));
+    } else {
+      this.autoApproveInvited(groupId);
+    }
   }
 
   /** Close a group's scoped subscription. */
@@ -11083,6 +11218,20 @@ export class AppRuntime {
         if (event.pubkey === this.myPubkey) void this.adoptEncryptedProfile(event);
         return;
       }
+      // Space-invites doc (kind-30078, d="space-invites:<groupId>" — KIND_SPACE_INVITES is the SAME
+      // numeric kind as the identity docs above, so it lands here too). This doc's own arrival is
+      // exactly the trigger autoApproveInvited was missing (it previously ran only off 9021/39004
+      // arrival): without this, a doc that lands or finally decrypts AFTER the pending event that
+      // would have swept it never gets a second chance. Any admin's device reacts, not just the
+      // author's — every admin needs the invited+pending member promoted, not only whoever sent the
+      // invite.
+      if (identityD?.startsWith(SPACE_INVITES_D_PREFIX)) {
+        const gid = identityD.slice(SPACE_INVITES_D_PREFIX.length);
+        if (gid && this.myPubkey && isGroupAdminOf(this.deps.store, gid, this.myPubkey)) {
+          this.autoApproveInvited(gid);
+        }
+        return;
+      }
     }
 
     // Private-space E2E key delivery (kind 30079) addressed to me: authenticate the sender, unwrap
@@ -12518,6 +12667,10 @@ export class AppRuntime {
     if (this._scorePassTimer !== undefined) {
       clearTimeout(this._scorePassTimer);
       this._scorePassTimer = undefined;
+    }
+    if (this._epochUnlockTimer !== undefined) {
+      clearTimeout(this._epochUnlockTimer);
+      this._epochUnlockTimer = undefined;
     }
     // Bump the generation so an in-flight reaction-bucket/item-cache score-pass warm can't flip
     // _feedScored or emit() after this runtime is torn down (mirrors the switch guard above).

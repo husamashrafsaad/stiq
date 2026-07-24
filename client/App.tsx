@@ -3587,6 +3587,7 @@ function App(): React.JSX.Element {
       onPreviewSpace={groupId => { runtimeRef.current?.previewSpace(groupId); }}
       onGetSpacePreview={groupId => runtimeRef.current?.getSpacePreview(groupId) ?? null}
       onGetJoinRequestQueue={groupId => runtimeRef.current?.getJoinRequestQueue(groupId) ?? []}
+      onGetRosterActionStatus={(groupId, pubkey) => runtimeRef.current?.getRosterActionStatus(groupId, pubkey)}
       onInvitePeople={(groupId, pubkeys) => { runWrite(runtimeRef.current?.inviteToSpace(groupId, pubkeys)); }}
       onRevokeInvite={(groupId, pubkey) => { void runtimeRef.current?.revokeSpaceInvite(groupId, pubkey); }}
       onGetInvited={groupId => runtimeRef.current?.getSpaceInvited(groupId) ?? []}
