@@ -10,7 +10,7 @@
  * The app stays Tor-only — there is no "off" option here; "Direct" is direct *Tor*.
  */
 import React, {useEffect, useState} from 'react';
-import {Linking, Modal, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {Linking, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {DENSE_MAX_FONT_SCALE, radius, space, type as typeScale, weight, type Palette} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
@@ -218,7 +218,10 @@ export function ConnectionSheet({
             </Press>
           </View>
 
-          <ScrollView style={s.list} showsVerticalScrollIndicator={false}>
+          <ScrollView
+            style={s.list}
+            showsVerticalScrollIndicator={false}
+            automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}>
             {GUIDED_AUTO_LADDER ? (
               // Guided ladder ON: a PRIMARY "Automatic" status card leads the sheet; the live phase
               // line narrates the real rung. The preset radios move under Advanced (escape hatch).

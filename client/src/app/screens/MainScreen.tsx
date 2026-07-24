@@ -16,9 +16,11 @@ import {
   Easing,
   FlatList,
   InteractionManager,
+  KeyboardAvoidingView,
   Modal,
   type NativeScrollEvent,
   type NativeSyntheticEvent,
+  Platform,
   SafeAreaView,
   ScrollView,
   StyleSheet,
@@ -3263,6 +3265,13 @@ export function MainScreen({
             the header unmounts — and whose origin already clears the iOS notch, so no manual inset
             is needed). Enters with the shared sub-screen fade+slide. */}
         <Reanimated.View entering={subScreenEntering} style={[styles.flex, styles.threadOverlay]}>
+          {/* iOS keyboard avoidance for the comment composer pinned below the thread. Android resizes
+              the window itself (adjustResize), so the KAV is a no-op there (behavior undefined). The
+              overlay origin already sits below the notch, so no extra vertical offset is needed. */}
+          <KeyboardAvoidingView
+            style={styles.flex}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
           <View style={styles.appbar}>
             <BackButton label="Back" onPress={closeOpenPostView} />
             <View style={styles.appbarRight}>
@@ -3610,6 +3619,7 @@ export function MainScreen({
               />
             )
           )}
+          </KeyboardAvoidingView>
           {/* ── Post detail ⋯ action sheet ── */}
           <Modal visible={detailMenuOpen} transparent animationType="fade" onRequestClose={() => setDetailMenuOpen(false)}>
             <Press variant="bare" style={styles.aSheetBack} onPress={() => setDetailMenuOpen(false)} accessibilityRole="none">
@@ -4321,7 +4331,14 @@ export function MainScreen({
                     <Text style={styles.pvBack}>‹ Back</Text>
                   </Press>
                 </View>
-                <ScrollView contentContainerStyle={styles.pvScroll} keyboardShouldPersistTaps="handled">
+                <KeyboardAvoidingView
+                  style={styles.flex}
+                  behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+                  keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
+                <ScrollView
+                  style={Platform.OS === 'ios' ? styles.flex : undefined}
+                  contentContainerStyle={styles.pvScroll}
+                  keyboardShouldPersistTaps="handled">
                   <View style={styles.pvHead}>
                     <GradientAvatar
                       gradient={preview?.gradient ?? joinReq.gradient}
@@ -4420,6 +4437,7 @@ export function MainScreen({
                     </Press>
                   )}
                 </ScrollView>
+                </KeyboardAvoidingView>
               </>
             );
           })()}

@@ -10,7 +10,7 @@
  * sheet owns its own draft-text + "sent" swap internally and resets both when it (re)opens.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {KeyboardAvoidingView, Modal, Platform, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {colors} from '../../ui/theme';
 
@@ -83,6 +83,10 @@ export function MessageSheet({visible, recipients, onClose, onSend}: MessageShee
   return (
     <Modal visible={visible} transparent animationType="slide" statusBarTranslucent onRequestClose={onClose}>
       <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close">
+        {/* iOS doesn't resize for the keyboard (Android's adjustResize does) — lift the sheet. */}
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
         <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <View style={s.grab} />
           <Text style={s.title}>Message everyone going</Text>
@@ -113,6 +117,7 @@ export function MessageSheet({visible, recipients, onClose, onSend}: MessageShee
             <Text style={s.ghostBtnText}>Close</Text>
           </Press>
         </Press>
+        </KeyboardAvoidingView>
       </Press>
     </Modal>
   );
