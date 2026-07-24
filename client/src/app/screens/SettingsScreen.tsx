@@ -65,8 +65,9 @@ export interface SettingsScreenProps {
    *  Drives the live count shown in the Manage-data sheet. */
   onCountCachedEvents?: (olderThanSeconds?: number) => number;
   /** Fine-grained delete: purge the selected type(s) of cached data within the chosen date range
-   *  (`olderThanSeconds` undefined = everything cached). */
-  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => void;
+   *  (`olderThanSeconds` undefined = everything cached). Returns the actual counts removed, so the
+   *  UI can confirm the delete rather than leaving it silent. */
+  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => {events: number; media: number};
   /** Whether PIN lock is currently enabled. */
   pinEnabled?: boolean;
   /** Toggle the PIN lock on/off. When disabling, the user is prompted to verify their PIN first. */
@@ -1286,7 +1287,7 @@ function ManageDataSheet({
   onClose: () => void;
   c: Palette;
   onCountCachedEvents?: (olderThanSeconds?: number) => number;
-  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => void;
+  onDeleteCachedData?: (opts: {media: boolean; events: boolean; olderThanSeconds?: number}) => {events: number; media: number};
 }): React.JSX.Element {
   const [media, setMedia] = useState(false);
   const [events, setEvents] = useState(true);
@@ -1335,8 +1336,17 @@ function ManageDataSheet({
         onPress: () => {
           // Recompute the cutoff at delete time so "older than N days" is measured from now, not the
           // moment the sheet opened.
-          onDeleteCachedData?.({media, events, olderThanSeconds: cutoffForRange(rangeKey)});
-          onClose();
+          const res = onDeleteCachedData?.({media, events, olderThanSeconds: cutoffForRange(rangeKey)}) ?? {
+            events: 0,
+            media: 0,
+          };
+          const total = res.events + res.media;
+          const msg =
+            total > 0
+              ? `Removed ${res.events} cached ${res.events === 1 ? 'event' : 'events'}` +
+                (res.media > 0 ? ' and cleared rendered media.' : '.')
+              : 'Nothing matched — your cache was already clear.';
+          Alert.alert('Cache cleared', msg, [{text: 'OK', onPress: onClose}]);
         },
       },
     ]);

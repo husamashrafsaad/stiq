@@ -3,7 +3,9 @@
  *
  * These tests pin the mapping the owner asked for: the chosen TYPE (rendered media / cached events)
  * and DATE RANGE preset must translate into exactly the right {media, events, olderThanSeconds} call,
- * a live count preview must be requested, and an empty selection must be a no-op.
+ * a live count preview must be requested, and an empty selection must be a no-op. They also pin that
+ * a successful delete confirms itself: the real counts returned by onDeleteCachedData surface in a
+ * second "Cache cleared" Alert, instead of the delete completing silently.
  */
 import 'react-native';
 import React from 'react';
@@ -95,13 +97,13 @@ describe('SettingsScreen — Manage cached data', () => {
 
   it('requests a live count for the default selection (events, "older than 30 days")', () => {
     const onCountCachedEvents = jest.fn(() => 7);
-    render({onCountCachedEvents, onDeleteCachedData: jest.fn()});
+    render({onCountCachedEvents, onDeleteCachedData: jest.fn(() => ({events: 0, media: 0}))});
     // Opening the sheet defaults to events + the 30-day preset, so the preview asks for that cutoff.
     expect(onCountCachedEvents).toHaveBeenCalledWith(NOW_SEC - 30 * DAY);
   });
 
   it('deletes cached events for the default 30-day preset', () => {
-    const onDeleteCachedData = jest.fn();
+    const onDeleteCachedData = jest.fn(() => ({events: 3, media: 0}));
     const tree = render({onCountCachedEvents: jest.fn(() => 3), onDeleteCachedData});
     press(tree, 'Delete selected data');
     expect(onDeleteCachedData).toHaveBeenCalledWith({
@@ -112,7 +114,7 @@ describe('SettingsScreen — Manage cached data', () => {
   });
 
   it('maps "Everything cached" + rendered media toggle to a full, undated delete of both types', () => {
-    const onDeleteCachedData = jest.fn();
+    const onDeleteCachedData = jest.fn(() => ({events: 0, media: 1}));
     const tree = render({onCountCachedEvents: jest.fn(() => 0), onDeleteCachedData});
     setSwitch(tree, 0, true); // turn ON rendered media
     press(tree, 'Everything cached'); // no date cutoff
@@ -125,7 +127,7 @@ describe('SettingsScreen — Manage cached data', () => {
   });
 
   it('maps the 7-day preset to the right cutoff', () => {
-    const onDeleteCachedData = jest.fn();
+    const onDeleteCachedData = jest.fn(() => ({events: 1, media: 0}));
     const tree = render({onCountCachedEvents: jest.fn(() => 1), onDeleteCachedData});
     press(tree, 'Older than 7 days');
     press(tree, 'Delete selected data');
@@ -137,11 +139,25 @@ describe('SettingsScreen — Manage cached data', () => {
   });
 
   it('is a no-op when neither type is selected (delete disabled, no confirm)', () => {
-    const onDeleteCachedData = jest.fn();
+    const onDeleteCachedData = jest.fn(() => ({events: 0, media: 0}));
     const tree = render({onCountCachedEvents: jest.fn(() => 5), onDeleteCachedData});
     setSwitch(tree, 1, false); // turn OFF cached events → nothing selected (media already off)
     press(tree, 'Delete selected data');
     expect(alertSpy).not.toHaveBeenCalled();
     expect(onDeleteCachedData).not.toHaveBeenCalled();
+  });
+
+  it('confirms the delete with a "Cache cleared" alert reporting the real removed count', () => {
+    const onDeleteCachedData = jest.fn(() => ({events: 3, media: 0}));
+    const tree = render({onCountCachedEvents: jest.fn(() => 3), onDeleteCachedData});
+    press(tree, 'Delete selected data'); // default selection: events, 30-day preset
+
+    // Two Alert.alert calls: the destructive confirm (auto-answered "Delete" by the spy above) and
+    // the completion alert reporting what was actually removed.
+    expect(alertSpy).toHaveBeenCalledTimes(2);
+    const completionCall = alertSpy.mock.calls.find(([title]) => title === 'Cache cleared');
+    expect(completionCall).toBeDefined();
+    const [, message] = completionCall!;
+    expect(message).toContain('Removed 3 cached events');
   });
 });
