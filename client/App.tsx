@@ -1779,7 +1779,18 @@ function App(): React.JSX.Element {
       // Which relay this device talks to: the active community's relay (set at enrollment),
       // falling back to the build-time default before the user has joined anything.
       // `let` (not const) so the community switcher can update it mid-session.
-      let activeRelayUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
+      // This runs BEFORE attemptInit()'s init()-vs-timeout race, so an exception here escapes setup()
+      // entirely and the recovery path never arms — a rejected keystore read (e.g. a mis-signed build
+      // whose SecItem calls fail with errSecMissingEntitlement) would otherwise pin the launch splash
+      // forever with no way out. Fall back to the build-time default relay on any failure; init() below
+      // still runs under its own INIT_TIMEOUT_MS guard, so a genuinely broken keystore lands on the
+      // recovery screen instead of an unbreakable splash.
+      let activeRelayUrl = RELAY_ONION_WS;
+      try {
+        activeRelayUrl = await runtime.activeRelayUrl(RELAY_ONION_WS);
+      } catch (e) {
+        log.error('setup:activeRelayUrl', e);
+      }
 
       // Community switcher: update the URL and connect to the new relay. When the runtime tore the
       // old socket down for the switch (onRelayTeardown), there is no live socket, so connect now;
