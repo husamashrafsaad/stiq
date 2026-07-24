@@ -1353,6 +1353,15 @@ export function MainScreen({
   // logReturnRef / profileReturnRef, which each covered exactly one navigation shape.
   const navStackRef = useRef<{origin: NavOrigin; target: NavDestination}[]>([]);
 
+  // ── Tab-visit back-stack ─────────────────────────────────────────────────────
+  // Orthogonal to navStackRef above: that stack restores a SURFACE's origin (a post, a profile, a
+  // group, …); this one remembers which TABS the reader actually chose to visit (dock press or stage
+  // swipe), so hardware BACK on a bare tab root walks back through them instead of leaving the app
+  // immediately. Only genuine forward tab-selections push (see selectTab's `viaBack` guard below) —
+  // a BACK-driven pop must never re-push its own source tab, and cross-tab EMBED hops (openEmbedTarget
+  // above, which calls setTab directly) are a different mechanism entirely and never touch this ref.
+  const tabHistoryRef = useRef<Tab[]>([]);
+
   // Push a return point. "Same target from a different origin replaces" — filter out any existing
   // entry for this exact target first, so re-navigating to the same destination via a different
   // route always remembers the LATEST origin, never a stale earlier one.
@@ -2568,11 +2577,20 @@ export function MainScreen({
   // exactly as the old top tab bar did. `direction` only decorates the transition (see stageSlideRef
   // above). Arming happens ONLY when the tab really changes — arming on a re-press would leave a
   // stale flag for the NEXT, possibly programmatic, tab change to wrongly consume as a fade.
+  //
+  // `opts.viaBack` marks a switch driven by closeInnermostOverlay's own tab-history pop: that switch
+  // must NOT push the tab it's leaving back onto the same history, or BACK would ping-pong between two
+  // tabs forever instead of ever exhausting the stack. Every other caller (dock press, stage swipe)
+  // passes no opts, so a genuine forward tab-visit always records the tab being left.
   const selectTab = useCallback(
-    (next: Tab, direction: -1 | 0 | 1): void => {
+    (next: Tab, direction: -1 | 0 | 1, opts?: {viaBack?: boolean}): void => {
       navStackRef.current = [];
       cancelSearch();
       if (next !== tab) {
+        if (!opts?.viaBack) {
+          tabHistoryRef.current.push(tab);
+          if (tabHistoryRef.current.length > 32) tabHistoryRef.current.shift();
+        }
         stageFadeArmedRef.current = true;
         stageSlideRef.current = direction;
       }
@@ -2617,6 +2635,7 @@ export function MainScreen({
   useEffect(() => {
     if (communityCid && communityCid !== firstEntryCidRef.current) {
       firstEntryCidRef.current = communityCid;
+      tabHistoryRef.current = [];
       if (wasFirstEntry()) setTab('log');
     }
   }, [communityCid]);
@@ -2640,11 +2659,15 @@ export function MainScreen({
   // expresses its back behaviour in its own onRequestClose, which is also the ONLY place that can
   // (NotificationsScreen's pane-aware `goBack` is the model to copy).
   //
-  // Nothing consumed → we return false, RN runs the default, and MainActivity.kt's
-  // invokeDefaultOnBackPressed override BACKGROUNDS the app (moveTaskToBack) instead of finishing it
-  // — finishing would unmount React and tear the Tor daemon down. That is contract rule 4: on a bare
-  // tab root, BACK leaves the app. Rule 3 (at most one tab hop, ever) is enforced upstream by the
-  // nav-origin stack's `tabRoot` case in restoreNavOrigin.
+  // Nothing in the overlay ladder consumed the press → before falling through to the OS default,
+  // closeInnermostOverlay itself pops tabHistoryRef (see its own body below) and walks back to
+  // whichever tab the reader was previously ON — a genuine dock press or swipe, never a BACK-driven
+  // one (that's what `viaBack` on selectTab prevents from re-entering this same history). Only once
+  // that tab-visit stack is exhausted does it return false, RN runs the default, and MainActivity.kt's
+  // invokeDefaultOnBackPressed override BACKGROUNDS the app (moveTaskToBack) instead of finishing it —
+  // finishing would unmount React and tear the Tor daemon down. Rule 3 (at most one tab hop, ever) is
+  // unrelated: it still governs only the nav-origin stack's own `tabRoot` case in restoreNavOrigin
+  // (a surface hopping tabs), not this dock-visit history.
   // closeOpenChannelView / closeOpenChannelPostView / closeOpenGroupView / closeOpenPostView /
   // closeOpenPeerView / closeProfileView are declared earlier (right after openEmbedTarget) — ahead
   // of messagesContent/logContent/profileContent above, which call them. Used by BOTH close paths
@@ -2693,6 +2716,16 @@ export function MainScreen({
     if (searchActive) { cancelSearch(); return true; }
     if (tab === 'channels' && openChannelId !== null) { closeOpenChannelView(); return true; }
     if (tab === 'channels' && openGroupId !== null) { closeOpenGroupView(); return true; }
+    // Nothing above consumed the press — the reader is on a bare tab root. Walk back through the
+    // tabs they actually chose to visit (dock press / stage swipe) before falling through to the OS
+    // default. `viaBack` stops selectTab from re-pushing the tab we're leaving, so this can only ever
+    // drain the stack, never loop it.
+    const prevTab = tabHistoryRef.current.pop();
+    if (prevTab !== undefined && prevTab !== tab) {
+      const dir: -1 | 1 = TAB_ORDER.indexOf(prevTab) < TAB_ORDER.indexOf(tab) ? -1 : 1;
+      selectTab(prevTab, dir, {viaBack: true});
+      return true;
+    }
     return false;
   };
   // The create/new-message sub-screens are NOT in the ladder: they are forms, so they own their back

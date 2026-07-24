@@ -87,6 +87,17 @@ function feedTabLive(tree: renderer.ReactTestRenderer): boolean {
   return layer.props.pointerEvents !== 'none';
 }
 
+/** Generalized twin of feedTabLive: which of the three tab layers is actually live right now. */
+function activeTabKey(tree: renderer.ReactTestRenderer): 'feed' | 'channels' | 'log' | undefined {
+  for (const key of ['feed', 'channels', 'log'] as const) {
+    const layer = tree.root.findAll(
+      n => n.props?.testID === `tab-layer-${key}` && typeof n.props?.pointerEvents === 'string',
+    )[0];
+    if (layer && layer.props.pointerEvents !== 'none') return key;
+  }
+  return undefined;
+}
+
 function dockPress(tree: renderer.ReactTestRenderer, key: 'feed' | 'channels' | 'log'): void {
   const dock = tree.root.findByType(BottomDock);
   const item = (dock.props.items as Array<{key: string; onPress: () => void}>).find(i => i.key === key)!;
@@ -277,14 +288,23 @@ describe('MainScreen nav-origin stack (FIX 1)', () => {
 });
 
 /**
- * CONTRACT RULE 3 (the user's own words): "no matter how many BACKs the user clicks, they can only
- * return to the tab they entered from; if they click back in any tab, they leave the app."
+ * CONTRACT RULE 3 (the user's own words, as it applies to the nav-origin stack specifically): "no
+ * matter how many BACKs the user clicks, they can only return to the tab they entered from; if they
+ * click back in any tab, they leave the app."
  *
  * The bug this pins: a card tapped on a BARE tab root crosses tabs, and `openEmbedTarget` only ever
  * pushed a return point when some SURFACE was already open — so from a bare root it pushed nothing
  * and closing the destination stranded the reader on a tab they never chose. The `tabRoot` origin
  * fixes that; `restoreNavOrigin`'s hard `navStackRef = []` is what stops it becoming a tab-to-tab
  * chain.
+ *
+ * NOTE (dock-driven tab back-stack, see the describe block below this one): BACK #2 here still
+ * returns false because this scenario never visits a tab via a genuine dock press or swipe — the
+ * embed hop uses `setTab` directly, which never touches `tabHistoryRef` — so the tab-visit history is
+ * empty and there is nothing left to walk back through. A reader who ALSO used the dock to visit
+ * other tabs before tapping the embed would see BACK keep walking back through those real visits
+ * first; this test's tab history is simply empty throughout, so the old "one hop, then out" behavior
+ * for this specific path is unchanged.
  */
 describe('one tab hop, then out (contract rule 3)', () => {
   // MainScreen persists whatever tab it lands on as the launch default, and this test jumps
@@ -332,5 +352,129 @@ describe('one tab hop, then out (contract rule 3)', () => {
     act(() => { second = backPress(); });
     expect(second).toBe(false);
     expect(feedTabLive(tree)).toBe(true);
+  });
+});
+
+/**
+ * DOCK-DRIVEN TAB BACK-STACK — the user's reversal of the old contract: "When a user is in a tab,
+ * and clicks the Android back button, it should return them to the previous tab they were at,
+ * instead of leaving the app entirely." A genuine forward tab-visit (dock press or stage swipe, both
+ * funneled through `selectTab`) now pushes the tab being LEFT onto `tabHistoryRef`; hardware BACK on
+ * a bare tab root (nothing left in the overlay ladder above it — see closeInnermostOverlay) pops that
+ * stack and hops back to whichever tab it names, and only leaves the app once the stack is empty.
+ *
+ * Orthogonal to the nav-origin stack / contract-rule-3 tests above: those govern a SURFACE crossing
+ * tabs (an embed hop, which calls `setTab` directly and never touches `tabHistoryRef`); these govern
+ * the reader's own dock/swipe visits.
+ */
+describe('dock-driven tab back-stack', () => {
+  // Fresh dockPrefs slot per test: MainScreen persists whatever tab it lands on as the launch
+  // default, and every test here jumps across tabs on purpose.
+  beforeEach(() => setDockPrefsSlot(`tab-backstack-${slotSeq++}`));
+
+  it('Current -> Spaces -> Updates, then BACK walks back through each visited tab before leaving the app', async () => {
+    const back = captureBackHandler();
+    let tree!: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = createTree(
+        <RootBackScope><MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={{items: [], log: []}}
+          inbox={[]}
+          channels={[]}
+        /></RootBackScope>,
+      );
+    });
+
+    // Fresh slot lands on Current (feed).
+    expect(activeTabKey(tree)).toBe('feed');
+
+    dockPress(tree, 'channels'); // Current -> Spaces
+    expect(activeTabKey(tree)).toBe('channels');
+    dockPress(tree, 'log'); // Spaces -> Updates
+    expect(activeTabKey(tree)).toBe('log');
+
+    // BACK #1: Updates -> Spaces.
+    let r1 = false;
+    act(() => { r1 = back(); });
+    expect(r1).toBe(true);
+    expect(activeTabKey(tree)).toBe('channels');
+
+    // BACK #2: Spaces -> Current.
+    let r2 = false;
+    act(() => { r2 = back(); });
+    expect(r2).toBe(true);
+    expect(activeTabKey(tree)).toBe('feed');
+
+    // BACK #3: tab-visit history exhausted → unhandled, RN default backgrounds the app.
+    let r3 = true;
+    act(() => { r3 = back(); });
+    expect(r3).toBe(false);
+    expect(activeTabKey(tree)).toBe('feed');
+  });
+
+  it('re-selecting the already-active tab does not push a history entry', async () => {
+    const back = captureBackHandler();
+    let tree!: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = createTree(
+        <RootBackScope><MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={{items: [], log: []}}
+          inbox={[]}
+          channels={[]}
+        /></RootBackScope>,
+      );
+    });
+
+    expect(activeTabKey(tree)).toBe('feed');
+    // Re-pressing the tab already on screen must be a no-op for the history, however many times.
+    dockPress(tree, 'feed');
+    dockPress(tree, 'feed');
+    // One genuine hop.
+    dockPress(tree, 'channels');
+    expect(activeTabKey(tree)).toBe('channels');
+
+    let r1 = false;
+    act(() => { r1 = back(); });
+    expect(r1).toBe(true);
+    expect(activeTabKey(tree)).toBe('feed');
+
+    // If either re-press above had wrongly pushed, this second BACK would still find an entry
+    // (and stay handled) instead of exhausting the stack after exactly one hop.
+    let r2 = true;
+    act(() => { r2 = back(); });
+    expect(r2).toBe(false);
+    expect(activeTabKey(tree)).toBe('feed');
+  });
+
+  it('a BACK-driven tab switch does not itself get recorded (no ping-pong)', async () => {
+    const back = captureBackHandler();
+    let tree!: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = createTree(
+        <RootBackScope><MainScreen
+          {...(baseProps as MainScreenProps)}
+          feed={{items: [], log: []}}
+          inbox={[]}
+          channels={[]}
+        /></RootBackScope>,
+      );
+    });
+
+    dockPress(tree, 'channels'); // Current -> Spaces (genuine hop, pushes 'feed')
+    expect(activeTabKey(tree)).toBe('channels');
+
+    let r1 = false;
+    act(() => { r1 = back(); }); // BACK-driven: Spaces -> Current
+    expect(r1).toBe(true);
+    expect(activeTabKey(tree)).toBe('feed');
+
+    // If that BACK-driven switch had re-pushed 'channels' onto the history, this very next BACK
+    // (with no dock press in between) would bounce right back to Spaces instead of leaving the app.
+    let r2 = true;
+    act(() => { r2 = back(); });
+    expect(r2).toBe(false);
+    expect(activeTabKey(tree)).toBe('feed');
   });
 });
