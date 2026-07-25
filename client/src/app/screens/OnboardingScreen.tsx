@@ -116,14 +116,25 @@ export function selectionAfterShuffle(
 }
 
 /**
- * The connect checklist, split across the two REAL phases of the connecting step:
- *   0–1  the live Tor circuit  (driven by the daemon's actual bootstrap state + percent), then
- *   2–3  the blinded credential exchange (driven by the real exchange result).
+ * The connect checklist — one row per REAL phase of the connecting step, each driven by a real
+ * signal rather than a timer:
+ *   0  the live Tor circuit          — the daemon's actual bootstrap state + percent.
+ *   1  the blinded credential exchange — greens only when a Session actually came back. This ONE row
+ *      replaces the former two ("Building an encrypted circuit" / "Sending your one-time request
+ *      code"): both narrated halves of a single authentication the member has no way to act on
+ *      separately, so splitting them bought a longer ladder and no information. The circuit-open
+ *      proof it used to check off has NOT been dropped — it still drives the live subtitle (see
+ *      `title` / `liveLine`), which is where "we reached your community" actually belongs.
+ *   2  the first-run community prefetch — the relay EOSEing its plan into this community's real
+ *      store (onboarding/prefetchCommunity.ts). This is the rung that makes the app usable on the
+ *      first screen instead of empty: without it a new member lands on the Updates tab against a
+ *      cold cache and watches it fill over Tor.
+ *   3  terminal.
  */
 const CONNECT_STEPS = [
   'Starting Tor',
-  'Building an encrypted circuit',
-  'Sending your one-time request code',
+  'Exchanging keys',
+  'Getting your community ready',
   'Approved — welcome in',
 ];
 
@@ -209,6 +220,19 @@ export interface OnboardingScreenProps {
     inviteCode: string,
     hooks?: CircuitHooks,
   ) => Promise<ExchangeResult>;
+  /**
+   * Warm this community's real event store before the member ever reaches it — the connect
+   * checklist's third rung ("Getting your community ready"). Called ONCE, with the freshly-exchanged
+   * Session, the instant the credential lands; resolves when the essentials are in the store, when
+   * an internal cap fires, or when the prefetch failed. The screen does not care which: it simply
+   * shows the row as active until this settles, then advances.
+   *
+   * The host (App.tsx) owns the returned prefetch handle — it must pass the pre-minted account slot
+   * into enrollment and close the prefetch's socket/store handle first. See
+   * onboarding/prefetchCommunity.ts. Absent (tests, builds without Tor) → the row is skipped
+   * entirely and the ladder behaves exactly as it did before the prefetch existed.
+   */
+  onPrefetchCommunity?: (session: Session) => Promise<unknown>;
   /** Join code received via deep link (stiq://join?c=…), prefilled into the code field. */
   incomingJoinCode?: string | null;
   onJoinCodeConsumed?: () => void;
@@ -238,6 +262,7 @@ export function OnboardingScreen({
   onRetryTor,
   onEnroll,
   onAutoExchange,
+  onPrefetchCommunity,
   incomingJoinCode,
   onJoinCodeConsumed,
   onGetConnectionPrefs,
@@ -452,6 +477,7 @@ export function OnboardingScreen({
           torPhase={torPhase}
           onRetryTor={onRetryTor}
           onAutoExchange={onAutoExchange}
+          onPrefetchCommunity={onPrefetchCommunity}
           onSession={session => setStep({kind: 'identity', session})}
           onBackToCode={() => { setError(''); setStep({kind: 'code'}); }}
           onGetConnectionPrefs={onGetConnectionPrefs}
@@ -759,7 +785,8 @@ export function classifyExchangeFailure(
 }
 
 export function ConnectingStep({
-  community, inviteCode, connection, torBootstrap, torPhase, onRetryTor, onAutoExchange, onSession,
+  community, inviteCode, connection, torBootstrap, torPhase, onRetryTor, onAutoExchange,
+  onPrefetchCommunity, onSession,
   onBackToCode, onGetConnectionPrefs, onApplyConnectionPrefs,
 }: {
   community: Community;
@@ -773,6 +800,8 @@ export function ConnectingStep({
     inviteCode: string,
     hooks?: CircuitHooks,
   ) => Promise<ExchangeResult>;
+  /** Warm this community's store before the member reaches it — see OnboardingScreenProps. */
+  onPrefetchCommunity?: (session: Session) => Promise<unknown>;
   onSession: (session: Session) => void;
   onBackToCode: () => void;
   onGetConnectionPrefs?: () => TorConnectionPrefs;
@@ -791,6 +820,11 @@ export function ConnectingStep({
   // rendezvous to the community relay itself succeeded, not just Tor's generic bootstrap. Latches
   // true; reset to false only when a fresh exchange attempt starts (below).
   const [circuitOpen, setCircuitOpen] = useState(false);
+  // The credential came back and a Session exists — checklist row 1 ("Exchanging keys") is done and
+  // row 2 (the community prefetch) is the one now running. Distinct from `success`, which is the
+  // TERMINAL state (row 3): between the two, the member is watching the prefetch fill their store.
+  // Reset alongside `success`/`circuitOpen` whenever a fresh exchange attempt starts.
+  const [exchanged, setExchanged] = useState(false);
   const [attempt, setAttempt] = useState(0);        // exchange retries
   const [torAttempt, setTorAttempt] = useState(0);  // resets the "slow" hint on a manual Tor restart
   const [slow, setSlow] = useState(false);
@@ -845,6 +879,7 @@ export function ConnectingStep({
     setFailed(null);
     setSuccess(false);
     setCircuitOpen(false);
+    setExchanged(false);
     void (async () => {
       // No automatic path (no Tor build) or no organizer key → the blinded mailbox exchange can't
       // run; surface it as a retryable failure rather than hanging. Not an exchange RESULT, so it
@@ -870,6 +905,21 @@ export function ConnectingStep({
       }
       if (cancelled) return;
       if (result.ok) {
+        // Row 1 done. Row 2 (the community prefetch) now runs: this is the ONE place the member
+        // waits for something other than the network handshake, and it is bounded from the inside
+        // (prefetchCommunity.ts caps it and never rejects), so there is no timeout to enforce here.
+        // Absent handler → the row is skipped and we fall straight through to terminal, exactly as
+        // this step behaved before the prefetch existed.
+        setExchanged(true);
+        if (onPrefetchCommunity) {
+          try {
+            await onPrefetchCommunity(result.session);
+          } catch {
+            // A prefetch failure must never cost the member the credential they just earned — the
+            // app simply starts cold, as it always did. Fall through to terminal.
+          }
+          if (cancelled) return;
+        }
         setSuccess(true);
         doneTimer = setTimeout(() => { if (!cancelled) onSession(result.session); }, 900);
       } else {
@@ -886,6 +936,7 @@ export function ConnectingStep({
     setOptionsOpen(false);
     setFailed(null);
     setSuccess(false);
+    setExchanged(false);
     setPhase('tor');
     setTorAttempt(a => a + 1);
   };
@@ -895,6 +946,7 @@ export function ConnectingStep({
     onRetryTor?.();
     setFailed(null);
     setSuccess(false);
+    setExchanged(false);
     setPhase('tor');
     setTorAttempt(a => a + 1);
   };
@@ -957,27 +1009,40 @@ export function ConnectingStep({
   const torPct = connection === 'connected'
     ? 100
     : Math.max(connection === 'starting-tor' ? 4 : 0, livePercent);
-  const bar = phase === 'tor' ? Math.round(torPct * 0.8) : success ? 100 : 92;
+  // Tor owns the first 80% of the bar; the exchange lands it at 92 and the prefetch at 96, so the
+  // fill keeps creeping while the store warms rather than freezing at one value for the whole rung.
+  // It only ever moves forward across every handoff.
+  const bar = phase === 'tor'
+    ? Math.round(torPct * 0.8)
+    : success ? 100 : exchanged ? 96 : 92;
 
-  // Completed beats in the 4-step checklist (tor: 0–1, exchange: 2–3). Item 1 ("Building an
-  // encrypted circuit") only goes green once `circuitOpen` is real — the credential socket's onOpen
-  // actually landed against the community relay — NOT the instant Tor's generic bootstrap hits 100%
-  // (that only proves a circuit to *some* onion, not this community's). While the exchange phase is
-  // still waiting on that proof, completed stays at 1 (item 1 active/spinning, not checked off).
+  // Completed beats in the 4-row checklist. Row 0 is Tor; rows 1–3 belong to the exchange phase:
+  //   1 → `exchanged`  the credential actually came back (a Session exists),
+  //   2 → `success`    the community prefetch settled (landed, capped, or failed — see the effect),
+  //   3 → terminal.
+  // Row 1 deliberately does NOT green on `circuitOpen`: an open circuit to the community relay
+  // proves the transport, not that the invite was accepted, and checking off "Exchanging keys" on
+  // transport alone would tell a member with a stale/spent invite that their key exchange succeeded
+  // right before it fails. `circuitOpen` still drives the subtitle below, which is where that
+  // (genuine, useful) progress signal belongs.
   const completed = phase === 'tor'
     ? (torPct > 0 && connection !== 'starting-tor' ? 1 : 0)
-    : (success ? 4 : circuitOpen ? 2 : 1);
+    : (success ? 4 : exchanged ? 2 : 1);
 
   const title = success
     ? "You're in"
     : phase === 'exchange'
-      ? (circuitOpen ? 'Verifying your request code…' : 'Connecting to your community…')
+      ? (exchanged
+          ? 'Getting your community ready…'
+          : circuitOpen ? 'Verifying your request code…' : 'Connecting to your community…')
       : 'Connecting to Tor…';
 
   const liveLine = success
     ? 'Approved — welcome in'
     : phase === 'exchange'
-      ? (circuitOpen
+      ? (exchanged
+          ? 'Downloading the latest so the app opens ready…'
+          : circuitOpen
           ? 'Getting your code approved over Tor…'
           : 'Opening a private circuit to your community…')
       // Guided ladder: always a stiq-authored plain-language line for the active rung / ceiling

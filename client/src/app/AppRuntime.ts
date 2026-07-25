@@ -10477,12 +10477,28 @@ export class AppRuntime {
     }
   }
 
-  /** Finish onboarding: publish the binding event, store key + credential, set PINs. */
+  /**
+   * Finish onboarding: publish the binding event, store key + credential, set PINs.
+   *
+   * `opts.slotId` ADOPTS an account slot the host already minted instead of minting a fresh one.
+   * That exists for exactly one caller — the first-run community prefetch
+   * (onboarding/prefetchCommunity.ts), which opened this community's real per-(cid, slot) store
+   * during the connecting step and filled it over Tor while the member picked a handle. The slot id
+   * IS the store's namespace, so passing it here is what makes `swapActiveStore()` below reopen that
+   * ALREADY-WARM database rather than mint a second, empty one and silently discard the download.
+   * Omitted (add mode from a build without the prefetch, tests, any failure path) → a fresh slot,
+   * byte-identical to the pre-prefetch behaviour.
+   *
+   * Passing a slot id is safe even when the prefetch failed: the id then simply names an empty
+   * namespace, which is precisely what minting one here would have produced. Nothing about the slot
+   * is persisted until `keyRing.addSlot` below, so an abandoned pre-minted id references nothing.
+   */
   async completeEnrollment(
     session: Session,
     standardPin: string,
     duressPin?: string,
     gradient?: GradientSpec,
+    opts?: {slotId?: string},
   ): Promise<void> {
     if (!this.identity || !this.pins || !this.deps.secureStorage) {
       throw new Error('secure storage unavailable; cannot enroll on this build');
@@ -10508,9 +10524,10 @@ export class AppRuntime {
     // Mint a fresh identity slot for this (key, community) pair and make it the active namespace
     // BEFORE enrolling, so the key/credential/name/gradient all land under the slot's namespace —
     // never the legacy globals. This is what makes joining a SECOND community additive (a new slot)
-    // rather than overwriting the first identity.
+    // rather than overwriting the first identity. `opts.slotId` adopts the prefetch's pre-minted slot
+    // instead — see this method's doc comment for why that matters.
     const slot: KeySlot = {
-      id: newSlotId(),
+      id: opts?.slotId ?? newSlotId(),
       communityName: session.community.name ?? session.community.organizerLabel ?? 'Community',
       relayUrl: session.relayUrl,
       enrolledAt: Math.floor(Date.now() / 1000),

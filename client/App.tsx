@@ -101,6 +101,11 @@ import {
 } from './src/onboarding/exchange';
 import {RealBlindRsa} from './src/onboarding/realBlindRsa';
 import type {Community} from './src/onboarding/community';
+import type {Session} from './src/onboarding/enrollment';
+import {
+  startCommunityPrefetch,
+  type CommunityPrefetch,
+} from './src/onboarding/prefetchCommunity';
 import {parseRelayCapabilities} from './src/nostr/capabilities';
 import {fetchFreshBridges} from './src/tor/bridgeFetch';
 import {createBootstrapCoalescer} from './src/tor/bootstrapCoalescer';
@@ -390,6 +395,19 @@ function App(): React.JSX.Element {
   // Releases the temporary join-code onion credential after enrollment completes, or restores the
   // active community's credential when an additive join is cancelled.
   const releaseOnboardingTorRef = useRef<((restoreActive: boolean) => void) | null>(null);
+  // Set during setup() — opens the just-joined community's REAL per-(cid, slot) store and runs the
+  // REAL relay plan into it during the connecting step, so a first-run member lands on a warm
+  // Updates tab instead of an empty one (onboarding/prefetchCommunity.ts).
+  const startCommunityPrefetchRef = useRef<((session: Session) => CommunityPrefetch) | null>(null);
+  // The live prefetch handle, held from the connecting step until enrollment consumes it: enrollment
+  // must close it (releasing the native SQLCipher handle) BEFORE reopening the same file, and must
+  // adopt its pre-minted account slot or it opens a different, empty database instead.
+  const communityPrefetchRef = useRef<CommunityPrefetch | null>(null);
+  // Set during setup() — start a posting-token draw NOW. Called right after enrollment so the first
+  // batch is drawn while the member is still arriving, rather than after the feed relay's onion
+  // rendezvous completes. Only useful because the prefetch already put `stiq:token-keys` in the
+  // store: without it the draw pays an extra cold Tor fetch first (the 2026-07-21 fresh-enroll gap).
+  const kickTokenDrawRef = useRef<(() => void) | null>(null);
   // Lazy draft store: delegates to the runtime's DraftStore once it exists. Stable identity so
   // the composer's autosave effect doesn't churn.
   const draftStoreRef = useRef<DraftStoreApi>({
@@ -2147,6 +2165,28 @@ function App(): React.JSX.Element {
         return promise;
       };
 
+      // First-run community prefetch (onboarding/prefetchCommunity.ts) — the connecting step's
+      // "Getting your community ready" rung. Wired here because everything it needs lives in this
+      // closure: the Tor manager (for a dedicated socket to the community's OWN relay, exactly as
+      // the credential exchange above opens one), and `makeStore` — the SAME per-(cid, account)
+      // encrypted-store factory the runtime uses, which is what makes the database this warms
+      // byte-for-byte the one `completeEnrollment` later opens.
+      startCommunityPrefetchRef.current = (session: Session): CommunityPrefetch =>
+        startCommunityPrefetch(session, {
+          connect: async () => {
+            // Tor is up by definition here (the exchange just completed over it), but a circuit can
+            // drop in the seconds between — wait rather than throwing the member into a failed rung.
+            if (!(await waitForTor(150_000))) {
+              throw new Error('Tor is still connecting');
+            }
+            return createTorRelaySocket(manager, session.relayUrl);
+          },
+          createStore: (cid, slotId) => makeStore(cid, slotId),
+          // Same ingest verifier the production feed client uses (native BIP-340 when linked) —
+          // prefetched events are verified exactly as streamed ones are, never trusted for being early.
+          verify: createEventVerifier(),
+        });
+
       // Blind-posting token top-up: when this community uses relay-blind posts (a community key is
       // loaded), keep the wallet generously stocked over a DEDICATED Tor socket (same pattern as the
       // enrollment exchange, so it never clobbers the feed client's handler). Every post, comment AND
@@ -2231,6 +2271,12 @@ function App(): React.JSX.Element {
       };
       // The runtime forces a draw through this when a write finds the wallet empty (invisible retry).
       doDrawTokens = () => drawTokens(true);
+      // Enrollment's own kick (see onEnroll): start the first posting-token draw the instant the
+      // member enters, instead of waiting for startRelay's proactive top-up — which cannot fire until
+      // the feed relay's onion rendezvous completes, seconds to minutes later on a cold circuit.
+      // Fire-and-forget: `drawTokens` is single-flight and never throws, so a later trigger simply
+      // attaches to this one rather than racing it.
+      kickTokenDrawRef.current = () => { void drawTokens(true); };
       // Late-bind the auxiliary-wallet draw socket now that the Tor manager + active relay URL are
       // live (tokens-everywhere). Reads activeRelayUrl fresh at call time so a community switch draws
       // against the current relay. Inert until the relay advertises space/media token requirements.
@@ -3473,8 +3519,44 @@ function App(): React.JSX.Element {
         exchangeFnRef.current?.(community, inviteCode, hooks) ??
         Promise.resolve({ok: false, error: 'Tor is not ready yet — try again in a moment'})
       }
+      onPrefetchCommunity={async session => {
+        const start = startCommunityPrefetchRef.current;
+        if (!start) return false; // no Tor manager on this build — the rung is simply skipped
+        // Idempotent per community: the connecting step calls this once per successful exchange, but
+        // a Tor blip can remount that step and replay the (cached) exchange result. Reuse the live
+        // handle rather than opening a second socket + a second native handle on the same DB file.
+        // A handle for a DIFFERENT community (the member went back and used another code) is closed
+        // first — its store and socket belong to a join that is no longer happening.
+        const existing = communityPrefetchRef.current;
+        if (existing && existing.cid !== communityId(session.relayUrl)) {
+          await existing.finish();
+          communityPrefetchRef.current = null;
+        }
+        const prefetch = communityPrefetchRef.current ?? start(session);
+        communityPrefetchRef.current = prefetch;
+        // BLOCKING wave: bounded inside the prefetch (cap + never-rejects), so the ladder can wait
+        // on it unguarded and still be guaranteed to advance.
+        const ok = await prefetch.waitForEssentials();
+        // NON-BLOCKING wave: the member is about to spend real seconds choosing a handle and a
+        // gradient. Spend them downloading the picked spaces' messages instead of idling.
+        prefetch.startBulk();
+        return ok;
+      }}
       onEnroll={async (session, pin, duressPin, gradient, handle) => {
-        await runtimeRef.current?.completeEnrollment(session, pin, duressPin, gradient);
+        // Hand the prefetch over to enrollment: close its socket + native store handle FIRST (the
+        // same per-(cid, slot) SQLCipher file is about to be reopened), then let enrollment ADOPT its
+        // pre-minted account slot — that adoption is the whole point, since the slot id is the store
+        // namespace and a freshly-minted one would open an empty DB and discard the download.
+        const prefetch = communityPrefetchRef.current;
+        communityPrefetchRef.current = null;
+        await prefetch?.finish();
+        await runtimeRef.current?.completeEnrollment(
+          session,
+          pin,
+          duressPin,
+          gradient,
+          prefetch ? {slotId: prefetch.slotId} : undefined,
+        );
         // The just-enrolled community is active now, so its normal resolver owns the same onion
         // credential. Drop the temporary onboarding override before any later community switch.
         releaseOnboardingTorRef.current?.(false);
@@ -3485,6 +3567,13 @@ function App(): React.JSX.Element {
         if (newUrl) {
           forceRelayReconnectRef.current?.(newUrl);
         }
+        // `activeRelayUrl` now points at the just-joined community, so a draw opened here targets the
+        // right relay. Start it immediately rather than waiting for startRelay's proactive top-up,
+        // which cannot fire until the feed relay's onion rendezvous completes. The prefetch already
+        // put the organizer's `stiq:token-keys` doc in the store, so this is one round-trip instead
+        // of the two the 2026-07-21 fresh-enroll gap cost — the member's first post finds a stocked
+        // wallet instead of paying for a draw on its own critical path.
+        kickTokenDrawRef.current?.();
         // The handle chosen during onboarding becomes the (local, relay-blind) display name.
         const trimmed = handle?.trim();
         if (trimmed) {
@@ -3763,6 +3852,12 @@ function App(): React.JSX.Element {
       addCommunityMode={addCommunityMode}
       onExitAddCommunity={() => {
         releaseOnboardingTorRef.current?.(true);
+        // An additive join abandoned after the exchange leaves a live prefetch (socket + open
+        // SQLCipher handle) for a community this device is not joining. Release it — nothing else
+        // ever will, since enrollment is the only other consumer.
+        const prefetch = communityPrefetchRef.current;
+        communityPrefetchRef.current = null;
+        void prefetch?.finish();
         setAddCommunityMode(false);
       }}
       onGetBlossomEndpoint={() => runtimeRef.current?.getBlossomEndpoint() ?? ''}
