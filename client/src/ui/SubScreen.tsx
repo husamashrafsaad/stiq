@@ -22,29 +22,34 @@
  * interplay can't be device-verified this round — entering alone delivers the perceived-smoothness
  * win with none of that risk.
  */
-import React from 'react';
+import React, {useEffect} from 'react';
 import {StyleSheet, type StyleProp, type ViewStyle} from 'react-native';
 import Animated, {
   Easing,
+  useAnimatedStyle,
+  useSharedValue,
   withTiming,
-  type EntryExitAnimationFunction,
 } from 'react-native-reanimated';
 import {colors} from './theme';
 
-/** Shared entrance worklet — also applied to the bespoke overlays (thread / DM / profile) that
- * keep their own styles but should move the same way every other drill-in does. */
-export const subScreenEntering: EntryExitAnimationFunction = () => {
-  'worklet';
-  return {
-    // Opacity is deliberately untouched (stays at the style's 1) — see the header note. The 12 px
-    // offset exposes only a sliver of underlay at the top edge for ~120 ms, invisible on the dark
-    // theme, while the opaque body covers everything else from the first frame.
-    initialValues: {transform: [{translateY: 12}]},
-    animations: {
-      transform: [{translateY: withTiming(0, {duration: 120, easing: Easing.out(Easing.quad)})}],
-    },
-  };
-};
+/**
+ * The shared drill-in entrance: a ~120 ms 12 px slide-up at full opacity.
+ *
+ * Driven by a `useAnimatedStyle` transform, NOT reanimated's `entering` layout-animation prop.
+ * On iOS an `entering` animation applied to a `position: absolute` overlay silently breaks the
+ * whole subtree's touch handling — the drill-in renders correctly but is completely tap-dead (a
+ * channel opened from the Updates tab, for instance, could not be backed out of or interacted with
+ * at all). A plain animated-style transform reproduces the exact same motion on the UI thread while
+ * the view stays a normal, fully-interactive `Animated.View`. Also applied to the bespoke overlays
+ * (thread / DM / profile) that keep their own styles but move the same way every other drill-in does.
+ */
+export function useSubScreenSlideIn(): ReturnType<typeof useAnimatedStyle> {
+  const translateY = useSharedValue(12);
+  useEffect(() => {
+    translateY.value = withTiming(0, {duration: 120, easing: Easing.out(Easing.quad)});
+  }, [translateY]);
+  return useAnimatedStyle(() => ({transform: [{translateY: translateY.value}]}));
+}
 
 export interface SubScreenProps {
   style?: StyleProp<ViewStyle>;
@@ -52,8 +57,9 @@ export interface SubScreenProps {
 }
 
 export function SubScreen({style, children}: SubScreenProps): React.JSX.Element {
+  const slideIn = useSubScreenSlideIn();
   return (
-    <Animated.View entering={subScreenEntering} style={[styles.overlay, style]}>
+    <Animated.View style={[styles.overlay, slideIn, style]}>
       {children}
     </Animated.View>
   );

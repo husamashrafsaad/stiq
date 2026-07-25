@@ -15,7 +15,7 @@
  * flow is THE app's pixel-picture studio (feed/PictureComposer) — both pure components.
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Platform, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import type {GradientSpec} from '../../media/gradient';
 import {colors} from '../../ui/theme';
@@ -435,6 +435,9 @@ export function EventEditorScreen(props: EventEditorProps): React.JSX.Element {
         style={s.scroll}
         contentContainerStyle={s.scrollContent}
         keyboardShouldPersistTaps="handled"
+        // iOS doesn't resize for the keyboard (Android's adjustResize does) — auto-inset the scroll
+        // so lower form fields (description, tags, location) aren't typed behind the keyboard.
+        automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}
         showsVerticalScrollIndicator={false}>
         {/* editing banner */}
         {mode === 'edit' && (

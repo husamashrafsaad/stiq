@@ -9,7 +9,7 @@
  * membership model. This is the "+/- the feature differences" the two share.
  */
 import React, {useRef, useState} from 'react';
-import {Modal, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
+import {KeyboardAvoidingView, Modal, Platform, ScrollView, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {GradientAvatar} from '../../ui/GradientAvatar';
 import {GradientMaker} from '../../ui/GradientMaker';
@@ -112,86 +112,91 @@ export function EditChannelModal({
       {/* Backdrop scrim — tap outside to dismiss; deliberately no press feedback. */}
       <Press variant="bare" style={s.overlay} onPress={dismiss} accessibilityRole="none">
         {/* Inner event-swallowing wrapper — stops a tap on the sheet body from bubbling to the scrim. */}
-        <Press variant="bare" style={s.sheet} onPress={e => e.stopPropagation()} accessibilityRole="none">
-          <Text style={s.sheetTitle}>Edit {noun}</Text>
-          <TextInput
-            style={s.sheetInput}
-            value={name}
-            onChangeText={setName}
-            placeholder={`${Noun} name`}
-            placeholderTextColor={colors.textMuted}
-            accessibilityLabel="edit-channel-name"
-          />
-          <TextInput
-            style={[s.sheetInput, {marginTop: 8}]}
-            value={about}
-            onChangeText={setAbout}
-            placeholder="About (optional)"
-            placeholderTextColor={colors.textMuted}
-            multiline
-          />
+        <KeyboardAvoidingView
+          style={{width: '100%', alignItems: 'center'}}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
+          <Press variant="bare" style={s.sheet} onPress={e => e.stopPropagation()} accessibilityRole="none">
+            <Text style={s.sheetTitle}>Edit {noun}</Text>
+            <TextInput
+              style={s.sheetInput}
+              value={name}
+              onChangeText={setName}
+              placeholder={`${Noun} name`}
+              placeholderTextColor={colors.textMuted}
+              accessibilityLabel="edit-channel-name"
+            />
+            <TextInput
+              style={[s.sheetInput, {marginTop: 8}]}
+              value={about}
+              onChangeText={setAbout}
+              placeholder="About (optional)"
+              placeholderTextColor={colors.textMuted}
+              multiline
+            />
 
-          {/* Type & privacy are fixed at creation and cannot be changed — no membership toggles here. */}
+            {/* Type & privacy are fixed at creation and cannot be changed — no membership toggles here. */}
 
-          {/* Identity gradient editor (mirrors ProfileScreen). */}
-          {gradOpen ? (
-            <View style={s.gradEditor}>
-              <View style={s.gradEditorHeader}>
-                <Text style={s.switchLabel}>Identity gradient</Text>
-                <Press onPress={() => setGradOpen(false)} accessibilityLabel="gradient-done">
-                  <Text style={s.gradDone}>Done</Text>
-                </Press>
+            {/* Identity gradient editor (mirrors ProfileScreen). */}
+            {gradOpen ? (
+              <View style={s.gradEditor}>
+                <View style={s.gradEditorHeader}>
+                  <Text style={s.switchLabel}>Identity gradient</Text>
+                  <Press onPress={() => setGradOpen(false)} accessibilityLabel="gradient-done">
+                    <Text style={s.gradDone}>Done</Text>
+                  </Press>
+                </View>
+                <ScrollView style={{maxHeight: 360}} nestedScrollEnabled>
+                  <GradientMaker value={grad} onChange={setGrad} previewSize={96} />
+                </ScrollView>
               </View>
-              <ScrollView style={{maxHeight: 360}} nestedScrollEnabled>
-                <GradientMaker value={grad} onChange={setGrad} previewSize={96} />
-              </ScrollView>
-            </View>
-          ) : (
-            <Press variant="row" style={s.gradRow} onPress={() => setGradOpen(true)} accessibilityLabel="edit-gradient">
-              <GradientAvatar gradient={grad} size={36} radius={radius.md} />
-              <View style={{flex: 1}}>
-                <Text style={s.switchLabel}>Identity gradient</Text>
-                <Text style={s.switchHint}>Tap to edit how the community recognizes this {noun}</Text>
-              </View>
-              <Text style={s.gradChevron}>›</Text>
-            </Press>
-          )}
-
-          {/* Reactions — CHANNELS only: the admin fills the emoji slots. Groups/DMs react via the ⋯
-              any-emoji menu, so the field is hidden for them. */}
-          {showReactions && (
-          <View style={s.reactionBlock}>
-            <Text style={s.switchLabel}>Reactions</Text>
-            <Text style={s.switchHint}>Fill a slot with any emoji to use as a one-tap reaction on every post.</Text>
-            <View style={s.reactionPicker}>
-              <ReactionSlots value={reactions} onChange={setReactions} />
-            </View>
-          </View>
-          )}
-
-          <View style={s.sheetBtns}>
-            <Press style={s.sheetCancel} onPress={dismiss}>
-              <Text style={s.sheetCancelText}>Cancel</Text>
-            </Press>
-            <Press style={s.sheetConfirm} onPress={save} accessibilityLabel="save-channel">
-              <Text style={s.sheetConfirmText}>Save</Text>
-            </Press>
-          </View>
-          {isOwner && onDelete && (
-            confirmDelete ? (
-              <Press
-                style={s.deleteConfirm}
-                onPress={() => { onDelete(); onClose(); }}
-                accessibilityLabel="confirm-delete-channel">
-                <Text style={s.deleteConfirmText}>Tap again to permanently delete this {noun}</Text>
-              </Press>
             ) : (
-              <Press style={s.deleteBtn} onPress={() => setConfirmDelete(true)} accessibilityLabel="delete-channel">
-                <Text style={s.deleteText}>Delete {noun}</Text>
+              <Press variant="row" style={s.gradRow} onPress={() => setGradOpen(true)} accessibilityLabel="edit-gradient">
+                <GradientAvatar gradient={grad} size={36} radius={radius.md} />
+                <View style={{flex: 1}}>
+                  <Text style={s.switchLabel}>Identity gradient</Text>
+                  <Text style={s.switchHint}>Tap to edit how the community recognizes this {noun}</Text>
+                </View>
+                <Text style={s.gradChevron}>›</Text>
               </Press>
-            )
-          )}
-        </Press>
+            )}
+
+            {/* Reactions — CHANNELS only: the admin fills the emoji slots. Groups/DMs react via the ⋯
+                any-emoji menu, so the field is hidden for them. */}
+            {showReactions && (
+            <View style={s.reactionBlock}>
+              <Text style={s.switchLabel}>Reactions</Text>
+              <Text style={s.switchHint}>Fill a slot with any emoji to use as a one-tap reaction on every post.</Text>
+              <View style={s.reactionPicker}>
+                <ReactionSlots value={reactions} onChange={setReactions} />
+              </View>
+            </View>
+            )}
+
+            <View style={s.sheetBtns}>
+              <Press style={s.sheetCancel} onPress={dismiss}>
+                <Text style={s.sheetCancelText}>Cancel</Text>
+              </Press>
+              <Press style={s.sheetConfirm} onPress={save} accessibilityLabel="save-channel">
+                <Text style={s.sheetConfirmText}>Save</Text>
+              </Press>
+            </View>
+            {isOwner && onDelete && (
+              confirmDelete ? (
+                <Press
+                  style={s.deleteConfirm}
+                  onPress={() => { onDelete(); onClose(); }}
+                  accessibilityLabel="confirm-delete-channel">
+                  <Text style={s.deleteConfirmText}>Tap again to permanently delete this {noun}</Text>
+                </Press>
+              ) : (
+                <Press style={s.deleteBtn} onPress={() => setConfirmDelete(true)} accessibilityLabel="delete-channel">
+                  <Text style={s.deleteText}>Delete {noun}</Text>
+                </Press>
+              )
+            )}
+          </Press>
+        </KeyboardAvoidingView>
       </Press>
     </Modal>
   );

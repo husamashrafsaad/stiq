@@ -10,7 +10,9 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   FlatList,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   ScrollView,
   StyleSheet,
   Switch,
@@ -1537,7 +1539,10 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   }
 
   return (
-    <View style={s.root}>
+    <KeyboardAvoidingView
+      style={s.root}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
       {/* Header */}
       <SpaceHeader
         leading={<SpaceBackButton onPress={onBack} />}
@@ -1862,7 +1867,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
           </Press>
         </View>
       </Modal>
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 

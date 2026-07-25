@@ -3,7 +3,7 @@
  * Includes a "Start new conversation" affordance (UI only; no DM backend changes).
  */
 import React, {useState} from 'react';
-import {FlatList, Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {FlatList, KeyboardAvoidingView, Modal, Platform, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {useBackDismiss} from '../../ui/back';
 import type {Conversation} from '../conversations';
@@ -108,7 +108,10 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
         presentationStyle="overFullScreen"
         onRequestClose={dismiss}>
         <View style={s.modalOverlay}>
-          <View style={s.modalCard}>
+          <KeyboardAvoidingView
+            style={s.modalCard}
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
             <Text style={s.modalTitle} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>New conversation</Text>
             <TextInput
               style={s.modalInput}
@@ -127,7 +130,7 @@ export function InboxList({conversations, onOpen, onNewConversation, getPeerName
                 <Text style={s.modalConfirmText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>Start</Text>
               </Press>
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </View>
       </Modal>
     </View>

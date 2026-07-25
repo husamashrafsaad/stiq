@@ -153,8 +153,10 @@ function HueSlider({hue, onChange, uid}: {hue: number; onChange: (h: number) => 
       <Svg style={StyleSheet.absoluteFill} viewBox="0 0 100 100" preserveAspectRatio="none">
         <Defs>
           <LinearGradient id={`${uid}-hue`} x1="0" y1="0" x2="1" y2="0">
+            {/* Keyed by position, not colour: the wheel starts AND ends on #ff0000, so a colour key
+                collides and React drops one end of the ramp. */}
             {HUE_STOPS.map((c, i) => (
-              <Stop key={c} offset={i / (HUE_STOPS.length - 1)} stopColor={c} />
+              <Stop key={i} offset={i / (HUE_STOPS.length - 1)} stopColor={c} />
             ))}
           </LinearGradient>
         </Defs>

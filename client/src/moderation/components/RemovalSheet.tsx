@@ -7,7 +7,7 @@
  * element, note = content) and surface in the mod log + the "removed" banner.
  */
 import React, {useEffect, useState} from 'react';
-import {Modal, StyleSheet, Text, TextInput, View} from 'react-native';
+import {KeyboardAvoidingView, Modal, Platform, StyleSheet, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {colors, radius, space, type as typeScale} from '../../ui/theme';
 import {DEFAULT_REASONS, type ReasonsConfig} from '../reasons';
@@ -55,6 +55,10 @@ export function RemovalSheet({
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={onCancel}>
       <Press variant="bare" style={s.backdrop} onPress={onCancel} accessibilityRole="none">
+        {/* iOS doesn't resize for the keyboard (Android's adjustResize does) — lift the sheet. */}
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
         <Press variant="bare" style={s.sheet} onPress={() => {}} accessibilityRole="none">
           <Text style={s.title}>{title}</Text>
           <Text style={s.hint}>{hint}</Text>
@@ -95,6 +99,7 @@ export function RemovalSheet({
             </Press>
           </View>
         </Press>
+        </KeyboardAvoidingView>
       </Press>
     </Modal>
   );

@@ -49,15 +49,15 @@ class StiqKeystore: NSObject {
     ]
   }
 
-  /// Whether the protected-data class is currently available (device unlocked at least the
-  /// WhenUnlocked class). Read on the main thread per UIKit contract. Best-effort pre-check; the
-  /// authoritative signal is still errSecInteractionNotAllowed from the Security call below.
-  private func isProtectedDataAvailable() -> Bool {
-    if Thread.isMainThread { return UIApplication.shared.isProtectedDataAvailable }
-    var available = true
-    DispatchQueue.main.sync { available = UIApplication.shared.isProtectedDataAvailable }
-    return available
-  }
+  // NOTE: there is deliberately NO `isProtectedDataAvailable()` pre-check. An earlier version read
+  // `UIApplication.shared.isProtectedDataAvailable` before each read, which — off the main thread —
+  // required a `DispatchQueue.main.sync` hop. On the cold-start hot path (init issues ~25-30 reads,
+  // and App.tsx setup() awaits the very first one before it ever arms its init-timeout) that
+  // main-queue sync deadlocked against the launch-time main runloop and pinned the app on the splash
+  // forever. The pre-check was always redundant: a locked WhenUnlocked item makes SecItemCopyMatching
+  // return errSecInteractionNotAllowed, which readOne() maps to .locked → the SAME KEYSTORE_LOCKED
+  // rejection. setItem/removeItem already rely on that authoritative status with no pre-check; getItem
+  // and multiGet now match them.
 
   // ── setItem: atomic upsert (SecItemUpdate → SecItemAdd on not-found) ─────────────────────────
   //
@@ -111,10 +111,6 @@ class StiqKeystore: NSObject {
                resolver resolve: @escaping RCTPromiseResolveBlock,
                rejecter reject: @escaping RCTPromiseRejectBlock) {
     DispatchQueue.global(qos: .userInitiated).async {
-      if !self.isProtectedDataAvailable() {
-        reject(self.lockedCode, "keystore locked: protected data unavailable", nil)
-        return
-      }
       switch self.readOne(key) {
       case .value(let str): resolve(str)
       case .absent: resolve(nil)
@@ -134,10 +130,6 @@ class StiqKeystore: NSObject {
                 resolver resolve: @escaping RCTPromiseResolveBlock,
                 rejecter reject: @escaping RCTPromiseRejectBlock) {
     DispatchQueue.global(qos: .userInitiated).async {
-      if !self.isProtectedDataAvailable() {
-        reject(self.lockedCode, "keystore locked: protected data unavailable", nil)
-        return
-      }
       var out: [String: Any] = [:]
       for element in keys {
         guard let key = element as? String else {
