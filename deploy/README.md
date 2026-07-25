@@ -93,7 +93,7 @@ billing trail) was never actually hidden. The `.onion` address itself never chan
   second, client-only tor instance is provisioned automatically when needed — see
   `relay/deploy/README.md`).
 - **Before flipping this on an EXISTING community that relies on `RELAY_ONION_AUTH` client
-  authorization, read and run `deploy/RUNBOOK_SINGLE_ONION.md` on the box first.** This combination
+  authorization, read and run `deploy/SINGLE_ONION.md` on the box first.** This combination
   has no test coverage anywhere in this repo; the runbook has a throwaway-onion compatibility gate
   to run before trusting it in production. Client-auth is non-negotiable and wins if the two ever
   conflict.
@@ -173,7 +173,7 @@ Environment variables understood by the installer (all optional):
 | File | Purpose |
 |---|---|
 | [`stiq-up.sh`](stiq-up.sh) | The one-command installer (relay + organizer, co-located). |
-| [`RUNBOOK_SINGLE_ONION.md`](RUNBOOK_SINGLE_ONION.md) | Verify/flip/rollback procedure for single-onion mode, incl. the client-auth compatibility gate. |
+| [`SINGLE_ONION.md`](SINGLE_ONION.md) | Verify/flip/rollback procedure for single-onion mode, incl. the client-auth compatibility gate. |
 
 Component-level deployment detail (Tor hardening, firewall, the relay's own checklist)
 lives in [`../relay/deploy/`](../relay/deploy/); the organizer's manual layout notes are

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Flip this box to single-onion, then PROVE it worked — RUNBOOK_SINGLE_ONION.md Parts (b.1)-(b.4)
+# Flip this box to single-onion, then PROVE it worked — SINGLE_ONION.md Parts (b.1)-(b.4)
 # in one run, against the REAL relay onion and the REAL community auth key.
 #
 #   sudo bash deploy/flip-single-onion.sh              # baseline -> flip -> verify -> latency

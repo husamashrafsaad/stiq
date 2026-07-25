@@ -13,7 +13,7 @@
  * guard, simulation harness, and README arrive in later T18 subtasks. It reuses ONLY crypto deps
  * already pinned in the tree — secp256k1 group/scalar ops from @noble/curves and sha256 from
  * '@noble/hashes/sha2.js' (the v2 path, identical to client/src/dm/dm.ts:16 — NEVER the
- * '@noble/hashes/sha256' v1 subpath, per the "@noble/hashes trap" in client/CLAUDE.md).
+ * '@noble/hashes/sha256' v1 subpath, per the "@noble/hashes trap" in BUILDING.md).
  *
  * Compact scheme recap (γ subkeys, one group element + one scalar + γ cipher-bits per flag):
  *   KeyGen:  x_i ← Z_q,  H_i = g^{x_i}          (i ∈ [0, γ))

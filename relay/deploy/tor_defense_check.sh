@@ -48,7 +48,7 @@
 #       STIQ_RELAY_POW_DEFENSE=0 bash deploy/stiq-up.sh
 #   Roll back single-onion mode (deliberate):
 #       sudo bash deploy/stiq-up.sh --no-single-onion
-#   See deploy/RUNBOOK_SINGLE_ONION.md for the full single-onion verify/flip/rollback procedure,
+#   See deploy/SINGLE_ONION.md for the full single-onion verify/flip/rollback procedure,
 #   including the client-auth compatibility gate that MUST be checked on a throwaway HS before
 #   relying on single-onion + RELAY_ONION_AUTH together on an existing community.
 #   This check sits NEXT TO the EOL-tor apt-repo mitigation (stiq-up.sh step 1 /
@@ -216,7 +216,7 @@ else
 
     if [[ "$SINGLE_ONION_MODE" == "on" ]]; then
       if printf '%s\n' "$SOCKS_PIDS" | grep -qx "$MAIN_PID"; then
-        fail "LIVE STATE: ${MAIN_UNIT} (pid ${MAIN_PID}) is LISTENING on :9050 despite single-onion mode's SocksPort 0 — the config says one thing, the running process is doing another (needs a restart, not a reload: 'sudo systemctl restart ${MAIN_UNIT}'; see RUNBOOK_SINGLE_ONION.md / F4's reload-doesn't-un-apply-SocksPort note)."
+        fail "LIVE STATE: ${MAIN_UNIT} (pid ${MAIN_PID}) is LISTENING on :9050 despite single-onion mode's SocksPort 0 — the config says one thing, the running process is doing another (needs a restart, not a reload: 'sudo systemctl restart ${MAIN_UNIT}'; see SINGLE_ONION.md / F4's reload-doesn't-un-apply-SocksPort note)."
         HARD_FAIL=1
       elif [[ -z "$SOCKS_PIDS" ]]; then
         say "live state: no listener on :9050 — SocksPort 0 confirmed in effect on ${MAIN_UNIT} (pid ${MAIN_PID})."

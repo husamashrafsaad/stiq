@@ -18,7 +18,7 @@
  *
  * ZERO new deps: `schnorr` from `@noble/curves/secp256k1.js` (already a nostr-tools transitive
  * dep), `sha256` from `@noble/hashes/sha2.js`, `hexToBytes`/`utf8ToBytes` from
- * `@noble/hashes/utils.js` (the v2 subpaths — see client/CLAUDE.md's "@noble/hashes trap").
+ * `@noble/hashes/utils.js` (the v2 subpaths — see BUILDING.md's "@noble/hashes trap").
  */
 import {schnorr} from '@noble/curves/secp256k1.js';
 import {sha256} from '@noble/hashes/sha2.js';

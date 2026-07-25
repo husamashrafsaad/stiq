@@ -126,17 +126,23 @@ echo "    config.json written and valid."
 # ---------------------------------------------------------------------------
 echo "==> Installing stiq-relay.service..."
 
-# Installed from the copy relay/deploy/deploy.py SCPs to /tmp/stiq-relay.service (the SAME
-# canonical unit file as relay/deploy/stiq-relay.service and deploy/stiq-up.sh use) — this
-# script is no longer self-contained; it depends on deploy.py having staged that file first.
+# The canonical unit file is relay/deploy/stiq-relay.service — the SAME one deploy/stiq-up.sh
+# installs. Prefer a copy staged at /tmp (older deploy tooling SCP'd it there); otherwise take
+# it from this checkout, so the script is self-contained.
 # NOTE: MemoryDenyWriteExecute is intentionally ABSENT from the canonical unit: newer Go
 # runtime (1.21+) uses W+X memory mappings for goroutine stacks, which this flag blocks
 # (causes SIGBUS/SIGSEGV at startup). Do not add it back here.
-if [[ ! -f /tmp/stiq-relay.service ]]; then
-  echo "ERROR: /tmp/stiq-relay.service not found — deploy.py must SCP relay/deploy/stiq-relay.service there before running this script." >&2
+UNIT_SRC=""
+if [[ -f /tmp/stiq-relay.service ]]; then
+  UNIT_SRC=/tmp/stiq-relay.service
+elif [[ -f "$(dirname "${BASH_SOURCE[0]}")/stiq-relay.service" ]]; then
+  UNIT_SRC="$(dirname "${BASH_SOURCE[0]}")/stiq-relay.service"
+else
+  echo "ERROR: stiq-relay.service not found at /tmp/ or beside this script." >&2
   exit 1
 fi
-install -m 0644 /tmp/stiq-relay.service /etc/systemd/system/stiq-relay.service
+echo "    unit source: ${UNIT_SRC}"
+install -m 0644 "${UNIT_SRC}" /etc/systemd/system/stiq-relay.service
 
 systemctl daemon-reload
 
