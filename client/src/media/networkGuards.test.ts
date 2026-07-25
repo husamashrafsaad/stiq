@@ -4,7 +4,7 @@
  *
  * The whole anonymity model rests on every remote byte going through Tor (src/media/torHttp).
  * These tests scan the source tree and forbid the three ways that invariant has historically
- * been broken: a WebView outside SafeWebView, an <Image> pointed at a remote URL, or a raw
+ * been broken: a WebView rendering remote content, an <Image> pointed at a remote URL, or a raw
  * fetch() to the network. Each has exactly one sanctioned exception, asserted explicitly.
  */
 import * as fs from 'fs';
@@ -30,12 +30,13 @@ const FILES = walk(SRC);
 const read = (f: string): string => fs.readFileSync(f, 'utf8');
 
 describe('network-egress guards', () => {
-  it('react-native-webview is imported ONLY by SafeWebView (+ the local-only RichEditor)', () => {
-    // SafeWebView is the hardened Tor-bound reader WebView. RichEditor (the No.5 WYSIWYG composer) is
-    // the one other sanctioned exception: it loads ONLY an inlined local html document
+  it('react-native-webview is imported ONLY by the local-only RichEditor', () => {
+    // There is no in-app browser any more — a link is handed to a real external browser (ui/
+    // LinkDialog), so nothing in the app renders remote web content. RichEditor (the No.5 WYSIWYG
+    // composer) is the sole remaining WebView: it loads ONLY an inlined local html document
     // (source={{html}}, never a URL), blocks ALL real navigation via an allowlist, and runs with no
     // network and no file access — so it cannot egress a single byte. It never touches remote content.
-    const ALLOWED = new Set(['ui/SafeWebView.tsx', 'feed/components/RichEditor.tsx']);
+    const ALLOWED = new Set(['feed/components/RichEditor.tsx']);
     const offenders = FILES.filter(
       f => /from ['"]react-native-webview['"]/.test(read(f)) && !ALLOWED.has(rel(f)),
     ).map(rel);

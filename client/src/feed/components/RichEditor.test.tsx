@@ -6,7 +6,7 @@
  * Uses the shared react-native-webview jest mock (__mocks__/react-native-webview.js, wired via
  * moduleNameMapper), upgraded to actually forward a ref exposing postMessage/injectJavaScript/
  * requestFocus — the real package does this at runtime even though it's typed as a plain
- * FunctionComponent (see SafeWebView.tsx's own note). Every `postMessage` call the component makes
+ * FunctionComponent. Every `postMessage` call the component makes
  * lands in the mock's module-level `__posted` array, read here via `require` (untyped, since the real
  * package's .d.ts doesn't declare it).
  */

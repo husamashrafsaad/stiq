@@ -168,10 +168,9 @@ import {
 import type {Draft, DraftStoreApi} from './src/feed/drafts';
 import {setMediaService, createMediaService} from './src/media/mediaService';
 import {setMediaBlobService, createMediaBlobService} from './src/media/mediaBlobService';
-import {SafeLinkHost} from './src/ui/SafeWebView';
+import {LinkDialogHost} from './src/ui/LinkDialog';
 import {listInstalledBrowsers} from './src/browser/browserData';
-import {setLinkChecker} from './src/safebrowsing/service';
-import {checkUrl} from './src/safebrowsing/check';
+import {setPreferredBrowserWriter} from './src/browser/browserSettings';
 import {
   setNotificationProvider,
   encodeNavTarget,
@@ -615,17 +614,13 @@ function App(): React.JSX.Element {
     setMediaService(createMediaService(manager));
     cleanups.push(() => setMediaService(null));
 
-    // Bind the link reputation checker to this manager + the joined community's relay (which
-    // proxies Google Safe Browsing). Resolved lazily per check so it follows community switches;
-    // fails open when no relay is bound.
-    setLinkChecker(async url => {
-      const relay = await runtimeRef.current?.activeRelayUrl(RELAY_ONION_WS);
-      if (!relay) {
-        return {checked: false, flagged: false, threatTypes: []};
-      }
-      return checkUrl(url, {manager, relayWsUrl: relay});
+    // Let the app-root link dialog change the default browser ("Make default" in its secure-browser
+    // sheet). The dialog is mounted above every screen and has no props, so the writer is bound here
+    // rather than drilled; unbinding on teardown keeps a stale runtime from being written to.
+    setPreferredBrowserWriter(id => {
+      void runtimeRef.current?.setPreferredBrowser(id);
     });
-    cleanups.push(() => setLinkChecker(null));
+    cleanups.push(() => setPreferredBrowserWriter(null));
 
     // Deadline for the "warm" path (cached bridges + warm Tor dataDir). It must be generous:
     // cached bridges that reach the consensus stage (~25%) are working but routinely need
@@ -3963,10 +3958,10 @@ function App(): React.JSX.Element {
         if (b) void runtimeRef.current?.moderatorBan(b.pubkey, message, untilSec);
       }}
     />
-    {/* The single private-browser host: a sibling of AppShell so SafeWebView is never nested inside
-        a screen's Modal (which is why "Open link" did nothing from channels/sheets). Any component
-        opens links via openSafeLink(); this renders the one SafeWebView. */}
-    <SafeLinkHost />
+    {/* The single link-dialog host: a sibling of AppShell so it is never nested inside a screen's
+        Modal (which is why "Open link" once did nothing from channels/sheets). Any component asks
+        via openLinkDialog(); this renders the one dialog that decides where a link opens. */}
+    <LinkDialogHost />
     {/* The one "your post landed" confirmation, and the counterpart to postFailureAlert above: a
         failure interrupts with an Alert, a success just says so and gets out of the way.
 

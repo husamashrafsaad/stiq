@@ -601,8 +601,7 @@ const s = StyleSheet.create({
   viewerXPressed: {backgroundColor: 'rgba(255,255,255,0.28)'},
   // lineHeight pinned to the button's own height + explicit centring: the parent centres the Text
   // NODE, but the ✕ glyph's ink sits off-centre inside its line box, because that box comes from the
-  // font's asymmetric ascent/descent (plus Android's includeFontPadding). Same fix, same glyph, as
-  // SafeWebView's closeText.
+  // font's asymmetric ascent/descent (plus Android's includeFontPadding).
   viewerXIcon: {color: '#fff', fontSize: 16, lineHeight: 38, textAlign: 'center', textAlignVertical: 'center'},
   viewerTitle: {flex: 1, textAlign: 'center', color: '#fff', fontSize: 15, fontWeight: fweight.semibold},
   viewerMid: {flex: 1, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 18},

@@ -4,7 +4,8 @@ jest.mock('@react-native-async-storage/async-storage', () =>
 );
 // RichText → LinkChip imports the clipboard native module, which has no Jest mock; stub it.
 jest.mock('@react-native-clipboard/clipboard', () => ({setString: jest.fn(), getString: jest.fn()}), {virtual: true});
-// LinkChip → SafeWebView imports react-native-webview (ESM, untransformed in tests); stub it.
+// Belt-and-braces for react-native-webview (ESM, untransformed in tests) reaching this tree via the
+// composer's RichEditor; jest.config's moduleNameMapper stub also covers it.
 jest.mock('react-native-webview', () => ({WebView: () => null}), {virtual: true});
 
 // B12: wrap the real ChatBubble so its rendered props can be inspected — verifies GroupView's plain

@@ -2,7 +2,7 @@ module.exports = {
   preset: 'react-native',
   setupFiles: ['<rootDir>/jest.setup.js'],
   // react-native-webview ships untransformed ESM; resolve it to a deterministic stub
-  // before any load/transform so suites that transitively pull in SafeWebView never hit
+  // before any load/transform so suites that transitively pull in RichEditor never hit
   // "Cannot use import statement outside a module" (was flaky under parallel workers and
   // reliably broken under --runInBand when the old setupFiles jest.mock lost the race).
   moduleNameMapper: {

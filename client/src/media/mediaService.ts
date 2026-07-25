@@ -1,7 +1,7 @@
 /**
  * MediaService — the app-wide binding between deep UI components and the Tor transport.
  *
- * Components (ImagePlaceholderCard, SafeWebView) sit far below where the live TorManager is
+ * Components (ImagePlaceholderCard, the media pipeline) sit far below where the live TorManager is
  * created, so rather than thread it through every prop we expose a single service, set once at
  * startup (App.tsx) against the live manager. When it is unset (tests, or a build without the
  * native modules) components degrade to a safe offline state — they NEVER fall back to an
@@ -11,7 +11,6 @@ import {NativeModules} from 'react-native';
 import type {TorManager} from '../tor';
 import type {ImageMeta} from '../nostr/imeta';
 import {fetchImage, type FetchedImage, type FetchImageOptions} from './image';
-import {readPage, type ReadResult} from '../reader/readerMode';
 import {resolveFinalUrl} from './torHttp';
 import {encodeBlurhash} from './blurhashEncode';
 import {uploadToBlossom, type AuthSigner, type ProcessedImage} from './upload';
@@ -48,10 +47,7 @@ export interface MediaService {
   /** Whether Tor is currently connected (a fetch can succeed). */
   isConnected(): boolean;
   fetchImage(meta: ImageMeta, opts?: FetchImageOptions): Promise<FetchedImage>;
-  readPage(url: string): Promise<ReadResult>;
   resolveFinalUrl(url: string): Promise<{finalUrl: string; status: number}>;
-  /** Tor HTTP-tunnel port for the opt-in full-page WebView (Android); 0 if unknown. */
-  httpTunnelPort(): Promise<number>;
   /** Whether outbound uploads are possible (a media host is configured + native present). */
   canUpload(): boolean;
   /** Sanitize + re-encode + hash + BlurHash an image (native StiqImage). */
@@ -122,16 +118,7 @@ export function createMediaService(manager: TorManager): MediaService {
   return {
     isConnected: () => manager.getSocksProxy() !== null,
     fetchImage: (meta, opts) => fetchImage(manager, meta, opts),
-    readPage: url => readPage(manager, url),
     resolveFinalUrl: url => resolveFinalUrl(manager, url),
-    httpTunnelPort: async () => {
-      const tor = (NativeModules as {StiqTor?: {getHttpTunnelPort?: () => Promise<number>}}).StiqTor;
-      try {
-        return (await tor?.getHttpTunnelPort?.()) ?? 0;
-      } catch {
-        return 0;
-      }
-    },
     canUpload: () => Boolean(getBlossomEndpoint()) && Boolean(stiqImage()),
     processImage,
     getPixels,

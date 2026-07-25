@@ -15,7 +15,7 @@ import {Press} from '../../ui/Press';
 import {colors, radius, weight} from '../../ui/theme';
 import {GradientDot} from '../../ui/GradientDot';
 import type {GradientSpec} from '../../media/gradient';
-import {openSafeLink} from '../../ui/safeLink';
+import {openLinkDialog} from '../../ui/openLink';
 import {saveEventEmbed} from '../../channels/savedEmbeds';
 import type {EventsApi} from '../api';
 import {degradedEventFrom, detailEventFrom} from '../detailVm';
@@ -211,7 +211,9 @@ export function EventDetailHost({
                   setShareOpen(false);
                   setForwardOpen(true);
                 },
-                onOpenSource: vm.event.externalLink ? () => openSafeLink(vm!.event.externalLink!) : undefined,
+                onOpenSource: vm.event.externalLink
+                  ? () => openLinkDialog({url: vm!.event.externalLink!, title: vm!.event.title})
+                  : undefined,
                 onOpenMap: () => {
                   const addr = rsvp?.reveal?.exactAddress;
                   if (!addr) return;

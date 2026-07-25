@@ -1,9 +1,11 @@
 /**
- * Thin JS wrappers over the native browser-launcher + data natives (StiqWebProxy / StiqTor).
+ * Thin JS wrappers over the native browser launcher (StiqWebProxy), plus the catalogue of browsers
+ * that keep a visit inside Tor.
  *
- * Kept out of SafeWebView so the app root (SafeLinkHost) and Settings can share them, and separate
- * from SafeWebView's setProxy/clearProxy (which is Tor ROUTING, a different concern). All calls
- * fail soft: on a non-Android build or a missing method they no-op / return empty, never throw.
+ * STIQ has no in-app browser: a link is handed to a real browser or it is not opened at all. This
+ * module is what the link dialog and Settings both ask "which browsers are on this device, and which
+ * of them are anonymous". All native calls fail soft: on a non-Android build or a missing method
+ * they no-op / return empty, never throw.
  */
 import {NativeModules} from 'react-native';
 
@@ -14,51 +16,67 @@ export interface InstalledBrowser {
 }
 
 interface WebProxyNative {
-  clearBrowsingData?(): Promise<void>;
   listInstalledBrowsers?(): Promise<Array<{package: string; label: string}>>;
   isAppInstalled?(id: string): Promise<boolean>;
   openInApp?(url: string, id: string): Promise<boolean>;
-}
-interface TorNative {
-  newCircuit?(): void;
 }
 
 function webProxy(): WebProxyNative | undefined {
   return (NativeModules as {StiqWebProxy?: WebProxyNative}).StiqWebProxy;
 }
-function torNative(): TorNative | undefined {
-  return (NativeModules as {StiqTor?: TorNative}).StiqTor;
+
+/**
+ * A browser that keeps the visit inside Tor — the "Open in a secure browser" catalogue.
+ *
+ * These are the only browsers STIQ names, because they are the only ones that answer the question
+ * the dialog is really asking: will this site see my real address? A privacy-hardened clearnet
+ * browser blocks trackers but still hands the site the reader's IP, so listing one here would sell
+ * an anonymity it cannot deliver.
+ */
+export interface SecureBrowser {
+  /** Launch id: Android package name / iOS URL-scheme id. Also the stored preference value. */
+  id: string;
+  label: string;
+  blurb: string;
+  /** Platform this entry is offered on (an Android package is not installable on iOS). */
+  platform: 'android' | 'ios';
+  /** Store deep link, tried first when installing (Android). */
+  storeUrl?: string;
+  /** Download page — the fallback when no store handles storeUrl, and the only iOS path. */
+  siteUrl: string;
 }
 
-// Tor-capable browsers, by launch id. When one of these is installed it always wins the "Open in my
-// browser" hand-off (the visit stays over Tor), overriding any non-Tor preference. Android packages
-// + the iOS Onion Browser scheme id.
-export const TOR_BROWSER_IDS = [
-  'org.torproject.torbrowser',
-  'org.torproject.torbrowser_alpha',
-  'onionbrowser',
+export const SECURE_BROWSERS: SecureBrowser[] = [
+  {
+    id: 'org.torproject.torbrowser',
+    label: 'Tor Browser',
+    blurb: 'Routes every page through Tor. The recommended way to open a link.',
+    platform: 'android',
+    storeUrl: 'market://details?id=org.torproject.torbrowser',
+    siteUrl: 'https://www.torproject.org/download/',
+  },
+  {
+    id: 'org.torproject.torbrowser_alpha',
+    label: 'Tor Browser (Alpha)',
+    blurb: 'The alpha channel of Tor Browser for Android.',
+    platform: 'android',
+    storeUrl: 'market://details?id=org.torproject.torbrowser_alpha',
+    siteUrl: 'https://www.torproject.org/download/alpha/',
+  },
+  {
+    id: 'onionbrowser',
+    label: 'Onion Browser',
+    blurb: 'Tor for iOS, from the Guardian Project.',
+    platform: 'ios',
+    siteUrl: 'https://onionbrowser.com/',
+  },
 ];
+
+/** Launch ids of every Tor-capable browser STIQ knows about. */
+export const TOR_BROWSER_IDS: string[] = SECURE_BROWSERS.map(b => b.id);
 
 export function isTorBrowserId(id: string): boolean {
   return TOR_BROWSER_IDS.includes(id);
-}
-
-/** Wipe on-device browsing data (cookies + web storage + cache). Used at window rollover / reset. */
-export async function clearBrowsingData(): Promise<void> {
-  try {
-    await webProxy()?.clearBrowsingData?.();
-  } catch {
-    /* native missing / non-Android — ignore */
-  }
-}
-
-/** Ask Tor for a fresh circuit (new exit identity). Fire-and-forget; never throws. */
-export function rotateBrowserIdentity(): void {
-  try {
-    torNative()?.newCircuit?.();
-  } catch {
-    /* native missing — ignore */
-  }
 }
 
 /** List installed browsers (Android: any https-VIEW handler). Empty when unavailable. */
@@ -92,7 +110,7 @@ export async function openInBrowser(url: string, id: string): Promise<boolean> {
   }
 }
 
-/** The first installed Tor browser id, or null. Drives the forced-Tor default at hand-off time. */
+/** The first installed Tor-capable browser id, or null. */
 export async function installedTorBrowser(): Promise<string | null> {
   for (const id of TOR_BROWSER_IDS) {
     if (await isBrowserInstalled(id)) {
