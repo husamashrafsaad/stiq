@@ -114,8 +114,9 @@ Two distinct keys: the **app** key signs the APK, the **repo** key signs `index-
 Never the same key. Set the variables from `fdroid-publish.sh`'s output before regenerating the
 join QR; unset, the fields are simply absent and older clients ignore them.
 
-**Bump `versionCode` AND `versionName` on every build you hand out** (`app/build.gradle`, currently
-`5` / `"1.4"`). `versionCode` gates upgrades and the in-app update repo; `versionName` is the only
+**Bump `versionCode` AND `versionName` on every build you hand out.** Both live in
+`app/build.gradle` — that file is the only place either is defined, and the only place to read the
+current value. `versionCode` gates upgrades and the in-app update repo; `versionName` is the only
 version a user can read back to you. Builds that all claim the same version are how a fleet
 silently drifts onto stale code.
 

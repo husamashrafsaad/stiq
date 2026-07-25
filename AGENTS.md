@@ -1,3 +1,12 @@
+## READ `CLAUDE.md` FIRST — this project has two repositories
+
+`husamashrafsaad/stiq` (private, `D:\stiq`) is where all work happens.
+`olightening/stiq-source` (public, `D:\stiq-public`) is a **generated mirror**, rebuilt by
+`scripts/export-public.ps1`. Never hand-edit the mirror, never let the operator's personal identity
+reach it (file contents, test fixtures, commit messages, and commit author *and* committer), and
+never commit to the mirror under any identity but `olightening`. Full procedure in
+[CLAUDE.md](CLAUDE.md).
+
 ## graphify
 
 This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
