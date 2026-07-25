@@ -218,12 +218,10 @@ export function SettingsScreen({
   const [blossomInput, setBlossomInput] = useState('');
   const [blossomSaved, setBlossomSaved] = useState(false);
 
-  // Preferred external browser: the picker sheet + the installed-browser list, loaded on open.
+  // Default browser: the picker sheet + the installed-browser list, loaded on open.
   const [browserSheetOpen, setBrowserSheetOpen] = useState(false);
   const [preferredBrowser, setPreferredBrowser] = useState('');
   const [browsers, setBrowsers] = useState<InstalledBrowser[]>([]);
-  // A Tor browser, when installed, always wins the hand-off (overrides the stored preference).
-  const torInstalledId = browsers.find(b => isTorBrowserId(b.id))?.id ?? null;
 
   // Connection mode sheet (opened from the CONNECTION row); prefs seeded when the modal opens.
   const [connectionSheetOpen, setConnectionSheetOpen] = useState(false);
@@ -639,11 +637,9 @@ export function SettingsScreen({
               <NavRow
                 label="Default browser"
                 value={
-                  torInstalledId
-                    ? 'Tor Browser'
-                    : preferredBrowser
-                      ? browsers.find(b => b.id === preferredBrowser)?.label ?? preferredBrowser
-                      : 'Not set'
+                  preferredBrowser
+                    ? browsers.find(b => b.id === preferredBrowser)?.label ?? preferredBrowser
+                    : 'Not set'
                 }
                 onPress={() => setBrowserSheetOpen(true)}
                 c={c}
@@ -1038,7 +1034,6 @@ export function SettingsScreen({
           onClose={() => setBrowserSheetOpen(false)}
           c={c}
           browsers={browsers}
-          torInstalledId={torInstalledId}
           preferred={preferredBrowser}
           onApply={id => {
             setPreferredBrowser(id);
@@ -1144,16 +1139,18 @@ function SectionHeader({label, color}: {label: string; color: string}): React.JS
 }
 
 /**
- * BrowserPickerSheet — choose the external browser the "Open in my browser" hand-off targets.
- * When a Tor browser is installed it is shown locked (always used — the visit stays over Tor).
- * Otherwise the user picks from installed browsers; non-Tor choices are flagged as leaving Tor.
+ * BrowserPickerSheet — choose the browser "Open in my browser" targets.
+ *
+ * The choice is the user's, always: a Tor browser sitting on the device is marked ★ and described as
+ * anonymous, but it is never forced. That matters beyond this sheet — the link dialog stops
+ * recommending a secure browser only once one is actually CHOSEN here (see browser/linkOpen), so a
+ * picker that quietly locked itself to Tor would leave that recommendation impossible to retire.
  */
 function BrowserPickerSheet({
   visible,
   onClose,
   c,
   browsers,
-  torInstalledId,
   preferred,
   onApply,
 }: {
@@ -1161,7 +1158,6 @@ function BrowserPickerSheet({
   onClose: () => void;
   c: Palette;
   browsers: InstalledBrowser[];
-  torInstalledId: string | null;
   preferred: string;
   onApply: (id: string) => void;
 }): React.JSX.Element {
@@ -1181,34 +1177,7 @@ function BrowserPickerSheet({
           </View>
 
           <ScrollView style={s.identityList} showsVerticalScrollIndicator={false}>
-            {torInstalledId ? (
-              <>
-                <View style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}>
-                  <Text style={s.browserGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>🧅</Text>
-                  <View style={s.identityRowBody}>
-                    <Text
-                      style={[s.identityName, {color: c.textPrimary}]}
-                      numberOfLines={1}
-                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                      {browsers.find(b => b.id === torInstalledId)?.label ?? 'Tor Browser'}
-                    </Text>
-                    <Text
-                      style={[s.rowSub, {color: c.textSecondary}]}
-                      numberOfLines={1}
-                      maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                      Always used — stays anonymous over Tor
-                    </Text>
-                  </View>
-                  <Text style={[s.identityActive, {color: c.accent}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                    ✓
-                  </Text>
-                </View>
-                <Text style={[s.identityEmpty, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                  Tor Browser is installed, so links always open there. Uninstall it to pick another
-                  browser.
-                </Text>
-              </>
-            ) : browsers.length === 0 ? (
+            {browsers.length === 0 ? (
               <Text style={[s.identityEmpty, {color: c.textSecondary}]} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
                 No browsers found. Install Tor Browser to open links privately.
               </Text>
@@ -1224,7 +1193,7 @@ function BrowserPickerSheet({
                       style={[s.identityRow, {backgroundColor: c.surfaceAlt}]}
                       onPress={() => onApply(b.id)}>
                       <Text style={s.browserGlyph} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                        {tor ? '🧅' : '🌐'}
+                        {tor ? '🔒' : '🌐'}
                       </Text>
                       <View style={s.identityRowBody}>
                         <Text
@@ -1238,7 +1207,7 @@ function BrowserPickerSheet({
                           style={[s.rowSub, {color: tor ? c.textSecondary : c.danger}]}
                           numberOfLines={1}
                           maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                          {tor ? 'Stays over Tor' : 'Exits Tor via an exit node'}
+                          {tor ? 'Anonymous — routes through Tor' : 'The site will see your real IP address'}
                         </Text>
                       </View>
                       {isSel ? (
@@ -1258,7 +1227,7 @@ function BrowserPickerSheet({
                     <Text
                       style={[s.identityAddText, {color: c.textSecondary}]}
                       maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>
-                      Clear — ask each time
+                      Clear — use the system default
                     </Text>
                   </Press>
                 ) : null}

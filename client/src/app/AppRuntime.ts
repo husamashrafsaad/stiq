@@ -184,7 +184,6 @@ import {
   onionHostOf,
 } from '../tor/onionAuth';
 import {BrowserSettingsStore} from '../browser/browserSettings';
-import {BrowserSessionStore} from '../browser/browserSession';
 import type {ImageMeta} from '../nostr/imeta';
 import type {PostLabel} from '../feed/labels';
 import {buildPinnedComment, loadPinnedHistory, isPinnedComment, type PinnedCommentHistory} from '../feed/pinned';
@@ -1740,10 +1739,8 @@ export class AppRuntime {
   private readonly pictureAllowance: PictureAllowanceStore;
   /** User-configurable Tor connection mode (persisted; steers the connect cascade in App.tsx). */
   private readonly torSettings: TorSettingsStore;
-  /** Preferred external browser for the "Open in my browser" hand-off (persisted). */
+  /** The user's default browser, where "Open in my browser" sends a link (persisted). */
   private readonly browserSettings: BrowserSettingsStore;
-  /** In-app browser memory window (last-used timestamp; drives the ~1h wipe + identity rotation). */
-  private readonly browserSession: BrowserSessionStore;
 
   // ── Version-keyed caches ───────────────────────────────────────────────────────────────────────
   // These memoize expensive recomputes that run on every getSnapshot() call. Each cache is
@@ -2172,7 +2169,6 @@ export class AppRuntime {
     this.pictureAllowance = new PictureAllowanceStore(deps.secureStorage);
     this.torSettings = new TorSettingsStore(deps.secureStorage);
     this.browserSettings = new BrowserSettingsStore(deps.secureStorage);
-    this.browserSession = new BrowserSessionStore(deps.secureStorage);
     // Wire private-space E2E keys to the hardware-backed secure storage (secrets — never AsyncStorage).
     // No-op when storage is absent (builds without the native keystore): private spaces just can't decrypt.
     // The per-account namespace is bound later in rebuildIdentity, once the active slot is resolved.
@@ -2334,7 +2330,6 @@ export class AppRuntime {
             this.mediaSettings.load(),
             this.torSettings.load(),
             this.browserSettings.load(),
-            this.browserSession.load(),
             ensurePrefsLoaded(),
           ]);
           if (this._initPhase2Gen !== phase2Gen) return; // superseded — completeEnrollment()/dispose() own it now
@@ -2379,7 +2374,6 @@ export class AppRuntime {
       this.mediaSettings.load(),
       this.torSettings.load(),
       this.browserSettings.load(),
-      this.browserSession.load(),
       // Notification prefs + the center's read state are device-wide (not siloed per
       // community/identity — same tier as the settings above), so warm both here.
       // Notification PREFERENCES (notify-on-DM etc.) are device-wide. The mute list + high-water marks

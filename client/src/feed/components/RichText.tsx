@@ -2,18 +2,18 @@
  * RichText — minimal, dependency-free Markdown renderer for post & comment bodies.
  *
  * Inline: **bold**, _italic_/*italic*, __underline__, `code`, `## headings`, nostr: @mentions, and
- * links. Links flow INLINE as tappable chips (🔗 title, underlined, link-coloured) that open an
- * Open/Cancel dialog — matching the design `.link-chip` + `.dlg`. Quoted-post embeds (nostr:) and
+ * links. Links flow INLINE as tappable chips (🔗 title, underlined, link-coloured) that hand the URL
+ * to the app-root link dialog — matching the design `.link-chip`. Quoted-post embeds (nostr:) and
  * images render as blocks beneath the text.
  */
 import React, {useMemo, useState} from 'react';
-import {Modal, ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
+import {ScrollView, StyleSheet, Text, View, type StyleProp, type TextStyle} from 'react-native';
 import * as nip19 from 'nostr-tools/nip19';
 import {Press} from '../../ui/Press';
 import {colors, type as typeScale} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
-import {openSafeLink} from '../../ui/safeLink';
-import {classifyUrl, prettyDomain, stripTrackingParams} from '../../util/url';
+import {openLinkDialog} from '../../ui/openLink';
+import {prettyDomain} from '../../util/url';
 import {ImagePlaceholderCard} from './ImagePlaceholderCard';
 import {VoicePlayer} from './VoicePlayer';
 import {stripInlineVoices, hasInlineVoice, type VoiceMessage} from '../voice';
@@ -768,20 +768,12 @@ export function RichText({
   selectable,
   tone,
 }: RichTextProps): React.JSX.Element {
-  const [dlg, setDlg] = useState<{url: string; title: string} | null>(null);
-  const onLinkPress = (url: string, title: string): void => setDlg({url, title});
+  // Tapping an inline link hands it to the app-root dialog ([[../../ui/LinkDialog]]) — the one place
+  // that decides where a link opens. This body renders links; it never opens them itself.
+  const onLinkPress = (url: string, title: string): void => openLinkDialog({url, title});
   // Block-chrome overrides for the surface this body is painted on. Two frozen module constants, so
   // this is a reference pick, not an allocation — safe to read on every render.
   const t = toneStyles(tone);
-
-  // Open a vetted link: close this dialog and hand the URL to the app-root private browser via
-  // openSafeLink() → <SafeLinkHost/>. The host keeps ONE always-mounted <Modal> and just toggles its
-  // visibility, so no timer/defer is needed — this dialog (visible→false) and the browser Modal
-  // (visible→true) are independent toggles on already-attached windows, not a create-mid-dismiss.
-  const openExternal = (target: string): void => {
-    setDlg(null);
-    openSafeLink(target);
-  };
 
   // Memoize the expensive parse (decodeNameHeader + several whole-body regex passes) on its ONLY
   // inputs — the content string and image metadata. Everything below (styling, clamping, link
@@ -867,9 +859,6 @@ export function RichText({
     );
   }
 
-  const cleaned = dlg ? stripTrackingParams(dlg.url) : '';
-  const info = dlg ? classifyUrl(cleaned) : null;
-
   return (
     <View>
       {bodyContent}
@@ -887,30 +876,6 @@ export function RichText({
       {embeds.map((uri, i) => (
         <NostrLinkPreview key={`em-${i}`} uri={uri} onLookup={onLookupEvent} onOpen={onOpenNostrPost} onOpenInvite={onOpenInviteLink} eventDensity={eventDensity} />
       ))}
-
-      {/* External-link dialog (design .dlg) */}
-      <Modal visible={!!dlg} transparent animationType="fade" onRequestClose={() => setDlg(null)}>
-        <Press variant="bare" style={s.dlgBack} onPress={() => setDlg(null)} accessibilityRole="none">
-          <Press variant="bare" style={s.dlg} onPress={() => {}} accessibilityRole="none">
-            <View style={s.dlgHead}>
-              <Text style={s.dlgEyebrow}>EXTERNAL LINK</Text>
-              <Text style={s.dlgTitle}>{dlg?.title ?? 'Link'}</Text>
-              <Text style={s.dlgUrl} numberOfLines={4}>{cleaned}</Text>
-            </View>
-            <View style={s.dlgFoot}>
-              <Press style={[s.dlgBtn, s.dlgBtnCancel]} onPress={() => setDlg(null)}>
-                <Text style={s.dlgCancelText}>Cancel</Text>
-              </Press>
-              <Press
-                style={s.dlgBtn}
-                disabled={info?.kind === 'invalid'}
-                onPress={() => openExternal(cleaned)}>
-                <Text style={s.dlgOpenText}>Open link</Text>
-              </Press>
-            </View>
-          </Press>
-        </Press>
-      </Modal>
     </View>
   );
 }
@@ -1005,17 +970,4 @@ const s = StyleSheet.create({
   // Inline link chip (design .link-chip) + its 🔗 prefix (.lc-ic: faded, slightly smaller)
   linkChip: {color: colors.link, fontWeight: '500', textDecorationLine: 'underline', textDecorationColor: 'rgba(158,198,255,0.42)'},
   lcIc: {opacity: 0.8, fontSize: 12},
-
-  // Link dialog (design .dlg)
-  dlgBack: {flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', alignItems: 'center', justifyContent: 'center', padding: 28},
-  dlg: {width: '100%', maxWidth: 340, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 16, overflow: 'hidden'},
-  dlgHead: {paddingHorizontal: 20, paddingTop: 18, paddingBottom: 16},
-  dlgEyebrow: {fontSize: 10, fontWeight: '700', letterSpacing: 0.8, color: colors.textMuted, marginBottom: 9},
-  dlgTitle: {fontSize: 16, fontWeight: '600', color: colors.textPrimary, lineHeight: 20.8},
-  dlgUrl: {fontSize: 12.5, fontFamily: fonts.mono, color: colors.link, backgroundColor: colors.surfaceAlt, borderWidth: 1, borderColor: colors.border, borderRadius: 9, paddingHorizontal: 12, paddingVertical: 10, marginTop: 13, lineHeight: 18.75},
-  dlgFoot: {flexDirection: 'row', borderTopWidth: 1, borderTopColor: colors.border},
-  dlgBtn: {flex: 1, paddingVertical: 14, alignItems: 'center', justifyContent: 'center'},
-  dlgBtnCancel: {borderRightWidth: 1, borderRightColor: colors.border},
-  dlgCancelText: {fontSize: 15, fontWeight: '600', color: colors.textSecondary},
-  dlgOpenText: {fontSize: 15, fontWeight: '600', color: colors.accent},
 });

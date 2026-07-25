@@ -1,7 +1,12 @@
 /**
- * App-wide link-reputation binding (mirrors [[../media/mediaService]]). AppRuntime wires a checker
- * bound to the live TorManager + the joined community's relay; SafeWebView reads it to gate a link
- * before rendering. Unset in tests / when no relay is joined → checks are skipped (fail-open).
+ * App-wide link-reputation binding (mirrors [[../media/mediaService]]): a checker bound to the live
+ * TorManager + the joined community's relay, which proxies the Google Safe Browsing prefix lookup.
+ *
+ * PARKED — nothing calls this today. Its only consumer was the in-app browser, which gated a page on
+ * the verdict before rendering it; with links now handed straight to an external browser there is no
+ * moment we control in which to show a threat interstitial. The relay endpoint is still live and this
+ * client implementation (with its spec-vector tests) is kept intact deliberately, so the check can be
+ * reinstated — e.g. inside the link dialog — without rebuilding it.
  */
 import type {ThreatVerdict} from './check';
 

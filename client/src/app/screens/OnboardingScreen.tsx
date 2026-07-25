@@ -693,7 +693,7 @@ function CodeStep({
             ) : null}
             {previewRelays(preview).map((url, i) => (
               <View key={url + i} style={s.joinPreviewRelayRow}>
-                <Text style={s.joinPreviewRelay}>🧅 {shortOnion(url)}</Text>
+                <Text style={s.joinPreviewRelay}>{shortOnion(url)}</Text>
                 <Text style={relayAuthGated(preview, i) ? s.joinPreviewRelayGated : s.joinPreviewRelayPublic}>
                   {relayAuthGated(preview, i) ? '🔒 members-only' : '🌐 public'}
                 </Text>
