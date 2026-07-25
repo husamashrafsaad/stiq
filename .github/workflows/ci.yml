@@ -36,8 +36,19 @@ jobs:
         with:
           node-version: 20
           cache: npm
-          cache-dependency-path: issuer/package-lock.json
+          cache-dependency-path: |
+            issuer/package-lock.json
+            client/package-lock.json
       - run: npm ci
+      # The issuer is not a self-contained package: issuer.js, organizer-server.mjs,
+      # mailbox.mjs and organizer-nostr.mjs resolve @cloudflare/blindrsa-ts, nostr-tools and
+      # ws out of ../client/node_modules at RUNTIME, and four of the chained tests do too.
+      # That is deliberate -- issuer/deploy/client-deps.package.json installs them the same
+      # way on a real box. Without this step the suite dies at draw_idempotency_test with
+      # ERR_MODULE_NOT_FOUND, which is a CI-fidelity bug, not an issuer bug.
+      - name: Install client deps (issuer imports them via ../client/node_modules)
+        working-directory: client
+        run: npm ci
       - run: npm test
 
   no-telemetry:
