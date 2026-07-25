@@ -11,9 +11,11 @@ import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   FlatList,
+  KeyboardAvoidingView,
   Modal,
   NativeScrollEvent,
   NativeSyntheticEvent,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -617,7 +619,10 @@ export function ChannelView({
   );
 
   return (
-    <View style={s.root}>
+    <KeyboardAvoidingView
+      style={s.root}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
       <SpaceHeader
         leading={onBack ? <SpaceBackButton onPress={onBack} /> : undefined}
         gradient={channel.gradient}
@@ -793,7 +798,7 @@ export function ChannelView({
           draftLocation={editingId ? undefined : draftLoc}
         />
       )}
-    </View>
+    </KeyboardAvoidingView>
   );
 }
 

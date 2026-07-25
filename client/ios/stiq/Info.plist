@@ -68,11 +68,14 @@
 	<key>NSContactsUsageDescription</key>
 	<string>STIQ does not access your contacts.</string>
 	<!-- LSApplicationQueriesSchemes: the only external apps STIQ ever probes with canOpenURL,
-	     for the "open in browser/app" affordance. -->
+	     for the "open in browser/app" affordance. `onionbrowser` mirrors AndroidManifest's
+	     <queries> Tor-browser packages — without it StiqWebProxy.canOpenURL("onionbrowser://")
+	     always returns false and the "open in Onion Browser" hand-off is dead on iOS. -->
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>https</string>
 		<string>http</string>
+		<string>onionbrowser</string>
 	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>

@@ -14,8 +14,10 @@
  */
 import React, {useCallback, useMemo, useRef, useState} from 'react';
 import {
+  KeyboardAvoidingView,
   Modal,
   PanResponder,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -228,7 +230,10 @@ export function CoverColorsSheet({visible, value, onChange, onDone, onClose}: Co
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <View style={s.sheetRoot}>
         <Press variant="bare" style={s.scrim} onPress={onClose} accessibilityRole="none" accessibilityLabel="Close" />
-        <View style={s.card}>
+        <KeyboardAvoidingView
+          style={s.card}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}>
           <View style={s.grabber} />
           <Text style={s.title}>Cover colors</Text>
           <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={s.scrollBody}>
@@ -284,7 +289,7 @@ export function CoverColorsSheet({visible, value, onChange, onDone, onClose}: Co
               <Text style={s.doneText}>Done</Text>
             </Press>
           </ScrollView>
-        </View>
+        </KeyboardAvoidingView>
       </View>
     </Modal>
   );

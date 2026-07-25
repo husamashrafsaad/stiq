@@ -12,7 +12,7 @@
  * canEdit, onSaveToEmbed) are backward-compatible and default to the prior behavior.
  */
 import React, {useEffect, useRef, useState} from 'react';
-import {Alert, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
+import {Alert, Platform, ScrollView, StyleSheet, Switch, Text, TextInput, View} from 'react-native';
 import {Press} from '../../ui/Press';
 import {chMuteId, isSourceMuted, toggleMute} from '../../notifications/notifications';
 import * as nip19 from 'nostr-tools/nip19';
@@ -230,7 +230,11 @@ export function ChannelDetail({
     ((rel === 'group' || rel === 'following') && !!onLeave);
 
   return (
-    <ScrollView style={s.root} contentContainerStyle={s.content} showsVerticalScrollIndicator={false}>
+    <ScrollView
+      style={s.root}
+      contentContainerStyle={s.content}
+      showsVerticalScrollIndicator={false}
+      automaticallyAdjustKeyboardInsets={Platform.OS === 'ios'}>
       {/* ── Header ── */}
       <View style={s.header}>
         <GradientAvatar gradient={headerGradient} seed={channel.id} size={72} shape={shape} style={s.headerAvatar} />

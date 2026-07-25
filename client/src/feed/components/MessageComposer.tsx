@@ -21,7 +21,9 @@
 import React, {useState} from 'react';
 import {
   Keyboard,
+  KeyboardAvoidingView,
   Modal,
+  Platform,
   StyleSheet,
   Text,
   TextInput,
@@ -181,7 +183,15 @@ export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>
       {/* "Add a link" — a minimal URL prompt (Android-safe; RN Alert.prompt is iOS-only). */}
       <Modal visible={linkOpen} transparent animationType="fade" onRequestClose={() => setLinkOpen(false)}>
         <Press variant="bare" style={s.linkBackdrop} onPress={() => setLinkOpen(false)} accessibilityRole="none" />
-        <View style={s.linkCard}>
+        {/* iOS lifts the card above the keyboard (autoFocus pops it immediately); the box-none KAV
+            lets taps outside the card fall through to the backdrop to dismiss. On Android the OS
+            resizes the window (adjustResize), so the KAV is inert and the card keeps its position. */}
+        <KeyboardAvoidingView
+          style={[s.linkKav, Platform.OS === 'ios' && s.linkKavIos]}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          keyboardVerticalOffset={Platform.OS === 'ios' ? 0 : undefined}
+          pointerEvents="box-none">
+        <View style={[s.linkCard, Platform.OS === 'android' && s.linkCardAndroid]}>
           <Text style={s.linkTitle}>Add a link</Text>
           <TextInput
             style={s.linkInput}
@@ -204,6 +214,7 @@ export const MessageComposer = React.forwardRef<TextInput, MessageComposerProps>
             </Press>
           </View>
         </View>
+        </KeyboardAvoidingView>
       </Modal>
     </View>
   );
@@ -311,17 +322,20 @@ const s = StyleSheet.create({
 
   // "Add a link" prompt (centered card)
   linkBackdrop: {...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.55)'},
+  // Full-screen positioning layer for the "Add a link" card. On iOS it anchors the card to the
+  // bottom and, together with the KAV's `padding` behavior, rides it up above the keyboard; on
+  // Android the card keeps its original absolute placement (the OS resizes the window). linkKavIos /
+  // linkCardAndroid are layered in per-platform from the JSX so each platform is byte-identical.
+  linkKav: {...StyleSheet.absoluteFillObject},
+  linkKavIos: {justifyContent: 'flex-end', paddingHorizontal: 24, paddingBottom: 24},
   linkCard: {
-    position: 'absolute',
-    left: 24,
-    right: 24,
-    top: '38%',
     backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 16,
     padding: 16,
   },
+  linkCardAndroid: {position: 'absolute', left: 24, right: 24, top: '38%'},
   linkTitle: {fontSize: 16, fontWeight: '700', color: colors.textPrimary, marginBottom: 12},
   linkInput: {
     backgroundColor: colors.bg,
