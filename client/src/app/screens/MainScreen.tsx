@@ -38,7 +38,7 @@ import Reanimated, {
 import {useScrollChrome} from '../../ui/useScrollChrome';
 import {useLazyModalMount} from '../../ui/useLazyModalMount';
 import {TabLayer} from '../../ui/TabLayer';
-import {SubScreen, subScreenEntering} from '../../ui/SubScreen';
+import {SubScreen} from '../../ui/SubScreen';
 import {BACK_PRIORITY, useBackAction} from '../../ui/back';
 import {Press, PressDelayContext, SCROLL_PRESS_DELAY_MS} from '../../ui/Press';
 import {BackButton} from '../../ui/BackButton';
@@ -2443,7 +2443,7 @@ export function MainScreen({
       // Absolute overlay covering the tab stage (whose origin already clears the iOS notch — see
       // the stage note; the header unmounts while a profile is open, so the stage spans the root).
       // ProfileScreen's own root is a plain View, so no extra inset is needed here.
-      <Reanimated.View entering={subScreenEntering} style={[styles.flex, styles.profileOverlay]}>
+      <Reanimated.View style={[styles.flex, styles.profileOverlay]}>
         <BackButton label="Back" onPress={closeProfileView} style={styles.backBtn} />
         <ProfileScreen
           profile={openProfile}
@@ -3264,7 +3264,7 @@ export function MainScreen({
         {/* Absolute overlay covering the tab stage (which spans the root while a sub-screen is open —
             the header unmounts — and whose origin already clears the iOS notch, so no manual inset
             is needed). Enters with the shared sub-screen fade+slide. */}
-        <Reanimated.View entering={subScreenEntering} style={[styles.flex, styles.threadOverlay]}>
+        <Reanimated.View style={[styles.flex, styles.threadOverlay]}>
           {/* iOS keyboard avoidance for the comment composer pinned below the thread. Android resizes
               the window itself (adjustResize), so the KAV is a no-op there (behavior undefined). The
               overlay origin already sits below the notch, so no extra vertical offset is needed. */}
@@ -4114,7 +4114,7 @@ export function MainScreen({
         const isChOwner = openChannel.owner === currentUserPubkey;
         const interactions = getChannelMessageInteractions?.(openChannel.id, post.id) ?? {comments: false, reactions: false};
         return (
-          <Reanimated.View entering={subScreenEntering} style={styles.threadOverlay}>
+          <Reanimated.View style={styles.threadOverlay}>
             <ChannelPostView
               channelName={openChannel.name}
               message={post}
@@ -4201,7 +4201,7 @@ export function MainScreen({
       {/* ── DM overlay (accessed via Profile → Message, not a dedicated tab) ── */}
       {messagesContent && (
         <ErrorBoundary scope="dm-conversation" onReset={() => setOpenPeer(null)}>
-        <Reanimated.View entering={subScreenEntering} style={styles.dmOverlay}>
+        <Reanimated.View style={styles.dmOverlay}>
           {messagesContent}
         </Reanimated.View>
         </ErrorBoundary>
