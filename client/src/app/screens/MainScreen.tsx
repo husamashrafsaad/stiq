@@ -1272,6 +1272,21 @@ export function MainScreen({
     onFeedTab ||
     (tab === 'channels' && !showCreateChannel && !showNewMessage &&
       (!openChannelId || channels.some(c => c.id === openChannelId)));
+
+  // ── Connection strip copy + severity ───────────────────────────────────────────────────────────
+  // One plain-language line (the guided ladder's own wording when it's driving, else the state
+  // label), and a single boolean for how loud the strip gets.
+  //
+  // "Stalled" mirrors the ProgressBar's own visibility rule exactly: App.tsx clears the bootstrap
+  // percent when Tor genuinely gives up, so no percent + a terminal state = nothing is moving, and
+  // that is the ONLY case that earns the red dot and the tinted surface. While the daemon is still
+  // climbing — including the ladder's "taking too long" rungs, which are still actively retrying —
+  // the strip stays neutral chrome with an amber dot, because it is working, just slowly.
+  const connectionText = phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent);
+  const connectionStalled =
+    !(typeof torBootstrap?.percent === 'number' && torBootstrap.percent > 0) &&
+    (connection === 'offline' || connection === 'disconnected');
+
   const allTagsWithCommunity = useMemo(() => {
     if (!onFeedTab) return {allTags: [] as {tag: string; count: number}[], communityTagSet: new Set<string>(), pinCommunity: true};
     const allTags = feedTags(feed.items);
@@ -3019,17 +3034,25 @@ export function MainScreen({
         onApply={setTimeSel}
       />}
 
-      {/* Connection banner only when NOT fully online (no banner when connected). Non-blocking —
-          the cached feed stays scrollable while Tor connects; tap to open Connection settings. */}
+      {/* Connection strip — only when NOT fully online (no banner when connected). Non-blocking:
+          the cached feed stays scrollable while Tor connects; tap anywhere to open Connection
+          settings. Reads as chrome, not an alarm — the state lives in a 5px dot and the bootstrap
+          progress rides the strip's own bottom edge, so it costs one text line of height. */}
       {!isOnline(connection) && (
         <Press
           variant="row"
-          style={[styles.banner, styles.bannerOff]}
+          style={[styles.banner, connectionStalled && styles.bannerStalled]}
+          accessibilityLabel={`${connectionText}. Open Connection settings`}
           onPress={() => setSettingsOpen(true)}>
-          <Text style={styles.bannerText} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{phaseAwareLabel(connection, GUIDED_AUTO_LADDER ? torPhase : null, torBootstrap?.percent)}  ·  Connection ›</Text>
-          {/* Determinate Tor-bootstrap line under the label: forward motion during the 30–90s cold
-              connect. Renders null once the percent clears on a dead circuit, so it never looks hung. */}
-          <ProgressBar percent={torBootstrap?.percent} style={styles.bannerProgress} />
+          <View style={styles.bannerRow}>
+            <View style={[styles.bannerDot, connectionStalled ? styles.bannerDotStalled : styles.bannerDotWorking]} />
+            <Text style={styles.bannerText} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{connectionText}</Text>
+            <Text style={styles.bannerChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
+          </View>
+          {/* Determinate Tor-bootstrap line ON the bottom edge: forward motion during the 30–90s cold
+              connect, for 1.5px of height. Renders null once the percent clears on a dead circuit, so
+              it never looks hung — the hairline border below it keeps the strip's edge either way. */}
+          <ProgressBar percent={torBootstrap?.percent} height={1.5} trackColor="transparent" />
         </Press>
       )}
       {/* Primary Current/Spaces/Updates navigation now lives in the floating <BottomDock> (rendered near the
@@ -4902,12 +4925,29 @@ const styles = StyleSheet.create({
   flex: {flex: 1},
   // The connection strip appears ONLY when offline (the mockup shows no banner when connected —
   // the old green "Connected via Tor" banner is intentionally gone).
-  banner: {paddingVertical: 4, alignItems: 'center'},
-  bannerOff: {backgroundColor: colors.dangerBg},
-  bannerText: {fontSize: typeScale.micro + 1, color: '#cfcfcf', fontWeight: '400'},
-  // Determinate Tor line under the label — a slim rounded pill, inset from the edges and centred by
-  // the banner's own alignItems, so it reads as a progress meter rather than a raw edge rule.
-  bannerProgress: {marginTop: 5, width: '72%', borderRadius: 999},
+  //
+  // It is CHROME, not an alert. The strip that shipped through v1.4 filled the full width with solid
+  // dangerBg (#3a1f1f) and stacked a centred 72%-wide meter under a wrapping label — a tall red block
+  // sitting between the header and the chip rail during every normal cold connect, which is the app
+  // working as designed. So: surfaceAlt ground + the same hairline the rest of the chrome divides
+  // with, one text line tall (numberOfLines={1} keeps a long ladder label from re-thickening it), the
+  // 16px gutter shared with the header and chip rail, and the meter moved onto the bottom edge. Red
+  // is spent only on the 5px dot, and only when nothing is actually moving.
+  banner: {
+    backgroundColor: colors.surfaceAlt,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+  },
+  bannerStalled: {backgroundColor: colors.dangerSoft},
+  bannerRow: {flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: space.lg, paddingVertical: 5},
+  // Status in 5px, echoing the header's sync pill: amber = climbing, red = nothing is moving.
+  bannerDot: {width: 5, height: 5, borderRadius: 2.5},
+  bannerDotWorking: {backgroundColor: colors.warning},
+  bannerDotStalled: {backgroundColor: colors.danger},
+  bannerText: {flexShrink: 1, fontSize: typeScale.micro, color: colors.textSecondary, fontWeight: weight.regular},
+  // The whole strip is the tap target; the chevron is just the "leads somewhere" cue, so it stays
+  // muted and lets the status line own the width it needs.
+  bannerChevron: {marginLeft: 'auto', paddingLeft: 6, fontSize: typeScale.caption, lineHeight: 14, color: colors.textMuted},
   dmOverlay: {position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: colors.bg, zIndex: 15},
 
   // Log full-post modal (Overlay B) — fills the window; LogPostView's absolute fill sits inside.
