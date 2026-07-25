@@ -251,7 +251,7 @@ function reloadRelay() {
 // ~10s, so the toggle LOOKS live immediately. But relay/main.go's Safe-Browsing proxy dials OUT
 // over Tor via STIQ_TOR_SOCKS (bare "host:port", default "127.0.0.1:9050" — same env + default
 // relay/main.go itself reads, see main.go:113-119), and under RELAY_SINGLE_ONION=1 (the default;
-// see deploy/torrc + deploy/RUNBOOK_SINGLE_ONION.md) the MAIN tor instance runs `SocksPort 0` — that
+// see deploy/torrc + deploy/SINGLE_ONION.md) the MAIN tor instance runs `SocksPort 0` — that
 // dependency is only satisfied by a SEPARATE `tor@stiq-client` instance, which deploy/stiq-up.sh
 // provisions ONLY when it's re-run over SSH. Nothing in this UI ever surfaces that gap, so an
 // organizer with no SSH habit (the whole point of this dashboard) sees "Active" while every

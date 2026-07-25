@@ -1,7 +1,7 @@
 /**
  * Opt-in, dev/diagnostic long-task watchdog (P2-4, UI_FREEZE_DIAGNOSIS_ONDEVICE_2026-07-12.md §4).
  *
- * PURPOSE: RN old-architecture (`newArchEnabled=false`, see client/CLAUDE.md) runs touch dispatch,
+ * PURPOSE: RN old-architecture (`newArchEnabled=false`, see BUILDING.md) runs touch dispatch,
  * timers, ingest, and rebuilds on ONE JS thread/message queue. A long synchronous task on that
  * thread starves everything else — including the touch that's about to feel "frozen, then it all
  * fires at once". This module measures that stall directly instead of re-theorizing about which

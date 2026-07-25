@@ -311,7 +311,7 @@ stays fully wired), and only then consider removing IPtProxy/tor-android.
 1. Build `client/arti-ffi` → `libarti_mobile.so` into `android/app/src/main/jniLibs/<abi>/`.
 2. Add `add(StiqArtiPackage())` to `MainApplication.kt getPackages()`.
 3. Set `USE_ARTI_BACKEND = true` in `client/src/config.ts`.
-4. `npm run verify-deps` → build the arm64 debug APK per `client/CLAUDE.md`.
+4. `npm run verify-deps` → build the arm64 debug APK per `BUILDING.md`.
 5. Confirm `NativeModules.StiqArti` is present (JS log) and the UNCHANGED connection UI drives
    `starting → connecting-bridge(%) → connected` purely from `StiqArti`'s `StiqTorStatus` events.
 6. A/B: build the SAME commit with `USE_ARTI_BACKEND = false` → behavior byte-identical to master.

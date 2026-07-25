@@ -109,12 +109,12 @@ to stay anonymous.
 - **Breaks Safe-Browsing's own outbound SOCKS use** (`STIQ_TOR_SOCKS`, `relay/main.go`) unless a
   second, client-only tor instance is provisioned — `stiq-up.sh` does this automatically whenever
   Safe-Browsing looks configured (`safe_browsing_api_key` present in `config.json`, or
-  `SAFE_BROWSING_TOR=1`). See `deploy/RUNBOOK_SINGLE_ONION.md` and the `stiq-base.conf` comment in
+  `SAFE_BROWSING_TOR=1`). See `deploy/SINGLE_ONION.md` and the `stiq-base.conf` comment in
   `torrc` for the full mechanics.
 - **Client-auth × single-onion has NO test coverage in this repo.** `RELAY_ONION_AUTH=1` (the
   default) and `RELAY_SINGLE_ONION=1` (the default) have never been jointly verified against a live
   Tor daemon here. Before relying on both together in production, run the compatibility gate in
-  **`deploy/RUNBOOK_SINGLE_ONION.md`** on the box — client authorization wins if the two ever
+  **`deploy/SINGLE_ONION.md`** on the box — client authorization wins if the two ever
   conflict; single-onion is the one that gets rolled back.
 
 ## In-app signed APK updates — F-Droid repo over the relay onion (T9)

@@ -84,7 +84,7 @@ RELAY_ONION_AUTH="${RELAY_ONION_AUTH:-1}"
 #   fully-anonymous-both-ways hidden service instead (also required to use the vanguards addon —
 #   see STIQ_VANGUARDS below). Flipping this on an EXISTING community that relies on
 #   RELAY_ONION_AUTH client-auth has NOT been verified in this repo to be compatible — read and run
-#   deploy/RUNBOOK_SINGLE_ONION.md's compat gate on the box BEFORE relying on this default in
+#   deploy/SINGLE_ONION.md's compat gate on the box BEFORE relying on this default in
 #   production; client-auth wins if the two are ever found to conflict.
 #
 #   Capture EXPLICIT intent before defaulting: `${VAR+1}` is set iff the caller exported the var at
@@ -283,7 +283,7 @@ stiq-up.sh — stand up (or restore) a self-hosted STIQ community.
 
 Key env tunables: COMMUNITY, ORGANIZER, DASHBOARD_ONION, RELAY_ONION_AUTH, RELAY_SINGLE_ONION,
 SAFE_BROWSING_TOR, STIQ_RELAY_POW_DEFENSE, STIQ_TOKEN_DOMAIN_SEP, PUSH_WATCHER, STIQ_VANGUARDS,
-RESTORE_ARCHIVE, STIQ_ARCHIVE_PASS. See the header comment block. See deploy/RUNBOOK_SINGLE_ONION.md
+RESTORE_ARCHIVE, STIQ_ARCHIVE_PASS. See the header comment block. See deploy/SINGLE_ONION.md
 before flipping RELAY_SINGLE_ONION on an EXISTING community that relies on client-auth.
 
 --export-onion-key/--import-onion-key are STANDALONE actions (they run and exit immediately,
@@ -398,7 +398,7 @@ esac
 # Why this flag and not the others: no installer flag is persisted (RELAY_ONION_AUTH,
 # DASHBOARD_ONION, PUSH_WATCHER, STIQ_TOKEN_DOMAIN_SEP, STIQ_VANGUARDS are all per-invocation) —
 # what's persisted is key material. But this is the only default-ON flag whose OFF state the repo
-# itself advertises as a ROLLBACK LEVER (RUNBOOK_SINGLE_ONION.md Part (c)). The others fail safe;
+# itself advertises as a ROLLBACK LEVER (SINGLE_ONION.md Part (c)). The others fail safe;
 # a silent re-default here un-does a documented recovery action. And the REASON for the opt-out —
 # this box's tor rejects the mode, or this box runs vanguards — is a property of the BOX, not of
 # the invocation, so the box is where it belongs.
@@ -982,7 +982,7 @@ tor_verify_config() { runuser -u "$TOR_USER" -- tor --verify-config >/dev/null 2
 #
 # The degrade encodes this repo's standing rule — CLIENT-AUTH WINS. RELAY_ONION_AUTH is what keeps
 # non-members out of the descriptor; RELAY_SINGLE_ONION is a latency optimisation. The compat gate
-# between the two has never been run against a real tor (deploy/RUNBOOK_SINGLE_ONION.md), and until
+# between the two has never been run against a real tor (deploy/SINGLE_ONION.md), and until
 # this ladder existed that rule lived only as PROSE IN A MARKDOWN FILE, enforced by nothing while
 # both flags defaulted ON. If tor ever rejects the two together, single-onion is what goes.
 #
@@ -1004,7 +1004,7 @@ if ! tor_verify_config \
   if tor_verify_config; then
     rm -f "$SINGLE_ONION_PROBE"
     RELAY_SINGLE_ONION=0
-    warn "AUTO-DEGRADED to standard-onion mode: this tor rejects the single-onion config, and client-auth/onion reach wins over a latency optimisation. The .onion address is UNCHANGED (this never touches hs_ed25519_secret_key). Verify with: bash relay/deploy/tor_defense_check.sh — and see deploy/RUNBOOK_SINGLE_ONION.md before retrying with --single-onion."
+    warn "AUTO-DEGRADED to standard-onion mode: this tor rejects the single-onion config, and client-auth/onion reach wins over a latency optimisation. The .onion address is UNCHANGED (this never touches hs_ed25519_secret_key). Verify with: bash relay/deploy/tor_defense_check.sh — and see deploy/SINGLE_ONION.md before retrying with --single-onion."
     if [[ "$STIQ_VANGUARDS" == "1" ]]; then
       # Step 8 decided whether to emit stiq-controlport.conf while single-onion was still 1, so it
       # skipped it — installing vanguards now would leave it with no control socket to attach to
