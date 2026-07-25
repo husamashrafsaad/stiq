@@ -5,11 +5,11 @@ This document exists mainly to stop you doing it the obvious way, which breaks t
 
 ## Read this first: `stiq` is two different things
 
-The string `stiq` appears in **303 files** under `client/src`. Most of them are **not branding**.
+The string `stiq` appears in **382 files** under `client/src`. Most of them are **not branding**.
 
 STIQ's wire protocol namespaces its Nostr events and embeds under a literal `stiq:` prefix —
 kind-30078 parameterized-replaceable `d` tags, embed URI schemes, and credential message types.
-There are **37 distinct** such identifiers, including:
+There are **35 distinct** such identifiers, including:
 
 ```
 stiq:community      stiq:token-keys     stiq:draft        stiq:content-epoch
@@ -70,7 +70,7 @@ colour flash on every cold start.
 ### Visible text
 
 The brand appears as a literal in the UI — most visibly the `Stiq.` wordmark in the main screen
-header, which also opens Settings. There are **475 occurrences of `Stiq` across 128 files** in
+header, which also opens Settings. There are **525 occurrences of `Stiq` across 122 files** in
 `client/src`; the user-visible ones are concentrated in `src/app/screens/`.
 
 `client/src/config.ts` exports `APP_NAME = 'stiq'`, but **nothing reads it** — it is not wired to
@@ -93,8 +93,20 @@ Two consequences worth stating plainly:
 - Nothing in this repository reports to, or depends on, any community — including the one it was
   originally built for.
 
+### Moderators are not a build-time setting
+
+`client/src/moderation/moderators.ts` exports `MODERATOR_NPUBS`, and its comment invites you to
+fill it in. **Don't.** It ships empty and is only a fallback for communities that predate the
+organizer key. The live trust root is your organizer Nostr key: it publishes the roster as a
+signed kind-30078 `d="stiq:moderators"` event, so adding or removing a moderator is a republish
+from the dashboard, with **no app rebuild** (PLAN.md §3.4).
+
 ## Before you ship
 
+- **Generate your own signing keystore first.** This is the one decision you cannot revisit: once
+  members install a build signed with the repo's debug keystore, an APK signed with your key is
+  refused as an update, and reinstalling destroys their identity. See
+  [`BUILDING.md`](BUILDING.md).
 - `cd client && npm run verify-deps` — see [`BUILDING.md`](BUILDING.md). This guards a
   dependency trap that produces an app which builds cleanly and **cannot enrol anyone**.
 - Build `assembleRelease`, never `assembleDebug`, for anything you hand to a real user.

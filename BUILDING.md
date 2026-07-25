@@ -69,10 +69,50 @@ SQLCipher, the Tor service, the RN bridge, rendering — on every device that in
 non-flagship phones the difference is the app feeling broken. Release is also R8-minified with
 `shrinkResources` (roughly 64 MB vs 95 MB for arm64).
 
-Release is deliberately signed with the **same debug keystore** (`app/build.gradle`) so it
-installs cleanly over any previously distributed build. Without a `signingConfig` the release APK
-would be unsigned and refused by the device. **Before any public/Play distribution, replace this
-with a real upload key.**
+#### The signing key is a one-way door — decide it before your first build
+
+Out of the box, release is signed with the **committed debug keystore** (`app/build.gradle`:
+`debug.keystore`, store password `android`, alias `androiddebugkey`). That keeps
+"install the release APK over the old one" working during development, and it is why the repo
+builds a working APK with no setup. It is **not** suitable for a real community: the key is public,
+so anyone can build an APK that Android will accept as an update to yours.
+
+**Generate your own keystore before you hand the first APK to anyone.** Android identifies an
+installed app by `applicationId` *plus signing certificate*. Once members install a
+debug-keystore build, an APK signed with your own key is refused
+(`INSTALL_FAILED_UPDATE_INCOMPATIBLE`), and the only way forward is uninstall-and-reinstall —
+which destroys the hardware-keystore identity, because it is non-exportable and there is no seed
+phrase (PLAN.md §3.3). Switching later means every member loses their account.
+
+```sh
+keytool -genkeypair -v -keystore stiq-release.keystore -alias stiq \
+        -keyalg RSA -keysize 4096 -validity 10000
+```
+
+Point `signingConfigs.release` at it, keep the keystore and its passwords out of the repo (inject
+via `~/.gradle/gradle.properties` or the environment), and **back it up** — losing it has the same
+effect as changing it.
+
+#### Distributing updates
+
+Members do not get updates automatically until you wire the in-app update repo, and the **first**
+install is always a manual sideload — the app cannot fetch itself before it exists on the device.
+
+Once someone has the app, the update path is: the relay serves a signed F-Droid repository from
+`fdroid_repo_dir` (`relay/main.go`; unset ⇒ the handler is nil and `/fdroid/` 404s), you publish
+into it with [`relay/deploy/fdroid-publish.sh`](relay/deploy/fdroid-publish.sh), and the join code
+carries the pins the client verifies before installing:
+
+| Join-code field | Environment variable read by the organizer | What it pins |
+|---|---|---|
+| `up` | `STIQ_UPDATE_REPO_PATH` | repo path, e.g. `/fdroid/repo` |
+| `uf` | `STIQ_UPDATE_REPO_CERT` | SHA-256 of the **index-signing** cert |
+| `af` | `STIQ_UPDATE_APP_CERT` | SHA-256 of the **APK signing** cert |
+| `ua` | `STIQ_UPDATE_APP_ID` | application id |
+
+Two distinct keys: the **app** key signs the APK, the **repo** key signs `index-v1.jar` only.
+Never the same key. Set the variables from `fdroid-publish.sh`'s output before regenerating the
+join QR; unset, the fields are simply absent and older clients ignore them.
 
 **Bump `versionCode` AND `versionName` on every build you hand out** (`app/build.gradle`, currently
 `5` / `"1.4"`). `versionCode` gates upgrades and the in-app update repo; `versionName` is the only
