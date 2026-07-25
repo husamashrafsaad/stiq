@@ -16,7 +16,8 @@ import 'react-native';
 import React from 'react';
 import {Pressable, Text, TextInput} from 'react-native';
 import renderer, {act} from 'react-test-renderer';
-import {IdentityStep, makeGradientOptions} from './OnboardingScreen';
+import {IdentityStep, makeGradientOptions, selectionAfterShuffle} from './OnboardingScreen';
+import {GradientMaker} from '../../ui/GradientMaker';
 import {encodeGradient, isValidGradient, type GradientSpec} from '../../media/gradient';
 
 /** A stable identity for a spec, so "are these two the same gradient?" is a string compare. */
@@ -69,6 +70,29 @@ describe('makeGradientOptions — the identity grid', () => {
   });
 });
 
+describe('selectionAfterShuffle — what Shuffle is allowed to overwrite', () => {
+  it('re-points a grid-picked selection at the new grid', () => {
+    const previous = makeGradientOptions();
+    const next = makeGradientOptions();
+    expect(selectionAfterShuffle(previous[3]!, previous, next)).toBe(next[0]);
+  });
+
+  it('leaves a hand-rolled gradient alone', () => {
+    // Regression guard for the behaviour Customize makes possible: tapping Shuffle out of curiosity
+    // must not silently discard a gradient the member built themselves in the maker.
+    const previous = makeGradientOptions();
+    const mine: GradientSpec = {type: 'radial', angle: 90, stops: ['#123456', '#abcdef']};
+    expect(selectionAfterShuffle(mine, previous, makeGradientOptions())).toBe(mine);
+  });
+
+  it('keeps a hand-rolled gradient even when it happens to match a swatch', () => {
+    // Structurally identical but not the same object: it is still the member's own work.
+    const previous = makeGradientOptions();
+    const copy: GradientSpec = {...previous[2]!, stops: [...previous[2]!.stops]};
+    expect(selectionAfterShuffle(copy, previous, makeGradientOptions())).toBe(copy);
+  });
+});
+
 describe('IdentityStep', () => {
   function render(overrides: Partial<React.ComponentProps<typeof IdentityStep>> = {}) {
     const props = {
@@ -103,6 +127,34 @@ describe('IdentityStep', () => {
     const {tree, props} = render();
     act(() => { pressableLabelled(tree, '↻ Shuffle')!.props.onPress(); });
     expect(props.onShuffle).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides the full colour picker behind Customize, so the grid stays the fast path', () => {
+    const {tree} = render();
+    expect(tree.root.findAllByType(GradientMaker)).toHaveLength(0);
+    expect(pressableLabelled(tree, 'Done')).toBeUndefined();
+
+    act(() => { pressableLabelled(tree, 'Customize →')!.props.onPress(); });
+    // The SAME maker the profile screen and the channel editors use — one picker in the app, not an
+    // onboarding-shaped imitation of one.
+    expect(tree.root.findAllByType(GradientMaker)).toHaveLength(1);
+
+    act(() => { pressableLabelled(tree, 'Done')!.props.onPress(); });
+    expect(tree.root.findAllByType(GradientMaker)).toHaveLength(0);
+  });
+
+  it('seeds the maker with the current selection and feeds its edits back', () => {
+    const onPickGradient = jest.fn<void, [GradientSpec]>();
+    const gradient: GradientSpec = {type: 'linear', angle: 120, stops: ['#7cb2ff', '#b89aff']};
+    const {tree} = render({gradient, onPickGradient});
+    act(() => { pressableLabelled(tree, 'Customize →')!.props.onPress(); });
+
+    const maker = tree.root.findByType(GradientMaker);
+    expect(maker.props.value).toEqual(gradient); // opens on what you already picked, not a reset
+    const hand: GradientSpec = {type: 'radial', angle: 90, stops: ['#123456', '#abcdef']};
+    act(() => { maker.props.onChange(hand); });
+    // Custom edits travel the same path a swatch tap does, so there is one selection, not two.
+    expect(onPickGradient).toHaveBeenCalledWith(hand);
   });
 
   it('asks the parent for a suggestion on 🎲 Suggest a handle', () => {

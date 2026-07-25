@@ -42,7 +42,8 @@ import type {BootstrapProgress} from '../../tor/types';
 import type {ConnectionPhase} from '../../tor/ladder';
 import {GUIDED_AUTO_LADDER, PIN_LOCK_UI} from '../../config';
 import {GradientAvatar} from '../../ui/GradientAvatar';
-import {randomGradient, type GradientSpec} from '../../media/gradient';
+import {GradientMaker} from '../../ui/GradientMaker';
+import {randomGradientSet, type GradientSpec} from '../../media/gradient';
 import {randomHandle} from '../../profile/handleWords';
 import {colors, radius, weight} from '../../ui/theme';
 import {fonts} from '../../ui/typography';
@@ -79,15 +80,39 @@ const PRESET_GRADIENTS: GradientSpec[] = [
 const GRADIENT_OPTION_COUNT = 8;
 
 /**
- * A fresh set of identity gradients, drawn from the CSPRNG (randomGradient's default `rand`).
+ * A fresh set of identity gradients, drawn from the CSPRNG (randomGradientSet's default `rand`).
  * Generated per device rather than served from a frozen preset list, so two members are not handed
  * the same eight options — and, crucially, so the pre-selected default at index 0 is not the same
  * constant for everybody.
  *
+ * `randomGradientSet` (not eight independent `randomGradient` calls) because these are seen side by
+ * side: it spreads the eight across the hue wheel and across all five gradient families, so a
+ * Shuffle visibly changes the whole *character* of the grid rather than nudging eight pastels.
+ *
  * Exported for focused unit tests (OnboardingScreen.identity.test.tsx), like PinStep/DoneStep below.
  */
 export function makeGradientOptions(): GradientSpec[] {
-  return Array.from({length: GRADIENT_OPTION_COUNT}, () => randomGradient());
+  return randomGradientSet(GRADIENT_OPTION_COUNT);
+}
+
+/**
+ * Which gradient is selected after a ↻ Shuffle.
+ *
+ * Shuffle always re-rolls the grid, but it must only re-point the *selection* when that selection
+ * came from the grid being replaced. Before Customize existed the answer was unconditionally
+ * `next[0]`; now a member can hand-roll a gradient in the maker, and Shuffle — the control they are
+ * most likely to tap next out of curiosity — would silently throw that work away.
+ *
+ * Reference identity is the right test here: a swatch hands its own object to `onPickGradient`, so
+ * "is this one of the eight?" is exactly "did they pick it from the grid?". A hand-rolled gradient
+ * that happens to *look* like a swatch is still the member's own and survives.
+ */
+export function selectionAfterShuffle(
+  current: GradientSpec,
+  previousOptions: GradientSpec[],
+  nextOptions: GradientSpec[],
+): GradientSpec {
+  return previousOptions.includes(current) ? nextOptions[0]! : current;
 }
 
 /**
@@ -442,8 +467,8 @@ export function OnboardingScreen({
           onPickGradient={setGradient}
           onShuffle={() => {
             const opts = makeGradientOptions();
+            setGradient(selectionAfterShuffle(gradient, gradOptions, opts));
             setGradOptions(opts);
-            setGradient(opts[0]!);
           }}
           onHandle={setHandle}
           onSuggest={() => setHandle(randomHandle())}
@@ -1042,6 +1067,9 @@ export function IdentityStep({
   onContinue: () => void;
 }): React.JSX.Element {
   const canContinue = handle.trim().length > 0;
+  // Whether the full colour picker is expanded. Pure view state — the gradient itself stays lifted
+  // to the screen, so opening/closing the maker can never disturb the chosen identity.
+  const [customOpen, setCustomOpen] = useState(false);
   return (
     <KeyboardAvoidingView style={s.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       <ScrollView contentContainerStyle={s.scrollPad} keyboardShouldPersistTaps="handled">
@@ -1093,6 +1121,25 @@ export function IdentityStep({
             );
           })}
         </View>
+
+        {/* Beyond the eight: the same GradientMaker the profile screen uses, so there is ONE colour
+            picker in the app rather than an onboarding-shaped imitation of one. Collapsed by
+            default — the grid is the fast path, this is for the member who wants an exact colour. */}
+        {customOpen ? (
+          <View style={s.customCard}>
+            <View style={s.customHeader}>
+              <Text style={s.eyebrow}>MAKE YOUR OWN</Text>
+              <Press onPress={() => setCustomOpen(false)}>
+                <Text style={s.customDone}>Done</Text>
+              </Press>
+            </View>
+            <GradientMaker value={gradient} onChange={onPickGradient} previewSize={96} />
+          </View>
+        ) : (
+          <Press style={s.customizeRow} onPress={() => setCustomOpen(true)}>
+            <Text style={s.customize}>Customize →</Text>
+          </Press>
+        )}
       </ScrollView>
       <View style={s.footer}>
         <PrimaryButton label="Continue →" onPress={onContinue} disabled={!canContinue} />
@@ -1395,6 +1442,11 @@ const s = StyleSheet.create({
   swatchGrid: {flexDirection: 'row', flexWrap: 'wrap', marginTop: 13},
   swatchCell: {width: '25%', alignItems: 'center', justifyContent: 'center', paddingVertical: 8, height: 64},
   swatchRing: {position: 'absolute', width: 56, height: 56, borderRadius: 28, borderWidth: 2, borderColor: colors.accent},
+  customizeRow: {alignSelf: 'center', paddingVertical: 10, paddingHorizontal: 12, marginTop: 6},
+  customize: {color: colors.accent, fontSize: 13, fontWeight: weight.semibold},
+  customCard: {marginTop: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 14, padding: 14, gap: 14},
+  customHeader: {flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
+  customDone: {color: colors.accent, fontSize: 13, fontWeight: weight.semibold},
 
   // PIN step now renders PinKeypad (client/src/ui/PinKeypad.tsx) — its dots/keypad styles live
   // there so onboarding and the recurring lock screen stay pixel-identical from one definition.

@@ -109,8 +109,10 @@ export const GradientAvatar = React.memo(function GradientAvatar({
 
   const stops = useMemo(() => {
     const list = (spec.stops.length ? spec.stops : ['#3a4150', '#222834']).map(normalizeHex);
+    // Keyed by position, not colour: a spec may legitimately repeat a stop (a hand-rolled gradient,
+    // or a generated 3-stop whose mid hue rounds onto an end), and a colour key would collide.
     return list.map((color, i) => (
-      <Stop key={color} offset={offsetFor(i, list.length)} stopColor={color} />
+      <Stop key={i} offset={offsetFor(i, list.length)} stopColor={color} />
     ));
   }, [spec.stops]);
 

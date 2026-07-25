@@ -207,7 +207,114 @@ export function gradientFromSeed(seed: string): GradientSpec {
 const RANDOM_ANGLE_STEPS = 24;
 
 /**
- * A fresh, tasteful, free-colour gradient — the onboarding identity grid and the maker's shuffle.
+ * The visual *character* of a generated gradient.
+ *
+ * The generator used to draw every gradient from a single narrow band (saturation 60–86%, lightness
+ * 54–68%). Hue was genuinely random, but the character never varied, so eight draws read as one
+ * pastel palette — the shuffle was random and didn't look it. Families restore the missing axis:
+ * hue says *which* colour, the family says *what kind* of gradient.
+ */
+export type GradientFamily = 'vivid' | 'pastel' | 'deep' | 'mono' | 'contrast';
+
+/** Every family, in a fixed order. {@link randomGradientSet} guarantees a set covers all of them. */
+export const GRADIENT_FAMILIES: readonly GradientFamily[] = ['vivid', 'pastel', 'deep', 'mono', 'contrast'];
+
+/** An inclusive integer band, `[lo, hi]`. */
+type Band = readonly [number, number];
+
+interface FamilyRecipe {
+  /** Hue separation between the first and last stop, in degrees. */
+  delta: Band;
+  /** Saturation band, drawn per stop. */
+  sat: Band;
+  /** Lightness band for the first stop. */
+  lightA: Band;
+  /** Lightness band for the last stop — deliberately offset from `lightA` on the tonal families. */
+  lightB: Band;
+  /** Chance of a third, mid-hue stop. */
+  thirdStop: number;
+}
+
+/**
+ * The five recipes. Lightness floors are set against the app's near-black background (`theme.bg`
+ * is `#111111`): `deep` bottoms out at 30% so a dark identity still reads as a colour rather than
+ * dissolving into the page.
+ */
+const FAMILY_RECIPES: Record<GradientFamily, FamilyRecipe> = {
+  // Punchy and saturated — the loudest a gradient gets.
+  vivid: {delta: [30, 120], sat: [82, 96], lightA: [46, 58], lightB: [46, 58], thirdStop: 0.34},
+  // Soft and light, closest to what the old single-band generator produced.
+  pastel: {delta: [25, 105], sat: [48, 72], lightA: [66, 80], lightB: [66, 80], thirdStop: 0.34},
+  // Dark and rich; reads as depth rather than as colour-wash.
+  deep: {delta: [25, 110], sat: [58, 88], lightA: [30, 42], lightB: [30, 42], thirdStop: 0.3},
+  // Near-monochrome: one hue, carried by a light→dark tonal ramp instead of a hue sweep.
+  mono: {delta: [8, 22], sat: [35, 70], lightA: [40, 50], lightB: [62, 74], thirdStop: 0.4},
+  // Opposed hues AND opposed lightness — the most dramatic pairing on offer.
+  contrast: {delta: [120, 190], sat: [62, 92], lightA: [34, 44], lightB: [62, 74], thirdStop: 0.25},
+};
+
+/**
+ * An integer in `[lo, hi]` (inclusive), clamped so an injected `rand` returning exactly 1 lands on
+ * `hi` rather than overshooting. Every draw below goes through here or {@link pickIndex} — there is
+ * deliberately NO rejection sampling anywhere in this file, because callers legitimately inject a
+ * *constant* `rand` (see resolveDisplayIdentity.test.ts's `randomGradient(() => 0.3)`) and a
+ * redraw-until-it-looks-good loop would hang on one.
+ */
+function pick(rand: () => number, [lo, hi]: Band): number {
+  return lo + Math.min(hi - lo, Math.floor(rand() * (hi - lo + 1)));
+}
+
+/** An index in `[0, n)`, clamped the same way. */
+function pickIndex(rand: () => number, n: number): number {
+  return Math.min(n - 1, Math.floor(rand() * n));
+}
+
+/** Fisher–Yates, in place, drawing from the injected `rand`. */
+function shuffleInPlace<T>(items: T[], rand: () => number): void {
+  for (let i = items.length - 1; i > 0; i--) {
+    const j = pickIndex(rand, i + 1);
+    const swap = items[i]!;
+    items[i] = items[j]!;
+    items[j] = swap;
+  }
+}
+
+/**
+ * One gradient of a given hue and family. The building block both public generators share, so a
+ * shuffled swatch and a hand-rolled "surprise me" are the same kind of object.
+ */
+export function gradientInFamily(
+  hue: number,
+  family: GradientFamily,
+  rand: () => number = randomFloat,
+): GradientSpec {
+  const recipe = FAMILY_RECIPES[family];
+  const h0 = ((Math.round(hue) % 360) + 360) % 360;
+  const dir = rand() < 0.5 ? 1 : -1;
+  const delta = pick(rand, recipe.delta);
+  const h1 = (h0 + dir * delta + 360) % 360;
+  const stops = [
+    hslToHex(h0, pick(rand, recipe.sat), pick(rand, recipe.lightA)),
+    hslToHex(h1, pick(rand, recipe.sat), pick(rand, recipe.lightB)),
+  ];
+  if (rand() < recipe.thirdStop) {
+    // The mid stop sits at the mid hue AND the mid lightness, so a 3-stop ramp stays monotonic
+    // instead of bulging light-dark-light in the middle of the sweep.
+    const hm = (h0 + dir * delta * 0.5 + 360) % 360;
+    const lm = Math.round((pick(rand, recipe.lightA) + pick(rand, recipe.lightB)) / 2);
+    stops.splice(1, 0, hslToHex(hm, pick(rand, recipe.sat), lm));
+  }
+  return {
+    type: rand() < 0.7 ? 'linear' : 'radial',
+    // Snap to the 24 fine anchors (0,15,…,345) — see RANDOM_ANGLE_STEPS for why not the picker's 8.
+    angle: pickIndex(rand, RANDOM_ANGLE_STEPS) * (360 / RANDOM_ANGLE_STEPS),
+    stops,
+  };
+}
+
+/**
+ * A fresh, tasteful, free-colour gradient — the maker's 🎲 shuffle, new channels, and the enrol
+ * fallback. Random hue, random family.
  *
  * `rand` defaults to the CSPRNG (util/random `randomFloat`), NOT `Math.random`: Hermes seeds
  * `Math.random` weakly, and this draw decides an identity a member is asked to believe is theirs
@@ -215,23 +322,47 @@ const RANDOM_ANGLE_STEPS = 24;
  * own `rand`, exactly as before.
  */
 export function randomGradient(rand: () => number = randomFloat): GradientSpec {
-  const h0 = Math.floor(rand() * 360);
-  const dir = rand() < 0.5 ? 1 : -1;
-  const delta = 28 + Math.floor(rand() * 104); // 28–132°
-  const h1 = (h0 + dir * delta + 360) % 360;
-  const sat = (): number => 60 + Math.floor(rand() * 26); // 60–86%
-  const lig = (): number => 54 + Math.floor(rand() * 14); // 54–68%
-  const stops = [hslToHex(h0, sat(), lig()), hslToHex(h1, sat(), lig())];
-  if (rand() < 0.34) {
-    const hm = (h0 + dir * delta * 0.5 + 360) % 360;
-    stops.splice(1, 0, hslToHex(hm, sat(), lig()));
+  const family = GRADIENT_FAMILIES[pickIndex(rand, GRADIENT_FAMILIES.length)]!;
+  return gradientInFamily(pickIndex(rand, 360), family, rand);
+}
+
+/**
+ * `count` gradients meant to be seen *side by side* — the onboarding identity grid.
+ *
+ * Drawing each one independently is the honest thing to do and the wrong thing to look at: eight
+ * independent hues collide often enough that a given shuffle lands three blues and no warm colour,
+ * which reads as "it isn't really shuffling". So the set is stratified on both axes that carry the
+ * variety:
+ *
+ *  - **Hue** — the wheel is rotated by a random offset, then divided into `count` equal sectors, one
+ *    per swatch, each jittered within its sector. Every set spans the spectrum; no two swatches can
+ *    land on the same hue (the jitter is capped below half a sector, so sectors never touch).
+ *  - **Family** — a bag seeded with every family, padded at random to `count`. Every set shows every
+ *    character.
+ *
+ * Both are then shuffled into the grid so the result never reads as a tidy rainbow ramp. The draw
+ * stays fully CSPRNG-backed; stratification removes clumping, not randomness.
+ */
+export function randomGradientSet(count: number, rand: () => number = randomFloat): GradientSpec[] {
+  if (count <= 0) return [];
+  const sector = 360 / count;
+  const rotation = rand() * 360;
+  // Strictly less than half a sector, so sector i and i+1 can never produce the same hue.
+  const jitter = Math.min(18, sector / 2.5);
+  const hues = Array.from(
+    {length: count},
+    (_, i) => rotation + i * sector + (rand() - 0.5) * 2 * jitter,
+  );
+  shuffleInPlace(hues, rand);
+
+  const families: GradientFamily[] = [];
+  while (families.length + GRADIENT_FAMILIES.length <= count) families.push(...GRADIENT_FAMILIES);
+  while (families.length < count) {
+    families.push(GRADIENT_FAMILIES[pickIndex(rand, GRADIENT_FAMILIES.length)]!);
   }
-  return {
-    type: rand() < 0.7 ? 'linear' : 'radial',
-    // Snap to the 24 fine anchors (0,15,…,345) — see RANDOM_ANGLE_STEPS for why not the picker's 8.
-    angle: Math.min(RANDOM_ANGLE_STEPS - 1, Math.floor(rand() * RANDOM_ANGLE_STEPS)) * (360 / RANDOM_ANGLE_STEPS),
-    stops,
-  };
+  shuffleInPlace(families, rand);
+
+  return hues.map((hue, i) => gradientInFamily(hue, families[i]!, rand));
 }
 
 // ── Sampling → grid (the RN render path) ────────────────────────────────────────
