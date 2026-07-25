@@ -117,11 +117,21 @@ cd .. && npm run ios
 Open `stiq.xcworkspace` (not `.xcodeproj`) if you build from the IDE. See
 [`client/ios/README.md`](client/ios/README.md) for detail.
 
-> **The iOS project is not configured for distribution.** `PRODUCT_BUNDLE_IDENTIFIER` is still the
-> React Native scaffold default (`org.reactjs.native.example.…`). Set a real reverse-DNS
-> identifier before signing or submitting. The iOS app compiles in Release and runs on the
-> simulator; the bundled-Tor seam is device-gated. Four of its five native modules
-> (`StiqKeystore`, `StiqPow`, `StiqSocket`, `StiqWorkManager`, `StiqTor`) are fully functional.
+Bundle identifiers are `com.stiq.client` for the app and `com.stiq.client.tests` for the unit-test
+bundle, matching the Android `applicationId`.
+
+> **Signing is not configured, and CI cannot tell you that.** The project sets no
+> `DEVELOPMENT_TEAM` and no `CODE_SIGN_STYLE`, and its only signing setting is a *development*
+> identity (`CODE_SIGN_IDENTITY[sdk=iphoneos*] = "iPhone Developer"`). Before a device build,
+> archive, or submission, set your team and a distribution identity — in Xcode's
+> *Signing & Capabilities*, or by adding the settings to the project. The CI iOS job builds with
+> `CODE_SIGNING_ALLOWED=NO`, so a green pipeline proves the app *compiles and links*, never that it
+> can be signed.
+
+The iOS app compiles in Release and runs on the simulator; the bundled-Tor seam is device-gated.
+Four of its five native modules (`StiqKeystore`, `StiqPow`, `StiqSocket`, `StiqWorkManager`,
+`StiqTor`) are fully functional. `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION` are maintained
+independently of the Android `versionName` / `versionCode` and currently lag them.
 
 CI builds iOS on every push and asserts two things the project drifted on for months: that tor
 0.4.9.x is actually linked, and that exactly one `SSL_CTX_new` symbol is present (more than one

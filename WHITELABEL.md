@@ -39,17 +39,18 @@ Everything a rebrand needs is in these files. Nothing else needs to be touched.
 | `client/android/app/build.gradle` | `namespace` and `applicationId` (both `com.stiq.client`) |
 | `client/android/app/src/main/res/values/strings.xml` | `app_name` |
 | `client/ios/stiq/Info.plist` | `CFBundleDisplayName` |
-| `client/ios/stiq.xcodeproj/project.pbxproj` | `PRODUCT_BUNDLE_IDENTIFIER` — see the warning below |
+| `client/ios/stiq.xcodeproj/project.pbxproj` | `PRODUCT_BUNDLE_IDENTIFIER` — **four** occurrences: `com.stiq.client` in the app's Debug and Release, `com.stiq.client.tests` in the test bundle's |
 
 Changing `applicationId` makes your build a *different app* to Android: it installs alongside
 STIQ rather than upgrading it, and it cannot read an existing STIQ install's data. That is
 usually what you want for a fork. If you are shipping an upgrade to an existing community, keep
-the original `applicationId`.
+the original `applicationId`. The same is true of the iOS bundle identifier.
 
-> **iOS bundle identifier is currently the React Native scaffold default:**
-> `org.reactjs.native.example.$(PRODUCT_NAME:rfc1034identifier)`. You must set a real
-> reverse-DNS identifier before you can sign, distribute, or submit an iOS build. The Android
-> side is properly configured; the iOS project has only ever been exercised on the simulator.
+> **iOS signing is yours to configure.** The identifiers are set, but the project carries no
+> `DEVELOPMENT_TEAM` and no `CODE_SIGN_STYLE` — it cannot be signed, distributed, or submitted
+> until you add yours (Xcode → *Signing & Capabilities*). CI builds iOS with signing disabled, so
+> it will stay green whether or not your signing is right. The iOS app has only ever been
+> exercised on the simulator.
 
 ### Appearance
 

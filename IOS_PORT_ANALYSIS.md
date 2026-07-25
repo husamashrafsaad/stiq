@@ -92,7 +92,8 @@ default path.** The app doesn't crash. It quietly does the wrong thing.
 
 Plus stale-drift artifacts: `Podfile.lock` predates four shipping deps (notifee, camera-kit,
 image-picker, svg — none appear in it); `IPHONEOS_DEPLOYMENT_TARGET` is still the RN template's
-15.1; `stiqTests` still carries `org.reactjs.native.example.*`; `Info.plist` still declares the
+15.1; `stiqTests` carried `org.reactjs.native.example.*` (fixed 2026-07-25 → `com.stiq.client.tests`);
+`Info.plist` still declares the
 `stiq://cred-resp` deep link that Android **removed as dead, BROWSABLE attack surface**
 (`AndroidManifest.xml:65-67`); and `docs/HANDOFF.md` undercounts the Android surface by 9 modules.
 
