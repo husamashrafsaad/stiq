@@ -56,6 +56,10 @@ export const darkColors = {
   warningBg: '#2a2010',
   danger: '#d4504e',
   dangerBg: '#3a1f1f',
+  // Faintest danger wash — for AMBIENT trouble (a stalled connection strip), where dangerBg's solid
+  // #3a1f1f reads as an alert the user must act on. Sits ~one step off bg #111111, so the surface is
+  // legible as "something's wrong" without colouring the whole screen.
+  dangerSoft: 'rgba(212,80,78,0.12)',
 
   // Post label accents (NIP-32 label types) — soft, low-chroma tints (matches the design spec).
   // Backgrounds are the accent at ~15% alpha (color-mix-with-transparent equivalent for RN).
