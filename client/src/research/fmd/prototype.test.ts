@@ -64,7 +64,6 @@ function flaggedEvent(kind: number, pk: Uint8Array[], rnd: () => bigint, id: str
 describe('FMD prototype — flag tag build / read round-trip', () => {
   it('fmdFlagTag → readFmdFlag → testFlag detects the addressed recipient', () => {
     const kp = generateFmdKeypair(8);
-    const dk = extractDetectionKey(kp, kp.gamma);
     const ev = {tags: [fmdFlagTag(kp.pk)]} as unknown as Event;
     expect(ev.tags[0]![0]).toBe(TAG_FMD);
     const fl = readFmdFlag(ev, kp.gamma);

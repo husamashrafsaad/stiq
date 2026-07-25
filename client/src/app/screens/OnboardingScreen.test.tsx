@@ -17,7 +17,9 @@ jest.mock('../../onboarding/join', () => ({
   parseJoinCode: (...args: unknown[]) => mockParseJoinCode(...args),
 }));
 
-// eslint-disable-next-line import/first
+// Imported after the jest.mock calls above on purpose: the mock must be registered before
+// this module graph is pulled in. No eslint-disable here -- `import/first` comes from
+// eslint-plugin-import, which this config does not load, so disabling it is itself an error.
 import {OnboardingScreen} from './OnboardingScreen';
 
 const ONION_A = `ws://${'a'.repeat(56)}.onion`;
