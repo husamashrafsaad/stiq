@@ -90,6 +90,13 @@ export interface AppShellProps {
     inviteCode: string,
     hooks?: import('../onboarding/exchange').CircuitHooks,
   ) => Promise<import('../onboarding/exchange').ExchangeResult>;
+  /**
+   * Warm the just-joined community's real event store before the member ever reaches it — the
+   * connecting step's "Getting your community ready" rung. App owns the returned prefetch handle
+   * (it must hand the pre-minted account slot to enrollment and close the handle first); see
+   * onboarding/prefetchCommunity.ts and the `onEnroll` wiring in App.tsx.
+   */
+  onPrefetchCommunity?: (session: Session) => Promise<unknown>;
   onEnroll?: (
     session: Session,
     pin: string,
@@ -439,6 +446,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
             onRetryTor={props.onRetryTor}
             onEnroll={props.onEnroll}
             onAutoExchange={props.onAutoExchange}
+            onPrefetchCommunity={props.onPrefetchCommunity}
             incomingJoinCode={props.incomingJoinCode}
             onJoinCodeConsumed={props.onJoinCodeConsumed}
             onGetConnectionPrefs={props.onGetConnectionPrefs}
@@ -685,6 +693,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onRetryTor={props.onRetryTor}
           onEnroll={props.onEnroll}
           onAutoExchange={props.onAutoExchange}
+          onPrefetchCommunity={props.onPrefetchCommunity}
           incomingJoinCode={props.incomingJoinCode}
           onJoinCodeConsumed={props.onJoinCodeConsumed}
           onGetConnectionPrefs={props.onGetConnectionPrefs}
