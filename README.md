@@ -81,7 +81,7 @@ go build ./... && go vet ./... && go test ./...
 ## Status
 
 The original 21-step plan is complete and most of the product was built after it (PLAN.md §5).
-Android ships to real communities at `versionName 1.4` / `versionCode 5`.
+Android ships to real communities.
 
 **iOS is not shippable yet.** It compiles in Release and runs on the simulator, and four of its
 five native modules (`StiqKeystore`, `StiqPow`, `StiqSocket`, `StiqWorkManager`, `StiqTor`) are

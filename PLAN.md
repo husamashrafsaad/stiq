@@ -1,9 +1,10 @@
 # PLAN.md — Encrypted, Anonymous, Append-Only Community Platform
 
-> **Status (2026-07-25): shipping.** The Android client is in the field (`versionName 1.4`,
-> `versionCode 5`); the relay, organizer dashboard, and one-command installer run live
-> communities. The original 21-step build plan (§6) is complete, and most of the product was
-> built *after* it — see §5.
+> **Status (2026-07-25): shipping.** The Android client is in the field; the relay, organizer
+> dashboard, and one-command installer run live communities. The original 21-step build plan (§6)
+> is complete, and most of the product was built *after* it — see §5. The shipping version is
+> whatever `client/android/app/build.gradle` says; it is not repeated here, because a number
+> copied into prose goes stale on the next release.
 >
 > **What this document is:** the specification and the standing mandates. It is the contract the
 > code is held to, not a task list. For how to build each component see
