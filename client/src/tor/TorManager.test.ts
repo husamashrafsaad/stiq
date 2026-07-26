@@ -578,3 +578,94 @@ describe('TorManager', () => {
     });
   });
 });
+
+describe('TorManager connect-clock instrumentation', () => {
+  /** Deterministic clock: hands back the scripted timestamps in call order, then holds the last. */
+  const scriptedClock = (times: number[]) => {
+    let i = 0;
+    return (): number => times[Math.min(i++, times.length - 1)] ?? 0;
+  };
+
+  it('attributes a slow connect to the phase that actually cost the time', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'starting'},
+      {kind: 'bootstrapping', percent: 5}, // reached a directory
+      {kind: 'bootstrapping', percent: 15}, // began fetching the consensus
+      {kind: 'bootstrapping', percent: 45}, // consensus done, on to descriptors
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    // now() is called at: timeline start, each of the 3 bootstrapping samples, then finish.
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 60_000,
+      now: scriptedClock([0, 1_000, 2_000, 32_000, 33_000]),
+    });
+
+    expect(await manager.connect()).toBe('connected');
+
+    const timing = manager.getLastTiming();
+    expect(timing).not.toBeNull();
+    expect(timing?.totalMs()).toBe(33_000);
+    // The 30s gap between the 15% and 45% lines is consensus-fetch time, and must be charged
+    // there — NOT to `descriptors`, the phase the 45% line announces it has just reached.
+    expect(timing?.slowest()?.id).toBe('consensus');
+    expect(timing?.slowest()?.ms).toBe(30_000);
+    expect(timing?.format()).toContain('consensus 30.0s ←');
+  });
+
+  it('records a breakdown for a FAILED attempt too, so timeouts are diagnosable', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'starting'},
+      {kind: 'bootstrapping', percent: 10},
+      {kind: 'error', message: 'bridge unreachable'},
+    ]);
+    const manager = new TorManager(backend, {
+      now: scriptedClock([0, 4_000, 9_000]),
+    });
+
+    expect(await manager.connect()).toBe('offline');
+
+    const timing = manager.getLastTiming();
+    // Stalled at 10% (dir-conn) — the launch cost is what we spent before the first percent.
+    expect(timing?.slowest()?.id).toBe('dir-conn');
+    expect(timing?.totalMs()).toBe(9_000);
+  });
+
+  it('reports the outcome to the onTiming observer', async () => {
+    const seen: Array<[string, string]> = [];
+    const backend = new ScriptedTorBackend([
+      {kind: 'starting'},
+      {kind: 'bootstrapping', percent: 50},
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {
+      now: scriptedClock([0, 1_000, 2_000]),
+      onTiming: (timeline, outcome) => {
+        seen.push([outcome, timeline.slowest()?.id ?? 'none']);
+      },
+    });
+
+    await manager.connect();
+
+    expect(seen).toEqual([['connected', 'launch']]);
+  });
+
+  it('never lets a throwing onTiming observer break the connect', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'starting'},
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {
+      onTiming: () => {
+        throw new Error('diagnostics blew up');
+      },
+    });
+
+    expect(await manager.connect()).toBe('connected');
+    expect(manager.getSocksProxy()).toEqual({host: '127.0.0.1', port: 9050});
+  });
+
+  it('has no timing before the first attempt finishes', () => {
+    const manager = new TorManager(new ScriptedTorBackend([]));
+    expect(manager.getLastTiming()).toBeNull();
+  });
+});

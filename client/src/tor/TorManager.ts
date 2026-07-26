@@ -10,6 +10,7 @@
 import {ALLOW_CLEARNET_FALLBACK} from '../config';
 import type {ConnectionState} from '../connection';
 import type {TorBackend} from './backend';
+import {createBootstrapTimeline, type BootstrapTimeline} from './bootstrapTiming';
 import {buildStartConfig} from './bridges';
 import {TOR_MIN_SUPPORTED_VERSION, torVersionAtLeast} from './torVersion';
 import type {BootstrapProgress, SocksProxy, TorBackendEvent, TorStartConfig, TransportType} from './types';
@@ -43,6 +44,13 @@ export interface TorManagerOptions {
    *  via the `{...this.options}` spread in connect(). Absent/false → the active-session liveness
    *  block, byte-identical. See TorStartConfig.dormancy. */
   dormancy?: boolean;
+  /** Injectable clock for the connect-timing instrumentation ONLY (see ./bootstrapTiming). Defaults
+   *  to Date.now. Tests pass a deterministic counter so a recorded breakdown is assertable without
+   *  fake timers. Nothing in the state machine reads this — it never affects connect behaviour. */
+  now?: () => number;
+  /** Called once per finished connect attempt with its per-phase wall-clock attribution. Purely an
+   *  observer seam for diagnostics/telemetry; throwing from it cannot break a connect. */
+  onTiming?: (timeline: BootstrapTimeline, outcome: 'connected' | 'offline') => void;
 }
 
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 60_000;
@@ -91,6 +99,10 @@ export class TorManager {
   // not bootstrapping. Surfaced so the onboarding connect screen reflects the REAL Tor progress.
   private bootstrap: BootstrapProgress | null = null;
   private readonly progressListeners = new Set<(p: BootstrapProgress) => void>();
+  // Per-phase wall-clock attribution for the LAST FINISHED connect attempt (see ./bootstrapTiming).
+  // Retained after the attempt settles so a diagnostics surface — or a field log — can read the
+  // breakdown that explains a slow connect instead of guessing. Null until one attempt finishes.
+  private lastTiming: BootstrapTimeline | null = null;
   private unsubscribeBackend?: () => void;
   private timeoutHandle?: ReturnType<typeof setTimeout>;
   // Monotonic attempt id, bumped whenever an attempt is superseded (a new connect, or a
@@ -188,6 +200,15 @@ export class TorManager {
     return () => this.listeners.delete(listener);
   }
 
+  /**
+   * Per-phase wall-clock attribution for the last FINISHED connect attempt, or null before one has
+   * finished. Read-only diagnostics: `getLastTiming()?.format()` yields the one-line breakdown, and
+   * `.slowest()` names the phase that actually cost the connect its time.
+   */
+  getLastTiming(): BootstrapTimeline | null {
+    return this.lastTiming;
+  }
+
   /** Latest live bootstrap progress, or null when Tor isn't actively bootstrapping. */
   getBootstrap(): BootstrapProgress | null {
     return this.bootstrap;
@@ -239,6 +260,11 @@ export class TorManager {
     // removing the previous listener — leaked subscriptions from dead attempts kept mutating
     // state, which both corrupted the reconnect logic and showed a false "connected".)
     const gen = this.supersede('disconnected');
+    // Start the connect clock HERE — before the teardown barrier and before the native start — so
+    // the `launch` phase honestly carries that dead time (FIRST_PROGRESS_GRACE_MS documents it as
+    // up to ~12s) instead of it vanishing into an unmeasured gap ahead of the first percent line.
+    const now = this.options.now ?? Date.now;
+    const timeline = createBootstrapTimeline(now());
     if (hadInFlightAttempt) {
       await this.stopBackendIfRunning();
     }
@@ -275,6 +301,17 @@ export class TorManager {
         }
         this.clearTimeout();
         this.releaseInFlight = undefined;
+        // Freeze and publish the connect-clock attribution before resolving, so a caller awaiting
+        // connect() can read getLastTiming() the moment it returns.
+        timeline.finish(now());
+        this.lastTiming = timeline;
+        const outcome = final === 'connected' ? 'connected' : 'offline';
+        console.info(`[tor] connect ${outcome}: ${timeline.format()}`);
+        try {
+          this.options.onTiming?.(timeline, outcome);
+        } catch {
+          // A diagnostics observer must never be able to break a connect.
+        }
         resolve(final);
         // The subscription is intentionally kept alive after a successful connect so the
         // manager keeps hearing about a later drop; it is removed by the next supersede().
@@ -323,6 +360,9 @@ export class TorManager {
           return;
         }
         if (event.kind === 'bootstrapping') {
+          // Attribute the gap since the previous line to the phase we were IN (see
+          // ./bootstrapTiming). Purely observational — it reads no state and changes none.
+          timeline.sample(event.percent, now(), event.summary);
           this.setBootstrap({percent: event.percent, summary: event.summary});
           if (event.percent > lastPercent) {
             lastPercent = event.percent;
