@@ -96,9 +96,28 @@ export interface PhaseTiming {
   lastSummary?: string;
 }
 
+/** A named instant within an attempt, measured from the moment the timeline started. */
+export interface TimelineMark {
+  name: string;
+  atMs: number;
+}
+
 export interface BootstrapTimeline {
   /** Record a `bootstrapping` event. No-op once {@link finish} has been called. */
   sample(percent: number, nowMs: number, summary?: string): void;
+  /**
+   * Record a named instant that tor's percent stream cannot express.
+   *
+   * The `launch` phase is otherwise opaque: it lumps together the native teardown barrier, the
+   * always-on PT warm-up, and the TorService bind, so a bare "launch 14.0s" says nothing about
+   * WHICH of them to go fix. Marks split it without inventing fake bootstrap phases.
+   *
+   * First write wins for a given name, so a retry inside one attempt cannot overwrite the original
+   * instant. No-op once {@link finish} has been called.
+   */
+  mark(name: string, nowMs: number): void;
+  /** Named instants in the order they were recorded. */
+  marks(): TimelineMark[];
   /** Freeze the timeline, charging the trailing gap to the current phase. Idempotent. */
   finish(nowMs: number): void;
   /** Phases that consumed time, in bootstrap order. Zero-cost phases are omitted. */
@@ -123,6 +142,7 @@ function formatSeconds(ms: number): string {
 export function createBootstrapTimeline(startMs: number): BootstrapTimeline {
   const accum = new Map<BootstrapPhaseId, number>();
   const summaries = new Map<BootstrapPhaseId, string>();
+  const marked = new Map<string, number>(); // name → ms since startMs; insertion-ordered
   let cursor = 0; // index into BOOTSTRAP_PHASES; only ever moves forward
   let lastTsMs = startMs;
   let done = false;
@@ -152,6 +172,17 @@ export function createBootstrapTimeline(startMs: number): BootstrapTimeline {
       if (next > cursor) {
         cursor = next;
       }
+    },
+
+    mark(name, nowMs) {
+      if (done || marked.has(name)) {
+        return; // first write wins; a settled attempt takes no more marks
+      }
+      marked.set(name, Math.max(0, nowMs - startMs));
+    },
+
+    marks() {
+      return [...marked].map(([name, atMs]) => ({name, atMs}));
     },
 
     finish(nowMs) {
@@ -202,10 +233,18 @@ export function createBootstrapTimeline(startMs: number): BootstrapTimeline {
       const parts = this.breakdown();
       const worst = this.slowest();
       const body = parts.map(p => {
-        const mark = worst && p.id === worst.id && parts.length > 1 ? ' ←' : '';
-        return `${p.id} ${formatSeconds(p.ms)}${mark}`;
+        const flag = worst && p.id === worst.id && parts.length > 1 ? ' ←' : '';
+        return `${p.id} ${formatSeconds(p.ms)}${flag}`;
       });
-      return [`${formatSeconds(this.totalMs())} total`, ...body].join(' · ');
+      const line = [`${formatSeconds(this.totalMs())} total`, ...body].join(' · ');
+      const instants = this.marks();
+      if (instants.length === 0) {
+        return line;
+      }
+      // Marks ride as a suffix so the phase breakdown stays scannable on its own.
+      return `${line} | ${instants
+        .map(m => `${m.name} @${formatSeconds(m.atMs)}`)
+        .join(', ')}`;
     },
   };
 }

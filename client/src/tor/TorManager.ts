@@ -362,7 +362,13 @@ export class TorManager {
         if (event.kind === 'bootstrapping') {
           // Attribute the gap since the previous line to the phase we were IN (see
           // ./bootstrapTiming). Purely observational — it reads no state and changes none.
-          timeline.sample(event.percent, now(), event.summary);
+          // One clock read shared by both calls: two reads would double-consume an injected clock
+          // and desynchronise the recorded instants from the recorded phase durations.
+          const at = now();
+          // First write wins inside mark(), so this records only the FIRST percent line — the
+          // boundary that separates "we were waiting on the daemon" from "tor is working".
+          timeline.mark('first-progress', at);
+          timeline.sample(event.percent, at, event.summary);
           this.setBootstrap({percent: event.percent, summary: event.summary});
           if (event.percent > lastPercent) {
             lastPercent = event.percent;
@@ -401,7 +407,21 @@ export class TorManager {
       // start call: if start() throws we still want the teardown to run, since a partially started
       // daemon is exactly the case that needs stopping.
       this.backendMaybeRunning = true;
-      this.backend.start(config).catch(() => {
+      // Split the otherwise-opaque `launch` phase. `native-start` is the JS→native handoff;
+      // `native-ready` is when startTor() resolves, i.e. AFTER the native teardown barrier (up to
+      // 12s), the always-on PT warm-up (~1.5s settle, run even in 'direct' mode) and the
+      // TorService bind. Without these two instants a slow launch is unattributable — you cannot
+      // tell a wedged prior daemon from a slow PT from tor simply being quiet.
+      timeline.mark('native-start', now());
+      // ONE start call, two observers attached to the same promise. Calling start() twice would
+      // launch two daemons.
+      const started = this.backend.start(config);
+      // Mark on either outcome, so a FAILED launch is as attributable as a successful one. Passing
+      // the handler as both arguments keeps this branch from surfacing an unhandled rejection; the
+      // real failure handling stays in the .catch() below.
+      const markNativeReady = (): void => timeline.mark('native-ready', now());
+      started.then(markNativeReady, markNativeReady);
+      started.catch(() => {
         if (!isCurrent()) {
           return;
         }

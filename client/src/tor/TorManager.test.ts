@@ -580,7 +580,19 @@ describe('TorManager', () => {
 });
 
 describe('TorManager connect-clock instrumentation', () => {
-  /** Deterministic clock: hands back the scripted timestamps in call order, then holds the last. */
+  /**
+   * Deterministic clock: hands back the scripted timestamps in call order, then holds the last.
+   *
+   * ScriptedTorBackend.start() emits its whole script SYNCHRONOUSLY, so connect() reads the clock
+   * in a fixed order:
+   *   1. timeline start
+   *   2. the `native-start` mark
+   *   3. one read per `bootstrapping` event
+   *   4. one read at settle (finish)
+   * (`native-ready` reads once more on the microtask after start() resolves, but that lands after
+   * finish() so it changes nothing.) Adding a clock read in connect() will shift these scripts —
+   * that is intentional, so a timing change cannot pass unnoticed.
+   */
   const scriptedClock = (times: number[]) => {
     let i = 0;
     return (): number => times[Math.min(i++, times.length - 1)] ?? 0;
@@ -594,10 +606,10 @@ describe('TorManager connect-clock instrumentation', () => {
       {kind: 'bootstrapping', percent: 45}, // consensus done, on to descriptors
       {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
     ]);
-    // now() is called at: timeline start, each of the 3 bootstrapping samples, then finish.
     const manager = new TorManager(backend, {
       bootstrapTimeoutMs: 60_000,
-      now: scriptedClock([0, 1_000, 2_000, 32_000, 33_000]),
+      //          start  native-start  5%     15%     45%      finish
+      now: scriptedClock([0, 100, 1_000, 2_000, 32_000, 33_000]),
     });
 
     expect(await manager.connect()).toBe('connected');
@@ -610,6 +622,13 @@ describe('TorManager connect-clock instrumentation', () => {
     expect(timing?.slowest()?.id).toBe('consensus');
     expect(timing?.slowest()?.ms).toBe(30_000);
     expect(timing?.format()).toContain('consensus 30.0s ←');
+    // The launch instants are recorded so a slow launch is separable from a slow tor.
+    expect(timing?.marks()).toEqual(
+      expect.arrayContaining([
+        {name: 'native-start', atMs: 100},
+        {name: 'first-progress', atMs: 1_000},
+      ]),
+    );
   });
 
   it('records a breakdown for a FAILED attempt too, so timeouts are diagnosable', async () => {
@@ -619,7 +638,8 @@ describe('TorManager connect-clock instrumentation', () => {
       {kind: 'error', message: 'bridge unreachable'},
     ]);
     const manager = new TorManager(backend, {
-      now: scriptedClock([0, 4_000, 9_000]),
+      //          start  native-start  10%     finish
+      now: scriptedClock([0, 100, 4_000, 9_000]),
     });
 
     expect(await manager.connect()).toBe('offline');
@@ -638,7 +658,8 @@ describe('TorManager connect-clock instrumentation', () => {
       {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
     ]);
     const manager = new TorManager(backend, {
-      now: scriptedClock([0, 1_000, 2_000]),
+      //          start  native-start  50%     finish
+      now: scriptedClock([0, 100, 3_000, 4_000]),
       onTiming: (timeline, outcome) => {
         seen.push([outcome, timeline.slowest()?.id ?? 'none']);
       },

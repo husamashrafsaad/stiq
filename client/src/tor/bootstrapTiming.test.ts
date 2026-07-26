@@ -158,3 +158,53 @@ describe('createBootstrapTimeline', () => {
     expect(t.totalMs()).toBe(0);
   });
 });
+
+describe('timeline marks', () => {
+  it('records named instants relative to the start of the attempt', () => {
+    const t = createBootstrapTimeline(1_000);
+    t.mark('native-start', 1_200);
+    t.mark('native-ready', 13_600);
+    expect(t.marks()).toEqual([
+      {name: 'native-start', atMs: 200},
+      {name: 'native-ready', atMs: 12_600},
+    ]);
+  });
+
+  it('decomposes an opaque launch phase into barrier vs daemon time', () => {
+    // The exact case that makes a bare "launch 14.0s" useless: is it the teardown barrier,
+    // the unused-PT warm-up, or tor itself being slow to say anything?
+    const t = createBootstrapTimeline(0);
+    t.mark('native-start', 200); // JS handed off almost immediately
+    t.mark('native-ready', 12_600); // ~12.4s inside the native barrier + PT settle
+    t.sample(5, 14_000); // tor's first percent only now
+    t.finish(14_000);
+
+    expect(t.slowest()?.id).toBe('launch');
+    const line = t.format();
+    expect(line).toContain('launch 14.0s');
+    expect(line).toContain('native-start @0.2s');
+    expect(line).toContain('native-ready @12.6s');
+  });
+
+  it('keeps the FIRST occurrence when a mark name repeats', () => {
+    const t = createBootstrapTimeline(0);
+    t.mark('native-start', 500);
+    t.mark('native-start', 9_000);
+    expect(t.marks()).toEqual([{name: 'native-start', atMs: 500}]);
+  });
+
+  it('ignores marks after finish() and never records a negative instant', () => {
+    const t = createBootstrapTimeline(1_000);
+    t.mark('early', 0); // clock behind the start
+    t.finish(2_000);
+    t.mark('late', 5_000);
+    expect(t.marks()).toEqual([{name: 'early', atMs: 0}]);
+  });
+
+  it('adds no suffix to format() when nothing was marked', () => {
+    const t = createBootstrapTimeline(0);
+    t.sample(50, 1_000);
+    t.finish(1_000);
+    expect(t.format()).not.toContain('@');
+  });
+});
