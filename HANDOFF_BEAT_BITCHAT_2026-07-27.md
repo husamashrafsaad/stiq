@@ -90,6 +90,64 @@ break a connect.
 **417 crates**, `arti-client 0.28.0`, `tor-hsclient 0.28.0`, **`tor-keymgr 0.28.0`**,
 `rustls 0.23.42`, `tokio 1.53.1`. `Cargo.lock` **committed**; `client/arti-ffi/target/` gitignored.
 
+## ⚠️ Arti reality check — the scaffold is a STUB, not a port job
+
+Read `client/arti-ffi/src/lib.rs` before estimating anything. Every substantive step in
+`start_async` is a `TODO(arti-api)` comment. **No `TorClient` is ever constructed** (the field is
+commented out of `Handle`), the onion-auth key is *validated but never installed*, and no SOCKS
+listener is ever bound. Despite that, the function used to end with:
+
+```rust
+emit("connected", 100, "Connected", socks_port as i32, "");
+```
+
+**It reported `connected` without starting Tor.** That is not a harmless stub: `connected` is what
+TorManager turns into ConnectionState `'connected'` + a live `SocksProxy`, which
+`requireTorTransport()` then hands to the whole app. Flipping `USE_ARTI_BACKEND` against it would
+have made STIQ believe it had a circuit while pointing every socket at a dead port — silently
+violating the app's one safety invariant. **Now fixed: `arti_start` fails closed with
+`ERR_BOOTSTRAP`.** Do not delete that block without implementing steps 3–5 *and* the tests.
+
+What is genuinely missing, hardest first:
+
+1. **A SOCKS5 server.** `arti-client` does **not** ship one — it exposes `TorClient::connect()`
+   only. The `arti` binary's proxy is not a stable library API. This must be written: SOCKS5
+   handshake + CONNECT + address types, bridged to `TorClient::connect()`. Tractable (we are the
+   only client of it) but it is real code, and **everything else is blocked behind it** because
+   the entire app reaches Tor through a local SOCKS port.
+2. **Pluggable transports.** `pt.rs` still returns not-supported for obfs4/webtunnel/snowflake.
+   Arti's PT manager **execs an external binary**, but IPtProxy is a gomobile **JNI library, not an
+   executable**, and Android blocks exec from app-data (API 29+). A PT would have to ship as
+   `lib*.so` in jniLibs so it lands in the executable `nativeLibraryDir`. Until this is solved,
+   **Arti = direct rung only**, i.e. no censorship circumvention — the thing STIQ beats bitchat on.
+3. **Onion client auth install.** `validate_entry()` only checks the key's shape; nothing registers
+   it with KeyMgr. The `keymgr` + `experimental-api` features are now enabled, so the API is
+   reachable.
+4. **Bootstrap event bridging** — `create_bootstrapped()` / `bootstrap_events()` → `emit(...)`.
+5. **No global NEWNYM.** Arti has no C-tor-style NEWNYM; the analogue is per-stream isolation plus
+   retiring circuits. `arti_new_identity()` is empty. (`lib.rs` admits App.tsx's `newCircuit` was
+   "NOT rewired for Arti in this spike" — **that part is now done**, see the seam fix above.)
+6. **No HTTP CONNECT port.** Arti exposes SOCKS only; `arti_http_port()` returns -1, so the
+   full-page WebView path has no proxy.
+
+### Toolchain — mostly fixed, one gap left
+
+- ✅ rustup repaired via `rustup-init.exe -y --no-modify-path --profile minimal --default-toolchain
+  stable-x86_64-pc-windows-gnu`. Shims restored; `rustc`/`cargo` **1.97.1**, `rustup` 1.29.0.
+  The GNU toolchain bundles its own MinGW linker, which is why it was chosen over multi-GB VS
+  Build Tools.
+- ✅ Android targets added: `aarch64-linux-android`, `armv7-linux-androideabi`.
+- ❌ `cargo install cargo-ndk` **fails**: `error calling dlltool 'dlltool.exe': program not found`
+  while compiling `windows-sys`, even with rustlib's `self-contained/` on PATH.
+- ❌ Host `cargo check` **fails**: `ring`'s build script needs a real host C compiler; the bundled
+  MinGW gcc is link-only (`cc-rs … command did not execute successfully`).
+- ➡️ **Workaround in use: skip cargo-ndk and cross-compile directly**, since for the Android target
+  `ring` builds with NDK clang. Set `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`,
+  `CC_aarch64_linux_android`, `AR_aarch64_linux_android`, `RANLIB_aarch64_linux_android` to
+  `D:/Programs/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/…`
+  (`aarch64-linux-android21-clang.cmd`, `llvm-ar.exe`, `llvm-ranlib.exe`) and run
+  `cargo build --target aarch64-linux-android`. minSdk is 24, so API-21 clang is fine.
+
 ## Traps — these cost real time
 
 1. **`backend.start()` must be called exactly ONCE.** Two observers are attached to the same

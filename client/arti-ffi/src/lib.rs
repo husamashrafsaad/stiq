@@ -36,6 +36,10 @@ pub mod codes {
 }
 
 /// Everything the running daemon owns; dropped by arti_stop.
+///
+/// Never constructed while `arti_start` fails closed (see start_async). Kept — with the intended
+/// field shape — because it is the contract the real implementation must fill in.
+#[allow(dead_code)]
 struct Handle {
     // TODO(arti-api): TorClient<TokioNativeTlsRuntime> (or the rustls runtime alias). Held so
     // arti_stop can drop it (Arti has no explicit shutdown call — dropping the client tears down
@@ -157,40 +161,41 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
         // onion_auth.rs and RESTRICTED_DISCOVERY.md for the exact KeyMgr/HsClientDescEncKey types.
     }
 
-    // ── 3. Bootstrap ─────────────────────────────────────────────────────────────────────────────
-    // TODO(arti-api): TorClient::with_runtime(rt).config(config).create_bootstrapped().await, OR
-    // create_unbootstrapped() + subscribe to bootstrap_events() and drive emit("bootstrapping", …)
-    // from each BootstrapStatus (frac 0.0–1.0 → percent 0–100, its blocked/subphase → summary).
-    // Mirror StiqTorModule: emit percents as they arrive, do NOT emit `connected` here.
-    emit("bootstrapping", 50, "Bootstrapping", 0, "");
-
-    // ── 4. Bind the local SOCKS listener and START accepting BEFORE `connected` ────────────────────
-    // TODO(arti-api): spawn arti's SOCKS proxy (the `arti-client` book's proxy example, or the
-    // `snowflake`/`arti-socks` helper) on 127.0.0.1:cfg.socks_port (0 = OS-assigned). Capture the
-    // actually-bound port. Only once accept() is live do we report connected.
-    let socks_port: u16 = if cfg.socks_port != 0 { cfg.socks_port } else { 0 };
-    if socks_port == 0 {
-        // In the real impl this is the OS-assigned port read back from the bound listener; a 0 here
-        // would be a bind failure.
-        emit("error", 0, "", 0, "SOCKS listener did not bind");
-        return codes::ERR_SOCKS_BIND;
-    }
-
-    // HTTP CONNECT proxy: Arti (as of the pinned version) exposes SOCKS but NOT an HTTP-CONNECT
-    // tunnel like C-tor's HTTPTunnelPort. Report -1 so getHttpTunnelPort() surfaces the WebView-proxy
-    // GAP to the decision doc rather than handing the WebView a bad port. TODO(arti-api): re-check
-    // whether a later Arti adds an HTTP-CONNECT front, or bridge SOCKS→HTTP in-crate.
-    let http_port: i32 = -1;
-
-    *handle_slot().lock().unwrap() = Some(Handle {
-        socks_port,
-        http_port,
-        _priv: (),
-    });
-
-    // ── 5. connected — SOCKS is accepting ──────────────────────────────────────────────────────────
-    emit("connected", 100, "Connected", socks_port as i32, "");
-    socks_port as i32
+    // ═══════════════════════════════════════════════════════════════════════════════════════════
+    // FAIL CLOSED. Steps 3–5 below (bootstrap / SOCKS bind / connected) are NOT IMPLEMENTED.
+    //
+    // This function previously ended by emitting `connected` and returning cfg.socks_port — WITHOUT
+    // ever constructing a TorClient, installing the onion-auth key, or binding a listener. That is
+    // not a harmless stub: `connected` is the event TorManager turns into ConnectionState
+    // 'connected' + a live SocksProxy, and requireTorTransport() then hands that proxy to the whole
+    // app. Flipping USE_ARTI_BACKEND against that stub would have made STIQ believe it had a Tor
+    // circuit while pointing every socket at a port with nothing behind it — the app's ONE safety
+    // invariant ("getSocksProxy() is non-null only while a real circuit exists") silently violated.
+    //
+    // So the stub now refuses to start instead of lying about success. Delete this block only when
+    // steps 3–5 are genuinely implemented, and only together with the tests that prove it.
+    //
+    // WHAT IS ACTUALLY MISSING (see HANDOFF_BEAT_BITCHAT_2026-07-27.md → "Arti reality check"):
+    //   3. TorClient::create_bootstrapped() + bootstrap_events() → emit("bootstrapping", …).
+    //   4. A local SOCKS5 listener. arti-client does NOT ship one — it exposes TorClient::connect()
+    //      only. The `arti` binary's proxy is not a stable library API, so this must be written
+    //      (SOCKS5 handshake + CONNECT + address types, bridged to TorClient::connect()).
+    //   5. Onion-auth install into KeyMgr (validate_entry above only CHECKS the key shape; it does
+    //      not register it), and pluggable transports (pt.rs still returns not-supported, and
+    //      Arti's PT manager execs an EXTERNAL binary — IPtProxy is a JNI library, not an
+    //      executable, and Android blocks exec from app-data, so a PT must ship as lib*.so in
+    //      jniLibs to land in the executable nativeLibraryDir).
+    // ═══════════════════════════════════════════════════════════════════════════════════════════
+    let _ = &cfg.socks_port;
+    emit(
+        "error",
+        0,
+        "",
+        0,
+        "arti backend not implemented: no TorClient, no SOCKS listener, no onion-auth install. \
+         Refusing to report connected (see arti-ffi/src/lib.rs).",
+    );
+    codes::ERR_BOOTSTRAP
 }
 
 /// The HTTP CONNECT proxy port for the opt-in full-page WebView, or -1 when unsupported. The WebView
