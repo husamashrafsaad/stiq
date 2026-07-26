@@ -144,6 +144,27 @@ Audited every path that reaches the Tor daemon. `✅` = engine-aware today.
 | `StiqTorStatus` event | `artiBackend.ts` | ✅ same event name, contract matches |
 | Native module registration | `MainApplication.kt` | ❌ **`StiqArtiPackage()` is NOT in the packages list.** `NativeModules.StiqArti` would be undefined, so `createTorBackend()` degrades to `UnavailableTorBackend` — offline, never clearnet, but Arti would simply never run. |
 | Native lib load | `StiqArtiModule.kt:64` | ❌ `System.loadLibrary("arti_mobile")` and every `external fun` are commented out. |
+| **C ABI / JNI surface** | `arti-ffi/src/lib.rs` | ❌ **Only `arti_init_logging` carries `#[no_mangle]`.** `arti_start`, `arti_stop`, `arti_set_callback`, `arti_http_port`, `arti_new_identity` are plain Rust `pub fn` with no C ABI, so they are not callable over JNI at all. Verified with `llvm-nm -D` on the built `.so`: `arti_init_logging` is the sole exported `arti_*` symbol. |
+
+So the stub is five layers deep: Rust logic → C ABI exports → Kotlin `external fun` → `loadLibrary`
+→ package registration. Every one of them is missing or commented out.
+
+### ✅ The toolchain is PROVEN — the Android cross-build works
+
+`cargo build --target aarch64-linux-android` **succeeded**: 0 errors, 4 dead-code warnings,
+`Finished dev profile in 10m 37s`, producing a real
+`target/aarch64-linux-android/debug/libarti_mobile.so` — *ELF 64-bit LSB shared object, ARM aarch64,
+for Android 21, built by NDK r27c*, **24.1 MB** unstripped debug.
+
+This was the single biggest unknown and it is now closed: the whole 417-crate Arti graph
+(arti-client + tor-hsclient + tor-keymgr + rustls + ring) cross-compiles for Android on this
+machine, with `keymgr` and `experimental-api` enabled.
+
+**But "it compiles" does NOT validate the Arti API names.** Every `arti_*` call is still commented
+out, so nothing in the crate actually touches arti-client yet. The provisional-API risk is
+undiminished — it just moves to whoever writes steps 3–5.
+
+### Toolchain — mostly fixed, one gap left
 
 `StiqArtiModule.startTor` **does already fail closed** ("scaffold has no native lib … never
 clearnet"), which is why flipping the flag today yields offline rather than a fake circuit.
