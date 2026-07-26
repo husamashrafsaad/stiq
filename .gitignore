@@ -99,6 +99,9 @@ Thumbs.db
 
 # Build artifacts (do not commit binaries — build via CI/releases)
 *.exe
+# Rust build output for the arti-ffi crate. Cargo.lock IS committed (it pins the 417-crate
+# arti graph the Android build must reproduce); target/ is ~19MB of host artifacts and is not.
+client/arti-ffi/target/
 relay/stiq-relay-linux
 relay/stiq-relay-new
 relay/organizer

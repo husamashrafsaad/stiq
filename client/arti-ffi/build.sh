@@ -2,12 +2,39 @@
 # =====================================================================================
 # T17-S1 — cross-compile arti-mobile to arm64-v8a + armeabi-v7a .so via cargo-ndk.
 # =====================================================================================
-# ⚠ THIS HAS NOT BEEN RUN. The spike host has NO Rust toolchain and NO Android NDK, so this script
-# is the DOCUMENTED recipe, not a verified build. Run it on a machine with the toolchain below; it
-# is written to fail loudly (set -euo pipefail) rather than half-produce a .so.
+# ⚠ THIS HAS NOT BEEN RUN TO COMPLETION. It is the DOCUMENTED recipe, not a verified build, and is
+# written to fail loudly (set -euo pipefail) rather than half-produce a .so.
+#
+# ── STATUS 2026-07-27 (Windows host) ────────────────────────────────────────────────────────────
+# PROVEN: the dependency graph RESOLVES. `cargo fetch` with the corrected feature set produced a
+#   real Cargo.lock — 417 crates, arti-client 0.28.0 / tor-hsclient 0.28.0 / tor-keymgr 0.28.0 /
+#   rustls 0.23.42 / tokio 1.53.1. The pins in Cargo.toml are no longer speculative, and `keymgr` +
+#   `experimental-api` (added 2026-07-27, REQUIRED for restricted-discovery client auth) are real
+#   feature names that pull tor-keymgr into the graph.
+# STILL BLOCKED: nothing can COMPILE on this host — there is no C linker.
+#   * Android NDK: PRESENT (26.1.10909125 / 27.1.12297006 / 27.2.12479018 under $ANDROID_HOME/ndk).
+#   * Rust: a stable-x86_64-pc-windows-msvc toolchain exists under ~/.rustup/toolchains/ and its
+#     cargo/rustc run fine, BUT the rustup shim dir C:\Users\<user>\.cargo\bin is on PATH and EMPTY
+#     — the install is half-finished, so `rustup` itself is not invocable. winget reports
+#     Rustlang.Rustup 1.29.0 installed and therefore refuses to repair it; uninstall + reinstall,
+#     or run rustup-init.exe, to restore the shims.
+#   * No host linker: gcc/clang/cl are all absent. `cargo check` dies with
+#     "linking with `link.exe` failed … you may need to install Visual Studio build tools".
+#     Under Git Bash rustc actually picks up MSYS's /usr/bin/link coreutil, which is NOT MSVC's
+#     linker — a classic Git-Bash-plus-MSVC trap. Host proc-macro build scripts need a host linker
+#     EVEN for an Android cross-build, so this blocks the NDK path too.
+#   Two ways out, cheapest first:
+#     (a) `rustup toolchain install stable-x86_64-pc-windows-gnu` (~300 MB, bundles its own MinGW
+#         linker via the rust-mingw component), then build with `+stable-x86_64-pc-windows-gnu`.
+#     (b) Visual Studio Build Tools with the "Desktop development with C++" workload (multi-GB).
+#   Either way, expect the FIRST real compile to fail inside src/*.rs: every arti-* API name there
+#   was written blind and is still PROVISIONAL. Resolving the lockfile does not validate the code.
+# ────────────────────────────────────────────────────────────────────────────────────────────────
 #
 # Prerequisites (record exact versions in README.md after a real run):
 #   * rustup + a stable Rust (>= the arti MSRV; check arti-client's Cargo.toml `rust-version`).
+#   * a working HOST linker (see STATUS above) — needed for proc-macro build scripts even when
+#     cross-compiling to Android.
 #   * rustup targets: aarch64-linux-android, armv7-linux-androideabi
 #       rustup target add aarch64-linux-android armv7-linux-androideabi
 #   * Android NDK (r26+); export ANDROID_NDK_HOME=/path/to/ndk/<version>

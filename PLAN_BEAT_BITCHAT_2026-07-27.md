@@ -80,12 +80,27 @@ treadmill (the 2026-07-10 outage was EOL tor 0.4.6.10 losing consensus for five 
 `client/arti-ffi/` already targets this and `artiBackend.ts` is written against the existing
 `TorBackend` seam behind `USE_ARTI_BACKEND`. The seam work is done; the crate has never compiled.
 
-- **A0 — toolchain.** NDK 26.1/27.1/27.2 are already at `D:\Programs\ndk`. Only `rustup` +
-  `cargo-ndk` are missing.
-- **A1 — fix the feature set.** `Cargo.toml` pins `arti-client 0.28` with
+- **A1 — fix the feature set. ✅ DONE.** `Cargo.toml` pinned `arti-client 0.28` with
   `["tokio","rustls","onion-service-client"]`. `HsClientDescEncKey` also requires **`keymgr`** and
-  **`experimental-api`**. As written the crate could not have done client auth even if it had built.
-  Re-resolve the provisional pins and commit `Cargo.lock`.
+  **`experimental-api`** — as written the crate could not have satisfied Gate 1 even if it had
+  built. Both added.
+- **A2 — resolve the pins. ✅ DONE.** `cargo fetch` succeeds: **417 crates**, `arti-client 0.28.0`,
+  `tor-hsclient 0.28.0`, **`tor-keymgr 0.28.0`** (proving `keymgr` really does pull the keystore),
+  `rustls 0.23.42`, `tokio 1.53.1`. `Cargo.lock` is committed, so the pins are no longer
+  speculative.
+- **A0 — toolchain. ⛔ BLOCKED, needs a decision.** NDK 26.1/27.1/27.2 are present at
+  `D:\Programs\ndk`, and a stable MSVC Rust toolchain exists under `~/.rustup/toolchains/`. But:
+  - the rustup **shim dir `~/.cargo/bin` is on PATH and empty** — a half-finished install, so
+    `rustup` is not invocable and winget refuses to repair it (it believes 1.29.0 is installed);
+  - **there is no host C linker at all** (gcc/clang/cl absent). Host proc-macro build scripts need
+    one *even for an Android cross-build*, so this blocks the NDK path too. Under Git Bash rustc
+    also picks up MSYS's `/usr/bin/link` coreutil instead of MSVC's linker.
+
+  Cheapest fix is the GNU toolchain (`stable-x86_64-pc-windows-gnu`, ~300 MB, bundles its own
+  MinGW linker) rather than multi-GB VS Build Tools. **This is a real install on the user's
+  machine, so it is their call.** Full detail in `client/arti-ffi/build.sh`.
+- **A3 — port `src/*.rs`.** Expect the first real compile to fail: every `arti-*` API name in the
+  scaffold was written blind and is still PROVISIONAL. Resolving a lockfile does not validate code.
 - **Gate 1 — onion client auth** against the real relay onion under restricted discovery. Arti
   1.7.0 stabilised restricted discovery and 1.8.0 added `arti hsc ctor-migrate`, which converts
   exactly the C-tor `<host>:descriptor:x25519:<BASE32>` credential `onionAuth.ts` already writes.

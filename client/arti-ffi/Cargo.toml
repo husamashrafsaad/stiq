@@ -5,7 +5,10 @@
 # stable start/stop/bootstrap FFI that StiqArtiModule.kt drives, emitting the SAME TorBackendEvent
 # kinds (client/src/tor/types.ts) the shipping C-tor path emits.
 #
-# IT HAS NOT BEEN COMPILED. The build host for this spike has NO Rust cross-compile toolchain and
+# IT HAS NOT BEEN COMPILED. (Status 2026-07-27: the Android NDK IS now present on this host —
+# 26.1.10909125 / 27.1.12297006 / 27.2.12479018 under $ANDROID_HOME/ndk — so the ONLY remaining
+# toolchain gap is rustup + cargo-ndk. Update this header the moment a real build succeeds.)
+# The original spike host had NO Rust cross-compile toolchain and
 # NO Android NDK, so `cargo ndk` (see build.sh) could not be run. The versions below are the
 # INTENDED pins; they must be re-resolved and Cargo.lock committed on a machine that has the
 # toolchain (see README.md → "Reproducing the build"). Treat every arti-* API name referenced in
@@ -33,6 +36,16 @@ arti-client = { version = "0.28", default-features = false, features = [
     "tokio",
     "rustls",              # rustls avoids bundling a second OpenSSL next to op-sqlite's (size + pickFirst)
     "onion-service-client", # client-side onion connect (tor-hsclient) — REQUIRED for the relay onion
+    # --- Restricted discovery (v3 onion CLIENT AUTH) — REQUIRED for STIQ's members-only relay. ---
+    # Without these two the crate can open a PUBLIC .onion and nothing else: `HsClientDescEncKey`
+    # and the keystore that holds it are gated behind `keymgr` + `experimental-api`, so an
+    # auth-gated descriptor stays undecryptable and every members-only community fails to connect.
+    # The original scaffold omitted both, which means it could not have satisfied Gate 1 even if it
+    # had compiled. Restricted discovery stabilised in Arti 1.7.0; Arti 1.8.0 added
+    # `arti hsc ctor-migrate`, which converts exactly the C-tor credential shape onionAuth.ts
+    # already writes (`<host>:descriptor:x25519:<BASE32>`) into Arti's keystore.
+    "keymgr",
+    "experimental-api",
 ] }
 tor-hsclient = "0.28"      # explicit, so restricted-discovery client-auth types are addressable (S4)
 tor-rtcompat = { version = "0.28", features = ["tokio", "rustls"] }
