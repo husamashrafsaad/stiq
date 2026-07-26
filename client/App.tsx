@@ -12,13 +12,16 @@
  * the app resolves to onboarding — driven by real logic (see AppRuntime tests).
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {Alert, AppState, DeviceEventEmitter, InteractionManager, Linking, NativeModules, PermissionsAndroid, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
+import {Alert, AppState, DeviceEventEmitter, InteractionManager, Linking, PermissionsAndroid, Platform, Pressable, SafeAreaView, StatusBar, StyleSheet, Text, View} from 'react-native';
 
 // Ask Tor for fresh circuits. Onion rendezvous circuits are per-circuit flaky on a throttling
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
 const requestNewTorCircuit = (): void => {
   try {
-    (NativeModules as {StiqTor?: {newCircuit?: () => void}}).StiqTor?.newCircuit?.();
+    // Engine-aware: resolves StiqArti when USE_ARTI_BACKEND is on, StiqTor otherwise. Reading
+    // NativeModules.StiqTor directly here would have silently stopped rotating circuits the moment
+    // the Arti flag flipped — and the relay-retry path above depends on that rotation.
+    getTorDaemonControl()?.newCircuit?.();
   } catch {
     // native module absent (non-Android build) — ignore
   }
@@ -28,6 +31,7 @@ import {
   createTorManager,
   deriveOnionAuth,
   getActiveOnionAuth,
+  getTorDaemonControl,
   type OnionAuth,
   type TorManager,
 } from './src/tor';

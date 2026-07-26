@@ -25,6 +25,11 @@ jest.mock('react-native', () => ({
   },
 }));
 
+// Loads everything via require() inside isolateModules, so there is no top-level import/export.
+// Without this marker TS treats the file as a SCRIPT and `Mods` lands in the global scope, where it
+// collides with the identically-named local type in daemonControl.test.ts.
+export {};
+
 type Mods = {StiqTor?: unknown; StiqArti?: unknown};
 
 /**

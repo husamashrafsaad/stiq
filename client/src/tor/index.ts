@@ -19,6 +19,12 @@ export {
   type OnionAuth,
 } from './onionAuth';
 export type {TorBackend} from './backend';
+/**
+ * Off-seam daemon controls (NEWNYM, dormancy). Exported from here so callers get the ENGINE-AWARE
+ * accessor instead of reaching into `NativeModules.StiqTor` themselves — see ./daemonControl for
+ * why that hardcoded lookup was a trap for the Arti flip.
+ */
+export {getTorDaemonControl, type TorDaemonControl} from './daemonControl';
 
 import {USE_ARTI_BACKEND} from '../config';
 import {TorManager, type TorManagerOptions} from './TorManager';

@@ -15,14 +15,17 @@
  * Both no-op silently when the native module — or the specific method — is absent (non-Android build
  * or jest), and never throw.
  */
-import {NativeModules} from 'react-native';
+import {getTorDaemonControl, type TorDaemonControl} from './daemonControl';
 
-/** The subset of the native StiqTor module these wrappers touch. Both methods are optional so an
- *  older native build (or the absent module on non-Android/jest) is handled by the no-op path. */
-interface StiqTorDormancy {
-  setDormant?: () => void;
-  setActive?: () => void;
-}
+/** The subset of the active daemon's control surface these wrappers touch. Both methods are
+ *  optional so an older native build (or the absent module on non-Android/jest) is handled by the
+ *  no-op path.
+ *
+ *  The module is resolved through {@link getTorDaemonControl}, NOT by reading
+ *  `NativeModules.StiqTor` directly — that hardcoded lookup would have kept pointing at C-tor after
+ *  USE_ARTI_BACKEND flipped, silently disabling background dormancy with no error and no test
+ *  failure. Engine choice is single-sourced with createTorBackend(). */
+type StiqTorDormancy = Pick<TorDaemonControl, 'setDormant' | 'setActive'>;
 
 /**
  * Put the running Tor daemon into its low-power dormant state (SIGNAL DORMANT). Never throws.
@@ -39,7 +42,7 @@ interface StiqTorDormancy {
  * control-socket monitor and the `isLive()` check on the resume path, not by this return value.
  */
 export function torDormant(
-  native: StiqTorDormancy | undefined = (NativeModules as {StiqTor?: StiqTorDormancy}).StiqTor,
+  native: StiqTorDormancy | undefined = getTorDaemonControl(),
 ): boolean {
   try {
     if (native?.setDormant) {
@@ -60,7 +63,7 @@ export function torDormant(
  * (exit()'s real resume correctness comes from the subsequent `isLive()` check, not this return).
  */
 export function torActive(
-  native: StiqTorDormancy | undefined = (NativeModules as {StiqTor?: StiqTorDormancy}).StiqTor,
+  native: StiqTorDormancy | undefined = getTorDaemonControl(),
 ): boolean {
   try {
     if (native?.setActive) {
