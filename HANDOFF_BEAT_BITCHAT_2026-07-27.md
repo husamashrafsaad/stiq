@@ -130,6 +130,24 @@ What is genuinely missing, hardest first:
 6. **No HTTP CONNECT port.** Arti exposes SOCKS only; `arti_http_port()` returns -1, so the
    full-page WebView path has no proxy.
 
+### Wiring matrix — "is everything on the new engine?"
+
+Audited every path that reaches the Tor daemon. `✅` = engine-aware today.
+
+| Path | Where | Status under `USE_ARTI_BACKEND=true` |
+|---|---|---|
+| start / stop / bootstrap events | `createTorBackend()` → `ArtiTorBackend` | ✅ already flag-driven |
+| `newCircuit` (NEWNYM) | `App.tsx` → `getTorDaemonControl()` | ✅ **fixed this session** (was hardcoded `StiqTor`) |
+| `setDormant` / `setActive` | `dormancy.ts` → `getTorDaemonControl()` | ✅ accessor fixed, **but StiqArti does not implement either method** → `torDormant()` returns false and App.tsx falls back to force-kill teardown. Degrades loudly, not silently, but it *is* a real regression: cold restart instead of idling. **Must add both @ReactMethods.** |
+| `getHttpTunnelPort` (WebView) | `StiqWebProxy` / `browserData.ts` | ⚠️ StiqArti returns `lastHttpPort` = -1. Arti has no HTTP-CONNECT front. WebView full-page proxy has no port. |
+| `StiqTorNetworkChange` event | `App.tsx:1906` `DeviceEventEmitter` | ❌ **StiqArti never emits it.** Wi-Fi↔cellular switches would stop bouncing the relay, so a dead circuit lingers until the ~90 s watchdog. |
+| `StiqTorStatus` event | `artiBackend.ts` | ✅ same event name, contract matches |
+| Native module registration | `MainApplication.kt` | ❌ **`StiqArtiPackage()` is NOT in the packages list.** `NativeModules.StiqArti` would be undefined, so `createTorBackend()` degrades to `UnavailableTorBackend` — offline, never clearnet, but Arti would simply never run. |
+| Native lib load | `StiqArtiModule.kt:64` | ❌ `System.loadLibrary("arti_mobile")` and every `external fun` are commented out. |
+
+`StiqArtiModule.startTor` **does already fail closed** ("scaffold has no native lib … never
+clearnet"), which is why flipping the flag today yields offline rather than a fake circuit.
+
 ### Toolchain — mostly fixed, one gap left
 
 - ✅ rustup repaired via `rustup-init.exe -y --no-modify-path --profile minimal --default-toolchain
