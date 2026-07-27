@@ -32,7 +32,7 @@ mod pt; // bridges + the managed pluggable transport
 mod socks; // the local SOCKS5 proxy — the seam the whole app reaches Tor through
 
 use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
-use arti_client::{BootstrapBehavior, DormantMode, TorClient};
+use arti_client::{BootstrapBehavior, DormantMode, HasKind as _, TorClient};
 use ffi::{parse_config, ArtiBootstrap, TorStartConfigJson};
 use futures::StreamExt as _;
 use std::sync::{Mutex, OnceLock};
@@ -85,6 +85,19 @@ fn callback_slot() -> &'static Mutex<Option<Box<dyn ArtiBootstrap>>> {
 }
 
 fn emit(kind: &str, percent: i32, summary: &str, socks_port: i32, message: &str) {
+    // Mirror every event to logcat.
+    //
+    // Without this the ONLY consumer of an error string is the JS layer, which renders it as a
+    // "Disconnected" strip. On the first device run that made a daemon which failed in under a
+    // second completely undiagnosable: the library loaded, startTor ran, an error came back, and
+    // nothing anywhere said what it was. An embedded daemon has to be able to explain itself.
+    #[cfg(target_os = "android")]
+    if kind == "error" {
+        log::error!("error: {message}");
+    } else {
+        log::info!("{kind} {percent}% {summary} socks={socks_port}");
+    }
+
     if let Some(cb) = callback_slot().lock().unwrap().as_ref() {
         cb.on_event(
             kind.to_string(),
@@ -124,6 +137,20 @@ pub fn arti_start(config_json: String) -> i32 {
 }
 
 async fn start_async(cfg: TorStartConfigJson) -> i32 {
+    // One line naming everything that decides which path below runs. Deliberately logs the SHAPE of
+    // the credentials (how many, and their lengths) and never their contents — a client-auth secret
+    // in logcat would be a reach credential leaked to every app that can read logs.
+    #[cfg(target_os = "android")]
+    log::info!(
+        "start: transport={} bridges={} socksPort={} dataDir={:?} nativeLibDir={:?} auth={}+{}",
+        cfg.transport,
+        cfg.bridge_lines.len(),
+        cfg.socks_port,
+        cfg.data_dir,
+        cfg.native_lib_dir,
+        cfg.onion_auth.is_some() as u8,
+        cfg.onion_auth_extra.len(),
+    );
     emit("bootstrapping", 1, "Configuring Arti", 0, "");
 
     // ── 1. Validate restricted-discovery credentials (lever 2) ───────────────────────────────────
@@ -141,7 +168,19 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
     let mut secrets = Vec::with_capacity(auth_entries.len());
     for a in &auth_entries {
         if let Err(msg) = onion_auth::validate_entry(&a.onion_host, &a.priv_key_base32) {
-            emit("error", 0, "", 0, &format!("onion-auth: {msg}"));
+            // Name the lengths, never the values: "host 62 chars, key 52" is the whole diagnosis
+            // when a caller passes a URL where a bare host was expected.
+            emit(
+                "error",
+                0,
+                "",
+                0,
+                &format!(
+                    "onion-auth: {msg} (host is {} chars, key is {} chars)",
+                    a.onion_host.len(),
+                    a.priv_key_base32.len()
+                ),
+            );
             return codes::ERR_ONION_AUTH;
         }
         match onion_auth::decode_secret(&a.priv_key_base32) {
@@ -177,11 +216,7 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
     // Deliberately NOT `create_bootstrapped()`: the progress stream has to be attached before
     // bootstrap starts, otherwise the early phases (which on mobile are most of the wall clock) are
     // already over by the time anyone is listening, and the UI sits at 0% and then jumps.
-    let client = match TorClient::with_runtime(runtime)
-        .config(config)
-        .bootstrap_behavior(BootstrapBehavior::Manual)
-        .create_unbootstrapped()
-    {
+    let client = match create_client_retrying_lock(runtime, config).await {
         Ok(c) => c,
         Err(e) => {
             emit("error", 0, "", 0, &format!("create client: {e}"));
@@ -217,6 +252,94 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
         return codes::ERR_BOOTSTRAP;
     }
 
+    finish_start(cfg, client).await
+}
+
+/// Build the client, retrying briefly while the previous one still holds the state-directory lock.
+///
+/// THE FAILURE THIS EXISTS FOR is worth spelling out, because the error message actively misleads.
+/// The connect ladder tears the client down and builds a new one for each rung, but dropping a
+/// `TorClient` does not release `state/state.lock` synchronously — its background tasks do, once
+/// they finish unwinding. The next rung races them. When it loses, and only when bridges are
+/// configured, `GuardMgr` reports the missed lock as `NoLock`, which maps to
+/// `ErrorKind::NotImplemented`, which renders as:
+///
+///     tor: operation not implemented: Error setting up the guard manager
+///
+/// — a message that sounds like a missing cargo feature and mentions neither locks nor bridges. It
+/// appears only on bridge rungs because the no-bridge path never consults the lock at all, which
+/// makes it look like broken PT support rather than a race.
+///
+/// `TorClientBuilder::local_resource_timeout` does NOT cover this. That retry only fires for the
+/// state manager's own `try_lock`; arti-client deliberately ignores that result and lets GuardMgr
+/// fail later, so the builder returns a hard error in about four milliseconds. Hence an explicit
+/// retry here. It is bounded, and any other error returns immediately.
+async fn create_client_retrying_lock(
+    runtime: PreferredRuntime,
+    config: arti_client::TorClientConfig,
+) -> Result<TorClient<PreferredRuntime>, arti_client::Error> {
+    /// Long enough for a dropped client's tasks to unwind, short enough not to stall the ladder.
+    const ATTEMPTS: u32 = 8;
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+
+    let mut last: Option<arti_client::Error> = None;
+    for attempt in 0..ATTEMPTS {
+        match build_client(&runtime, config.clone()) {
+            Ok(c) => {
+                #[cfg(target_os = "android")]
+                if attempt > 0 {
+                    log::info!("state lock acquired on attempt {}", attempt + 1);
+                }
+                return Ok(c);
+            }
+            // `NotImplemented` from client creation is, in practice, only ever this lock race:
+            // nothing else in the construction path is unimplemented in a build that has already
+            // succeeded once. Anything else is a real failure and must not be retried.
+            Err(e) if e.kind() == arti_client::ErrorKind::NotImplemented => {
+                #[cfg(target_os = "android")]
+                log::warn!(
+                    "state lock still held (attempt {}/{ATTEMPTS}); the previous client is still \
+                     unwinding",
+                    attempt + 1
+                );
+                last = Some(e);
+                tokio::time::sleep(DELAY).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("loop ran at least once"))
+}
+
+fn build_client(
+    runtime: &PreferredRuntime,
+    config: arti_client::TorClientConfig,
+) -> Result<TorClient<PreferredRuntime>, arti_client::Error> {
+    TorClient::with_runtime(runtime.clone())
+        .config(config)
+        .bootstrap_behavior(BootstrapBehavior::Manual)
+        // Wait for the state-directory lock instead of failing the instant it is busy.
+        //
+        // The connect ladder tears the client down and builds a new one for each rung, but a
+        // dropped TorClient does not release `state/state.lock` synchronously — its background
+        // tasks do, once they finish unwinding. The next rung then races them.
+        //
+        // The failure that produces is spectacularly unhelpful: with bridges configured, GuardMgr
+        // reports the missed lock as `NoLock`, which maps to ErrorKind::NotImplemented, which
+        // renders as "operation not implemented: Error setting up the guard manager" — a message
+        // that sounds like a missing cargo feature and says nothing about a lock. It also only
+        // appears on bridge rungs, because the no-bridge path never consults the lock at all.
+        //
+        // Also let arti retry the state manager's own lock. It does not cover the GuardMgr case
+        // above — that is what the loop in `create_client_retrying_lock` is for — but it costs
+        // nothing and removes one more way to lose the same race.
+        // MAX_LOCAL_RESOURCE_TIMEOUT (5 s) is the largest value the builder accepts.
+        .local_resource_timeout(arti_client::MAX_LOCAL_RESOURCE_TIMEOUT)
+        .create_unbootstrapped()
+}
+
+/// Bind the SOCKS listener, publish the handle, and announce `connected`.
+async fn finish_start(cfg: TorStartConfigJson, client: TorClient<PreferredRuntime>) -> i32 {
     // ── 4. Bind the SOCKS listener ───────────────────────────────────────────────────────────────
     let server = match socks::serve(client.clone(), cfg.socks_port).await {
         Ok(s) => s,
@@ -263,6 +386,19 @@ fn build_config(cfg: &TorStartConfigJson) -> Result<arti_client::TorClientConfig
     // Android's "clear cache" cannot orphan the state half.
     let state_dir = std::path::Path::new(data_dir).join("state");
     let cache_dir = std::path::Path::new(data_dir).join("cache");
+
+    // Create them, including `state/keystore`.
+    //
+    // On a desktop these come into being through the packaging or the user's first run; on Android
+    // nothing pre-creates anything under getDir(), so the very first launch hands Arti three paths
+    // that do not exist. `keystore` is called out explicitly because arti-client derives it as
+    // `state_dir.join("keystore")` (client.rs create_keymgr) and opens it with
+    // `ArtiNativeKeystore::from_path_and_mistrust`, which does not create it either — so a client
+    // that constructs fine still fails the moment a restricted-discovery key is inserted.
+    for dir in [&state_dir, &cache_dir, &state_dir.join("keystore")] {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| bad(format!("could not create {}: {e}", dir.display())))?;
+    }
 
     let mut builder = TorClientConfigBuilder::from_directories(&state_dir, &cache_dir);
 

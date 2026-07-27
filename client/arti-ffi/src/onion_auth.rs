@@ -15,7 +15,7 @@
 
 use std::str::FromStr as _;
 
-use arti_client::{HsId, KeystoreSelector, TorClient};
+use arti_client::{HsClientDescEncKey, HsId, KeystoreSelector, TorClient};
 use tor_hscrypto::pk::HsClientDescEncSecretKey;
 use tor_llcrypto::pk::curve25519;
 use tor_rtcompat::Runtime;
@@ -84,14 +84,48 @@ pub fn decode_secret(priv_key_base32: &str) -> Result<[u8; 32], String> {
 /// Callers must treat a failure as fatal. A client that starts without its key bootstraps perfectly
 /// well and then cannot resolve the descriptor at all, which surfaces much later as an opaque
 /// connect failure.
+/// It must also be IDEMPOTENT, and that is not free.
+///
+/// `insert_service_discovery_key` hardcodes `overwrite = false` and exposes no way to change it, so
+/// inserting a key that is already stored fails with `KeyAlreadyExists` → `ErrorKind::BadApiUsage`
+/// → "bad API usage (bug): Error while trying to access a key store". Since the keystore lives in
+/// app-private storage and survives restarts, while `startTor` runs on every connect and on every
+/// rung of the connect ladder, the *first* install succeeds and every subsequent one fails — which
+/// is a permanently broken app after one successful run, from a message that reads like a bug in
+/// the caller.
+///
+/// So: install only what is missing, and replace what has changed. The second case is the one that
+/// matters operationally — a community that rotates its auth key would otherwise keep being reached
+/// with the stale one, and the only symptom would be a descriptor that will not decrypt.
 pub fn install_into_keymgr<R: Runtime>(
     client: &TorClient<R>,
     onion_host: &str,
     secret: [u8; 32],
 ) -> Result<(), String> {
+    // `HsId::from_str` requires the suffix; STIQ stores hosts without it.
     let hsid = HsId::from_str(&format!("{onion_host}.onion"))
         .map_err(|e| format!("bad onion host '{onion_host}': {e}"))?;
     let sk = HsClientDescEncSecretKey::from(curve25519::StaticSecret::from(secret));
+    let wanted = HsClientDescEncKey::from(&sk);
+
+    let stored = client
+        .get_service_discovery_key(hsid)
+        .map_err(|e| format!("keystore read failed: {e}"))?;
+
+    match stored {
+        // Already installed and identical — nothing to do. This is the common path on every
+        // connect after the first.
+        Some(existing) if existing == wanted => return Ok(()),
+        // A different key is stored for this onion: the community rotated it. Remove before
+        // inserting, because insert alone cannot overwrite.
+        Some(_) => {
+            client
+                .remove_service_discovery_key(KeystoreSelector::Primary, hsid)
+                .map_err(|e| format!("keystore replace failed: {e}"))?;
+        }
+        None => {}
+    }
+
     client
         .insert_service_discovery_key(KeystoreSelector::Primary, hsid, sk)
         .map_err(|e| format!("keystore insert failed: {e}"))?;

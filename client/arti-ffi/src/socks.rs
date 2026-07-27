@@ -327,8 +327,23 @@ async fn handle_conn<R: Runtime>(
     let stream = match connect_target(&client, &target, port, &prefs).await {
         Ok(s) => s,
         Err(e) => {
-            sock.write_all(&encode_reply(reply_code_for(e.kind())))
-                .await?;
+            let code = reply_code_for(e.kind());
+            // Log the failure, because the SOCKS reply byte alone throws almost all of it away.
+            // `0x01` in particular is the "no mapping for this ErrorKind" fallback, so on the wire
+            // it is indistinguishable from a dozen unrelated causes — which is exactly the opaque
+            // `rep=1` that SocksReply.kt was written to escape in the first place.
+            //
+            // The host is truncated: enough to tell which target failed, not enough to write a
+            // reader's full browsing history into logcat.
+            #[cfg(target_os = "android")]
+            log::warn!(
+                "connect to {} failed: kind={:?} rep={:#04X}: {}",
+                abbreviate(&target, port),
+                e.kind(),
+                code,
+                e
+            );
+            sock.write_all(&encode_reply(code)).await?;
             return Ok(());
         }
     };
@@ -443,6 +458,18 @@ async fn read_request(sock: &mut TcpStream) -> io::Result<Result<(Target, u16), 
     let mut port = [0u8; 2];
     sock.read_exact(&mut port).await?;
     Ok(Ok((target, u16::from_be_bytes(port))))
+}
+
+/// A log-safe rendering of a target: enough to identify it, not enough to be a browsing history.
+#[cfg(target_os = "android")]
+fn abbreviate(target: &Target, port: u16) -> String {
+    match target {
+        Target::Domain(host) => {
+            let head: String = host.chars().take(8).collect();
+            format!("{head}…:{port}")
+        }
+        Target::Ip(ip) => format!("{ip}:{port}"),
+    }
 }
 
 /// Open the Tor stream for a parsed target.
