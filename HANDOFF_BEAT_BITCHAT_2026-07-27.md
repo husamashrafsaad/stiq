@@ -127,9 +127,29 @@ What is genuinely missing, hardest first:
      the fact that the output is an **executable deliberately named `lib*.so`** so the packager
      puts it in the one directory Android keeps executable (`nativeLibraryDir`); app-data exec has
      been blocked since API 29.
+   - ✅ **DEVICE-VERIFIED on `R5CW41A60JP` (S23 Ultra, arm64-v8a, Android 16 / SDK 36).** Pushed to
+     `/data/local/tmp`, `chmod 755`, and executed natively:
+     ```
+     $ ./libLyrebird.so -version        →  lyrebird devel        EXIT=0
+     $ TOR_PT_MANAGED_TRANSPORT_VER=1 TOR_PT_CLIENT_TRANSPORTS=obfs4 ./libLyrebird.so
+       VERSION 1
+       STATUS TYPE=version IMPLEMENTATION="lyrebird" VERSION="devel"
+       CMETHOD obfs4 socks5 127.0.0.1:39599
+       CMETHODS DONE                                              EXIT=0
+     ```
+     That is precisely the managed-PT protocol `tor-ptmgr` drives — obfs4 offered as a local
+     SOCKS5 endpoint. **The PT strategy is proven on real hardware**; what remains is wiring, not
+     feasibility.
    - ⬜ Still to do: `pt.rs` must stop returning not-supported and instead configure Arti's PT
      manager with `applicationInfo.nativeLibraryDir + "/libLyrebird.so"` (**never** copy it to
      `filesDir` — not executable), plus snowflake/webtunnel binaries for the other two rungs.
+
+   > adb trap: Git Bash mangles device paths. `adb push src /data/local/tmp/x` silently rewrites
+   > the destination to `C:/Program Files/Git/data/...`. Use `MSYS_NO_PATHCONV=1` **and** give the
+   > host-side source as a real Windows path, since that same setting stops `/tmp/...` resolving.
+   > Also: `adb devices` returning an empty list usually just needs `adb kill-server;
+   > adb start-server` — check `Get-PnpDevice` for the USB composite device before assuming the
+   > cable is out.
 3. **Onion client auth install.** `validate_entry()` only checks the key's shape; nothing registers
    it with KeyMgr. The `keymgr` + `experimental-api` features are now enabled, so the API is
    reachable.
