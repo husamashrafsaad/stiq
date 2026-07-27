@@ -1,45 +1,35 @@
 #!/usr/bin/env bash
 # =====================================================================================
-# T17-S1 — cross-compile arti-mobile to arm64-v8a + armeabi-v7a .so via cargo-ndk.
+# Cross-compile arti-mobile to arm64-v8a + armeabi-v7a .so for the Android app.
 # =====================================================================================
-# ⚠ THIS HAS NOT BEEN RUN TO COMPLETION. It is the DOCUMENTED recipe, not a verified build, and is
-# written to fail loudly (set -euo pipefail) rather than half-produce a .so.
-#
 # ── STATUS 2026-07-27 (Windows host) ────────────────────────────────────────────────────────────
-# PROVEN: the dependency graph RESOLVES. `cargo fetch` with the corrected feature set produced a
-#   real Cargo.lock — 417 crates, arti-client 0.28.0 / tor-hsclient 0.28.0 / tor-keymgr 0.28.0 /
-#   rustls 0.23.42 / tokio 1.53.1. The pins in Cargo.toml are no longer speculative, and `keymgr` +
-#   `experimental-api` (added 2026-07-27, REQUIRED for restricted-discovery client auth) are real
-#   feature names that pull tor-keymgr into the graph.
-# STILL BLOCKED: nothing can COMPILE on this host — there is no C linker.
-#   * Android NDK: PRESENT (26.1.10909125 / 27.1.12297006 / 27.2.12479018 under $ANDROID_HOME/ndk).
-#   * Rust: a stable-x86_64-pc-windows-msvc toolchain exists under ~/.rustup/toolchains/ and its
-#     cargo/rustc run fine, BUT the rustup shim dir C:\Users\<user>\.cargo\bin is on PATH and EMPTY
-#     — the install is half-finished, so `rustup` itself is not invocable. winget reports
-#     Rustlang.Rustup 1.29.0 installed and therefore refuses to repair it; uninstall + reinstall,
-#     or run rustup-init.exe, to restore the shims.
-#   * No host linker: gcc/clang/cl are all absent. `cargo check` dies with
-#     "linking with `link.exe` failed … you may need to install Visual Studio build tools".
-#     Under Git Bash rustc actually picks up MSYS's /usr/bin/link coreutil, which is NOT MSVC's
-#     linker — a classic Git-Bash-plus-MSVC trap. Host proc-macro build scripts need a host linker
-#     EVEN for an Android cross-build, so this blocks the NDK path too.
-#   Two ways out, cheapest first:
-#     (a) `rustup toolchain install stable-x86_64-pc-windows-gnu` (~300 MB, bundles its own MinGW
-#         linker via the rust-mingw component), then build with `+stable-x86_64-pc-windows-gnu`.
-#     (b) Visual Studio Build Tools with the "Desktop development with C++" workload (multi-GB).
-#   Either way, expect the FIRST real compile to fail inside src/*.rs: every arti-* API name there
-#   was written blind and is still PROVISIONAL. Resolving the lockfile does not validate the code.
+# WORKS. `cargo check`/`cargo build --target aarch64-linux-android` complete with 0 errors for the
+# whole 417-crate arti graph. Cargo.lock is committed and pins that graph.
+#
+# TWO HOST QUIRKS THIS SCRIPT WORKS AROUND — both cost hours to rediscover:
+#
+#   1. cargo-ndk will NOT install here: building its `windows-sys` dependency dies with
+#      "error calling dlltool 'dlltool.exe': program not found". So this script does what cargo-ndk
+#      would have done — set the per-target linker/CC/AR/RANLIB env vars directly. That is the whole
+#      of cargo-ndk's job for our purposes.
+#
+#   2. There is NO host C compiler, so a HOST build (`cargo check` with no --target, and therefore
+#      `cargo test`) CANNOT work: `ring`'s build script compiles C. The MinGW gcc bundled with the
+#      rust-mingw component is link-only and says so in its own GCC-WARNING.txt — it fails with
+#      "cannot execute 'cc1'". Cross-compiling is fine because only build scripts run on the host,
+#      and those are pure Rust.
+#      ⇒ To RUN the unit tests, cross-compile them and execute on a device:
+#           cargo test --target aarch64-linux-android --no-run
+#           adb push <test-binary> /data/local/tmp/ && adb shell /data/local/tmp/<name>
+#        (/data/local/tmp is exec-able for the shell user; app-data dirs are not.)
 # ────────────────────────────────────────────────────────────────────────────────────────────────
 #
-# Prerequisites (record exact versions in README.md after a real run):
-#   * rustup + a stable Rust (>= the arti MSRV; check arti-client's Cargo.toml `rust-version`).
-#   * a working HOST linker (see STATUS above) — needed for proc-macro build scripts even when
-#     cross-compiling to Android.
+# Prerequisites:
+#   * rustup + stable Rust. On this host: stable-x86_64-pc-windows-gnu (the MSVC toolchain has no
+#     linker here, and under Git Bash rustc picks up MSYS's /usr/bin/link coreutil instead).
 #   * rustup targets: aarch64-linux-android, armv7-linux-androideabi
 #       rustup target add aarch64-linux-android armv7-linux-androideabi
 #   * Android NDK (r26+); export ANDROID_NDK_HOME=/path/to/ndk/<version>
-#   * cargo-ndk:  cargo install cargo-ndk
-#   * llvm-strip from the NDK (cargo-ndk finds it; we also strip via the release profile).
 # =====================================================================================
 set -euo pipefail
 
@@ -48,18 +38,30 @@ cd "$HERE"
 
 : "${ANDROID_NDK_HOME:?set ANDROID_NDK_HOME to your Android NDK (r26+) before building}"
 
-# Output straight into the app's jniLibs so gradle packages libarti_mobile.so per ABI.
-# NOTE (T17-S2): this is the SPIKE drop site; a shipping cutover would gate it behind the flag build.
-JNILIBS="$HERE/../android/app/src/main/jniLibs"
-mkdir -p "$JNILIBS"
+NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/bin"
+[[ -d "$NDK_BIN" ]] || NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+CLANG_EXT=""
+[[ -f "$NDK_BIN/aarch64-linux-android21-clang.cmd" ]] && CLANG_EXT=".cmd"
 
-echo ">> cargo-ndk build (release, arm64-v8a + armeabi-v7a)…"
-# cargo-ndk maps Android ABI names to the rustc targets and sets the NDK linker/sysroot.
-cargo ndk \
-  -t arm64-v8a \
-  -t armeabi-v7a \
-  -o "$JNILIBS" \
-  build --release
+# Output straight into the app's jniLibs so gradle packages libarti_mobile.so per ABI.
+JNILIBS="$HERE/../android/app/src/main/jniLibs"
+mkdir -p "$JNILIBS/arm64-v8a" "$JNILIBS/armeabi-v7a"
+
+# minSdk is 24 (android/build.gradle), so the API-21 clang wrappers are fine.
+build_abi() {
+  local abi="$1" target="$2" clang="$3" envkey="$4"
+  echo ">> $abi ($target)…"
+  env \
+    "CARGO_TARGET_${envkey^^}_LINKER=$NDK_BIN/$clang$CLANG_EXT" \
+    "CC_$envkey=$NDK_BIN/$clang$CLANG_EXT" \
+    "AR_$envkey=$NDK_BIN/llvm-ar" \
+    "RANLIB_$envkey=$NDK_BIN/llvm-ranlib" \
+    cargo build --release --target "$target"
+  cp "target/$target/release/libarti_mobile.so" "$JNILIBS/$abi/libarti_mobile.so"
+}
+
+build_abi arm64-v8a   aarch64-linux-android  aarch64-linux-android21-clang  aarch64_linux_android
+build_abi armeabi-v7a armv7-linux-androideabi armv7a-linux-androideabi21-clang armv7_linux_androideabi
 
 echo ">> stripping + sizing…"
 # The release profile already sets strip=true; run llvm-strip as a backstop and record sizes.

@@ -1,18 +1,15 @@
 # =====================================================================================
-# T17 Arti-migration SPIKE — arti-ffi crate (client/arti-ffi/)   ⚠ SCAFFOLD, NOT BUILT
+# arti-ffi — a cdylib wrapping arti-client with the FFI StiqArtiModule.kt drives.
 # =====================================================================================
-# This crate is the T17-S1 deliverable: a cdylib wrapping arti-client (+ tor-hsclient) with a
-# stable start/stop/bootstrap FFI that StiqArtiModule.kt drives, emitting the SAME TorBackendEvent
-# kinds (client/src/tor/types.ts) the shipping C-tor path emits.
+# It emits the SAME TorBackendEvent kinds (client/src/tor/types.ts) the shipping C-tor path emits,
+# so the TS layer above it does not know which engine it is talking to.
 #
-# IT HAS NOT BEEN COMPILED. (Status 2026-07-27: the Android NDK IS now present on this host —
-# 26.1.10909125 / 27.1.12297006 / 27.2.12479018 under $ANDROID_HOME/ndk — so the ONLY remaining
-# toolchain gap is rustup + cargo-ndk. Update this header the moment a real build succeeds.)
-# The original spike host had NO Rust cross-compile toolchain and
-# NO Android NDK, so `cargo ndk` (see build.sh) could not be run. The versions below are the
-# INTENDED pins; they must be re-resolved and Cargo.lock committed on a machine that has the
-# toolchain (see README.md → "Reproducing the build"). Treat every arti-* API name referenced in
-# src/*.rs as PROVISIONAL until it compiles against the resolved lockfile.
+# STATUS 2026-07-27: BUILDS for aarch64-linux-android (0 errors). Cargo.lock is committed and pins
+# the 417-crate graph the Android build reproduces. The versions below are no longer speculative.
+#
+# ⚠ The feature list is load-bearing. Every entry below was added because something concrete breaks
+# without it, and the comments say what. Dropping one does not fail the build — it silently removes
+# a capability (members-only reach, bridges, onion connect) that only fails in the field.
 # =====================================================================================
 
 [package]
@@ -30,8 +27,12 @@ crate-type = ["cdylib"]
 # --- Arti (pure-Rust Tor). Pin arti-client and tor-hsclient to ONE workspace version. -----------
 # The onion-service-client feature pulls tor-hsclient (client-side rendezvous) and the onion-address
 # resolver; without it arti-client cannot open a .onion stream at all (blocker for STIQ's relay).
-# NOTE: version pins are PROVISIONAL (see header). Re-resolve on the toolchain host and commit the
-# lockfile; record the resolved versions + exact type paths in README.md / RESTRICTED_DISCOVERY.md.
+#
+# ⚠ `default-features = false` drops `compression`, which is `tor-dirclient/{xz,zstd}`. Arti then
+# negotiates `deflate, identity` only. That still compresses (it is not the uncompressed case), but
+# it costs directory bytes on every cold bootstrap — the single biggest chunk of connect time on a
+# phone. Re-enabling it pulls C dependencies (zstd-sys, lzma-sys) into the cross-build, so it is a
+# deliberate, separately-verifiable change rather than something to flip in passing.
 arti-client = { version = "0.28", default-features = false, features = [
     "tokio",
     "rustls",              # rustls avoids bundling a second OpenSSL next to op-sqlite's (size + pickFirst)
@@ -53,12 +54,49 @@ arti-client = { version = "0.28", default-features = false, features = [
     # — the exact capability STIQ has over bitchat, whose ArtiProxy exposes no PT surface whatsoever.
     "bridge-client",
     "pt-client",
+    # --- sqlite must be BUNDLED, not linked against the system one. -----------------------------
+    # tor-dirmgr stores the consensus in sqlite via rusqlite. Without this, the link line ends in
+    # `-lsqlite3` and ld.lld fails with "unable to find library -lsqlite3": Android *has* a
+    # libsqlite3.so on device, but it is not part of the public NDK API and there is no stub to link
+    # against. `static-sqlite` → `tor-dirmgr/static` → `rusqlite/bundled`, compiling sqlite from
+    # source with the NDK clang instead.
+    #
+    # This did not surface earlier because the cdylib exports only `arti_init_logging`; with no
+    # reference to any of arti, --gc-sections dropped the entire graph (hence the implausible 0.26 MB
+    # "release build"). The first link that actually reaches arti code — the test binary — hit it
+    # immediately.
+    #
+    # ⚠ FOLLOW-UP, before this ships: the app already loads op-sqlite's SQLCipher, which exports the
+    # same `sqlite3_*` symbol names. Two sqlite implementations in one process can cross-bind
+    # through the dynamic linker. The fix is a linker version script on this .so that exports only
+    # `arti_*` and hides everything else — which also shrinks it. Do that when the C ABI is exported.
+    "static-sqlite",
 ] }
 tor-hsclient = "0.28"      # explicit, so restricted-discovery client-auth types are addressable (S4)
 tor-rtcompat = { version = "0.28", features = ["tokio", "rustls"] }
+# arti-client re-exports HsId and KeystoreSelector, but NOT HsClientDescEncSecretKey — which is the
+# one type `insert_service_discovery_key` actually takes. These two deps exist solely to construct
+# it from the 32 raw bytes STIQ's join code carries. Both are already in the resolved graph, so they
+# add no crates; they only make the types nameable.
+tor-hscrypto = "0.28"      # HsClientDescEncSecretKey
+tor-llcrypto = "0.28"      # curve25519::StaticSecret, the value inside it
 
 # Single shared async runtime for the whole daemon lifecycle (arti is tokio-native).
-tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+# `io-util` is what socks.rs needs: AsyncReadExt/AsyncWriteExt for the SOCKS handshake and
+# copy_bidirectional for the proxied stream. Note that because arti-client's `tokio` feature turns on
+# `tor-proto/tokio`, arti's DataStream implements TOKIO's AsyncRead/AsyncWrite (not just futures'),
+# so the two halves splice together with no compat shim.
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "sync",
+    "time",
+    "macros",
+    "io-util",
+] }
+
+# BootstrapEvents is a futures Stream; StreamExt::next() is how the progress pump reads it.
+futures = "0.3"
 
 # Config marshaling: StiqArtiModule passes ONE JSON string mirroring TorStartConfig (see ffi.rs).
 serde = { version = "1", features = ["derive"] }

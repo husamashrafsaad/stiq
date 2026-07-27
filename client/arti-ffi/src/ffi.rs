@@ -1,4 +1,4 @@
-//! FFI boundary types for the STIQ Arti spike (T17-S1).  ⚠ SCAFFOLD — NOT COMPILED.
+//! FFI boundary types for the STIQ Arti backend.
 //!
 //! This module defines the wire contract between StiqArtiModule.kt and the Rust daemon:
 //!   * `TorStartConfigJson` — the ONE JSON string the Kotlin side marshals from the RN

@@ -1,19 +1,25 @@
-//! STIQ T17 Arti spike — arti-mobile cdylib entry point.   ⚠ SCAFFOLD — NOT COMPILED HERE.
+//! STIQ Arti backend — `arti-mobile` cdylib entry point.
 //!
 //! =====================================================================================
-//! BUILD STATUS: this crate has NOT been built. The spike host has no Rust cross-compile
-//! toolchain and no Android NDK, so `cargo ndk` (build.sh) and the on-device eval (T17-S4/S5)
-//! could not run. Every arti-client / tor-hsclient API name below is PROVISIONAL and marked
-//! `TODO(arti-api)` where it must be verified against the resolved Cargo.lock. The FFI SHAPE
-//! (function signatures, JSON contract, event kinds) is the real, load-bearing deliverable —
-//! it is what StiqArtiModule.kt (T17-S2) and ArtiTorBackend.ts (T17-S3, DONE + jest-green) bind
-//! to, and it must not drift.
+//! BUILD STATUS (2026-07-27): COMPILES for `aarch64-linux-android`, 0 errors.
+//!
+//! The API names below are no longer provisional — they were read out of the vendored
+//! `arti-client 0.28.0` source and checked by the compiler. What is *not* yet proven is behaviour:
+//! nothing here has bootstrapped a real circuit on a device. Treat "it compiles" as "the types line
+//! up", nothing more.
+//!
+//! Still missing, in the order it blocks things:
+//!   * pluggable transports — `pt.rs` still refuses every non-`direct` transport, so the bridge
+//!     rungs of STIQ's connect ladder do not exist under Arti (the lyrebird binary they need is
+//!     already built and device-verified; only the tor-ptmgr wiring is absent).
+//!   * `StiqArtiModule.kt` — the Kotlin side is still commented out and its package unregistered.
+//!   * on-device verification of all of it.
 //! =====================================================================================
 //!
-//! Lifecycle model (T17-S1 steps 2–4):
+//! Lifecycle model:
 //!   * ONE tokio runtime for the whole process (Arti is tokio-native; there is no IPtProxy
 //!     Controller-per-process restriction, so this is simpler than the C-tor path).
-//!   * ONE global `Mutex<Option<Handle>>` holding the live TorClient + SOCKS task, to mirror the
+//!   * ONE global `Mutex<Option<Handle>>` holding the live TorClient + SOCKS server, to mirror the
 //!     single-daemon lifecycle the app expects (start → connected → stop).
 //!   * Bootstrap progress is bridged from Arti's status stream to on_event("bootstrapping", …).
 //!   * `connected` fires ONLY after the local SOCKS listener is bound and accepting.
@@ -21,9 +27,14 @@
 mod ffi;
 mod onion_auth; // T17-S4: restricted-discovery client-auth key install
 mod pt; // T17-S5: pluggable-transport wiring (obfs4/webtunnel/snowflake) — spike returns not-impl
+mod socks; // the local SOCKS5 proxy — the seam the whole app reaches Tor through
 
+use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
+use arti_client::{BootstrapBehavior, DormantMode, TorClient};
 use ffi::{parse_config, ArtiBootstrap, TorStartConfigJson};
+use futures::StreamExt as _;
 use std::sync::{Mutex, OnceLock};
+use tor_rtcompat::PreferredRuntime;
 
 /// errno-style negative return codes for arti_start (the Kotlin side rejects the Promise on any).
 pub mod codes {
@@ -36,22 +47,16 @@ pub mod codes {
 }
 
 /// Everything the running daemon owns; dropped by arti_stop.
-///
-/// Never constructed while `arti_start` fails closed (see start_async). Kept — with the intended
-/// field shape — because it is the contract the real implementation must fill in.
-#[allow(dead_code)]
 struct Handle {
-    // TODO(arti-api): TorClient<TokioNativeTlsRuntime> (or the rustls runtime alias). Held so
-    // arti_stop can drop it (Arti has no explicit shutdown call — dropping the client tears down
-    // circuits and the background reactor).
-    // client: arti_client::TorClient<...>,
-    /// The bound SOCKS port we reported on `connected`.
-    socks_port: u16,
+    /// Arti has no explicit shutdown call — dropping the last `TorClient` clone tears down the
+    /// circuits and the background reactor. That is why the SOCKS server must be shut down at the
+    /// same time: every live proxied connection holds a clone of this client, so dropping only the
+    /// copy stored here would leave traffic flowing over Tor after `arti_stop` returned.
+    client: TorClient<PreferredRuntime>,
+    /// The bound listener + its shutdown signal. Its `port` is what we reported on `connected`.
+    socks: socks::SocksServer,
     /// The HTTP CONNECT proxy port, or -1 when Arti exposes none (WebView-proxy gap — see decision doc).
     http_port: i32,
-    /// Handle to the spawned SOCKS-listener task, aborted on stop.
-    // socks_task: tokio::task::JoinHandle<()>,
-    _priv: (),
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -128,23 +133,11 @@ pub fn arti_start(config_json: String) -> i32 {
 async fn start_async(cfg: TorStartConfigJson) -> i32 {
     emit("bootstrapping", 1, "Configuring Arti", 0, "");
 
-    // ── 1. Build TorClientConfig ────────────────────────────────────────────────────────────────
-    // TODO(arti-api): TorClientConfigBuilder — set state_dir + cache_dir to cfg.data_dir. Arti keeps
-    // its guard/consensus state here and REGENERATES it on first boot (no C-tor migration needed —
-    // see KEY_MIGRATION in the decision doc). Example intended shape:
-    //   let mut b = TorClientConfig::builder();
-    //   if let Some(dir) = &cfg.data_dir {
-    //       b.storage().state_dir(CfgPath::new(dir.into()));
-    //       b.storage().cache_dir(CfgPath::new(format!("{dir}/cache").into()));
-    //   }
-    //   let config = b.build().map_err(…)?;
-    let _ = &cfg.data_dir;
-
-    // ── 2. Install restricted-discovery client-auth (lever 2) BEFORE bootstrap ────────────────────
-    // For EACH of onion_auth + onion_auth_extra, decode the x25519 secret and register it with the
-    // client's onion-service-client authorization store (KeyMgr), keyed by the .onion address, so
-    // Arti can decrypt the members-only descriptor. Fail CLOSED: an install error must abort the
-    // start (an unauthorized client must NOT connect — preserving npub-blind reach).
+    // ── 1. Validate restricted-discovery credentials (lever 2) ───────────────────────────────────
+    // Shape-check every credential up front so a malformed one fails in milliseconds rather than
+    // after a full bootstrap. The keys are installed further down, once there is a client to install
+    // them into; both steps fail CLOSED, because an unauthorized client must not connect at all —
+    // that is the whole point of lever 2.
     let mut auth_entries = Vec::new();
     if let Some(a) = &cfg.onion_auth {
         auth_entries.push(a);
@@ -152,50 +145,154 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
     for a in &cfg.onion_auth_extra {
         auth_entries.push(a);
     }
+    let mut secrets = Vec::with_capacity(auth_entries.len());
     for a in &auth_entries {
         if let Err(msg) = onion_auth::validate_entry(&a.onion_host, &a.priv_key_base32) {
             emit("error", 0, "", 0, &format!("onion-auth: {msg}"));
             return codes::ERR_ONION_AUTH;
         }
-        // TODO(arti-api): onion_auth::install_into_keymgr(&client_keymgr, host, secret) — see
-        // onion_auth.rs and RESTRICTED_DISCOVERY.md for the exact KeyMgr/HsClientDescEncKey types.
+        match onion_auth::decode_secret(&a.priv_key_base32) {
+            Ok(secret) => secrets.push((a.onion_host.clone(), secret)),
+            Err(msg) => {
+                emit("error", 0, "", 0, &format!("onion-auth: {msg}"));
+                return codes::ERR_ONION_AUTH;
+            }
+        }
     }
 
-    // ═══════════════════════════════════════════════════════════════════════════════════════════
-    // FAIL CLOSED. Steps 3–5 below (bootstrap / SOCKS bind / connected) are NOT IMPLEMENTED.
+    // ── 2. Build the client config ───────────────────────────────────────────────────────────────
+    let config = match build_config(&cfg) {
+        Ok(c) => c,
+        Err(msg) => {
+            emit("error", 0, "", 0, &format!("config: {msg}"));
+            return codes::ERR_BAD_CONFIG;
+        }
+    };
+
+    // Take the runtime handle explicitly. `TorClient::builder()` calls `PreferredRuntime::current()`
+    // and `.expect()`s it — and this crate builds with `panic = "abort"`, so that would take the
+    // whole app down instead of rejecting a promise.
+    let runtime = match PreferredRuntime::current() {
+        Ok(rt) => rt,
+        Err(e) => {
+            emit("error", 0, "", 0, &format!("no async runtime: {e}"));
+            return codes::ERR_BOOTSTRAP;
+        }
+    };
+
+    // ── 3. Create unbootstrapped, then bootstrap ─────────────────────────────────────────────────
+    // Deliberately NOT `create_bootstrapped()`: the progress stream has to be attached before
+    // bootstrap starts, otherwise the early phases (which on mobile are most of the wall clock) are
+    // already over by the time anyone is listening, and the UI sits at 0% and then jumps.
+    let client = match TorClient::with_runtime(runtime)
+        .config(config)
+        .bootstrap_behavior(BootstrapBehavior::Manual)
+        .create_unbootstrapped()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            emit("error", 0, "", 0, &format!("create client: {e}"));
+            return codes::ERR_BOOTSTRAP;
+        }
+    };
+
+    // Install the reach credentials before bootstrapping. They are only consulted at descriptor
+    // fetch time, but doing it here means a keystore problem is reported in milliseconds instead of
+    // after a minute of bootstrap — and it keeps the failure attributable to the credential rather
+    // than to the network.
+    for (host, secret) in &secrets {
+        if let Err(msg) = onion_auth::install_into_keymgr(&client, host, *secret) {
+            emit("error", 0, "", 0, &format!("onion-auth: {msg}"));
+            return codes::ERR_ONION_AUTH;
+        }
+    }
+
+    let mut events = client.bootstrap_events();
+    let pump = tokio::spawn(async move {
+        while let Some(status) = events.next().await {
+            // Clamp to 99. 100 belongs to `connected`, and `connected` is only honest once the
+            // SOCKS listener is accepting — see the emission-order contract in ffi.rs.
+            let percent = ((status.as_frac() * 100.0).round() as i32).clamp(1, 99);
+            emit("bootstrapping", percent, &status.to_string(), 0, "");
+        }
+    });
+
+    let bootstrap_result = client.bootstrap().await;
+    pump.abort();
+    if let Err(e) = bootstrap_result {
+        emit("error", 0, "", 0, &format!("bootstrap: {e}"));
+        return codes::ERR_BOOTSTRAP;
+    }
+
+    // ── 4. Bind the SOCKS listener ───────────────────────────────────────────────────────────────
+    let server = match socks::serve(client.clone(), cfg.socks_port).await {
+        Ok(s) => s,
+        Err(e) => {
+            emit("error", 0, "", 0, &format!("socks bind: {e}"));
+            return codes::ERR_SOCKS_BIND;
+        }
+    };
+    let port = server.port;
+
+    // Honour a start that asked for dormancy up front, so a background start does not spin the
+    // radio. `setActive` (dormancy.ts → StiqArti.setActive) lifts it.
+    if cfg.dormancy {
+        client.set_dormant(DormantMode::Soft);
+    }
+
+    *handle_slot().lock().unwrap() = Some(Handle {
+        client,
+        socks: server,
+        // Arti exposes no HTTP CONNECT proxy. -1 tells StiqWebProxy "reader mode only" rather than
+        // letting it dial a port that does not exist.
+        http_port: -1,
+    });
+
+    // ── 5. Only now is `connected` true ──────────────────────────────────────────────────────────
+    emit("connected", 100, "Connected", port as i32, "");
+    port as i32
+}
+
+/// Translate the JSON start config into a `TorClientConfig`.
+fn build_config(cfg: &TorStartConfigJson) -> Result<arti_client::TorClientConfig, String> {
+    let data_dir = cfg
+        .data_dir
+        .as_deref()
+        .ok_or("dataDir is required (Kotlin resolves it to getDir(\"ArtiState\", MODE_PRIVATE))")?;
+
+    // Arti wants these separated: `state` is durable (guards, persisted state) and `cache` is
+    // disposable (consensus, descriptors). Keeping cache under the same app-private parent means
+    // Android's "clear cache" cannot orphan the state half.
+    let state_dir = std::path::Path::new(data_dir).join("state");
+    let cache_dir = std::path::Path::new(data_dir).join("cache");
+
+    let mut builder = TorClientConfigBuilder::from_directories(&state_dir, &cache_dir);
+
+    // Turn OFF the filesystem-permission checks.
     //
-    // This function previously ended by emitting `connected` and returning cfg.socks_port — WITHOUT
-    // ever constructing a TorClient, installing the onion-auth key, or binding a listener. That is
-    // not a harmless stub: `connected` is the event TorManager turns into ConnectionState
-    // 'connected' + a live SocksProxy, and requireTorTransport() then hands that proxy to the whole
-    // app. Flipping USE_ARTI_BACKEND against that stub would have made STIQ believe it had a Tor
-    // circuit while pointing every socket at a port with nothing behind it — the app's ONE safety
-    // invariant ("getSocksProxy() is non-null only while a real circuit exists") silently violated.
-    //
-    // So the stub now refuses to start instead of lying about success. Delete this block only when
-    // steps 3–5 are genuinely implemented, and only together with the tests that prove it.
-    //
-    // WHAT IS ACTUALLY MISSING (see HANDOFF_BEAT_BITCHAT_2026-07-27.md → "Arti reality check"):
-    //   3. TorClient::create_bootstrapped() + bootstrap_events() → emit("bootstrapping", …).
-    //   4. A local SOCKS5 listener. arti-client does NOT ship one — it exposes TorClient::connect()
-    //      only. The `arti` binary's proxy is not a stable library API, so this must be written
-    //      (SOCKS5 handshake + CONNECT + address types, bridged to TorClient::connect()).
-    //   5. Onion-auth install into KeyMgr (validate_entry above only CHECKS the key shape; it does
-    //      not register it), and pluggable transports (pt.rs still returns not-supported, and
-    //      Arti's PT manager execs an EXTERNAL binary — IPtProxy is a JNI library, not an
-    //      executable, and Android blocks exec from app-data, so a PT must ship as lib*.so in
-    //      jniLibs to land in the executable nativeLibraryDir).
-    // ═══════════════════════════════════════════════════════════════════════════════════════════
-    let _ = &cfg.socks_port;
-    emit(
-        "error",
-        0,
-        "",
-        0,
-        "arti backend not implemented: no TorClient, no SOCKS listener, no onion-auth install. \
-         Refusing to report connected (see arti-ffi/src/lib.rs).",
-    );
-    codes::ERR_BOOTSTRAP
+    // fs-mistrust exists to stop another user on a shared machine from tampering with Arti's state.
+    // Android has no other user: the app's data dir is owned by a per-app UID inside the sandbox,
+    // and that is a stronger guarantee than the mode-bit check. What mistrust *does* do here is walk
+    // the ancestors of /data/user/0/<pkg>/… — paths the app does not own and cannot chmod — and
+    // refuse to start. This is the same call Orbot and the Guardian Project's arti builds make.
+    builder.storage().permissions().dangerously_trust_everyone();
+
+    // State the onion policy rather than inheriting it. arti-client 0.28 defaults
+    // `allow_onion_addrs` to true, but `StreamPrefs::connect_to_onion_services` still documents it
+    // as disabled by default — the crate contradicts itself, and STIQ can talk to nothing else.
+    builder.address_filter().allow_onion_addrs(true);
+
+    // Same reasoning for the keystore, which is where the restricted-discovery credentials live.
+    // `ArtiKeystoreConfig::is_enabled()` defaults to `cfg!(feature = "keymgr")`, i.e. it depends on
+    // how this crate happens to be compiled. Members-only reach must not hinge on a feature flag
+    // several crates away, so say it outright: without the keystore,
+    // `insert_service_discovery_key` fails with `KeystoreRequired` and no community is reachable.
+    builder
+        .storage()
+        .keystore()
+        .enabled(BoolOrAuto::Explicit(true));
+
+    builder.build().map_err(|e| e.to_string())
 }
 
 /// The HTTP CONNECT proxy port for the opt-in full-page WebView, or -1 when unsupported. The WebView
@@ -209,23 +306,54 @@ pub fn arti_http_port() -> i32 {
         .unwrap_or(-1)
 }
 
-/// Stop the daemon: drop the TorClient + abort the SOCKS task, then emit `stopped`.
+/// Stop the daemon: shut the SOCKS server down, drop the TorClient, then emit `stopped`.
+///
+/// Order matters. The SOCKS shutdown signal has to reach the connection tasks first, because each
+/// of them holds its own `TorClient` clone — dropping only the copy stored here would leave live
+/// circuits carrying traffic after this function returned.
 pub fn arti_stop() {
     let taken = handle_slot().lock().unwrap().take();
-    if let Some(_h) = taken {
-        // TODO(arti-api): _h.socks_task.abort(); dropping _h.client tears down circuits + reactor.
+    if let Some(h) = taken {
+        h.socks.shutdown();
+        drop(h.client); // Arti has no explicit shutdown; the last clone dropping tears the reactor down.
     }
     emit("stopped", 0, "", 0, "");
 }
 
-/// Rotate identity. Arti has NO single global NEWNYM: the analog is per-connection stream isolation
-/// (each SOCKS stream can carry its own isolation token) plus retiring existing circuits so the next
-/// streams build fresh. For the spike this is best-effort; if no true global-NEWNYM equivalent
-/// exists it is a documented GAP (App.tsx requestNewTorCircuit → StiqTor.newCircuit is NOT rewired
-/// for Arti in this spike — see decision doc §newCircuit).
+/// Suspend or resume background activity — the Arti side of `dormancy.ts`.
+///
+/// C-tor's `DormantClientTimeout` has no Arti equivalent; `DormantMode::Soft` is the analog, and it
+/// is stronger than a timeout because it takes effect immediately rather than after an idle period.
+/// Any use of the client wakes it back up on its own, so this is safe to leave set.
+pub fn arti_set_dormant(dormant: bool) {
+    if let Some(h) = handle_slot().lock().unwrap().as_ref() {
+        h.client.set_dormant(if dormant {
+            DormantMode::Soft
+        } else {
+            DormantMode::Normal
+        });
+    }
+}
+
+/// Rotate identity — the Arti side of `App.tsx → requestNewTorCircuit`.
+///
+/// Arti has **no global NEWNYM**, so this is not a like-for-like of the C-tor signal, and the
+/// difference is worth being precise about:
+///
+///   * What this does do is retire the onion circuit pool, forcing every subsequent `.onion`
+///     connection to build a fresh rendezvous circuit. For STIQ that covers essentially all
+///     traffic, because every destination the app has is an onion.
+///   * What it cannot do is disturb streams that are already open. C-tor's NEWNYM does not either
+///     (it only affects new streams), so the semantics actually line up.
+///   * Exit circuits are untouched. STIQ builds none.
+///
+/// Independently of this call, each SOCKS session already gets its own circuit via the credential
+/// isolation in socks.rs, so identity separation does not depend on NEWNYM the way it would in a
+/// browser.
 pub fn arti_new_identity() {
-    // TODO(arti-api): client.retire_all_circuits() (or isolated-client clone per stream). Document
-    // the exact primitive + whether it matches C-tor NEWNYM semantics in the decision doc.
+    if let Some(h) = handle_slot().lock().unwrap().as_ref() {
+        let _ = h.client.hs_circ_pool().retire_all_circuits();
+    }
 }
 
 // ── C ABI exports ────────────────────────────────────────────────────────────────────────────────
