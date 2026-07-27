@@ -115,11 +115,21 @@ What is genuinely missing, hardest first:
    handshake + CONNECT + address types, bridged to `TorClient::connect()`. Tractable (we are the
    only client of it) but it is real code, and **everything else is blocked behind it** because
    the entire app reaches Tor through a local SOCKS port.
-2. **Pluggable transports.** `pt.rs` still returns not-supported for obfs4/webtunnel/snowflake.
-   Arti's PT manager **execs an external binary**, but IPtProxy is a gomobile **JNI library, not an
-   executable**, and Android blocks exec from app-data (API 29+). A PT would have to ship as
-   `lib*.so` in jniLibs so it lands in the executable `nativeLibraryDir`. Until this is solved,
-   **Arti = direct rung only**, i.e. no censorship circumvention — the thing STIQ beats bitchat on.
+2. **Pluggable transports — DECIDED, and the binary now builds.** User's call (2026-07-27):
+   *"Arti everywhere, ship lyrebird as lib\*.so first"* — i.e. do it properly, keep bridges, do not
+   ship a direct-only Arti.
+   - ✅ `arti-client` features `bridge-client` + `pt-client` added; `tor-ptmgr 0.28.0` and
+     `tor-guardmgr 0.28.0` are in the lockfile, so Arti *can* drive a PT.
+   - ✅ `client/arti-ffi/build-pt.sh` cross-compiles lyrebird → **`libLyrebird.so`, 16.54 MB,
+     ELF64 / Type: DYN / AArch64** (DYN = PIE, which Android requires; the script hard-fails
+     otherwise). Two traps are baked in: `-ldflags=-checklinkname=0` (lyrebird's `anet` dep
+     `//go:linkname`s `net.zoneCache`, which Go 1.23+ rejects — fails on go1.26.4 without it), and
+     the fact that the output is an **executable deliberately named `lib*.so`** so the packager
+     puts it in the one directory Android keeps executable (`nativeLibraryDir`); app-data exec has
+     been blocked since API 29.
+   - ⬜ Still to do: `pt.rs` must stop returning not-supported and instead configure Arti's PT
+     manager with `applicationInfo.nativeLibraryDir + "/libLyrebird.so"` (**never** copy it to
+     `filesDir` — not executable), plus snowflake/webtunnel binaries for the other two rungs.
 3. **Onion client auth install.** `validate_entry()` only checks the key's shape; nothing registers
    it with KeyMgr. The `keymgr` + `experimental-api` features are now enabled, so the API is
    reachable.
