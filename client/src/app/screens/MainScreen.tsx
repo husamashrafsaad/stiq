@@ -64,6 +64,7 @@ import {TabRailTouchContext, useTabSwipe} from '../../ui/useTabSwipe';
 import {dockDefaultTab, setDockDefaultTab} from '../dockPrefs';
 import {feedSortPref, setFeedSortPref} from '../feedSortPrefs';
 import {firstEnteredAt, wasFirstEntry} from '../communityEntry';
+import {joinedAt} from '../spaceJoinedAt';
 import {isTweetLike} from '../../feed/components/PostCard';
 import {RichText} from '../../feed/components/RichText';
 import {DEFAULT_SPACE_RULE_SET, resolveReactionPalette} from '../../channels/spaceRules';
@@ -4631,7 +4632,10 @@ const ChannelList = React.memo(function ChannelList({
       shape: c.openCommunity ? 'octagon' : 'square',
       name: c.name,
       preview: text || c.about || '',
-      lastAt: at,
+      // No cached messages yet (a channel joined seconds ago — its 1311 history is still streaming
+      // in over Tor) → sort by the later of when I joined and when it was created, instead of the 0
+      // floor that buried it below every DM and space. Mirrors groupRow's metaAt fallback.
+      lastAt: at || Math.max(joinedAt(c.id), c.metaAt ?? 0),
       // Point 7: floor-clamp to firstEnteredAt() (hides pre-join history) + show a "1" nudge for a
       // not-yet-opened space on first entry. firstEnteredAt() is 0 for an established member → the
       // plain unread count, unchanged.
@@ -4662,7 +4666,7 @@ const ChannelList = React.memo(function ChannelList({
       // the 39000's created_at so the space surfaces near its creation/edit recency instead of
       // burying at lastAt 0 below every old row (on-device: an admin's new private channels were
       // invisible in All without deep scrolling).
-      lastAt: at || (state?.metaAt ?? 0),
+      lastAt: at || Math.max(joinedAt(g.id), state?.metaAt ?? 0),
       unread: spaceBadge(grpSeenId(g.id), msgs, me, firstEnteredAt()),
       badge: section === 'run' ? 'ADMIN' : undefined,
       gradient: state?.gradient ?? null,
@@ -4719,6 +4723,11 @@ const ChannelList = React.memo(function ChannelList({
   ].sort((a, b) => b.lastAt - a.lastAt); // most-recent activity first
 
   return allRows.map(r => ({_kind: 'row' as const, ...r}));
+  // `joinedAt` (spaceJoinedAt.ts) is deliberately NOT a dep: it's a synchronous module-level mirror,
+  // not React state, so it can't be listed. Every call site that mutates it already changes a listed
+  // dep in the same tick — subscribeChannel emits a snapshot with a fresh `subscribedChannelIds`
+  // array identity (→ subscribedIds here), and trackGroup emits one with a fresh `groups` array — so
+  // this memo still recomputes exactly when a join stamp lands.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [channels, groups, inbox, filter, me, subscribedIds, readVersion, feedToken]);
 
