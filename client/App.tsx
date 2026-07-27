@@ -2459,6 +2459,20 @@ function App(): React.JSX.Element {
         if (relay !== null || !manager.isLive()) {
           return;
         }
+        // A DORMANT daemon is still isLive(): enter() deliberately never disconnect()s it (that is the
+        // whole point — see foregroundLock.ts's dormant-daemon doc, "its TorManager keeps reporting
+        // connected/isLive() and a live SOCKS proxy"), so the guard above cannot tell "Tor is up" from
+        // "Tor is idled". Dialling here would open a relay socket over a daemon that is not building
+        // circuits: it can never carry a frame, yet it sets `relay` non-null — and resumeFromDormant()
+        // treats a non-null relay as "already connected, nothing to do". The foreground would then come
+        // back to a socket that is dead by construction, with NOTHING scheduled to replace it until the
+        // 90s RELAY_DATA_TIMEOUT_MS watchdog finally condemns it and starts the 5-60s backoff on top.
+        // exit() clears `dormant` BEFORE calling resumeFromDormant(), so the resume path is unaffected;
+        // the only caller this turns away is a stale backoff retry (see doEnter, which also clears it).
+        // Always false when TOR_DORMANCY is off, so this is inert there.
+        if (dormant) {
+          return;
+        }
         // Honour the backoff floor, but ONLY while a failure streak is live. Every path that resets
         // the streak to 0 (a successful sync via markRelayAlive, a community switch, a transport
         // escalation) therefore keeps its immediate first dial with no extra bookkeeping — the floor
@@ -2906,6 +2920,18 @@ function App(): React.JSX.Element {
         relayRef.current = null;
         activeSocket = null;
         clearProactiveTimer();
+        // A backoff retry scheduled BEFORE we went dormant must not fire while we ARE dormant. This is
+        // reachable, not theoretical: the backoff reaches 32-60s at a streak of 4+, which comfortably
+        // outlives the 30s background grace period that precedes this call, so the pending timer really
+        // does straddle the transition. Unlike the legacy teardown path (which disconnect()s, so
+        // startRelay()'s isLive() guard stops the dial by itself), dormancy keeps the daemon live and
+        // the dial would go straight through. Nothing is lost by dropping it: exit() →
+        // resumeFromDormant() calls startRelay() again, which re-consults the same (deliberately
+        // untouched) nextRelayAttemptAt floor and re-schedules whatever wait is left.
+        if (relayRetryTimer !== undefined) {
+          clearTimeout(relayRetryTimer);
+          relayRetryTimer = undefined;
+        }
       };
 
       // TS-3: enter() fires ~30s after backgrounding (the grace timer above), by which point a
@@ -2938,6 +2964,16 @@ function App(): React.JSX.Element {
             } else if (bounce) {
               forceRelayReconnectRef.current?.(activeRelayUrl);
             } else {
+              // Nothing on this branch reconnects, so nothing re-issues the standing feed REQ — and a
+              // relay can silently drop a REQ without closing the socket, which then sits invisible
+              // until the next reconnect (dead feed, "Connected" chip, the reader pulls to refresh).
+              // The legacy resume does the lightweight resync backstop for exactly this case — but it
+              // lives in the AppState 'active' handler's `if (TOR_DORMANCY) … else` arm, and
+              // TOR_DORMANCY ships ON, so in every shipped build that call is unreachable and the
+              // still-live resume had no content-freshness step at all. Restore parity here.
+              // resyncFeed coalesces onto an in-flight round and is watchdogged, so a burst of focus
+              // returns can neither pile up rounds nor hang.
+              void runtime.refreshFeed();
               // G4/foreground hook: dormancy never actually entered (a quick background→foreground
               // inside the grace window) — the relay stayed live and NOTHING here reconnects, so
               // startRelay()'s post-connect token top-up (maybeDrawTokens/stockAuxiliaryWallets) never

@@ -708,6 +708,85 @@ function toVoidPromise(p: Promise<boolean> | void): Promise<void> | void {
   return p.then(ok => { if (!ok) throw new Error('SEND_FAILED'); });
 }
 
+/**
+ * The feed HOLD (instant-refresh Gap 1) — buffer arrivals, don't inject them.
+ *
+ * Given `held` (the feed order captured the last time the reader was inside the top band) and `live`
+ * (the order right now), returns what the list should render while the reader sits still, scrolled
+ * away. Freezes the reader's *page* — which rows, in which order — while letting each row's CONTENT
+ * flow through live. Splicing a row in, or out, is what shifts everything below it; changing what a
+ * row SAYS does not.
+ *
+ * Three things are never held, because none of them can move a row the reader is looking at:
+ *
+ *  - **The reader's own new post.** The urgent path. It is the only kind of item that carries
+ *    `sortAt` (AppRuntime._ownPostOrder's local publish-order key — see feedItemKey), so it needs no
+ *    new plumbing to recognise, and it goes to the FRONT where the author expects to find it.
+ *  - **Older history.** That is what `onLoadOlderFeed` streams in. Appending below the last held row
+ *    shifts nothing above it, so "Load more" keeps working while held instead of silently returning
+ *    nothing. "Older" is decided TWO ways, and it needs both: live places it past the held tail, OR
+ *    it is no newer than the oldest held row. The positional test alone is not enough — it silently
+ *    assumes the live order is chronological, which is only true under `sort: 'new'`. Under the
+ *    app's persisted default 'hot' (and under Rising), rank comes from vote/comment velocity and
+ *    all-time score, so a backfilled month-old post can legitimately out-rank a decaying held row
+ *    and land ABOVE the tail. Such an item used to match neither branch and was therefore DROPPED,
+ *    not deferred: `displayArranged` never grew, `hasMoreFeed` stayed false, the "Load more" footer
+ *    never came back, and every further scroll to the bottom fired another `onLoadOlderFeed` for
+ *    ever-older history that the list could never show. `createdAt` is the sort-independent test,
+ *    and it is exactly the axis `loadMore` requests on (`until: oldest`), so it catches precisely
+ *    what a backfill can return. A non-backfill arrival that happens to be older than the whole
+ *    held page appends too — harmless, since appending below the tail moves nothing either way.
+ *  - **A row's own contents.** buildFeed hands back identity-stable FeedItem objects (feed.ts's
+ *    `_itemCache` reuses the same reference until a post's rendered inputs actually change), so a
+ *    background arrival leaves every held row `===` what it was and this returns the very SAME array
+ *    reference — no reflow, no cell re-render, FlatList skips the update entirely. The reader's own
+ *    vote rebuilds exactly one item, so that one card updates in place with nothing moving.
+ *
+ * A held row that has VANISHED from `live` (muted, hidden, evicted) keeps its last-known object
+ * rather than being dropped: splicing it out reflows exactly as visibly as splicing one in, and the
+ * removal lands the moment the hold releases.
+ */
+export function holdFeedComposition(held: readonly FeedItem[], live: readonly FeedItem[]): FeedItem[] {
+  // A feed that has gone empty is a replacement (community switch, cache wipe), not an arrival to
+  // buffer — there is no page left to protect, so hold nothing.
+  if (live.length === 0) return live as FeedItem[];
+  const liveById = new Map<string, FeedItem>();
+  const liveIndex = new Map<string, number>();
+  live.forEach((it, i) => { liveById.set(it.id, it); liveIndex.set(it.id, i); });
+  const heldIds = new Set<string>();
+  let tailIndex = -1;
+  // The held page's chronological floor. Anything at or below it is history, wherever the active
+  // sort ranks it. Infinity when nothing is held, which keeps the empty-held case appending
+  // everything exactly as the positional test already did.
+  let heldOldest = Number.POSITIVE_INFINITY;
+  for (const it of held) {
+    heldIds.add(it.id);
+    if (it.createdAt < heldOldest) heldOldest = it.createdAt;
+    const i = liveIndex.get(it.id);
+    if (i !== undefined && i > tailIndex) tailIndex = i;
+  }
+  let contentChanged = false;
+  const rows = held.map(it => {
+    const fresh = liveById.get(it.id);
+    if (fresh !== undefined && fresh !== it) contentChanged = true;
+    return fresh ?? it;
+  });
+  const ownNew: FeedItem[] = [];
+  const olderTail: FeedItem[] = [];
+  live.forEach((it, i) => {
+    if (heldIds.has(it.id)) return;
+    if (it.sortAt !== undefined) ownNew.push(it);
+    // `<=` because loadMore requests `until: oldest` and nostr's `until` is inclusive, so a page of
+    // backfill can come back carrying the boundary timestamp itself.
+    else if (i > tailIndex || it.createdAt <= heldOldest) olderTail.push(it);
+  });
+  if (ownNew.length === 0 && olderTail.length === 0) {
+    // Identity, not just equality: an unchanged page must hand FlatList the exact same `data`.
+    return contentChanged ? rows : (held as FeedItem[]);
+  }
+  return [...ownNew, ...rows, ...olderTail];
+}
+
 export function MainScreen({
   torBootstrap,
   torPhase,
@@ -941,6 +1020,31 @@ export function MainScreen({
   // cause a render (see handleFeedScroll below, which runs on every scroll frame).
   const feedCaughtUpRef = useRef(false);
 
+  // ── The feed HOLD (instant-refresh Gap 1) ──────────────────────────────────────────────────────
+  // True while the reader is resting OUTSIDE the top band — the SAME `y <= JUMP_AFTER` band
+  // feedCaughtUpRef above tracks and the jump bubble itself uses. Deliberately one predicate, never a
+  // second threshold that could drift away from the pill's own notion of "at top".
+  //
+  // While it is true the feed renders the composition captured the last time the reader WAS inside
+  // that band (see displayArranged below), so a post arriving from someone else cannot splice itself
+  // into the array under their eyes and shift every card beneath it. That shift is real and
+  // uncompensated: `maintainVisibleContentPosition` is deliberately unusable here (a continuously
+  // re-scored Hot/Rising order defeats it — see ChannelView.tsx's note where it IS used), and the
+  // "N new posts" pill only ever COUNTED arrivals; it never held them back. Now it does: the count
+  // keeps climbing, nothing reflows, and returning to the top band (or tapping the pill) releases.
+  //
+  // Mirrored in a ref and written ONLY through setFeedHeld so a transition can never be dispatched
+  // redundantly. Its writers are a per-scroll-frame callback and an effect keyed on feed.items, and
+  // this exact boundary has already shipped one silent infinite render loop (see the regression
+  // describe in MainScreen.newPostsPill.test.tsx) — a self-guarding setter is cheap insurance.
+  const feedHeldRef = useRef(false);
+  const [feedHeld, setFeedHeldState] = useState(false);
+  const setFeedHeld = useCallback((next: boolean): void => {
+    if (feedHeldRef.current === next) return;
+    feedHeldRef.current = next;
+    setFeedHeldState(next);
+  }, []);
+
   // A horizontal chip rail (feed sort/tag row, Spaces filter, hearth people rail) scrolls natively
   // and would otherwise be stolen by the stage swipe — a native horizontal ScrollView doesn't join
   // JS responder negotiation, so the stage's grant would win and switch tab instead of the rail
@@ -983,7 +1087,11 @@ export function MainScreen({
     const caughtUp = y <= JUMP_AFTER;
     if (caughtUp && !feedCaughtUpRef.current) markFeedSeen();
     feedCaughtUpRef.current = caughtUp;
-  }, [markFeedSeen]);
+    // Arm/release the hold on the SAME edge and from the SAME predicate as the mark above. setFeedHeld
+    // self-guards, so a reader resting anywhere (inside or outside the band) dispatches nothing at all
+    // from this per-frame callback — only a genuine crossing costs a render.
+    setFeedHeld(!caughtUp);
+  }, [markFeedSeen, setFeedHeld]);
   const handleFeedScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>): void => {
     feedScrollYRef.current = e.nativeEvent.contentOffset.y;
     feedScroll.onScroll(e);
@@ -1018,11 +1126,18 @@ export function MainScreen({
   // Depends on `markFeedSeen` (stable, []) rather than the raw `onMarkFeedSeen` prop — see that
   // wrapper's doc above: the prop's identity changes on every host render and the handler re-renders
   // the host, so depending on it here is an unterminated loop, not a redundant re-run.
+  // Also the one place that arms the hold WITHOUT a scroll gesture: switching into the feed tab while
+  // the remembered offset (feedScrollYRef, which survives because the tab body stays mounted) is
+  // already outside the band must start holding, or the first arrival after the switch would reflow
+  // the exact page the reader left. setFeedHeld self-guards, so re-running this on every feed.items
+  // change while they stay away dispatches nothing.
   useEffect(() => {
-    if (tab !== 'feed' || feed.items.length === 0 || feedScrollYRef.current > JUMP_AFTER) return;
+    if (tab !== 'feed' || feed.items.length === 0) return;
+    if (feedScrollYRef.current > JUMP_AFTER) { setFeedHeld(true); return; }
     feedCaughtUpRef.current = true;
+    setFeedHeld(false);
     markFeedSeen();
-  }, [tab, feed.items, markFeedSeen]);
+  }, [tab, feed.items, markFeedSeen, setFeedHeld]);
   // Feed sort (Rising/New). The remembered choice is hydrated synchronously from feedSortPrefs —
   // AppRuntime.loadWorkspaceState eager-loads it before the splash lifts — so the lazy initializer
   // reads it on the very first render. No async in-component load, so no flash of the default 'new'
@@ -1407,9 +1522,37 @@ export function MainScreen({
     if (!pinnedSet.size) return base;
     return [...base.filter(i => pinnedSet.has(i.id)), ...base.filter(i => !pinnedSet.has(i.id))];
   }, [onFeedTab, searched, selectedTags, sort, searchSort, searchActive, pinnedSet, ranking]);
-  // Paginated slice of arranged — default 25 items, "Load more" adds 25 at a time.
-  const pagedItems = useMemo(() => arranged.slice(0, feedLimit), [arranged, feedLimit]);
-  const hasMoreFeed = onFeedTab && arranged.length > feedLimit;
+  // ── What the list actually renders (the HOLD applied) ───────────────────────────────────────────
+  // `arranged` above is the LIVE order. `displayArranged` is the live order while the reader is inside
+  // the top band, and otherwise the order + membership captured the last time they were, with each
+  // row's CONTENT still read live (holdFeedComposition). See feedHeldRef's doc for the why.
+  //
+  // The hold is dropped outright whenever `feedViewKey` changes: sort, search text, search sort, the
+  // search time-frame, the tag filter, or the active community. Every one of those is the reader's own
+  // action (or a wholesale content replacement), so it must recompose under their finger even while
+  // they are scrolled away. Background content signals are deliberately NOT in the key — a moderator's
+  // pin or an organizer's ranking change rides the hold like any other arrival.
+  const feedViewKey =
+    `${feedPageKey} ${searchSort} ${JSON.stringify(searchTimeRange ?? null)} ${communityCid ?? ''}`;
+  const heldArrangedRef = useRef<FeedItem[] | null>(null);
+  const heldViewKeyRef = useRef(feedViewKey);
+  const displayArranged = useMemo(() => {
+    // Off the feed tab `arranged` is `[]` by design (the memos above are tab-gated). Capturing THAT as
+    // the composition would throw the reader's place away, so leave the hold untouched and let it
+    // resume when they come back — which is also why the hold cannot leak across a tab switch: the
+    // only thing that resumes it is the same still-matching feedViewKey check below.
+    if (!onFeedTab) return arranged;
+    const held = heldArrangedRef.current;
+    if (!feedHeld || held === null || heldViewKeyRef.current !== feedViewKey) {
+      heldViewKeyRef.current = feedViewKey;
+      heldArrangedRef.current = arranged;
+      return arranged;
+    }
+    return holdFeedComposition(held, arranged);
+  }, [onFeedTab, arranged, feedHeld, feedViewKey]);
+  // Paginated slice of the (possibly held) order — default 25 items, "Load more" adds 25 at a time.
+  const pagedItems = useMemo(() => displayArranged.slice(0, feedLimit), [displayArranged, feedLimit]);
+  const hasMoreFeed = onFeedTab && displayArranged.length > feedLimit;
 
   const openPostFromFeed = useCallback((item: FeedItem) => {
     setOpenPost(item);
@@ -4652,6 +4795,13 @@ export function MainScreen({
                   onPress: () => {
                     feedListRef.current?.scrollToOffset({offset: 0, animated: true});
                     feedCaughtUpRef.current = true;
+                    // The pill's whole promise, now literal: RELEASE the arrivals the hold has been
+                    // buffering (see feedHeldRef) so the jump lands on them. feedScrollYRef is set to
+                    // the offset we just commanded so the feed.items effect above cannot re-arm the
+                    // hold from a stale position before the scroll animation's own onScroll frames
+                    // arrive.
+                    feedScrollYRef.current = 0;
+                    setFeedHeld(false);
                     markFeedSeen();
                   },
                 }
