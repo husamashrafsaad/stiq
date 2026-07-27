@@ -102,6 +102,10 @@ Thumbs.db
 # Rust build output for the arti-ffi crate. Cargo.lock IS committed (it pins the 417-crate
 # arti graph the Android build must reproduce); target/ is ~19MB of host artifacts and is not.
 client/arti-ffi/target/
+# Native artifacts emitted by arti-ffi/build.sh and build-pt.sh into the app's jniLibs. These are
+# multi-MB binaries rebuilt from source by those scripts — the RECIPES are committed, not the output.
+client/android/app/src/main/jniLibs/*/libLyrebird.so
+client/android/app/src/main/jniLibs/*/libarti_mobile.so
 relay/stiq-relay-linux
 relay/stiq-relay-new
 relay/organizer

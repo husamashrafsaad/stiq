@@ -46,6 +46,13 @@ arti-client = { version = "0.28", default-features = false, features = [
     # already writes (`<host>:descriptor:x25519:<BASE32>`) into Arti's keystore.
     "keymgr",
     "experimental-api",
+    # --- Bridges + pluggable transports — REQUIRED to keep STIQ's censorship circumvention. ---
+    # `bridge-client` enables the bridge config at all; `pt-client` pulls tor-ptmgr, which is what
+    # spawns an EXTERNAL transport binary (lyrebird/obfs4) and speaks the PT stdio protocol to it.
+    # Without both, Arti is direct-rung only and obfs4/snowflake/webtunnel simply cannot be dialled
+    # — the exact capability STIQ has over bitchat, whose ArtiProxy exposes no PT surface whatsoever.
+    "bridge-client",
+    "pt-client",
 ] }
 tor-hsclient = "0.28"      # explicit, so restricted-discovery client-auth types are addressable (S4)
 tor-rtcompat = { version = "0.28", features = ["tokio", "rustls"] }
