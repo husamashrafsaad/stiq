@@ -12,13 +12,27 @@ track breakdown; this file supersedes it wherever they disagree.
 |---|---|
 | Worktree | `D:\w\bbperf` (short path on purpose — worktree builds hit MAX_PATH) |
 | Branch | `claude/beat-bitchat-perf`, based on `master @ 0c94b787` |
-| Commits | **14**, tree clean |
+| Commits | **16**, tree clean |
 | Merged / pushed? | **Neither.** |
-| TS test state | `npx jest src/tor` → **19 suites / 227 tests green**; `tsc --noEmit` clean; eslint clean |
+| TS test state | `npx jest src/tor` → **19 suites / 227 tests green**; `tsc --noEmit` clean; eslint 0 errors |
 | Rust state | `cargo check --target aarch64-linux-android --all-targets` → **0 errors, 0 warnings** |
 | Rust test state | **WRITTEN AND BUILT, NEVER RUN.** No host C compiler; see §7.6 |
-| Device | `R5CW41A60JP` — Galaxy S23 Ultra, arm64-v8a, **Android 16 / SDK 36**. **Not attached** as of the last commit |
-| Flag state | `USE_ARTI_BACKEND = false` (shipped default). Arti is inert. |
+| Kotlin state | `./gradlew assembleRelease` → **BUILD SUCCESSFUL** |
+| **APK** | **`stiq-arti-4d0905c8-arm64.apk`** at the repo root — 35 MB, versionCode 7, versionName `1.6-arti-test` |
+| Device | `R5CW41A60JP` — Galaxy S23 Ultra, arm64-v8a, **Android 16 / SDK 36**. **Not attached**, so the APK is UNINSTALLED and UNTESTED |
+| Flag state | ⚠️ **`USE_ARTI_BACKEND = true`** — this tree builds an Arti build. Do not merge that line. |
+
+**What is in the APK** (`unzip -l` verified): `lib/arm64-v8a/libarti_mobile.so` (5.6 MB) and
+`lib/arm64-v8a/libLyrebird.so` (17.3 MB), with `android:extractNativeLibs=true` in the merged
+manifest — the last of which is what makes the PT binary executable at all (§7.4).
+
+It still also carries `libgojni.so` (24.3 MB) and `libtor.so` (9.25 MB): the C-tor stack is packaged
+even though Arti is the live engine, because StiqTorModule is still registered and the gradle deps
+still pull the AARs. Removing them is the ~33 MB that becomes claimable once Arti graduates.
+
+The armeabi-v7a and universal APKs were **deleted after the build**: only the arm64
+`libarti_mobile.so` was compiled, so with the flag on those two would install and then sit
+permanently offline. Build the v7a Rust target before distributing anything but arm64.
 
 Pushing needs the human — the agent shell cannot authenticate (GCM cannot prompt):
 
@@ -235,21 +249,38 @@ onion-auth installed into the keystore, `create_unbootstrapped` + `bootstrap_eve
 bridges + `libLyrebird.so` via tor-ptmgr, `connected` only after the listener accepts.
 `arti_set_dormant` → `DormantMode::Soft`; `arti_new_identity` → `hs_circ_pool().retire_all_circuits()`.
 
-### 7.3 ⭐ Export the C ABI (NOW THE BLOCKER)
+### 7.3 ✅ DONE — the JNI surface + version script (`4d0905c8`)
 
-Add `#[no_mangle] pub extern "C"` wrappers for start / stop / set_callback / http_port /
-new_identity / **set_dormant**. Verify with `llvm-nm -D --defined-only <so> | grep arti_`.
+`jni_bridge.rs` exports `Java_com_stiq_client_StiqArtiModule_*` directly, so Kotlin's `external fun`s
+bind with no C shim. `llvm-nm -D --defined-only` on the release `.so` shows **exactly six symbols**,
+all JNI entry points — the `arti-mobile.map` version script (attached by `build.rs`) hides the rest.
 
-Do the **linker version script** in the same change (see the sqlite warning in §5): export only
-`arti_*`, hide everything else. A `build.rs` emitting
-`cargo:rustc-link-arg=-Wl,--version-script=<path>` is enough.
+That is a correctness fix, not a size one: `static-sqlite` compiles a full sqlite3 into this library
+and op-sqlite already loads SQLCipher, which exports the same `sqlite3_*` names. With default
+visibility the dynamic linker may cross-bind them.
 
-### 7.4 Kotlin
+> ⚠️ The JNI names are load-bearing and **nothing checks them at build time**. Rename the Kotlin
+> class, move the package, or rename a method, and the build stays green and throws
+> `UnsatisfiedLinkError` on first call.
 
-Uncomment `System.loadLibrary("arti_mobile")` + the `external fun`s; add `setDormant`/`setActive`
-`@ReactMethod`s; emit `StiqTorNetworkChange`; pass **`nativeLibDir`** (`applicationInfo.nativeLibraryDir`)
-in the start-config JSON — `pt.rs` needs it and the TS `TorStartConfig` deliberately does not carry
-it; **register `StiqArtiPackage()` in `MainApplication.kt`**.
+### 7.4 ✅ DONE — Kotlin (`4d0905c8`)
+
+`StiqArtiModule` implements startTor/stopTor/newCircuit/setDormant/setActive/getHttpTunnelPort/
+getNetworkClass plus the default-network monitor that emits `StiqTorNetworkChange`. It passes
+`nativeLibDir` (`applicationInfo.nativeLibraryDir`) in the config JSON — `pt.rs` needs it, and the TS
+`TorStartConfig` deliberately does not carry it. `StiqArtiPackage()` is registered in
+`MainApplication.kt`.
+
+`libarti_mobile.so` loads **lazily on the first startTor()**, not in a static initialiser: it is
+5.3 MB, and with the flag off the module is registered but never driven.
+
+> ⚠️ **`useLegacyPackaging = true` is now set explicitly in `app/build.gradle`, and must stay set.**
+> tor-ptmgr spawns lyrebird as a *process*, and since API 29 `nativeLibraryDir` is the only
+> exec-capable directory — which holds real files only when the installer extracts them. AGP's
+> default for `minSdk >= 23` is the opposite of what the old comment assumed. Had it stayed
+> implicit, the app would connect fine on the direct rung and silently lose every bridge, i.e. break
+> only for users in a censored network. Verified in the built APK:
+> `aapt2 dump xmltree` → `android:extractNativeLibs=true`.
 
 ### 7.5 Other PTs
 
@@ -257,7 +288,7 @@ snowflake + webtunnel binaries, same `lib*.so` treatment as lyrebird (`build-pt.
 by package path — extend it). Until then `pt.rs` rejects those transports with
 "no bundled PT binary yet", so the ladder loses two rungs under Arti.
 
-### 7.6 Run the Rust unit tests, then verify on device
+### 7.6 ⭐ RUN IT ON THE DEVICE (the only thing left)
 
 **The unit tests have never run.** There is no host C compiler on this machine — `ring` compiles C,
 and rust-mingw's bundled gcc is link-only and says so in its own `GCC-WARNING.txt` (it dies on
@@ -272,8 +303,29 @@ adb shell chmod 755 /data/local/tmp/artitest && adb shell /data/local/tmp/artite
 (`/data/local/tmp` is exec-able for the shell user; app-data dirs are not. The binary is ~144 MB
 unstripped debug — fine there.)
 
-Then `assembleRelease` → `adb install -r` → confirm: members-only onion reach (onion auth), obfs4
-rung, NEWNYM, dormancy, and read the `[tor] connect …` timing breakdown from logcat.
+The APK is already built and waiting at the repo root:
+
+```bash
+export PATH="/d/Android/platform-tools:$PATH"
+adb devices                                     # if empty: adb kill-server; adb start-server
+adb install -r stiq-arti-4d0905c8-arm64.apk     # add -d if a plain -r errors
+adb logcat -c && adb logcat | grep -E "StiqArti|\[tor\]"
+```
+
+Confirm, in this order — each one is a distinct layer, and the first failure tells you which:
+
+| # | What to look for | If it fails |
+|---|---|---|
+| 1 | No `UnsatisfiedLinkError` in logcat on first connect | a JNI symbol name drifted (§7.3) |
+| 2 | `bootstrapping` percentages climb | Arti reached the directory system |
+| 3 | `connected` with a non-zero SOCKS port | the SOCKS listener bound |
+| 4 | The relay WebSocket actually opens | members-only reach — the keystore install worked |
+| 5 | Switch to the obfs4 rung; lyrebird appears in `ps` | the PT exec path / extractNativeLibs |
+| 6 | Background the app, then resume | dormancy |
+| 7 | The `[tor] connect …` timing breakdown in logcat | the connect clock, now measuring Arti |
+
+Nothing about it has run yet, so treat a failure at step 1 or 2 as expected-and-informative rather
+than surprising.
 
 > ⚠️ `BOOTSTRAP_PHASES` in `bootstrapTiming.ts` is fitted to **C-tor's** percentages. Arti's
 > `as_frac()` follows a different curve, so the phase boundaries will need re-fitting once Arti
