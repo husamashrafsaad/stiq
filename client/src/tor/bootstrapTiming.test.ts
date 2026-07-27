@@ -5,13 +5,12 @@ import {
 } from './bootstrapTiming';
 
 describe('BOOTSTRAP_PHASES shape', () => {
-  it('is the six ordered phases, ending at 100', () => {
+  it('is the five ordered phases, ending at 100', () => {
     expect(BOOTSTRAP_PHASES.map(p => p.id)).toEqual([
-      'launch',
-      'dir-conn',
+      'connect',
       'consensus',
+      'certs',
       'descriptors',
-      'circuit',
       'finalize',
     ]);
     expect(BOOTSTRAP_PHASES.at(-1)?.upTo).toBe(100);
@@ -31,29 +30,26 @@ describe('BOOTSTRAP_PHASES shape', () => {
 });
 
 describe('phaseForPercent', () => {
-  it('maps Tor’s real bootstrap milestones to the right phase', () => {
-    // 0 starting / 1-4 conn_pt  → launch
-    expect(phaseForPercent(0).id).toBe('launch');
-    expect(phaseForPercent(4).id).toBe('launch');
-    // 5 conn_dir / 10 handshake_dir / 14 onehop_create → dir-conn
-    expect(phaseForPercent(5).id).toBe('dir-conn');
-    expect(phaseForPercent(14).id).toBe('dir-conn');
-    // 15 requesting_status / 20 loading_status / 25 loading_keys → consensus
+  it('maps Arti’s real bootstrap bands to the right phase', () => {
+    // 0-14: establishing the first connection (conn_status*0.15 dominates here)
+    expect(phaseForPercent(0).id).toBe('connect');
+    expect(phaseForPercent(14).id).toBe('connect');
+    // 15-20: directory reachable, consensus downloading — includes the ~100s 15%-plateau
     expect(phaseForPercent(15).id).toBe('consensus');
-    expect(phaseForPercent(25).id).toBe('consensus');
-    // 40 requesting_descriptors / 45 loading_descriptors → descriptors
-    expect(phaseForPercent(40).id).toBe('descriptors');
-    expect(phaseForPercent(49).id).toBe('descriptors');
-    // 50 enough_dirinfo / 75 conn_or / 85 ap_handshake_done → circuit
-    expect(phaseForPercent(50).id).toBe('circuit');
-    expect(phaseForPercent(85).id).toBe('circuit');
-    // 90 circuit_create / 100 done → finalize
+    expect(phaseForPercent(20).id).toBe('consensus');
+    // 21-30: fetching authority certificates ("0/9" .. "9/9")
+    expect(phaseForPercent(21).id).toBe('certs');
+    expect(phaseForPercent(30).id).toBe('certs');
+    // 31-89: fetching relay descriptors/microdescriptors through "directory is usable"
+    expect(phaseForPercent(31).id).toBe('descriptors');
+    expect(phaseForPercent(89).id).toBe('descriptors');
+    // 90-100: connected / finalizing
     expect(phaseForPercent(90).id).toBe('finalize');
     expect(phaseForPercent(100).id).toBe('finalize');
   });
 
   it('clamps out-of-range percents instead of returning undefined', () => {
-    expect(phaseForPercent(-5).id).toBe('launch');
+    expect(phaseForPercent(-5).id).toBe('connect');
     expect(phaseForPercent(999).id).toBe('finalize');
   });
 });
@@ -61,24 +57,25 @@ describe('phaseForPercent', () => {
 describe('createBootstrapTimeline', () => {
   it('charges elapsed wall-clock to the phase the daemon was IN, not the one it entered', () => {
     const t = createBootstrapTimeline(1000);
-    // 2s spent before the first progress line ever arrives → that is launch cost.
-    t.sample(5, 3000);
-    // 1s spent connecting to the directory.
-    t.sample(15, 4000);
+    // 2s spent before the first progress line ever arrives → that is connect cost.
+    t.sample(16, 3000);
+    // 1s spent waiting on the consensus download.
+    t.sample(25, 4000);
     t.finish(4000);
 
     const byId = Object.fromEntries(t.breakdown().map(p => [p.id, p.ms]));
-    expect(byId.launch).toBe(2000);
-    expect(byId['dir-conn']).toBe(1000);
+    expect(byId.connect).toBe(2000);
+    expect(byId.consensus).toBe(1000);
   });
 
   it('attributes the slow consensus fetch that dominates a cold bootstrap', () => {
     const t = createBootstrapTimeline(0);
-    t.sample(5, 1_000); // launch: 1s
-    t.sample(15, 1_500); // dir-conn: 0.5s
-    t.sample(40, 31_500); // consensus: 30s  ← the wall
-    t.sample(50, 33_500); // descriptors: 2s
-    t.sample(90, 36_500); // circuit: 3s
+    t.sample(5, 1_000); // connect: 1s
+    t.sample(15, 1_500); // connect: 0.5s more — this sample's OWN percent enters consensus, but
+    // the elapsed gap it closes still belongs to the phase before it
+    t.sample(21, 31_500); // consensus: 30s ← the wall (device: ~100s flat at the 15% plateau)
+    t.sample(31, 33_500); // certs: 2s
+    t.sample(90, 36_500); // descriptors: 3s
     t.finish(37_000); // finalize: 0.5s
 
     expect(t.totalMs()).toBe(37_000);
@@ -89,23 +86,23 @@ describe('createBootstrapTimeline', () => {
 
   it('never rewinds the phase cursor when a stray lower percent arrives', () => {
     const t = createBootstrapTimeline(0);
-    t.sample(50, 1_000); // → circuit
-    t.sample(10, 2_000); // stray late STATUS broadcast; must NOT go back to dir-conn
+    t.sample(50, 1_000); // → descriptors (skips consensus/certs entirely)
+    t.sample(10, 2_000); // stray late STATUS broadcast; must NOT go back to connect
     t.finish(2_000);
 
     const byId = Object.fromEntries(t.breakdown().map(p => [p.id, p.ms]));
-    // the 1s after the regression is still circuit time, not dir-conn time
-    expect(byId.circuit).toBe(1_000);
-    expect(byId['dir-conn']).toBeUndefined();
+    // the 1s after the regression is still descriptors time, not certs time
+    expect(byId.descriptors).toBe(1_000);
+    expect(byId.certs).toBeUndefined();
   });
 
   it('attributes skipped phases to zero rather than inventing time', () => {
     const t = createBootstrapTimeline(0);
-    t.sample(90, 5_000); // jumps straight from launch to finalize
+    t.sample(90, 5_000); // jumps straight from connect to finalize
     t.finish(6_000);
 
     expect(t.breakdown().map(p => [p.id, p.ms])).toEqual([
-      ['launch', 5_000],
+      ['connect', 5_000],
       ['finalize', 1_000],
     ]);
   });
@@ -132,10 +129,10 @@ describe('createBootstrapTimeline', () => {
 
   it('omits phases that consumed no time from the breakdown', () => {
     const t = createBootstrapTimeline(0);
-    t.sample(5, 0); // launch took literally nothing
-    t.sample(15, 1_000);
+    t.sample(15, 0); // connect took literally nothing
+    t.sample(21, 1_000);
     t.finish(1_000);
-    expect(t.breakdown().map(p => p.id)).toEqual(['dir-conn']);
+    expect(t.breakdown().map(p => p.id)).toEqual(['consensus']);
   });
 
   it('formats a compact one-liner that flags the slowest phase', () => {
@@ -170,8 +167,8 @@ describe('timeline marks', () => {
     ]);
   });
 
-  it('decomposes an opaque launch phase into barrier vs daemon time', () => {
-    // The exact case that makes a bare "launch 14.0s" useless: is it the teardown barrier,
+  it('decomposes an opaque connect phase into barrier vs daemon time', () => {
+    // The exact case that makes a bare "connect 14.0s" useless: is it the teardown barrier,
     // the unused-PT warm-up, or tor itself being slow to say anything?
     const t = createBootstrapTimeline(0);
     t.mark('native-start', 200); // JS handed off almost immediately
@@ -179,9 +176,9 @@ describe('timeline marks', () => {
     t.sample(5, 14_000); // tor's first percent only now
     t.finish(14_000);
 
-    expect(t.slowest()?.id).toBe('launch');
+    expect(t.slowest()?.id).toBe('connect');
     const line = t.format();
-    expect(line).toContain('launch 14.0s');
+    expect(line).toContain('connect 14.0s');
     expect(line).toContain('native-start @0.2s');
     expect(line).toContain('native-ready @12.6s');
   });

@@ -634,19 +634,19 @@ describe('TorManager connect-clock instrumentation', () => {
   it('records a breakdown for a FAILED attempt too, so timeouts are diagnosable', async () => {
     const backend = new ScriptedTorBackend([
       {kind: 'starting'},
-      {kind: 'bootstrapping', percent: 10},
+      {kind: 'bootstrapping', percent: 16},
       {kind: 'error', message: 'bridge unreachable'},
     ]);
     const manager = new TorManager(backend, {
-      //          start  native-start  10%     finish
+      //          start  native-start  16%     finish
       now: scriptedClock([0, 100, 4_000, 9_000]),
     });
 
     expect(await manager.connect()).toBe('offline');
 
     const timing = manager.getLastTiming();
-    // Stalled at 10% (dir-conn) — the launch cost is what we spent before the first percent.
-    expect(timing?.slowest()?.id).toBe('dir-conn');
+    // Stalled at 16% (consensus) — the connect cost is what we spent before the first percent.
+    expect(timing?.slowest()?.id).toBe('consensus');
     expect(timing?.totalMs()).toBe(9_000);
   });
 
@@ -667,7 +667,7 @@ describe('TorManager connect-clock instrumentation', () => {
 
     await manager.connect();
 
-    expect(seen).toEqual([['connected', 'launch']]);
+    expect(seen).toEqual([['connected', 'connect']]);
   });
 
   it('never lets a throwing onTiming observer break the connect', async () => {

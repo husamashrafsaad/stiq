@@ -20,11 +20,10 @@
 
 /** Coarse phases of a Tor bootstrap, in the order the daemon walks them. */
 export type BootstrapPhaseId =
-  | 'launch'
-  | 'dir-conn'
+  | 'connect'
   | 'consensus'
+  | 'certs'
   | 'descriptors'
-  | 'circuit'
   | 'finalize';
 
 export interface BootstrapPhase {
@@ -36,13 +35,24 @@ export interface BootstrapPhase {
 }
 
 /**
- * The percent bands, mapped from tor's own bootstrap milestones:
- *   0 starting · 1-4 conn_pt          → launch      (daemon spawn + PT handshake)
- *   5 conn_dir · 10 handshake_dir · 14 onehop_create → dir-conn
- *   15 requesting_status · 20 loading_status · 25 loading_keys → consensus
- *   40 requesting_descriptors · 45 loading_descriptors        → descriptors
- *   50 enough_dirinfo · 75 conn_or · 80/85 ap_handshake       → circuit
- *   90 circuit_create · 95 ap_conn · 100 done                 → finalize
+ * The percent bands, mapped from ARTI's own bootstrap stream — MEASURED on a real device, and
+ * replacing the old C-tor milestone mapping this table used to carry:
+ *
+ *   percent = conn_status*0.15 + dir_status*0.85
+ *
+ *   0-14   establishing the first connection ("connecting to the internet", "handshaking with
+ *          Tor relays")                                                       → connect
+ *   15-20  directory reachable, consensus downloading                        → consensus
+ *          MEASURED: on a cold start this sits at a FLAT 15% for ~100s — Arti reports no
+ *          intermediate progress while the consensus downloads, so anything watching for "no
+ *          progress" must tolerate that whole plateau instead of treating it as a stall.
+ *   21-30  fetching authority certificates (observed "0/9" climbing to "9/9")   → certs
+ *   31-89  fetching relay descriptors/microdescriptors, through "directory is usable" →
+ *          descriptors
+ *   90-100 connected / finalizing                                             → finalize
+ *
+ * Unlike C-tor, this stream has NO separate circuit-building phase: once the directory is
+ * usable the daemon is considered bootstrapped.
  *
  * Bands are contiguous and the last one ends at 100, so every percent resolves to exactly one
  * phase (bootstrapTiming.test.ts enforces both properties).
@@ -50,15 +60,14 @@ export interface BootstrapPhase {
 const FINALIZE_PHASE: BootstrapPhase = {
   id: 'finalize',
   upTo: 100,
-  label: 'Finishing the handshake',
+  label: 'Finishing up',
 };
 
 export const BOOTSTRAP_PHASES: readonly BootstrapPhase[] = [
-  {id: 'launch', upTo: 4, label: 'Starting Tor'},
-  {id: 'dir-conn', upTo: 14, label: 'Reaching a directory'},
-  {id: 'consensus', upTo: 39, label: 'Fetching the consensus'},
-  {id: 'descriptors', upTo: 49, label: 'Fetching relay descriptors'},
-  {id: 'circuit', upTo: 89, label: 'Building the circuit'},
+  {id: 'connect', upTo: 14, label: 'Connecting to the Tor network'},
+  {id: 'consensus', upTo: 20, label: 'Fetching the consensus'},
+  {id: 'certs', upTo: 30, label: 'Fetching authority certificates'},
+  {id: 'descriptors', upTo: 89, label: 'Fetching relay descriptors'},
   FINALIZE_PHASE,
 ];
 

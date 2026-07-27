@@ -54,13 +54,16 @@ export interface TorManagerOptions {
 }
 
 const DEFAULT_BOOTSTRAP_TIMEOUT_MS = 60_000;
-// The native start() can spend up to ~12s in a teardown barrier (waiting for a prior Tor daemon
-// to fully die) before it emits a single bootstrap percent. That dead time must not be counted
-// against the no-progress deadline, or a short reprobe deadline (e.g. the 20s direct-Tor retry)
-// gets mostly consumed before real bootstrapping even starts. So the FIRST arm of the bootstrap
-// timeout (before any percent > 0 has been seen) gets this much extra budget; see armTimeout() in
-// connect(). Exported so tests can assert against it precisely instead of duplicating the literal.
-export const FIRST_PROGRESS_GRACE_MS = 15_000;
+// Under C-tor, native start() could spend up to ~12s in a teardown barrier (waiting for a prior
+// Tor daemon to fully die) plus a further ~3s forced-kill extension before it emitted a single
+// bootstrap percent — dead time that must not be counted against the no-progress deadline, or a
+// short reprobe deadline (e.g. the 20s direct-Tor retry) got mostly consumed before real
+// bootstrapping even started. Arti's StiqArtiModule.startTor has no such wait: there is no prior
+// daemon to tear down, and it emits its first bootstrap event in well under a second. So this
+// grace is now just small headroom for that first event to cross the JNI + RN bridge — not zero,
+// but nowhere near the old C-tor barrier. See armTimeout() in connect(). Exported so tests can
+// assert against it precisely instead of duplicating the literal.
+export const FIRST_PROGRESS_GRACE_MS = 3_000;
 
 function sameOnionAuth(
   a: TorStartConfig['onionAuth'] | null | undefined,

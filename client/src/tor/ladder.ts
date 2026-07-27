@@ -55,24 +55,39 @@ export const AUTO_LADDER: readonly AutoRung[] = [
     id: 'direct',
     transport: 'direct',
     useFetchedBridges: false,
-    noProgressMs: 20_000,
-    hardCeilingMs: 60_000,
+    // MEASURED (real device, cold start): the consensus download alone took ~100s, with Arti
+    // sitting at a FLAT 15% the entire time — it reports no intermediate progress while the
+    // consensus downloads, so a "no progress" timer must tolerate that whole plateau or it kills
+    // a rung that was only seconds from succeeding. 20s/60s (the old C-tor-derived values) gave up
+    // long before a cold consensus fetch could finish; these clear the measured ~100s with margin.
+    noProgressMs: 120_000,
+    hardCeilingMs: 180_000,
     label: 'Connecting directly through Tor',
   },
   {
     id: 'obfs4-bundled',
     transport: 'obfs4',
     useFetchedBridges: false,
-    noProgressMs: 45_000,
-    hardCeilingMs: 90_000,
+    // If direct failed, the consensus almost certainly did NOT arrive, so this rung faces the same
+    // cold fetch — over a bridge, which is slower. Hence the same 120s no-progress floor.
+    //
+    // The CEILING is deliberately not scaled in proportion. These two numbers answer different
+    // questions: `noProgressMs` must clear the 15% plateau or it kills a healthy rung, whereas
+    // `hardCeilingMs` only bounds how long a user stares at "connecting" before the ladder moves
+    // on. Scaling both together would have put the last rung at a 12-minute ceiling and the whole
+    // walk past 20 minutes — worse for the user than failing over sooner and retrying.
+    noProgressMs: 120_000,
+    hardCeilingMs: 240_000,
     label: 'Trying obfs4 bridges',
   },
   {
     id: 'fetched-bridges',
     transport: 'webtunnel',
     useFetchedBridges: true,
-    noProgressMs: 60_000,
-    hardCeilingMs: 120_000,
+    // Same floor and ceiling as obfs4: it is the same work over a different transport. As the last
+    // rung there is nothing to escalate to, so a longer ceiling here would only delay the retry.
+    noProgressMs: 120_000,
+    hardCeilingMs: 240_000,
     label: 'Fetching fresh bridges and connecting',
   },
 ];
