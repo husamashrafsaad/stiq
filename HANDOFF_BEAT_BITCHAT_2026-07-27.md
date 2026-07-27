@@ -1,300 +1,348 @@
-# HANDOFF — beat bitchat on speed/smoothness (2026-07-27)
+# HANDOFF — Arti migration / beat bitchat on speed (2026-07-27)
 
-Self-contained. Assume the reader has **zero** prior context.
+**Read this top to bottom before touching anything.** Written to be self-sufficient: assume the
+reader has zero prior context. Companion doc `PLAN_BEAT_BITCHAT_2026-07-27.md` has the original
+track breakdown; this file supersedes it wherever they disagree.
 
-## State
+---
+
+## 1. State
 
 | | |
 |---|---|
-| Worktree | `D:\w\bbperf` (short path deliberately — worktree builds hit MAX_PATH) |
+| Worktree | `D:\w\bbperf` (short path on purpose — worktree builds hit MAX_PATH) |
 | Branch | `claude/beat-bitchat-perf`, based on `master @ 0c94b787` |
-| Commits | `f361ffda` connect-clock attribution · `1ab6f80a` launch-phase marks · `fabfff11` arti-ffi feature fix + lockfile |
-| Tree | clean |
-| Merged? | **NO.** Not merged, not pushed, not device-run. |
-| Verified | `npx jest src/tor` → 18 suites / 221 tests green · `tsc --noEmit` clean · eslint clean |
+| Commits | **11**, tree clean |
+| Merged / pushed? | **Neither.** |
+| Test state | `npx jest src/tor` → **19 suites / 227 tests green**; `tsc --noEmit` clean; eslint clean |
+| Device | `R5CW41A60JP` — Galaxy S23 Ultra, arm64-v8a, **Android 16 / SDK 36** |
+| Flag state | `USE_ARTI_BACKEND = false` (shipped default). Arti is inert. |
 
-**Pushing needs the human** — the agent shell cannot authenticate (GCM cannot prompt):
-`! git push -u origin claude/beat-bitchat-perf`
+Pushing needs the human — the agent shell cannot authenticate (GCM cannot prompt):
 
-## The decision that scopes everything
+```
+! git push -u origin claude/beat-bitchat-perf
+```
 
-User, verbatim: *"I don't care much about the apk bytes size, this isn't a goal now, but take the
-wins if they are claimable. other then that, implement."*
+---
 
-So: **APK size is NOT a goal.** This killed the planned "circumvention pack" APK split. Arti's
-justification is now **bootstrap speed + ending the C-tor EOL treadmill**, not bytes. Earlier the
-user also chose "beat them on speed/size/smoothness" over adding BLE mesh or iOS — **product scope
-is unchanged, do not add features.**
+## 2. Decisions the user made (do not relitigate)
 
-## Verified facts — do NOT re-derive these
+1. **Size is not a goal.** *"I don't care much about the apk bytes size, this isn't a goal now, but
+   take the wins if they are claimable. other then that, implement."* → the planned
+   "circumvention-pack APK split" is **dead**. Arti's justification is bootstrap speed + ending the
+   C-tor EOL treadmill, **not** bytes.
+2. **Scope stays put.** Earlier they chose "beat them on speed/size/smoothness" over adding BLE mesh
+   or iOS. **Do not add product features.**
+3. **Arti ships regardless of the perf numbers.** *"I want to implement arti whether the targets
+   were achieved or not, so we need to be 100% sure that everything is wired to the new engine."*
+   → the old "Gate 1 / Gate 2, stop if they fail" design is superseded. Completeness of wiring is
+   the bar.
+4. **PT strategy: "Arti everywhere, ship lyrebird as lib\*.so first."** Keep bridges. Do **not**
+   ship a direct-only Arti — losing obfs4/snowflake/webtunnel is treated as a wiring failure, not
+   an acceptable trade.
 
-**bitchat is not better than STIQ. It is smaller because it does not do the hard things.**
+---
+
+## 3. Verified facts — do NOT re-derive these
+
+### bitchat is not better than STIQ; it is smaller because it skips the hard parts
+
 Its entire Tor config surface (`info/guardianproject/arti/ArtiProxy.kt`) is
-`initialize(dataDir)` / `startSocksProxy(port)` / `stop()`. Therefore no bridges, no pluggable
-transports, no onion client auth; `enum TorMode { OFF, ON }` defaults to OFF; bootstrap is detected
-by grepping log strings (`"Sufficiently bootstrapped"`, `"guard is usable"`). In a censored network
-bitchat does not connect and STIQ does.
+`initialize(dataDir)` / `startSocksProxy(port)` / `stop()`. Consequences: **no bridges, no
+pluggable transports, no onion client auth**; `enum TorMode { OFF, ON }` defaults to **OFF**;
+bootstrap is detected by grepping log strings (`"Sufficiently bootstrapped"`, `"guard is usable"`).
+In a censored network bitchat does not connect and STIQ does.
 
-Measured (`stiq-v1.5-linkdialog-081eb50-arm64.apk` vs bitchat-android `main`):
-
-| | bitchat | STIQ |
+| | bitchat-android | STIQ (`stiq-v1.5-linkdialog-081eb50-arm64.apk`) |
 |---|---|---|
 | Tor native | `libarti_android.so` **5,507,752 B** (Guardian Project prebuilt Arti) | `libgojni.so` 23.15 MB (IPtProxy/Go) + `libtor.so` 8.82 MB = **31.97 MB**, 48% of a 67 MB APK |
 | APK | ~15 MB | 61.3 MB download / 67 MB uncompressed |
 | UI | Kotlin + Compose | React Native + Hermes |
-| Connect | unmeasured | **30–90 s** — stated in `client/android/app/build.gradle:164` |
+| Offline | BLE mesh, 7 hops | none |
+| Connect | unmeasured | **30–90 s** (`client/android/app/build.gradle:164`) |
 
-Also established:
+### Repo facts that cost real time to establish
+
 - **`GUIDED_AUTO_LADDER = true`** (`client/src/config.ts:84`) — the 3-rung ladder **ships**. The
-  "ship-dark" comments in `ladder.ts` and `App.tsx` are **STALE**. `USE_ARTI_BACKEND = false`
+  "ship-dark" comments in `ladder.ts` / `App.tsx` are **STALE**. Also `USE_ARTI_BACKEND = false`
   (:184), `ALLOW_CLEARNET_FALLBACK = false as const` (:239).
-- **The 2026-07-19 heaviness audit is ALREADY IMPLEMENTED.** Phase-split `init()` with an early
-  snapshot, `multiGet` batching, `swapActiveStore`/SQLCipher skipped when `!enrolled`,
-  `FINALIZE_YIELD_EVERY` mirroring the `blind()` chunking, onboarding prefetch ladder.
-  **Do not re-solve it.** (`FIRST_LAUNCH_HEAVINESS_AUDIT_2026-07-19.md` still says "NOTHING
+- **The 2026-07-19 heaviness audit is ALREADY IMPLEMENTED** — phase-split `init()`, `multiGet`
+  batching, `swapActiveStore` skipped when `!enrolled`, `FINALIZE_YIELD_EVERY`, prefetch ladder.
+  **Do not re-solve it.** (`FIRST_LAUNCH_HEAVINESS_AUDIT_2026-07-19.md` still claims "NOTHING
   implemented" — that line is stale.)
-- **The JS layer is already tuned.** `FeedList` FlatList windowing is deliberate
-  (`removeClippedSubviews`, `maxToRenderPerBatch 4`, `updateCellsBatchingPeriod 60`,
-  `windowSize 7`, `initialNumToRender 5`); the connect cascade has a background-sync lock,
-  dormancy (SIGNAL DORMANT/ACTIVE rather than kill/restart), single-flight, network-change
+- **The JS layer is already tuned.** `FeedList` windowing is deliberate (`removeClippedSubviews`,
+  `maxToRenderPerBatch 4`, `updateCellsBatchingPeriod 60`, `windowSize 7`, `initialNumToRender 5`);
+  the connect cascade has a background-sync lock, dormancy, single-flight, network-change
   de-escalation, and parallel bridge priming at 5 s. **The remaining gap vs bitchat is structural
   (the native Tor engine), not JS.**
-- Arti 1.7.0 stabilised onion **restricted discovery**; Arti 1.8.0 added `arti hsc ctor-migrate`,
-  which converts exactly the C-tor credential shape `onionAuth.ts` writes
-  (`<host>:descriptor:x25519:<BASE32>`) into Arti's keystore. Gate 1 looks reachable.
+- `StiqTorModule.kt:~668` **always launches an obfs4 PT even in `direct` mode** — ~1.5 s settle plus
+  an unused Go process on the happy path. It is a workaround for a TorService init stall (skipping
+  it caused a 60 s no-GoLog hang). **Do not "clean it up" without a device.**
 
-## What landed
+---
 
-**`client/src/tor/bootstrapTiming.ts` (+ `.test.ts`)** — pure leaf module (clock injected, no
-timers, no native, jest-testable with zero fake timers) that turns the existing `bootstrapping`
-percent stream into per-phase wall-clock across tor's real milestones:
-`launch(0-4) / dir-conn(5-14) / consensus(15-39) / descriptors(40-49) / circuit(50-89) / finalize(90-100)`.
-Plus `mark()`/`marks()` named instants. Output:
+## 4. What landed (11 commits)
+
+**Connect-clock instrumentation** — `f361ffda`, `1ab6f80a`
+`client/src/tor/bootstrapTiming.ts`: pure leaf module (clock injected, no timers, no native) turning
+the `bootstrapping` percent stream into per-phase wall-clock — `launch(0-4) / dir-conn(5-14) /
+consensus(15-39) / descriptors(40-49) / circuit(50-89) / finalize(90-100)` — plus `mark()` instants
+(`native-start`, `native-ready`, `first-progress`) that split the otherwise opaque `launch` phase.
+Wired through `TorManager` as a pure observer; `getLastTiming()`; logs on every connect:
 
 ```
 37.0s total · launch 14.0s ← · consensus 20.0s | native-start @0.2s, native-ready @12.6s, first-progress @13.9s
 ```
 
-> **ATTRIBUTION RULE — do not "fix" this.** Elapsed time is charged to the phase the daemon was
-> **IN**, not the one a sample announces it has reached. A `40%` line means descriptors are
-> *starting*, so the gap before it belongs to the consensus fetch. Reversing it shifts blame one
-> phase late and points the optimisation at the wrong code.
+> **ATTRIBUTION RULE — do not "fix" this.** Time is charged to the phase the daemon was **IN**, not
+> the one a sample announces it reached. A `40%` line means descriptors are *starting*, so the gap
+> before it is consensus time. Reversing it blames the wrong phase.
 
-**`client/src/tor/TorManager.ts`** — wired as a pure observer. Timeline starts before the teardown
-barrier (so `FIRST_PROGRESS_GRACE_MS`'s ~12 s of dead time is charged honestly), samples on each
-`bootstrapping`, freezes on settle **including failures**, and exposes `getLastTiming()`. New
-options: `now?: () => number` and `onTiming?(timeline, outcome)`. A throwing `onTiming` cannot
-break a connect.
+**Engine-aware off-seam calls** — `abdce11f` (the actual "100% wired" fix)
+`newCircuit` and `setDormant`/`setActive` read `NativeModules.StiqTor` **directly**, bypassing the
+`TorBackend` seam. Flipping the flag would have left them `undefined` and **silently no-opping** —
+NEWNYM stops rotating dead onion circuits, dormancy stops signalling; no error, no log, no failing
+test. New `client/src/tor/daemonControl.ts` is one engine-aware accessor, single-sourced with
+`createTorBackend()`, with **deliberately no cross-fallback** (Arti selected but absent → `undefined`,
+never reach back to StiqTor). Exported from `./src/tor`.
 
-**`client/arti-ffi/Cargo.toml`** — added `keymgr` + `experimental-api`. `cargo fetch` now resolves:
-**417 crates**, `arti-client 0.28.0`, `tor-hsclient 0.28.0`, **`tor-keymgr 0.28.0`**,
-`rustls 0.23.42`, `tokio 1.53.1`. `Cargo.lock` **committed**; `client/arti-ffi/target/` gitignored.
+**Arti manifest fixes** — `fabfff11`, `b84d8e55`
+`arti-client` was missing four required features. Added `keymgr` + `experimental-api`
+(`HsClientDescEncKey` / restricted-discovery client auth — without them the crate could not have
+done members-only reach even if it compiled) and `bridge-client` + `pt-client` (without them Arti
+cannot dial a bridge at all). Lockfile committed: **417 crates**, `arti-client 0.28.0`,
+`tor-hsclient 0.28.0`, `tor-keymgr 0.28.0`, **`tor-ptmgr 0.28.0`**, `tor-guardmgr 0.28.0`,
+`rustls 0.23.42`, `tokio 1.53.1`.
 
-## ⚠️ Arti reality check — the scaffold is a STUB, not a port job
+**Fail-closed safety fix** — `8f5774c8`
+`arti_start` used to end with `emit("connected", 100, …)` **without constructing a TorClient,
+installing the onion-auth key, or binding a SOCKS listener.** `connected` is what TorManager turns
+into `'connected'` + a live `SocksProxy` that `requireTorTransport()` hands the whole app — so
+flipping the flag would have made STIQ believe it had a circuit while pointing every socket at a
+dead port. Now returns `ERR_BOOTSTRAP` with an explicit error.
 
-Read `client/arti-ffi/src/lib.rs` before estimating anything. Every substantive step in
-`start_async` is a `TODO(arti-api)` comment. **No `TorClient` is ever constructed** (the field is
-commented out of `Handle`), the onion-auth key is *validated but never installed*, and no SOCKS
-listener is ever bound. Despite that, the function used to end with:
+**lyrebird PT build** — `b84d8e55`, `25cfff3b`
+`client/arti-ffi/build-pt.sh` cross-compiles lyrebird → `libLyrebird.so` (16.54 MB, ELF64,
+**Type: DYN** = PIE). Device-verified (§5).
 
-```rust
-emit("connected", 100, "Connected", socks_port as i32, "");
+**Docs** — `1e9dcfab`, `671968f6`, `74f0c7e8`, `23de5a1b` (this file + the wiring matrix).
+
+---
+
+## 5. Proven on hardware — feasibility is settled
+
+**Android cross-build works.** `cargo build --target aarch64-linux-android` → 0 errors,
+`Finished dev profile in 10m 37s`, real `libarti_mobile.so` (ELF64 aarch64, Android 21, NDK r27c).
+The whole 417-crate Arti graph compiles here **without cargo-ndk**.
+
+**lyrebird runs on the phone** (`/data/local/tmp`, `chmod 755`):
+
+```
+$ ./libLyrebird.so -version   →  lyrebird devel                                EXIT=0
+$ TOR_PT_MANAGED_TRANSPORT_VER=1 TOR_PT_CLIENT_TRANSPORTS=obfs4 ./libLyrebird.so
+  VERSION 1
+  STATUS TYPE=version IMPLEMENTATION="lyrebird" VERSION="devel"
+  CMETHOD obfs4 socks5 127.0.0.1:39599
+  CMETHODS DONE                                                                EXIT=0
 ```
 
-**It reported `connected` without starting Tor.** That is not a harmless stub: `connected` is what
-TorManager turns into ConnectionState `'connected'` + a live `SocksProxy`, which
-`requireTorTransport()` then hands to the whole app. Flipping `USE_ARTI_BACKEND` against it would
-have made STIQ believe it had a circuit while pointing every socket at a dead port — silently
-violating the app's one safety invariant. **Now fixed: `arti_start` fails closed with
-`ERR_BOOTSTRAP`.** Do not delete that block without implementing steps 3–5 *and* the tests.
+That is precisely the managed-PT protocol `tor-ptmgr` drives. **Both feasibility risks in "Arti
+everywhere with bridges" are retired.** What remains is wiring.
 
-What is genuinely missing, hardest first:
+> ⚠️ **"It compiles" does NOT validate the Arti API names.** Every `arti_*` call is still commented
+> out, so the crate never touches arti-client. The provisional-API risk moves downstream to whoever
+> writes §7.
+>
+> ⚠️ **The release `.so` measuring 0.26 MB is NOT a size win** — it is the linker dead-stripping the
+> entire Arti tree because nothing references it. That figure and the 24.1 MB debug figure are both
+> meaningless until the integration lands. Do not quote either.
 
-1. **A SOCKS5 server.** `arti-client` does **not** ship one — it exposes `TorClient::connect()`
-   only. The `arti` binary's proxy is not a stable library API. This must be written: SOCKS5
-   handshake + CONNECT + address types, bridged to `TorClient::connect()`. Tractable (we are the
-   only client of it) but it is real code, and **everything else is blocked behind it** because
-   the entire app reaches Tor through a local SOCKS port.
-2. **Pluggable transports — DECIDED, and the binary now builds.** User's call (2026-07-27):
-   *"Arti everywhere, ship lyrebird as lib\*.so first"* — i.e. do it properly, keep bridges, do not
-   ship a direct-only Arti.
-   - ✅ `arti-client` features `bridge-client` + `pt-client` added; `tor-ptmgr 0.28.0` and
-     `tor-guardmgr 0.28.0` are in the lockfile, so Arti *can* drive a PT.
-   - ✅ `client/arti-ffi/build-pt.sh` cross-compiles lyrebird → **`libLyrebird.so`, 16.54 MB,
-     ELF64 / Type: DYN / AArch64** (DYN = PIE, which Android requires; the script hard-fails
-     otherwise). Two traps are baked in: `-ldflags=-checklinkname=0` (lyrebird's `anet` dep
-     `//go:linkname`s `net.zoneCache`, which Go 1.23+ rejects — fails on go1.26.4 without it), and
-     the fact that the output is an **executable deliberately named `lib*.so`** so the packager
-     puts it in the one directory Android keeps executable (`nativeLibraryDir`); app-data exec has
-     been blocked since API 29.
-   - ✅ **DEVICE-VERIFIED on `R5CW41A60JP` (S23 Ultra, arm64-v8a, Android 16 / SDK 36).** Pushed to
-     `/data/local/tmp`, `chmod 755`, and executed natively:
-     ```
-     $ ./libLyrebird.so -version        →  lyrebird devel        EXIT=0
-     $ TOR_PT_MANAGED_TRANSPORT_VER=1 TOR_PT_CLIENT_TRANSPORTS=obfs4 ./libLyrebird.so
-       VERSION 1
-       STATUS TYPE=version IMPLEMENTATION="lyrebird" VERSION="devel"
-       CMETHOD obfs4 socks5 127.0.0.1:39599
-       CMETHODS DONE                                              EXIT=0
-     ```
-     That is precisely the managed-PT protocol `tor-ptmgr` drives — obfs4 offered as a local
-     SOCKS5 endpoint. **The PT strategy is proven on real hardware**; what remains is wiring, not
-     feasibility.
-   - ⬜ Still to do: `pt.rs` must stop returning not-supported and instead configure Arti's PT
-     manager with `applicationInfo.nativeLibraryDir + "/libLyrebird.so"` (**never** copy it to
-     `filesDir` — not executable), plus snowflake/webtunnel binaries for the other two rungs.
+---
 
-   > adb trap: Git Bash mangles device paths. `adb push src /data/local/tmp/x` silently rewrites
-   > the destination to `C:/Program Files/Git/data/...`. Use `MSYS_NO_PATHCONV=1` **and** give the
-   > host-side source as a real Windows path, since that same setting stops `/tmp/...` resolving.
-   > Also: `adb devices` returning an empty list usually just needs `adb kill-server;
-   > adb start-server` — check `Get-PnpDevice` for the USB composite device before assuming the
-   > cable is out.
-3. **Onion client auth install.** `validate_entry()` only checks the key's shape; nothing registers
-   it with KeyMgr. The `keymgr` + `experimental-api` features are now enabled, so the API is
-   reachable.
-4. **Bootstrap event bridging** — `create_bootstrapped()` / `bootstrap_events()` → `emit(...)`.
-5. **No global NEWNYM.** Arti has no C-tor-style NEWNYM; the analogue is per-stream isolation plus
-   retiring circuits. `arti_new_identity()` is empty. (`lib.rs` admits App.tsx's `newCircuit` was
-   "NOT rewired for Arti in this spike" — **that part is now done**, see the seam fix above.)
-6. **No HTTP CONNECT port.** Arti exposes SOCKS only; `arti_http_port()` returns -1, so the
-   full-page WebView path has no proxy.
+## 6. The wiring matrix — "is everything on the new engine?"
 
-### Wiring matrix — "is everything on the new engine?"
-
-Audited every path that reaches the Tor daemon. `✅` = engine-aware today.
+Every path that reaches the Tor daemon. `✅` = engine-aware today.
 
 | Path | Where | Status under `USE_ARTI_BACKEND=true` |
 |---|---|---|
-| start / stop / bootstrap events | `createTorBackend()` → `ArtiTorBackend` | ✅ already flag-driven |
-| `newCircuit` (NEWNYM) | `App.tsx` → `getTorDaemonControl()` | ✅ **fixed this session** (was hardcoded `StiqTor`) |
-| `setDormant` / `setActive` | `dormancy.ts` → `getTorDaemonControl()` | ✅ accessor fixed, **but StiqArti does not implement either method** → `torDormant()` returns false and App.tsx falls back to force-kill teardown. Degrades loudly, not silently, but it *is* a real regression: cold restart instead of idling. **Must add both @ReactMethods.** |
-| `getHttpTunnelPort` (WebView) | `StiqWebProxy` / `browserData.ts` | ⚠️ StiqArti returns `lastHttpPort` = -1. Arti has no HTTP-CONNECT front. WebView full-page proxy has no port. |
-| `StiqTorNetworkChange` event | `App.tsx:1906` `DeviceEventEmitter` | ❌ **StiqArti never emits it.** Wi-Fi↔cellular switches would stop bouncing the relay, so a dead circuit lingers until the ~90 s watchdog. |
-| `StiqTorStatus` event | `artiBackend.ts` | ✅ same event name, contract matches |
-| Native module registration | `MainApplication.kt` | ❌ **`StiqArtiPackage()` is NOT in the packages list.** `NativeModules.StiqArti` would be undefined, so `createTorBackend()` degrades to `UnavailableTorBackend` — offline, never clearnet, but Arti would simply never run. |
-| Native lib load | `StiqArtiModule.kt:64` | ❌ `System.loadLibrary("arti_mobile")` and every `external fun` are commented out. |
-| **C ABI / JNI surface** | `arti-ffi/src/lib.rs` | ❌ **Only `arti_init_logging` carries `#[no_mangle]`.** `arti_start`, `arti_stop`, `arti_set_callback`, `arti_http_port`, `arti_new_identity` are plain Rust `pub fn` with no C ABI, so they are not callable over JNI at all. Verified with `llvm-nm -D` on the built `.so`: `arti_init_logging` is the sole exported `arti_*` symbol. |
+| start / stop / bootstrap events | `createTorBackend()` → `ArtiTorBackend` | ✅ flag-driven already |
+| `newCircuit` (NEWNYM) | `App.tsx` → `getTorDaemonControl()` | ✅ **fixed** (was hardcoded `StiqTor`) |
+| `setDormant` / `setActive` | `dormancy.ts` → `getTorDaemonControl()` | ✅ accessor fixed, **but StiqArti implements neither method** → `torDormant()` returns false, App.tsx falls back to force-kill teardown. Degrades loudly, but it is a real regression. **Add both `@ReactMethod`s.** |
+| `getHttpTunnelPort` (WebView) | `StiqWebProxy` / `browserData.ts` | ⚠️ returns -1; Arti has no HTTP-CONNECT front. Full-page WebView proxy has no port. |
+| `StiqTorNetworkChange` | `App.tsx:1906` | ❌ **StiqArti never emits it.** Wi-Fi↔cellular switches stop bouncing the relay; a dead circuit lingers until the ~90 s watchdog. |
+| `StiqTorStatus` | `artiBackend.ts` | ✅ same event name, contract matches |
+| Package registration | `MainApplication.kt` | ❌ **`StiqArtiPackage()` not in the list** → `NativeModules.StiqArti` undefined → degrades to `UnavailableTorBackend` (offline, safe, but Arti never runs) |
+| Native lib load | `StiqArtiModule.kt:64` | ❌ `System.loadLibrary("arti_mobile")` + every `external fun` commented out |
+| C ABI / JNI surface | `arti-ffi/src/lib.rs` | ❌ **only `arti_init_logging` has `#[no_mangle]`**; `arti_start`/`arti_stop`/`arti_set_callback`/`arti_http_port`/`arti_new_identity` are plain Rust `pub fn`. Verified with `llvm-nm -D` on the built `.so`. |
 
-So the stub is five layers deep: Rust logic → C ABI exports → Kotlin `external fun` → `loadLibrary`
-→ package registration. Every one of them is missing or commented out.
-
-### ✅ The toolchain is PROVEN — the Android cross-build works
-
-`cargo build --target aarch64-linux-android` **succeeded**: 0 errors, 4 dead-code warnings,
-`Finished dev profile in 10m 37s`, producing a real
-`target/aarch64-linux-android/debug/libarti_mobile.so` — *ELF 64-bit LSB shared object, ARM aarch64,
-for Android 21, built by NDK r27c*, **24.1 MB** unstripped debug.
-
-This was the single biggest unknown and it is now closed: the whole 417-crate Arti graph
-(arti-client + tor-hsclient + tor-keymgr + rustls + ring) cross-compiles for Android on this
-machine, with `keymgr` and `experimental-api` enabled.
-
-**But "it compiles" does NOT validate the Arti API names.** Every `arti_*` call is still commented
-out, so nothing in the crate actually touches arti-client yet. The provisional-API risk is
-undiminished — it just moves to whoever writes steps 3–5.
-
-### Toolchain — mostly fixed, one gap left
+**The stub is five layers deep:** Rust logic → C ABI → Kotlin `external fun` → `loadLibrary` →
+package registration. Every layer missing or commented out.
 
 `StiqArtiModule.startTor` **does already fail closed** ("scaffold has no native lib … never
 clearnet"), which is why flipping the flag today yields offline rather than a fake circuit.
 
-### Toolchain — mostly fixed, one gap left
+---
 
-- ✅ rustup repaired via `rustup-init.exe -y --no-modify-path --profile minimal --default-toolchain
-  stable-x86_64-pc-windows-gnu`. Shims restored; `rustc`/`cargo` **1.97.1**, `rustup` 1.29.0.
-  The GNU toolchain bundles its own MinGW linker, which is why it was chosen over multi-GB VS
-  Build Tools.
-- ✅ Android targets added: `aarch64-linux-android`, `armv7-linux-androideabi`.
-- ❌ `cargo install cargo-ndk` **fails**: `error calling dlltool 'dlltool.exe': program not found`
-  while compiling `windows-sys`, even with rustlib's `self-contained/` on PATH.
-- ❌ Host `cargo check` **fails**: `ring`'s build script needs a real host C compiler; the bundled
-  MinGW gcc is link-only (`cc-rs … command did not execute successfully`).
-- ➡️ **Workaround in use: skip cargo-ndk and cross-compile directly**, since for the Android target
-  `ring` builds with NDK clang. Set `CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER`,
-  `CC_aarch64_linux_android`, `AR_aarch64_linux_android`, `RANLIB_aarch64_linux_android` to
-  `D:/Programs/ndk/27.2.12479018/toolchains/llvm/prebuilt/windows-x86_64/bin/…`
-  (`aarch64-linux-android21-clang.cmd`, `llvm-ar.exe`, `llvm-ranlib.exe`) and run
-  `cargo build --target aarch64-linux-android`. minSdk is 24, so API-21 clang is fine.
+## 7. What's LEFT — the critical path
 
-## Traps — these cost real time
+### 7.1 ⭐ Write a SOCKS5 server (BLOCKS EVERYTHING ELSE)
 
-1. **`backend.start()` must be called exactly ONCE.** Two observers are attached to the same
-   promise (`const started = ...; started.then(m, m); started.catch(...)`). Calling `start()` twice
-   launches two daemons. I hit this and caught it.
-2. **`TorManager.test.ts` scripted clocks depend on connect()'s exact clock-read order**: timeline
+`arti-client` **ships no SOCKS proxy** — it exposes `TorClient::connect()` only, and the `arti`
+binary's proxy is not a stable library API. The entire app reaches Tor through a local SOCKS port,
+so the C ABI, the Kotlin bridge, and any device test of Arti are all blocked behind this.
+
+Tractable — we are its only client, so a minimal subset suffices:
+- SOCKS5 greeting, no-auth method only.
+- `CONNECT` only (no BIND/UDP).
+- Address types: DOMAINNAME (**required** — `.onion` must be resolved *by Tor*, never locally) and
+  IPv4/IPv6.
+- Bridge the accepted `TcpStream` to `TorClient::connect((host, port))`, then copy bidirectionally.
+- Bind `127.0.0.1:cfg.socks_port`; `0` → OS-assigned, and **read the actual bound port back**.
+- Only emit `connected` once `accept()` is live (`lib.rs` §4 comment already says this).
+
+### 7.2 Real Arti integration in `start_async`
+
+1. `TorClientConfig` with `state_dir`/`cache_dir` under `cfg.data_dir`.
+2. Install onion-auth into KeyMgr — `onion_auth::validate_entry()` only checks key *shape*;
+   `install_into_keymgr` exists but is never called (dead-code warning proves it). **Fail closed**:
+   an install error must abort the start, or an unauthorized client could connect.
+3. `create_bootstrapped()` (or `create_unbootstrapped()` + `bootstrap_events()`), mapping
+   `frac 0.0–1.0` → percent and driving `emit("bootstrapping", …)`.
+4. `pt.rs`: stop returning `not_supported_in_spike`; configure `tor-ptmgr` with the PT binary at
+   `applicationInfo.nativeLibraryDir + "/libLyrebird.so"` (**never** copy to `filesDir`).
+5. `arti_new_identity()` — Arti has no global NEWNYM; use `retire_all_circuits()` / per-stream
+   isolation. Document whether semantics match C-tor.
+
+### 7.3 Export the C ABI
+
+Add `#[no_mangle] pub extern "C"` wrappers for start/stop/set_callback/http_port/new_identity.
+Verify with `llvm-nm -D --defined-only <so> | grep arti_`.
+
+### 7.4 Kotlin
+
+Uncomment `System.loadLibrary("arti_mobile")` + the `external fun`s; add `setDormant`/`setActive`
+`@ReactMethod`s; emit `StiqTorNetworkChange`; **register `StiqArtiPackage()` in
+`MainApplication.kt`**.
+
+### 7.5 Other PTs
+
+snowflake + webtunnel binaries, same `lib*.so` treatment as lyrebird (`build-pt.sh` is
+parameterised by package path — extend it).
+
+### 7.6 Device verification
+
+`assembleRelease` → `adb install -r` → confirm: members-only onion reach (onion auth), obfs4 rung,
+NEWNYM, dormancy, and read the `[tor] connect …` timing breakdown from logcat.
+
+---
+
+## 8. Traps — every one of these cost real time
+
+1. **Never read a gate's exit code through a pipe.** `cmd | tail` returns *tail's* status. I did
+   this and mis-reported a failed `cargo check` as passing. Redirect to a file, then `echo $?`.
+2. **`backend.start()` must be called exactly ONCE.** Two observers attach to the same promise
+   (`const started = …; started.then(m, m); started.catch(…)`). Calling `start()` twice launches two
+   daemons. I hit this and caught it.
+3. **`TorManager.test.ts` scripted clocks depend on connect()'s exact clock-read order**: timeline
    start → `native-start` mark → one read per `bootstrapping` → one read at settle. Adding a
-   `now()` read shifts every script. The order is documented in the test file — keep it accurate.
-3. The `bootstrapping` branch takes **one** clock reading shared by `mark()` and `sample()`. Two
-   reads double-consume an injected clock.
-4. `noUncheckedIndexedAccess` is on — no bare array indexing. Use `.at(-1)?` / a total helper.
-5. The `no-void` eslint warning in `TorManager.ts` is **pre-existing at HEAD**, not ours.
-6. **Never read a gate's exit code through a pipe** (`| head`/`| tail` returns the pipe's status).
-   Redirect to a file, then echo `$?`.
-7. `StiqTorModule.kt:~668` **always launches an obfs4 PT even in `direct` mode** — a ~1.5 s settle
-   plus an unused Go process on the happy path. It is a **workaround** for a TorService init stall
-   (skipping it caused a 60 s no-GoLog hang). **Do not "clean it up" without a device.**
+   `now()` read shifts every script. Order is documented in the test file — keep it accurate.
+4. The `bootstrapping` branch takes **one** clock reading shared by `mark()` and `sample()`.
+5. `noUncheckedIndexedAccess` is on — no bare array indexing. Use `.at(-1)?` or a total helper.
+6. **Test files that only use `require()` inside `isolateModules` need an explicit `export {}`** —
+   otherwise TS treats them as scripts and their top-level types collide globally. `tsc` catches
+   this; jest does not.
+7. **Go: `-ldflags=-checklinkname=0` is REQUIRED** for lyrebird. Its `anet` dep `//go:linkname`s
+   `net.zoneCache`; Go 1.23+ rejects it (`invalid reference to net.zoneCache` on go1.26.4).
+8. **The PT output is an executable deliberately named `lib*.so`** so the packager puts it in
+   `nativeLibraryDir`, the only exec-capable directory (app-data exec blocked since API 29; device
+   is SDK 36). Never copy it to `filesDir`.
+9. **adb + Git Bash**: `adb push src /data/local/tmp/x` silently retargets the destination to
+   `C:/Program Files/Git/data/...` and still prints "1 file pushed". Use `MSYS_NO_PATHCONV=1`
+   **and** a Windows-style source path (that setting also stops `/tmp/...` resolving).
+10. **Empty `adb devices`** usually just needs `adb kill-server; adb start-server`. Check
+    `Get-PnpDevice` for the USB composite device before concluding the cable is out.
+11. `no-void` eslint warnings in `TorManager.ts`/`App.tsx` are **pre-existing at HEAD**.
+12. **Never run two full jest suites at once**; the **MainScreen teardown leak is nondeterministic**.
+    The two `__tests__/App*.tsx` suites are slow (~192 s) and can trip a 5 s render timeout on a
+    cold cache — re-run warm before believing a failure.
 
-## Resume — copy-paste
+---
+
+## 9. Resume — copy-paste
 
 ```bash
-cd D:/w/bbperf                      # already a worktree; node_modules is junctioned from D:\stiq
-# if the junction is missing:
+cd D:/w/bbperf
+# node_modules is junctioned from D:\stiq. If missing:
 # cmd //c "mklink /J D:\w\bbperf\client\node_modules D:\stiq\client\node_modules"
 
 cd D:/w/bbperf/client
-npx jest src/tor > /tmp/j.log 2>&1; echo "EXIT=$?"; tail -5 /tmp/j.log     # 18 suites / 221 tests
+npx jest src/tor > /tmp/j.log 2>&1; echo "EXIT=$?"; tail -5 /tmp/j.log   # 19 suites / 227 tests
 npx tsc --noEmit -p tsconfig.json > /tmp/tc.log 2>&1; echo "EXIT=$?"
 ```
 
-Rust (the shims are broken — invoke the toolchain directly):
+**Rust** (shims are at `~/.cargo/bin`; default toolchain is `stable-x86_64-pc-windows-gnu` 1.97.1,
+which bundles its own MinGW linker):
 
 ```bash
-export PATH="$HOME/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin:$PATH"
-export CARGO_HOME="$HOME/.cargo"
-cd D:/w/bbperf/client/arti-ffi && cargo fetch     # works; `cargo check` does NOT (see below)
+export PATH="$HOME/.cargo/bin:$PATH"
 ```
 
-**Never run two full jest suites at once** (flaky under parallel load), and note the
-**MainScreen teardown leak is nondeterministic** — one clean control run proves nothing.
+**Android cross-build** (cargo-ndk will NOT install — `dlltool` missing while building
+`windows-sys`; drive the NDK directly instead). Host `cargo check` also fails: `ring` needs a real
+host C compiler and the bundled MinGW gcc is link-only. Build for Android, not host:
 
-## ⛔ The open decision (needs the human)
+```bash
+NDK="D:/Programs/ndk/27.2.12479018"
+B="$NDK/toolchains/llvm/prebuilt/windows-x86_64/bin"
+export PATH="$HOME/.cargo/bin:$PATH" ANDROID_NDK_HOME="$NDK"
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$B/aarch64-linux-android21-clang.cmd"
+export CC_aarch64_linux_android="$B/aarch64-linux-android21-clang.cmd"
+export AR_aarch64_linux_android="$B/llvm-ar.exe"
+export RANLIB_aarch64_linux_android="$B/llvm-ranlib.exe"
+cd D:/w/bbperf/client/arti-ffi
+cargo build --target aarch64-linux-android > /tmp/a.log 2>&1; echo "EXIT=$?"
+```
 
-**Nothing Rust can COMPILE on this host.**
-- Android NDK: **present** — 26.1.10909125 / 27.1.12297006 / 27.2.12479018 under `D:\Programs\ndk`
-  (`ANDROID_HOME=D:\Programs`).
-- Rust: a `stable-x86_64-pc-windows-msvc` toolchain exists under `~/.rustup/toolchains/` and its
-  `cargo`/`rustc` run (1.97.0), **but `C:\Users\husam\.cargo\bin` is on PATH and EMPTY** — a
-  half-finished install, so `rustup` itself is not invocable, and winget believes
-  `Rustlang.Rustup 1.29.0` is installed so it refuses to repair.
-- **No host C linker**: gcc/clang/cl all absent. `cargo check` dies with
-  *"linking with `link.exe` failed … install Visual Studio build tools"*. Under Git Bash rustc
-  picks up MSYS's `/usr/bin/link` coreutil, which is **not** MSVC's linker. Host proc-macro build
-  scripts need a host linker **even for an Android cross-build**, so this blocks the NDK path too.
+(minSdk is 24 — `android/build.gradle:4` — so API-21 clang is fine.)
 
-Two ways out, cheapest first:
-- **(a)** repair rustup (uninstall+reinstall, or run `rustup-init.exe`), then
-  `rustup toolchain install stable-x86_64-pc-windows-gnu` — ~300 MB, bundles its own MinGW linker.
-- **(b)** Visual Studio Build Tools, "Desktop development with C++" workload — multi-GB.
+**PT binary:**
 
-Full detail is baked into `client/arti-ffi/build.sh`'s header.
+```bash
+ANDROID_NDK_HOME="D:/Programs/ndk/27.2.12479018" bash client/arti-ffi/build-pt.sh
+# Go is NOT on PATH; the script adds /d/tools/go/bin itself.
+```
 
-## Next actions, in order
+**Device:**
 
-1. **Run the app once on a device.** The instrumentation produces nothing until it does. One launch
-   yields the breakdown that says whether the 30–90 s is consensus fetch, descriptors, or the
-   native launch — and therefore whether Arti is worth the toolchain fight. Grep logcat for
-   `[tor] connect`.
-2. **Decide (a) or (b) above** if Arti is worth it.
-3. **Then Track A gates** (see `PLAN_BEAT_BITCHAT_2026-07-27.md`): port `src/*.rs` — every `arti-*`
-   API name there was written blind and is still PROVISIONAL; resolving a lockfile does **not**
-   validate code, so expect the first compile to fail there. **Gate 1** = onion client auth against
-   the real relay onion under restricted discovery; if it fails, stop and delete nothing.
-   **Gate 2** = obfs4 through Arti's PT manager (Arti execs an external PT binary, so this decides
-   IPtProxy's fate, not Arti's).
-4. **C2** — pre-seed a directory snapshot in the APK so a fresh install skips the cold consensus
-   fetch. Only worth it if step 1 says consensus dominates.
-5. **Track D** — frame-time harness, so "smooth" stops being a vibe. Deliberately last; P0–P6
-   already landed and nothing should be re-optimised speculatively.
+```bash
+export PATH="/d/Android/platform-tools:$PATH" MSYS_NO_PATHCONV=1
+adb devices                      # if empty: adb kill-server; adb start-server
+adb push "C:/real/windows/path/x" /data/local/tmp/x
+```
 
-Related memory: `stiq-vs-bitchat-connect-clock.md` in the user's memory dir.
+**Android app build** (from `client/CLAUDE.md`): `npm run verify-deps` **first**, then
+`cd client/android && ./gradlew assembleRelease` with `JAVA_HOME` on a JDK 17. Use **PowerShell**
+for gradlew — git-bash `cmd //c` mangles paths. Bump `versionCode` **and** `versionName`.
+⚠️ Worktree builds hit MAX_PATH — historically built from `D:\b`.
+
+---
+
+## 10. File map
+
+| File | Role |
+|---|---|
+| `client/src/tor/bootstrapTiming.ts` + `.test.ts` | connect-clock attribution (new) |
+| `client/src/tor/daemonControl.ts` + `.test.ts` | engine-aware off-seam accessor (new) |
+| `client/src/tor/TorManager.ts` | timing wired in; `getLastTiming()`; `now`/`onTiming` options |
+| `client/src/tor/index.ts` | `createTorBackend()` flag selection; re-exports `getTorDaemonControl` |
+| `client/src/tor/artiBackend.ts` | Arti TorBackend twin (TS side is DONE + jest-green) |
+| `client/arti-ffi/src/lib.rs` | **the stub** — fails closed; §7.1/7.2 work goes here |
+| `client/arti-ffi/src/{ffi,onion_auth,pt}.rs` | JSON contract / key validation / PT (all stubs) |
+| `client/arti-ffi/Cargo.toml` + `Cargo.lock` | features fixed; 417-crate graph pinned |
+| `client/arti-ffi/build.sh` | Arti `.so` recipe + toolchain status header |
+| `client/arti-ffi/build-pt.sh` | lyrebird → `libLyrebird.so` (new) |
+| `client/android/.../StiqArtiModule.kt` | RN bridge — fails closed, JNI commented out |
+| `client/android/.../MainApplication.kt` | **`StiqArtiPackage()` still unregistered** |
+
+Related memory: `stiq-vs-bitchat-connect-clock.md`.
