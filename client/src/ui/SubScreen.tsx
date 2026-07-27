@@ -44,32 +44,22 @@ import {useSwipeBack} from './SwipeBack';
 import {SwipeOptOutContext, type SwipeOptOutHandlers} from './swipeOptOut';
 
 /**
- * The shared drill-in entrance: a ~120 ms 12 px slide-up at full opacity.
+ * The shared drill-in motion: a ~120 ms 12 px entrance slide-up at full opacity, PLUS (2026-07-27)
+ * swipe-back's translateX, composed onto the same view as ONE transform — see the module doc's
+ * SWIPE-BACK paragraph for why this cannot be two separate `useAnimatedStyle` calls.
  *
- * Driven by a `useAnimatedStyle` transform, NOT reanimated's `entering` layout-animation prop.
- * On iOS an `entering` animation applied to a `position: absolute` overlay silently breaks the
- * whole subtree's touch handling — the drill-in renders correctly but is completely tap-dead (a
- * channel opened from the Updates tab, for instance, could not be backed out of or interacted with
- * at all). A plain animated-style transform reproduces the exact same motion on the UI thread while
- * the view stays a normal, fully-interactive `Animated.View`. Also applied to the bespoke overlays
- * (thread / DM / profile) that keep their own styles but move the same way every other drill-in does.
+ * The entrance is driven by a `useAnimatedStyle` transform, NOT reanimated's `entering` layout-
+ * animation prop. On iOS an `entering` animation applied to a `position: absolute` overlay silently
+ * breaks the whole subtree's touch handling — the drill-in renders correctly but is completely
+ * tap-dead (a channel opened from the Updates tab, for instance, could not be backed out of or
+ * interacted with at all). A plain animated-style transform reproduces the exact same motion on the
+ * UI thread while the view stays a normal, fully-interactive `Animated.View`. Also used by the
+ * bespoke overlays (thread / channel-post / DM / profile) that keep their own absolute-positioning
+ * styles but move the same way every other drill-in does — via MainScreen's `SwipeBackOverlay`.
  *
- * `useSubScreenSlideIn` is now a thin wrapper over `useSubScreenTransition` (below), which is the
- * hook that actually owns the shared value. Kept as its own export because most call sites — the
- * bespoke thread/DM/profile overlays included — want the entrance only and have no `onBack` to wire
- * a swipe to.
- */
-export function useSubScreenSlideIn(): ReturnType<typeof useAnimatedStyle> {
-  return useSubScreenTransition().style;
-}
-
-/**
- * The entrance above, PLUS (2026-07-27) swipe-back's translateX, composed onto the same view as ONE
- * transform — see the module doc's SWIPE-BACK paragraph for why this cannot be two separate
- * `useAnimatedStyle` calls. Pass `onSwipeBack` to opt this sub-screen into the drag; omitted (or
- * `swipeEnabled: false`), the returned `panHandlers` is `{}` and the returned `style` is pixel-
- * identical to the plain entrance — a caller that passes no options gets exactly what shipped before
- * this hook existed.
+ * Pass `onSwipeBack` to opt this sub-screen into the drag; omitted (or `swipeEnabled: false`), the
+ * returned `panHandlers` is `{}` and the returned `style` is pixel-identical to the plain entrance —
+ * a caller that passes no options gets exactly the motion that shipped before the swipe existed.
  *
  * `onBack` MUST be the same identifier the page's own header `‹` button calls (SwipeBack.tsx's
  * ownership rule) — where a page has inner pages (GroupView's manage/chat, NotificationsScreen's
