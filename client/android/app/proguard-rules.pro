@@ -15,15 +15,6 @@
 # reflection/JNI entry points this app relies on. (React Native's bundled proguard-android.txt
 # already keeps the RN framework, @DoNotStrip/JNI classes, Hermes and the JS bridge.)
 
-# Bundled Tor daemon + pluggable transports (loaded via JNI / service reflection).
--keep class org.torproject.** { *; }
--keep class IPtProxy.** { *; }
-
-# StiqTorService (W2): subclass of TorService instantiated by the Android framework from the manifest
-# <service> entry (reflective). AGP normally keeps manifest components, but keep it explicitly since it
-# extends a keep-listed AAR class and is the only foreground-promotion path for the daemon.
--keep class com.stiq.client.StiqTorService { *; }
-
 # This app's native modules — registered from Kotlin and bridged by name from JS, so keep the
 # module + package classes and their members intact.
 -keep class com.stiq.client.**Module { *; }

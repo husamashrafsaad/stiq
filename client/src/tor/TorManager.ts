@@ -12,7 +12,6 @@ import type {ConnectionState} from '../connection';
 import type {TorBackend} from './backend';
 import {createBootstrapTimeline, type BootstrapTimeline} from './bootstrapTiming';
 import {buildStartConfig} from './bridges';
-import {TOR_MIN_SUPPORTED_VERSION, torVersionAtLeast} from './torVersion';
 import type {BootstrapProgress, SocksProxy, TorBackendEvent, TorStartConfig, TransportType} from './types';
 
 export interface TorManagerOptions {
@@ -93,9 +92,9 @@ function eventToState(event: TorBackendEvent): ConnectionState {
 export class TorManager {
   private state: ConnectionState = 'disconnected';
   private socks: SocksProxy | null = null;
-  // Version string the embedded tor daemon reported on the connected event (GETINFO version), or
-  // null when the backend didn't report one. Surfaced via getTorVersion() for a WARN-ONLY >=0.4.8
-  // guard (onion-service PoW is solved transparently by tor >=0.4.8); it NEVER gates connect.
+  // Version string the embedded tor daemon reported on the connected event, or null when the
+  // backend didn't report one (always null under Arti today — see the connected-event handler in
+  // connect() below). Surfaced via getTorVersion(); purely informational, never gates connect.
   private torVersion: string | null = null;
   private readonly listeners = new Set<(state: ConnectionState) => void>();
   // Latest bootstrap progress (percent + Tor's own summary) for the current attempt, or null when
@@ -174,9 +173,9 @@ export class TorManager {
   }
 
   /**
-   * Version string the connected tor daemon reported (e.g. "0.4.8.22"), or null when the backend
-   * didn't report one / no connection has been made. Informational only — used for the warn-only
-   * PoW-readiness guard, never to gate transport.
+   * Version string the connected tor daemon reported, or null when the backend didn't report one
+   * (always null under Arti today) / no connection has been made. Informational only; never used
+   * to gate transport.
    */
   getTorVersion(): string | null {
     return this.torVersion;
@@ -254,7 +253,7 @@ export class TorManager {
     // (timeout/subscription/promise); without this, a connect() that interrupts another
     // in-flight connect() could ask the native module to start a fresh Tor daemon while the
     // previous attempt's startTor() is still mid-flight, which is exactly the concurrent-start
-    // race the native lifecycle serialization (StiqTorModule's single lifecycle executor) exists
+    // race the native lifecycle serialization (StiqArtiModule's single lifecycle executor) exists
     // to guard against — but stopping proactively here means we don't rely on that alone.
     const hadInFlightAttempt = this.releaseInFlight !== undefined;
     // Supersede any in-flight attempt: tear down its subscription/timeout and release its
@@ -380,16 +379,12 @@ export class TorManager {
         }
         if (event.kind === 'connected') {
           this.socks = event.socks;
-          // Capture the daemon's reported version for getTorVersion(). Warn — but do NOT block — if
-          // it's below the minimum that solves onion-service PoW transparently (T5). The shipped
-          // 0.4.8.22 daemon clears this, so the guard is inherently dark; it exists as a
-          // regression/defense-in-depth assertion, never a connect gate.
+          // Capture the daemon's reported version, if any, for getTorVersion(). StiqArtiModule
+          // never populates torVersion on its 'connected' event (that was a C-tor/tor-android
+          // concept — see the removed torVersion.ts's >=0.4.8 onion-service PoW guard), so this is
+          // always null under Arti; kept only so getTorVersion() stays meaningful if a future
+          // backend ever does report one.
           this.torVersion = event.torVersion ?? null;
-          if (this.torVersion && !torVersionAtLeast(this.torVersion, TOR_MIN_SUPPORTED_VERSION)) {
-            console.warn(
-              `[tor] embedded daemon ${this.torVersion} < ${TOR_MIN_SUPPORTED_VERSION}; onion-service PoW may not be solved`,
-            );
-          }
           // A live circuit is 100% by definition — pin the bar there before flipping state so the
           // connecting screen lands on a full bar, not whatever partial percent arrived last.
           this.setBootstrap({percent: 100, summary: this.bootstrap?.summary});

@@ -8,14 +8,14 @@ import com.facebook.react.uimanager.ViewManager
 /**
  * Registers StiqArtiModule with the React Native bridge.
  *
- * Registration alone is inert: `createTorBackend()` only routes to StiqArti when USE_ARTI_BACKEND is
- * true, and StiqArtiModule loads `libarti_mobile.so` lazily on the first startTor(). So a shipped
- * build carrying this package pays a module instantiation and nothing else — no native library
- * load, no threads, no Tor.
+ * `createTorBackend()` always routes to StiqArti now (Arti is the sole Tor engine — C-tor/
+ * StiqTorModule/StiqTorPackage have been removed), and StiqArtiModule loads `libarti_mobile.so`
+ * lazily on the first startTor(). So registering this package alone pays for a module
+ * instantiation and nothing else — no native library load, no threads, no Tor.
  *
- * It has to be registered even so, because `NativeModules.StiqArti` being undefined is exactly how
- * an Arti-flagged build degrades to UnavailableTorBackend and goes offline. Flipping the flag
- * without this line produces an app that is silently, permanently disconnected.
+ * It has to be registered, because `NativeModules.StiqArti` being undefined is exactly how the
+ * app degrades to UnavailableTorBackend and goes offline (never clearnet). Omitting this line
+ * produces an app that is silently, permanently disconnected.
  */
 class StiqArtiPackage : ReactPackage {
     override fun createNativeModules(context: ReactApplicationContext): List<NativeModule> =

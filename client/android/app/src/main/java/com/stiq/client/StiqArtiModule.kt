@@ -32,9 +32,10 @@ import java.util.concurrent.Executors
  *
  * ── THE NATIVE LIBRARY LOADS LAZILY, AND THAT IS DELIBERATE ───────────────────────────────────────
  * `System.loadLibrary("arti_mobile")` runs on the first startTor(), not in a static initializer.
- * The library is tens of megabytes; with USE_ARTI_BACKEND=false this module is registered but never
- * driven, and paying that load cost on every cold start of every shipped build would be a real
- * regression for the exact metric this work exists to improve.
+ * The library is tens of megabytes; loading it eagerly (e.g. from MainApplication's package list
+ * registration, which runs on every cold start whether or not the user ever connects) would be a
+ * real regression for the exact metric this work exists to improve. Deferring the load to the
+ * first actual startTor() call keeps registration itself free.
  *
  * ── IT STILL FAILS CLOSED ────────────────────────────────────────────────────────────────────────
  * If the .so is missing from the APK, `ensureNativeLoaded()` returns false and startTor rejects.
@@ -236,12 +237,13 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
     }
 
     /**
-     * Coarse transport class of the current default network, identical to StiqTorModule's.
+     * Coarse transport class of the current default network (formerly identical to the now-deleted
+     * StiqTorModule's method of the same name).
      *
-     * Present so this module is a complete replacement rather than a partial one. Note that
-     * `nativeBackend.ts::getNativeTorModule()` still reads `NativeModules.StiqTor` directly — which
-     * happens to be correct, because the answer comes from ConnectivityManager and has nothing to do
-     * with which Tor engine is running. It stops being correct the day StiqTorPackage is unregistered.
+     * `daemonControl.ts::getNetworkClass()` reads this off `NativeModules.StiqArti` — the only Tor
+     * engine now that C-tor/StiqTorModule/StiqTorPackage are gone. The answer itself comes from
+     * ConnectivityManager and has nothing to do with which Tor engine is running; it just needs to be
+     * read off whichever native module is actually registered.
      */
     @ReactMethod
     fun getNetworkClass(promise: Promise) {

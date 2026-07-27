@@ -14,12 +14,12 @@
  * Cutting off an individual is the job of the read-token meter (content stays sealed) plus key
  * rotation, not of per-member onion auth.
  *
- * Tor reads client auth from a `ClientOnionAuthDir` of `<host>.auth_private` files, each ONE line:
- *
- *     <onion-address-without-.onion>:descriptor:x25519:<BASE32 privkey>
- *
- * This PURE module produces that filename + line and validates the key, so the native Tor module
- * can drop the file in place before boot. No native, no fs, no crypto here.
+ * This PURE module derives + validates the credential (bare onion host + base32 key); the native
+ * Tor module is responsible for installing it before boot in whatever shape ITS engine reads. (The
+ * former C-tor backend read a `ClientOnionAuthDir` of `<host>.auth_private` files — one line,
+ * `<onion-address-without-.onion>:descriptor:x25519:<BASE32 privkey>` — built directly in Kotlin;
+ * Arti reads the same base32 secret into its KeyMgr instead, via onionAuthArti.ts's mapper.) No
+ * native, no fs, no crypto here.
  */
 
 /** An x25519 client-auth key is 32 bytes → 52 chars of unpadded uppercase base32. */
@@ -171,22 +171,4 @@ export function preserveDisplacedActivePrimary(
   if (override && override.onionHost === activePrimary.onionHost) return extras.slice();
   if (extras.some(a => a.onionHost === activePrimary.onionHost)) return extras.slice();
   return [activePrimary, ...extras];
-}
-
-/** The client-auth filename Tor expects inside ClientOnionAuthDir for this onion host. */
-export function authPrivateFileName(onionHost: string): string {
-  return `${onionHost}.auth_private`;
-}
-
-/**
- * The single-line body of the `<host>.auth_private` file. Returns null if the host or key is
- * malformed, so the caller never writes a file that would make Tor refuse to start.
- */
-export function authPrivateFileContent(
-  onionHost: string,
-  privKeyBase32: string,
-): string | null {
-  if (!/^[a-z2-7]{56}$/.test(onionHost)) return null;
-  if (!isValidAuthKeyBase32(privKeyBase32)) return null;
-  return `${onionHost}:descriptor:x25519:${privKeyBase32}\n`;
 }

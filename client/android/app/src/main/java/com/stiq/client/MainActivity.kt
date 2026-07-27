@@ -38,9 +38,9 @@ class MainActivity : ReactActivity() {
    * RN calls invokeDefaultOnBackPressed() only when no JS BackHandler consumed the press.
    * The default on Android 12+ finishes the Activity, which unmounts React and runs
    * App.tsx's cleanup — that calls manager.disconnect() -> stopTor(), shutting down the
-   * bundled Tor daemon ("Interrupt: exiting cleanly") and forcing a full ~2 min
-   * re-bootstrap on the next launch. moveTaskToBack keeps the JS context and the Tor
-   * foreground service alive, so BACK behaves like HOME and the circuit survives.
+   * embedded Arti Tor client and forcing a full re-bootstrap on the next launch.
+   * moveTaskToBack keeps the JS context (and Arti, which runs in-process rather than as a
+   * separate foreground service) alive, so BACK behaves like HOME and the circuit survives.
    */
   override fun invokeDefaultOnBackPressed() {
     if (!moveTaskToBack(false)) {

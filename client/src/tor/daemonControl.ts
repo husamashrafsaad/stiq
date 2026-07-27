@@ -6,25 +6,15 @@
  * RUNNING daemon are not part of that contract — `newCircuit()` (NEWNYM, which the relay-retry path
  * depends on because onion rendezvous circuits are per-circuit flaky), and `setDormant()`/
  * `setActive()` (SIGNAL DORMANT/ACTIVE, so a backgrounded app idles the daemon instead of killing
- * and cold-restarting it). Those callers used to reach for `NativeModules.StiqTor` DIRECTLY.
+ * and cold-restarting it). Routing every off-seam call through here (instead of every caller
+ * reaching for `NativeModules.StiqArti` directly) keeps the engine choice single-sourced with
+ * createTorBackend() — one place resolves "which native module", every off-seam caller agrees.
  *
- * That was a live trap for the Arti migration. `createTorBackend()` honours USE_ARTI_BACKEND, but a
- * hardcoded `NativeModules.StiqTor` lookup does not — so flipping the flag would have left the
- * backend driving StiqArti while these calls resolved to `undefined` and **silently no-opped**:
- * NEWNYM would stop rotating dead circuits and background dormancy would stop signalling, both with
- * no error, no log, and no test failure. (artiBackend.ts's own header asserts these are "called
- * directly off NativeModules.StiqArti by their callers" — no caller ever did.)
- *
- * Routing every off-seam call through here makes the engine choice single-sourced with
- * createTorBackend(): one flag, one answer.
- *
- * NO CROSS-FALLBACK, deliberately. When Arti is selected but StiqArti is absent this returns
- * undefined rather than reaching back to StiqTor — mirroring createTorBackend(), which degrades to
- * UnavailableTorBackend in exactly that case. Signalling a daemon that the backend is not driving
- * would be worse than not signalling at all.
+ * Also the canonical home for {@link getNetworkClass} (coarse transport class of the device's
+ * default network): a different off-seam call with the same shape (reads a native module directly,
+ * historically NativeModules.StiqTor) that lived in the now-deleted nativeBackend.ts.
  */
 import {NativeModules} from 'react-native';
-import {USE_ARTI_BACKEND} from '../config';
 
 /**
  * Direct controls on an already-running daemon. Every method is optional: a backend may implement
@@ -48,9 +38,43 @@ export interface TorDaemonControl {
  * tests can seed NativeModules per-case.
  */
 export function getTorDaemonControl(): TorDaemonControl | undefined {
-  const mods = NativeModules as {
-    StiqTor?: TorDaemonControl;
-    StiqArti?: TorDaemonControl;
-  };
-  return USE_ARTI_BACKEND ? mods.StiqArti : mods.StiqTor;
+  const mods = NativeModules as {StiqArti?: TorDaemonControl};
+  return mods.StiqArti;
+}
+
+interface StiqArtiNetworkModule {
+  // Coarse transport class of the current default network. Implemented by StiqArtiModule.kt
+  // (@ReactMethod getNetworkClass, ~line 246). Absent only on older binaries/jest → getNetworkClass()
+  // below returns 'unknown'.
+  getNetworkClass?(): Promise<string>;
+}
+
+/**
+ * Coarse transport class of the device's default network. Used to key the per-network-class bridge
+ * cache (./bridgeCache). 'unknown' means the device could not classify (no native module in jest,
+ * no active network, or a value the native layer didn't recognize).
+ */
+export type NetworkClass =
+  | 'wifi'
+  | 'cellular'
+  | 'ethernet'
+  | 'vpn'
+  | 'other'
+  | 'unknown';
+
+/**
+ * Resolve the current network class from the native module, normalizing any unexpected/absent
+ * value to 'unknown'. Never rejects — a classification failure must never break Tor connect logic.
+ */
+export async function getNetworkClass(): Promise<NetworkClass> {
+  const m = (NativeModules as {StiqArti?: StiqArtiNetworkModule}).StiqArti;
+  if (!m?.getNetworkClass) return 'unknown';
+  try {
+    const s = await m.getNetworkClass();
+    return (['wifi', 'cellular', 'ethernet', 'vpn', 'other'] as string[]).includes(s)
+      ? (s as NetworkClass)
+      : 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }

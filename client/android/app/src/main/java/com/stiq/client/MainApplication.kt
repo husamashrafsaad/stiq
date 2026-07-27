@@ -18,10 +18,9 @@ class MainApplication : Application(), ReactApplication {
       object : DefaultReactNativeHost(this) {
         override fun getPackages(): List<ReactPackage> =
             PackageList(this).packages.apply {
-              add(StiqTorPackage())
-              // Inert unless USE_ARTI_BACKEND is true: the module loads libarti_mobile.so lazily on
-              // the first startTor(). Registered unconditionally because an absent NativeModules
-              // .StiqArti is how an Arti-flagged build silently degrades to permanently offline.
+              // The module loads libarti_mobile.so lazily on the first startTor(). Registered
+              // unconditionally because an absent NativeModules.StiqArti is how a build missing
+              // the native library silently degrades to permanently offline (never clearnet).
               add(StiqArtiPackage())
               add(StiqSocketPackage())
               add(StiqHttpPackage())

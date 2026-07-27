@@ -96,10 +96,12 @@ android {
         // from Settings → Apps → STIQ, so it is the fleet's version beacon. Every build before
         // 2026-07-23 shipped as 1.0/1 — indistinguishable in the field, which is how the fleet
         // silently drifted onto months-stale APKs.
-        // ⚠ NOT A FLEET BUILD. This is the Arti test build (USE_ARTI_BACKEND=true), and the
-        // versionName says so on purpose: it is the only thing a tester can read back from
-        // Settings → Apps → STIQ, so a build whose Tor engine is experimental must be
-        // distinguishable from 1.5 at a glance. versionCode 7 only so it installs over 1.5.
+        // ⚠ NOT A FLEET BUILD (left as-is by the C-tor removal change — a version bump is a
+        // release decision for whoever ships next, not a byproduct of this refactor). This
+        // versionName predates Arti being made the sole, unconditional Tor engine (the
+        // USE_ARTI_BACKEND flag this comment used to name has been removed along with C-tor); it
+        // is still the only thing a tester can read back from Settings → Apps → STIQ, so bump both
+        // fields together when this next ships to the fleet.
         versionCode 7
         versionName "1.6-arti-test"
 
@@ -187,11 +189,13 @@ android {
     }
 
     packagingOptions {
-        // @op-engineering/op-sqlite (SQLCipher) and info.guardianproject:tor-android both bundle an
-        // OpenSSL libcrypto.so / libssl.so. pickFirst resolves the "2 files found with path
-        // lib/<abi>/libcrypto.so" merge conflict so packaging doesn't fail; SQLCipher loads its own
-        // symbols and Tor loads its own, so taking either copy at packaging time is safe. (The
-        // blind-RSA WebCrypto is pure JS — onboarding/webcryptoShim.ts — and bundles no native .so.)
+        // @op-engineering/op-sqlite (SQLCipher) bundles an OpenSSL libcrypto.so / libssl.so. This
+        // pickFirst used to also resolve a merge conflict against info.guardianproject:tor-android's
+        // OWN OpenSSL copy; that dependency is gone (STIQ's Tor engine is now Arti, built with
+        // rustls specifically to avoid bundling a second OpenSSL — see arti-ffi/Cargo.toml), so
+        // op-sqlite is the only remaining source and pickFirst is now a harmless no-op. Left in
+        // place as a defensive guard rather than removed. (The blind-RSA WebCrypto is pure JS —
+        // onboarding/webcryptoShim.ts — and bundles no native .so.)
         pickFirst '**/libcrypto.so'
         pickFirst '**/libssl.so'
     }
@@ -215,20 +219,10 @@ dependencies {
         implementation jscFlavor
     }
 
-    // Bundled Tor daemon — info.guardianproject:tor-android from gpmaven (PLAN.md §3.2)
-    // STIQ invariant: bundled tor must be >= 0.4.8 for onion-service PoW puzzle solving (see client/src/tor/torVersion.ts).
-    // RE-VERIFY BY 2027-01-12: on 2026-07-10 the community's onions went dark for ~5 days because a
-    // still-widely-deployed tor 0.4.6.10 hit its network EOL and stopped receiving a valid consensus
-    // (see the stiq-tor-eol-consensus-outage handoff). This pin and TOR_MIN_SUPPORTED_VERSION
-    // (client/src/tor/torVersion.ts) MUST be bumped TOGETHER whenever either moves — a newer bundled
-    // daemon with a stale floor (or vice versa) silently reintroduces that same outage risk.
-    // client/src/tor/torVersionPin.test.ts enforces this pin stays >= TOR_MIN_SUPPORTED_VERSION.
-    implementation("info.guardianproject:tor-android:0.4.8.22")
-
-    // Pluggable transports: obfs4 + Snowflake via Controller API (Maven Central, no exec binary)
-    implementation("com.netzarchitekten:IPtProxy:5.5.0")
-
-    // LocalBroadcastManager for TorService bootstrap events
+    // androidx LocalBroadcastManager. Originally added for the now-removed StiqTorService's
+    // bootstrap broadcasts; not referenced directly by any in-repo Kotlin source today. Left in
+    // place since nothing in this change depends on removing it — revisit if it's ever confirmed
+    // fully unused (including transitively).
     implementation("androidx.localbroadcastmanager:localbroadcastmanager:1.1.0")
 
     // WorkManager for jittered background sync (periodic wake/drain/sleep cycle)

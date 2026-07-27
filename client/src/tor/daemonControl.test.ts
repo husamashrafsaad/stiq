@@ -1,81 +1,78 @@
 /**
- * getTorDaemonControl() must select the SAME engine createTorBackend() does.
+ * getTorDaemonControl() and getNetworkClass() both resolve NativeModules.StiqArti — the ONLY Tor
+ * engine now that C-tor (NativeModules.StiqTor) and the USE_ARTI_BACKEND flag that used to select
+ * between them have been removed.
  *
- * The regression this locks down: newCircuit/setDormant/setActive used to read
- * `NativeModules.StiqTor` directly, so flipping USE_ARTI_BACKEND would have left them pointing at
- * a module that is not there — silently no-opping NEWNYM and background dormancy while the backend
- * happily drove Arti. Nothing would have thrown, logged, or failed a test.
- *
- * USE_ARTI_BACKEND is a compile-time const, so we mock '../config' per-case with
- * resetModules + doMock, exactly as index.test.ts does for the factory.
+ * getNetworkClass()'s coverage moved here from the now-deleted nativeBackend.ts/.test.ts (it used
+ * to read NativeModules.StiqTor directly; see the trap note in daemonControl.ts's header) — the
+ * contract is unchanged: never throw, normalize whatever the native module hands back:
+ *   - no native module at all (jest / older binary)         → 'unknown'
+ *   - a module without the getNetworkClass method            → 'unknown'
+ *   - a recognized class string                              → that class, verbatim
+ *   - an unrecognized string                                 → 'unknown'
+ *   - a rejected native promise                               → 'unknown'
  */
 jest.mock('react-native', () => ({NativeModules: {}}));
 
-// This file loads everything through require() inside isolateModules, so it has no top-level
-// import/export of its own. Without this marker TS treats it as a SCRIPT, putting `Mods` in the
-// global scope where it collides with index.test.ts's identically-named local type.
-export {};
+import {NativeModules} from 'react-native';
+import {getTorDaemonControl, getNetworkClass} from './daemonControl';
 
-type Mods = {StiqTor?: unknown; StiqArti?: unknown};
-
-/** (Re)load ./daemonControl with the flag forced and only the named modules present. */
-function load(flag: boolean, mods: Mods) {
-  let api!: typeof import('./daemonControl');
-  jest.isolateModules(() => {
-    jest.doMock('../config', () => ({
-      USE_ARTI_BACKEND: flag,
-      ALLOW_CLEARNET_FALLBACK: false,
-    }));
-    const rn = require('react-native') as {NativeModules: Mods};
-    Object.assign(rn.NativeModules, mods);
-    api = require('./daemonControl');
-  });
-  return api;
-}
+const nm = NativeModules as {
+  StiqArti?: {newCircuit?: () => void; getNetworkClass?: () => Promise<string>};
+};
 
 afterEach(() => {
-  jest.resetModules();
-  jest.dontMock('../config');
+  delete nm.StiqArti;
 });
 
-describe('getTorDaemonControl — flag OFF (shipped default)', () => {
-  it('returns the StiqTor module', () => {
-    const tor = {newCircuit: () => {}};
-    const {getTorDaemonControl} = load(false, {StiqTor: tor});
-    expect(getTorDaemonControl()).toBe(tor);
-  });
-
-  it('returns undefined when StiqTor is absent', () => {
-    const {getTorDaemonControl} = load(false, {});
-    expect(getTorDaemonControl()).toBeUndefined();
-  });
-
-  it('never reaches for StiqArti while the flag is off', () => {
-    const arti = {newCircuit: () => {}};
-    const {getTorDaemonControl} = load(false, {StiqArti: arti});
-    expect(getTorDaemonControl()).toBeUndefined();
-  });
-});
-
-describe('getTorDaemonControl — flag ON (Arti)', () => {
+describe('getTorDaemonControl', () => {
   it('returns the StiqArti module', () => {
-    const arti = {newCircuit: () => {}, setDormant: () => {}, setActive: () => {}};
-    const {getTorDaemonControl} = load(true, {StiqArti: arti});
+    const arti = {newCircuit: () => {}};
+    nm.StiqArti = arti;
     expect(getTorDaemonControl()).toBe(arti);
   });
 
-  it('does NOT fall back to StiqTor when StiqArti is absent', () => {
-    // THE regression guard. createTorBackend() degrades to UnavailableTorBackend here, so
-    // signalling a C-tor daemon that no backend is driving would be worse than not signalling.
-    const tor = {newCircuit: () => {}, setDormant: () => {}, setActive: () => {}};
-    const {getTorDaemonControl} = load(true, {StiqTor: tor});
+  it('returns undefined when StiqArti is absent', () => {
+    delete nm.StiqArti;
     expect(getTorDaemonControl()).toBeUndefined();
   });
+});
 
-  it('picks Arti even when BOTH modules are linked into the binary', () => {
-    const tor = {newCircuit: () => {}};
-    const arti = {newCircuit: () => {}};
-    const {getTorDaemonControl} = load(true, {StiqTor: tor, StiqArti: arti});
-    expect(getTorDaemonControl()).toBe(arti);
+describe('getNetworkClass', () => {
+  it("resolves 'unknown' when the native module is absent", async () => {
+    delete nm.StiqArti;
+    await expect(getNetworkClass()).resolves.toBe('unknown');
+  });
+
+  it("resolves 'unknown' when the module lacks getNetworkClass", async () => {
+    nm.StiqArti = {};
+    await expect(getNetworkClass()).resolves.toBe('unknown');
+  });
+
+  it("passes a recognized class ('wifi') through unchanged", async () => {
+    nm.StiqArti = {getNetworkClass: () => Promise.resolve('wifi')};
+    await expect(getNetworkClass()).resolves.toBe('wifi');
+  });
+
+  it('accepts every recognized transport class', async () => {
+    for (const cls of ['wifi', 'cellular', 'ethernet', 'vpn', 'other']) {
+      nm.StiqArti = {getNetworkClass: () => Promise.resolve(cls)};
+      await expect(getNetworkClass()).resolves.toBe(cls);
+    }
+  });
+
+  it("normalizes an unrecognized value ('garbage') to 'unknown'", async () => {
+    nm.StiqArti = {getNetworkClass: () => Promise.resolve('garbage')};
+    await expect(getNetworkClass()).resolves.toBe('unknown');
+  });
+
+  it("normalizes the native 'unknown' sentinel to 'unknown'", async () => {
+    nm.StiqArti = {getNetworkClass: () => Promise.resolve('unknown')};
+    await expect(getNetworkClass()).resolves.toBe('unknown');
+  });
+
+  it("resolves 'unknown' (never rejects) when the native call rejects", async () => {
+    nm.StiqArti = {getNetworkClass: () => Promise.reject(new Error('boom'))};
+    await expect(getNetworkClass()).resolves.toBe('unknown');
   });
 });

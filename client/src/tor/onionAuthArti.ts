@@ -1,18 +1,17 @@
 /**
- * onionAuthArti — the Arti-specific restricted-discovery client-auth mapper (T17-S4, spike).
+ * onionAuthArti — the Arti-specific restricted-discovery client-auth mapper (T17).
  *
  * WHY THIS EXISTS SEPARATELY FROM onionAuth.ts:
- * The C-tor backend consumes onionAuth.ts:authPrivateFileContent(), which emits Tor's
- * `<host>:descriptor:x25519:<b32>` ClientOnionAuthDir file line. Arti does NOT read that file
- * format at all — it wants the raw x25519 SECRET installed into its KeyMgr / onion-service-client
- * authorization store, keyed by the .onion address (see client/arti-ffi/src/onion_auth.rs). So the
- * Arti path needs a DIFFERENT shape from the same 52-char base32 key STIQ already ships.
+ * The now-removed C-tor backend read Tor's `<host>:descriptor:x25519:<b32>` ClientOnionAuthDir
+ * file line (built directly in Kotlin, not via TS). Arti does NOT read that file format at all —
+ * it wants the raw x25519 SECRET installed into its KeyMgr / onion-service-client authorization
+ * store, keyed by the .onion address (see client/arti-ffi/src/onion_auth.rs). So the Arti path
+ * needs a DIFFERENT shape from the same 52-char base32 key STIQ already ships.
  *
- * onionAuth.ts is left UNTOUCHED so the default (shipping) C-tor backend keeps working byte-for-byte;
- * this pure mapper lives beside it and normalizes a credential for the StiqArti startTor config.
- * StiqArtiModule passes the raw base32 through and lets Rust decode it, so this mapper is
- * VALIDATION-ONLY: it reuses the exact same validators as the C-tor path (isValidAuthKeyBase32 +
- * onionHostOf) and returns null for anything malformed, so a bad credential never reaches the daemon.
+ * This pure mapper normalizes a credential for the StiqArti startTor config; StiqArtiModule passes
+ * the raw base32 through and lets Rust decode it, so this mapper is VALIDATION-ONLY: it reuses the
+ * exact same validators onionAuth.ts always has (isValidAuthKeyBase32 + onionHostOf) and returns
+ * null for anything malformed, so a bad credential never reaches the daemon.
  *
  * Pure: no native, no fs, no crypto.
  */

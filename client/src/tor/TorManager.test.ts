@@ -413,7 +413,11 @@ describe('TorManager', () => {
     });
   });
 
-  describe('getTorVersion() (warn-only PoW-readiness guard)', () => {
+  // The warn-only >=0.4.8 PoW-readiness guard (torVersion.ts) was removed along with C-tor:
+  // StiqArtiModule never populates `torVersion` on its 'connected' event, so the check was
+  // permanently dead under Arti. getTorVersion() itself stays — purely informational plumbing —
+  // in case a future backend ever reports a version.
+  describe('getTorVersion()', () => {
     it('captures the version from a connected event carrying torVersion', async () => {
       const backend = new ScriptedTorBackend([
         {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}, torVersion: '0.4.8.22'},
@@ -424,54 +428,14 @@ describe('TorManager', () => {
       expect(manager.getTorVersion()).toBe('0.4.8.22');
     });
 
-    it('yields null and no warning when the connected event omits torVersion', async () => {
-      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-      try {
-        const backend = new ScriptedTorBackend([
-          {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
-        ]);
-        const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+    it('yields null when the connected event omits torVersion (the Arti case, always)', async () => {
+      const backend = new ScriptedTorBackend([
+        {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+      ]);
+      const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
 
-        expect(await manager.connect()).toBe('connected');
-        expect(manager.getTorVersion()).toBeNull();
-        expect(warn).not.toHaveBeenCalled();
-      } finally {
-        warn.mockRestore();
-      }
-    });
-
-    it('warns exactly once for a sub-0.4.8 daemon WITHOUT changing the resolved state', async () => {
-      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-      try {
-        const backend = new ScriptedTorBackend([
-          {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}, torVersion: '0.4.6.10'},
-        ]);
-        const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
-
-        // The guard is warn-only: connect still resolves 'connected'.
-        expect(await manager.connect()).toBe('connected');
-        expect(manager.getState()).toBe('connected');
-        expect(manager.getTorVersion()).toBe('0.4.6.10');
-        expect(warn).toHaveBeenCalledTimes(1);
-        expect(warn.mock.calls[0]?.[0]).toContain('0.4.6.10');
-      } finally {
-        warn.mockRestore();
-      }
-    });
-
-    it('does NOT warn for the shipped 0.4.8.22 daemon', async () => {
-      const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-      try {
-        const backend = new ScriptedTorBackend([
-          {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}, torVersion: '0.4.8.22'},
-        ]);
-        const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
-
-        await manager.connect();
-        expect(warn).not.toHaveBeenCalled();
-      } finally {
-        warn.mockRestore();
-      }
+      expect(await manager.connect()).toBe('connected');
+      expect(manager.getTorVersion()).toBeNull();
     });
 
     it('clears the captured version on disconnect so it cannot linger across reconnects', async () => {

@@ -18,9 +18,8 @@ import {Alert, AppState, DeviceEventEmitter, InteractionManager, Linking, Permis
 // network, so the relay-retry path rotates the circuit instead of reusing the dead one.
 const requestNewTorCircuit = (): void => {
   try {
-    // Engine-aware: resolves StiqArti when USE_ARTI_BACKEND is on, StiqTor otherwise. Reading
-    // NativeModules.StiqTor directly here would have silently stopped rotating circuits the moment
-    // the Arti flag flipped — and the relay-retry path above depends on that rotation.
+    // Resolves NativeModules.StiqArti via getTorDaemonControl() rather than reading it directly —
+    // see daemonControl.ts for why every off-seam native call is routed through that one chokepoint.
     getTorDaemonControl()?.newCircuit?.();
   } catch {
     // native module absent (non-Android build) — ignore
@@ -149,7 +148,7 @@ import {
   type ConnectionPhase,
 } from './src/tor/ladder';
 // Coarse network class for the per-network-class warm cache (T2-S2).
-import {getNetworkClass} from './src/tor/nativeBackend';
+import {getNetworkClass} from './src/tor/daemonControl';
 // Native dormancy transitions (T4): SIGNAL DORMANT/ACTIVE instead of a force-kill on background.
 import {torDormant, torActive} from './src/tor/dormancy';
 // Battery-optimization exemption nudge (Tor stability+speed, contract C3 — the single App.tsx call

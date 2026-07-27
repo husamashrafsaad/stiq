@@ -1,8 +1,6 @@
 import {
   isValidAuthKeyBase32,
   onionHostOf,
-  authPrivateFileName,
-  authPrivateFileContent,
   deriveOnionAuthSet,
   setActiveOnionAuthExtra,
   getActiveOnionAuthExtra,
@@ -35,16 +33,6 @@ describe('onionAuth', () => {
     expect(onionHostOf('ws://example.com')).toBeNull();
     expect(onionHostOf(`ws://${'a'.repeat(40)}.onion`)).toBeNull(); // wrong length
     expect(onionHostOf('')).toBeNull();
-  });
-
-  it('builds the auth_private filename and line', () => {
-    expect(authPrivateFileName(HOST)).toBe(`${HOST}.auth_private`);
-    expect(authPrivateFileContent(HOST, KEY)).toBe(`${HOST}:descriptor:x25519:${KEY}\n`);
-  });
-
-  it('refuses to build a line for a malformed host or key', () => {
-    expect(authPrivateFileContent('short', KEY)).toBeNull();
-    expect(authPrivateFileContent(HOST, 'bad')).toBeNull();
   });
 
   describe('deriveOnionAuthSet (P2 §1.7 multi-relay client transport)', () => {

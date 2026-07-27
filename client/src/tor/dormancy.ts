@@ -2,7 +2,7 @@
  * Duck-typed JS wrappers for the native Tor dormancy transitions (T4).
  *
  * `torDormant()` / `torActive()` issue SIGNAL DORMANT / SIGNAL ACTIVE to the running daemon over
- * its control socket via the native `StiqTor.setDormant()` / `setActive()` @ReactMethods, so a
+ * its control socket via the native `StiqArti.setDormant()` / `setActive()` @ReactMethods, so a
  * backgrounded app can idle Tor into a low-power dormant state (and wake it on resume) instead of
  * force-killing and cold-restarting the daemon.
  *
@@ -22,10 +22,9 @@ import {getTorDaemonControl, type TorDaemonControl} from './daemonControl';
  *  no-op path.
  *
  *  The module is resolved through {@link getTorDaemonControl}, NOT by reading
- *  `NativeModules.StiqTor` directly — that hardcoded lookup would have kept pointing at C-tor after
- *  USE_ARTI_BACKEND flipped, silently disabling background dormancy with no error and no test
- *  failure. Engine choice is single-sourced with createTorBackend(). */
-type StiqTorDormancy = Pick<TorDaemonControl, 'setDormant' | 'setActive'>;
+ *  `NativeModules.StiqArti` directly — routing every off-seam call through that one chokepoint is
+ *  what keeps the engine choice single-sourced with createTorBackend() (see daemonControl.ts). */
+type StiqArtiDormancy = Pick<TorDaemonControl, 'setDormant' | 'setActive'>;
 
 /**
  * Put the running Tor daemon into its low-power dormant state (SIGNAL DORMANT). Never throws.
@@ -42,7 +41,7 @@ type StiqTorDormancy = Pick<TorDaemonControl, 'setDormant' | 'setActive'>;
  * control-socket monitor and the `isLive()` check on the resume path, not by this return value.
  */
 export function torDormant(
-  native: StiqTorDormancy | undefined = getTorDaemonControl(),
+  native: StiqArtiDormancy | undefined = getTorDaemonControl(),
 ): boolean {
   try {
     if (native?.setDormant) {
@@ -63,7 +62,7 @@ export function torDormant(
  * (exit()'s real resume correctness comes from the subsequent `isLive()` check, not this return).
  */
 export function torActive(
-  native: StiqTorDormancy | undefined = getTorDaemonControl(),
+  native: StiqArtiDormancy | undefined = getTorDaemonControl(),
 ): boolean {
   try {
     if (native?.setActive) {
