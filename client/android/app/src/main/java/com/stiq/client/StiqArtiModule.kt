@@ -1,5 +1,9 @@
 package com.stiq.client
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
@@ -13,28 +17,28 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 
 /**
- * StiqArtiModule — T17 Arti-migration SPIKE native module.   ⚠ SCAFFOLD — NOT BUILT / NOT WIRED.
+ * StiqArtiModule — the RN bridge to the Arti (pure-Rust Tor) backend.
  *
- * =====================================================================================
- * BUILD STATUS: this module has NOT been compiled. The spike host has no Android SDK/NDK build set
- * up, so `./gradlew assembleDebug` was not run. It also is deliberately NOT registered in
- * MainApplication.kt (see StiqArtiPackage.kt) — the branch stays inert and isolated. To activate on
- * the spike build: (1) build client/arti-ffi → libarti_mobile.so into jniLibs, (2) add
- * `add(StiqArtiPackage())` to MainApplication.getPackages(), (3) flip USE_ARTI_BACKEND=true.
- * =====================================================================================
- *
- * It mirrors StiqTorModule.kt method-for-method so the TS layer (ArtiTorBackend, jest-green) needs
- * ZERO wire changes:
- *   getName()="StiqArti", startTor/stopTor/newCircuit/getHttpTunnelPort/addListener/removeListeners,
- *   and it pushes status via RCTDeviceEventEmitter.emit("StiqTorStatus", WritableNativeMap) with the
- *   IDENTICAL shapes StiqTorModule builds (emitStarting/emitBootstrapping/emitConnected/emitError/
- *   emitStopped below are copied verbatim from StiqTorModule.kt:1085+).
+ * It mirrors StiqTorModule.kt method-for-method so the TS layer (ArtiTorBackend) needs ZERO wire
+ * changes: getName()="StiqArti", startTor/stopTor/newCircuit/setDormant/setActive/
+ * getHttpTunnelPort/getNetworkClass/addListener/removeListeners, and it pushes status via
+ * RCTDeviceEventEmitter.emit("StiqTorStatus", WritableNativeMap) with the IDENTICAL shapes
+ * StiqTorModule builds.
  *
  * The difference: instead of tor-android's TorService + IPtProxy Controller + the control-socket
- * monitor + the teardown barrier, it marshals the ReadableMap into the S1 JSON and calls the
- * arti-ffi cdylib (arti_start/arti_stop/arti_new_identity/arti_http_port). Arti has no in-process
- * `tor_run_main()` reentry hazard, so the whole :tor-process-isolation + forced-kill machinery in
- * StiqTorModule is GONE here — a big simplification if the spike graduates.
+ * monitor + the teardown barrier, it marshals the ReadableMap into one JSON string and calls into
+ * `libarti_mobile.so`. Arti has no in-process `tor_run_main()` reentry hazard, so the whole
+ * :tor-process-isolation + forced-kill machinery in StiqTorModule is simply absent here.
+ *
+ * ── THE NATIVE LIBRARY LOADS LAZILY, AND THAT IS DELIBERATE ───────────────────────────────────────
+ * `System.loadLibrary("arti_mobile")` runs on the first startTor(), not in a static initializer.
+ * The library is tens of megabytes; with USE_ARTI_BACKEND=false this module is registered but never
+ * driven, and paying that load cost on every cold start of every shipped build would be a real
+ * regression for the exact metric this work exists to improve.
+ *
+ * ── IT STILL FAILS CLOSED ────────────────────────────────────────────────────────────────────────
+ * If the .so is missing from the APK, `ensureNativeLoaded()` returns false and startTor rejects.
+ * That degrades to OFFLINE, never to clearnet — matching UnavailableTorBackend on the TS side.
  */
 class StiqArtiModule(private val reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
@@ -49,19 +53,47 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
 
     @Volatile private var lastHttpPort = -1
 
+    // Default-network monitor, mirroring StiqTorModule's. Without it the JS layer never learns about
+    // a Wi-Fi↔cellular switch, so a circuit that died with the old network lingers until the ~90 s
+    // watchdog notices. Best-effort: absent on any failure, so it can only help recovery.
+    @Volatile private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var lastNetwork: Network? = null
+
     // ── FFI ──────────────────────────────────────────────────────────────────────────────────────
-    // TODO(arti-ffi): if using uniffi, delete these external declarations and call the generated
-    // Kotlin bindings instead. Under the plain-extern path, these map to the #[no_mangle] extern "C"
-    // exports in client/arti-ffi/src/lib.rs, and the ArtiBootstrap callback is registered via a JNI
-    // shim that routes on_event(kind, …) → dispatchEvent(kind, …) below.
-    //
-    //   private external fun artiStart(configJson: String): Int
-    //   private external fun artiStop()
-    //   private external fun artiNewIdentity()
-    //   private external fun artiHttpPort(): Int
-    //   private external fun artiInitLogging()
-    //
-    // companion object { init { System.loadLibrary("arti_mobile") } }
+    // These bind by SYMBOL NAME to the #[no_mangle] exports in client/arti-ffi/src/jni_bridge.rs
+    // (`Java_com_stiq_client_StiqArtiModule_<name>`). Nothing checks that correspondence at build
+    // time: rename this class, move the package, or rename a method here, and the build stays green
+    // and throws UnsatisfiedLinkError on first call instead. Change both sides together.
+    private external fun artiRegisterCallback()
+    private external fun artiStart(configJson: String): Int
+    private external fun artiStop()
+    private external fun artiNewIdentity()
+    private external fun artiSetDormant(dormant: Boolean)
+    private external fun artiHttpPort(): Int
+
+    @Volatile private var nativeLoaded = false
+
+    /**
+     * Load `libarti_mobile.so` and register this instance as the event sink, once.
+     *
+     * Called only from the single-threaded lifecycleExecutor, so no extra locking is needed — but it
+     * is written to be idempotent anyway, because getting this wrong would register two callbacks
+     * and double every bootstrap event.
+     */
+    private fun ensureNativeLoaded(): Boolean {
+        if (nativeLoaded) return true
+        return try {
+            System.loadLibrary("arti_mobile")
+            // Register BEFORE any start, so that errors raised by a failed start still have
+            // somewhere to go. This also initialises the logcat bridge on the Rust side.
+            artiRegisterCallback()
+            nativeLoaded = true
+            true
+        } catch (e: Throwable) {
+            android.util.Log.e("StiqArti", "libarti_mobile.so not loadable", e)
+            false
+        }
+    }
 
     /**
      * Called BY the Rust ArtiBootstrap callback (via JNI/uniffi) for every status event. `kind` is a
@@ -96,21 +128,36 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
     fun startTor(config: ReadableMap, promise: Promise) {
         startPromise = promise
         emitStarting()
-        // Resolve the app-private Arti state dir here (Kotlin owns filesystem paths), then hand a
-        // single JSON string to Rust. Mirrors StiqTorModule resolving getDir("TorService", …).
+        // Kotlin owns filesystem paths. `dataDir` is the app-private Arti state root (mirroring
+        // StiqTorModule resolving getDir("TorService", …)); `nativeLibDir` is where a pluggable
+        // transport binary can actually be executed from, and is the reason the JS TorStartConfig
+        // does not carry either of them.
         val dataDir = reactContext.getDir("ArtiState", ReactApplicationContext.MODE_PRIVATE).absolutePath
-        val json = buildConfigJson(config, dataDir)
+        val nativeLibDir = reactContext.applicationInfo.nativeLibraryDir
+        val json = buildConfigJson(config, dataDir, nativeLibDir)
         lifecycleExecutor.execute {
             try {
-                // val rc = artiStart(json)   // >0 SOCKS port on success; <0 codes::* on failure
-                // if (rc < 0) { /* dispatchEvent already emitted 'error'; ensure promise settled */ }
-                // lastHttpPort = artiHttpPort()
-                android.util.Log.i("StiqArti", "startTor scaffold — would call arti_start($json)")
-                // Scaffold has no native lib: fail closed so a mis-flagged build goes OFFLINE, never
-                // clearnet (matches ArtiTorBackend/UnavailableTorBackend safe-degrade on the TS side).
-                emitError("StiqArti native lib not built (spike scaffold)")
-                startPromise?.reject("arti_not_built", "StiqArti native lib not built (spike scaffold)")
-                startPromise = null
+                if (!ensureNativeLoaded()) {
+                    // No native library in this APK: fail closed so a mis-flagged build goes
+                    // OFFLINE, never clearnet (matching UnavailableTorBackend on the TS side).
+                    emitError("StiqArti native library not present in this build")
+                    startPromise?.reject("arti_not_built", "StiqArti native library not present")
+                    startPromise = null
+                    return@execute
+                }
+                registerNetworkMonitor()
+                val rc = artiStart(json) // >0 = bound SOCKS port; <0 = codes::* from lib.rs
+                if (rc > 0) {
+                    lastHttpPort = artiHttpPort()
+                } else if (startPromise != null) {
+                    // Rust emits 'error' (and therefore settles the promise) before returning, so
+                    // reaching here means it failed without saying why. Settle it regardless — a
+                    // promise that never resolves would hang the connect ladder forever.
+                    val msg = "arti_start failed with code $rc"
+                    emitError(msg)
+                    startPromise?.reject("arti_start_failed", msg)
+                    startPromise = null
+                }
             } catch (e: Throwable) {
                 android.util.Log.e("StiqArti", "startTor failed", e)
                 emitError(e.message ?: "arti_start failed")
@@ -122,40 +169,138 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
 
     @ReactMethod
     fun stopTor(promise: Promise) {
+        unregisterNetworkMonitor()
         lifecycleExecutor.execute {
             try {
-                // artiStop()  // drops the TorClient + SOCKS task; Rust fires 'stopped'
-                android.util.Log.i("StiqArti", "stopTor scaffold — would call arti_stop()")
+                // Drops the TorClient and tears the SOCKS server down; Rust emits 'stopped' itself.
+                if (nativeLoaded) artiStop() else emitStopped()
+            } catch (e: Throwable) {
+                android.util.Log.e("StiqArti", "stopTor failed", e)
+                // Never leave the JS layer believing Tor is still up.
                 emitStopped()
-            } catch (_: Throwable) {
-                emitStopped()
+            }
+            lastHttpPort = -1
+            promise.resolve(null)
+        }
+    }
+
+    /**
+     * Rotate identity. Arti has no global NEWNYM; `arti_new_identity` retires the onion circuit pool
+     * so every subsequent `.onion` connection builds a fresh rendezvous circuit (see lib.rs for how
+     * that compares to C-tor's signal — for STIQ, which only ever dials onions, it is equivalent).
+     */
+    @ReactMethod
+    fun newCircuit(promise: Promise) {
+        lifecycleExecutor.execute {
+            try {
+                if (nativeLoaded) artiNewIdentity()
+            } catch (e: Throwable) {
+                android.util.Log.w("StiqArti", "newCircuit failed", e)
             }
             promise.resolve(null)
         }
     }
 
-    /** Rotate identity. Arti has no global NEWNYM; arti_new_identity retires circuits (see lib.rs).
-     *  If it proves a no-op vs C-tor NEWNYM, that is a documented spike gap (decision doc §newCircuit). */
+    /**
+     * SIGNAL DORMANT / SIGNAL ACTIVE equivalents — see `dormancy.ts`, which calls these while the app
+     * is backgrounded so the daemon idles instead of being killed and cold-restarted.
+     *
+     * Fire-and-forget by contract (`TorDaemonControl.setDormant?: () => void`), and NOT routed
+     * through the lifecycleExecutor: they must take effect the moment the app backgrounds, and
+     * queueing them behind an in-flight start would defeat the point. `set_dormant` on the Rust side
+     * only touches an already-built client, so there is no lifecycle race to serialize against.
+     */
     @ReactMethod
-    fun newCircuit(promise: Promise) {
-        lifecycleExecutor.execute {
-            try {
-                // artiNewIdentity()
-                android.util.Log.i("StiqArti", "newCircuit scaffold — would call arti_new_identity()")
-            } catch (_: Throwable) {}
-            promise.resolve(null)
+    fun setDormant() {
+        try {
+            if (nativeLoaded) artiSetDormant(true)
+        } catch (e: Throwable) {
+            android.util.Log.w("StiqArti", "setDormant failed", e)
+        }
+    }
+
+    @ReactMethod
+    fun setActive() {
+        try {
+            if (nativeLoaded) artiSetDormant(false)
+        } catch (e: Throwable) {
+            android.util.Log.w("StiqArti", "setActive failed", e)
         }
     }
 
     /** HTTP CONNECT proxy port for the opt-in full-page WebView, or -1 when Arti exposes none
-     *  (WebView-proxy GAP — StiqWebProxy must fall back to reader-mode; see decision doc). */
+     *  (Arti has no HTTP front — StiqWebProxy must fall back to reader-mode). */
     @ReactMethod
     fun getHttpTunnelPort(promise: Promise) {
         promise.resolve(lastHttpPort)
     }
 
+    /**
+     * Coarse transport class of the current default network, identical to StiqTorModule's.
+     *
+     * Present so this module is a complete replacement rather than a partial one. Note that
+     * `nativeBackend.ts::getNativeTorModule()` still reads `NativeModules.StiqTor` directly — which
+     * happens to be correct, because the answer comes from ConnectivityManager and has nothing to do
+     * with which Tor engine is running. It stops being correct the day StiqTorPackage is unregistered.
+     */
+    @ReactMethod
+    fun getNetworkClass(promise: Promise) {
+        promise.resolve(currentNetworkClass())
+    }
+
     @ReactMethod fun addListener(@Suppress("UNUSED_PARAMETER") eventName: String) {}
     @ReactMethod fun removeListeners(@Suppress("UNUSED_PARAMETER") count: Int) {}
+
+    // ── Default-network monitor (mirrors StiqTorModule) ───────────────────────────────────────────
+
+    private fun registerNetworkMonitor() {
+        if (connectivityCallback != null) return
+        val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val prev = lastNetwork
+                lastNetwork = network
+                // The first callback after registering is the baseline; only a genuine change of
+                // the default network nudges JS.
+                if (prev != null && prev != network) emitNetworkChanged()
+            }
+        }
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+            connectivityCallback = cb
+        } catch (_: Exception) {
+            connectivityCallback = null
+        }
+    }
+
+    private fun unregisterNetworkMonitor() {
+        val cb = connectivityCallback ?: return
+        connectivityCallback = null
+        lastNetwork = null
+        val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return
+        try { cm.unregisterNetworkCallback(cb) } catch (_: Exception) {}
+    }
+
+    /**
+     * Reads ONLY the transport TYPE from NetworkCapabilities — never SSID/BSSID/WifiInfo — so it
+     * needs no location permission and cannot fingerprint the specific network. VPN is reported
+     * first so a Wi-Fi/cellular underlay behind a VPN still classifies as "vpn".
+     */
+    private fun currentNetworkClass(): String {
+        val cm = reactContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return "unknown"
+        val active = cm.activeNetwork ?: return "unknown"
+        val caps = cm.getNetworkCapabilities(active) ?: return "unknown"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+    }
 
     // ── Config marshaling (ReadableMap → the S1 JSON string) ──────────────────────────────────────
 
@@ -166,12 +311,13 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
      * decodes, and the Kotlin module does NOT write any C-tor `<host>.auth_private` file (that format
      * is dead for Arti).
      */
-    private fun buildConfigJson(config: ReadableMap, dataDir: String): String {
+    private fun buildConfigJson(config: ReadableMap, dataDir: String, nativeLibDir: String): String {
         val root = JSONObject()
         root.put("transport", config.getString("transport") ?: "direct")
         root.put("bridgeLines", readStringArray(config.getArray("bridgeLines")))
         root.put("socksPort", if (config.hasKey("socksPort")) config.getInt("socksPort") else 0)
         root.put("dataDir", dataDir)
+        root.put("nativeLibDir", nativeLibDir)
         config.getMap("onionAuth")?.let { root.put("onionAuth", authToJson(it)) }
         config.getArray("onionAuthExtra")?.let { extra ->
             val arr = JSONArray()
@@ -232,4 +378,19 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
 
     private fun emitStopped() =
         emit(WritableNativeMap().apply { putString("kind", "stopped") })
+
+    /**
+     * A dedicated channel (separate from Tor status) for default-network-change nudges, with the
+     * same event name and payload StiqTorModule uses so App.tsx's existing listener works unchanged.
+     */
+    private fun emitNetworkChanged() {
+        try {
+            reactContext
+                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit(
+                    "StiqTorNetworkChange",
+                    WritableNativeMap().apply { putString("networkClass", currentNetworkClass()) },
+                )
+        } catch (_: Exception) {}
+    }
 }

@@ -178,10 +178,20 @@ export const COMMUNITY_SEEDED_BRIDGES = false as boolean;
 export const COMPACTION_V2 = false as boolean;
 
 /**
- * T17 — Route the embedded-Tor backend through the experimental Arti (pure-Rust) implementation
- * instead of the bundled C-tor/IPtProxy. Spike-only; OFF = the shipping C-tor backend.
+ * T17 — Route the embedded-Tor backend through Arti (pure-Rust Tor) instead of the bundled
+ * C-tor/IPtProxy. OFF = the shipping C-tor backend.
+ *
+ * ⚠ CURRENTLY ON, FOR A TEST BUILD ONLY. The Arti path is fully wired (SOCKS5 server, bridges +
+ * obfs4, restricted-discovery client auth, dormancy, NEWNYM) and compiles clean, but as of
+ * 2026-07-27 it has never bootstrapped a circuit on hardware. Do NOT merge this line to master or
+ * distribute a build carrying it until the on-device pass in HANDOFF_BEAT_BITCHAT_2026-07-27.md §7.6
+ * is green.
+ *
+ * If Arti fails to connect, the app goes OFFLINE — never clearnet. `ALLOW_CLEARNET_FALLBACK` is a
+ * hard `false as const`, StiqArtiModule fails closed when the native library is absent, and
+ * `createTorBackend()` degrades to UnavailableTorBackend rather than reaching back to StiqTor.
  */
-export const USE_ARTI_BACKEND = false as boolean;
+export const USE_ARTI_BACKEND = true as boolean;
 
 /**
  * T18 — Fuzzy Message Detection (FMD) EVALUATION harness. Eval-only, never flipped in a shipped

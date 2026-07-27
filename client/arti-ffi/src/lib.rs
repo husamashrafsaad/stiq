@@ -25,8 +25,10 @@
 //!   * `connected` fires ONLY after the local SOCKS listener is bound and accepting.
 
 mod ffi;
-mod onion_auth; // T17-S4: restricted-discovery client-auth key install
-mod pt; // T17-S5: pluggable-transport wiring (obfs4/webtunnel/snowflake) — spike returns not-impl
+#[cfg(target_os = "android")]
+mod jni_bridge; // the Java_com_stiq_client_StiqArtiModule_* exports Kotlin binds to
+mod onion_auth; // restricted-discovery client-auth key install
+mod pt; // bridges + the managed pluggable transport
 mod socks; // the local SOCKS5 proxy — the seam the whole app reaches Tor through
 
 use arti_client::config::{BoolOrAuto, TorClientConfigBuilder};
@@ -361,19 +363,19 @@ pub fn arti_new_identity() {
     }
 }
 
-// ── C ABI exports ────────────────────────────────────────────────────────────────────────────────
-// If using uniffi, delete this block and annotate the functions above with #[uniffi::export]
-// instead (uniffi generates the JNI + the Kotlin ArtiBootstrap callback interface). This plain
-// extern "C" surface is the fallback the README documents; it omits the callback registration,
-// which under plain-extern takes a `extern "C" fn(*const c_char, i32, …)` + context pointer.
-
-/// Initialize android logging so arti_* errors reach logcat during the on-device eval.
+/// Send Arti's `log` output to logcat, so failures inside the 417-crate graph are visible at all.
+///
+/// `init_once` is idempotent, which is why `artiRegisterCallback` can call it unconditionally.
 #[cfg(target_os = "android")]
-#[no_mangle]
-pub extern "C" fn arti_init_logging() {
+pub fn arti_init_logging() {
     android_logger::init_once(
         android_logger::Config::default()
             .with_max_level(log::LevelFilter::Info)
             .with_tag("StiqArti"),
     );
 }
+
+// The exported symbols live in `jni_bridge.rs`. Everything above is plain Rust on purpose: the
+// functions here are the daemon's behaviour and are worth reading and testing on their own, while
+// the JNI layer is pure marshalling. Keeping them apart means a signature change on the Java side
+// cannot quietly alter what the daemon does.

@@ -108,6 +108,7 @@ data-encoding = "2"        # RFC4648 base32 (unpadded, uppercase) — matches on
 # Android logcat bridge so arti_* errors are visible under `adb logcat` during the on-device eval.
 [target.'cfg(target_os = "android")'.dependencies]
 android_logger = "0.14"
+jni = "0.21"
 log = "0.4"
 
 # Optional: uniffi for the callback-trait ergonomics (ArtiBootstrap.on_event). If uniffi is used,

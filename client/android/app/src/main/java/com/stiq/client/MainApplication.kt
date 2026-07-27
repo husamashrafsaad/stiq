@@ -19,6 +19,10 @@ class MainApplication : Application(), ReactApplication {
         override fun getPackages(): List<ReactPackage> =
             PackageList(this).packages.apply {
               add(StiqTorPackage())
+              // Inert unless USE_ARTI_BACKEND is true: the module loads libarti_mobile.so lazily on
+              // the first startTor(). Registered unconditionally because an absent NativeModules
+              // .StiqArti is how an Arti-flagged build silently degrades to permanently offline.
+              add(StiqArtiPackage())
               add(StiqSocketPackage())
               add(StiqHttpPackage())
               add(StiqWebProxyPackage())
