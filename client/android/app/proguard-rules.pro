@@ -35,3 +35,17 @@
 -keepclassmembers class * extends androidx.work.ListenableWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+
+# StiqArtiModule (StiqArtiModule.kt) binds to Arti's Rust JNI bridge (arti-ffi/src/jni_bridge.rs)
+# via STATIC JNI symbol names baked into the compiled .so at build time — e.g.
+# `Java_com_stiq_client_StiqArtiModule_artiStart` — not JNI_OnLoad/RegisterNatives. If R8 renames
+# the class or any of its `external fun` methods (artiStart/artiStop/artiNewIdentity/
+# artiSetDormant/artiHttpPort/artiRegisterCallback), the .so's exported symbols no longer match
+# what the JVM looks up and Tor never starts: UnsatisfiedLinkError, release-only, since debug is
+# never minified. proguard-android.txt's bundled `-keepclasseswithmembernames class * { native
+# <methods>; }` already covers any class with a native method regardless of R8 mode — this rule
+# restates it scoped to the one class where it actually matters, so the JNI binding keeps working
+# even if that default-file reference is ever swapped out from under it.
+-keepclasseswithmembernames,includedescriptorclasses class com.stiq.client.StiqArtiModule {
+    native <methods>;
+}

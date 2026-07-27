@@ -15,6 +15,12 @@ export {
   setActiveOnionAuth,
   isValidAuthKeyBase32,
   onionHostOf,
+  // The reachability-probe target (TorStartConfig.relayOnion). Published alongside
+  // setActiveOnionAuth on community (re)activation — it must be set for PUBLIC communities too,
+  // which carry no auth credential but do have a relay onion to probe.
+  setActiveRelayOnion,
+  getActiveRelayOnion,
+  relayOnionHostOf,
   type OnionAuth,
 } from './onionAuth';
 export type {TorBackend} from './backend';

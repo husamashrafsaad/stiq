@@ -1,6 +1,7 @@
 import {FIRST_PROGRESS_GRACE_MS, TorManager, requireTorTransport} from './TorManager';
 import {ScriptedTorBackend, UnavailableTorBackend} from './backend.fake';
 import {defaultBridgeLines} from './bridges';
+import {setActiveRelayOnion} from './onionAuth';
 
 describe('TorManager', () => {
   it('connects via a bridge on successful bootstrap and exposes the SOCKS proxy', async () => {
@@ -237,12 +238,15 @@ describe('TorManager', () => {
   });
 
   it('does not re-stop a backend the bootstrap timeout already stopped', async () => {
-    // Regression (observed on-device as stopTor() x3 back-to-back before the obfs4 start): the
-    // connect cascade in App.tsx stops the backend three times to escalate one rung. connect()'s
-    // own timeout handler stops it; connectBest() then calls disconnect() right after; then
-    // coldConnect() walks to a tier with no bridges to dial and disconnect()s again without ever
-    // starting anything. Each stop serializes on the native lifecycle executor and can block ~10s,
-    // so the two redundant ones delayed the next transport by up to 20s for no reason.
+    // Regression (observed on-device, originally against the since-deleted C-tor backend, as
+    // stopTor() x3 back-to-back before the obfs4 start): the connect cascade in App.tsx stops the
+    // backend three times to escalate one rung. connect()'s own timeout handler stops it;
+    // connectBest() then calls disconnect() right after; then coldConnect() walks to a tier with no
+    // bridges to dial and disconnect()s again without ever starting anything. Each stop serializes
+    // on the native lifecycle executor; under C-tor that could block ~10s per call, so the two
+    // redundant ones delayed the next transport by up to 20s for no reason. Arti's stop is now
+    // near-instant, but avoiding three round-trips (two of them against an already-stopped daemon)
+    // to escalate ONE rung is still wasted work worth collapsing regardless of how cheap each one is.
     jest.useFakeTimers();
     try {
       const backend = new ScriptedTorBackend([
@@ -344,7 +348,10 @@ describe('TorManager', () => {
       await manager.connect();
       expect(manager.isLive()).toBe(true);
 
-      // Stand in for the native stopTor(), which can now block for up to ~10s before resolving.
+      // Stand in for a native stopTor() that has not resolved yet. Under the since-deleted C-tor
+      // backend this could genuinely take up to ~10s (a bounded native poll); Arti's stop is
+      // near-instant, but disconnect()'s state machine must stay correct regardless of how long
+      // backend.stop() takes, so this test still exercises an artificially slow one.
       let releaseStop: (() => void) | undefined;
       const slowStop = new Promise<void>(resolve => {
         releaseStop = resolve;
@@ -652,5 +659,111 @@ describe('TorManager connect-clock instrumentation', () => {
   it('has no timing before the first attempt finishes', () => {
     const manager = new TorManager(new ScriptedTorBackend([]));
     expect(manager.getLastTiming()).toBeNull();
+  });
+});
+
+/**
+ * relayOnion resolution — the target the native post-bootstrap reachability probe dials before the
+ * daemon is allowed to report `connected` (arti-ffi/src/lib.rs `probe_reachability`).
+ *
+ * THE BUG THESE PIN: the probe only fired for members-only communities, because the only host in
+ * the start config came from `onionAuth`. `onionAuth == null` means "a PUBLIC relay onion", not
+ * "no relay" — so a public community's user still got "connected" off a cached consensus with zero
+ * working channels, and the connect ladder parked on a dead rung. Public coverage is therefore the
+ * case that matters most here.
+ */
+describe('TorManager relayOnion (reachability-probe target)', () => {
+  const HOST = 'a'.repeat(56);
+  const HOST2 = 'b'.repeat(56);
+  const AUTH_HOST = 'c'.repeat(56);
+
+  const connectedBackend = () =>
+    new ScriptedTorBackend([{kind: 'connected', socks: {host: '127.0.0.1', port: 9050}}]);
+
+  afterEach(() => setActiveRelayOnion(null));
+
+  it('sends relayOnion for a PUBLIC community — no onionAuth at all', async () => {
+    const backend = connectedBackend();
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      resolveRelayOnion: () => `ws://${HOST}.onion`,
+    });
+
+    expect(await manager.connect()).toBe('connected');
+    // The probe has a host to dial even though this community carries no reach credential.
+    expect(backend.lastConfig?.relayOnion).toBe(HOST);
+    expect(backend.lastConfig?.onionAuth).toBeUndefined();
+  });
+
+  it('re-reads the resolver on EVERY connect, so a community switch moves the probe target', async () => {
+    let active = `ws://${HOST}.onion`;
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      resolveRelayOnion: () => active,
+    });
+
+    await manager.connect();
+    expect(backend.lastConfig?.relayOnion).toBe(HOST);
+
+    await manager.disconnect();
+    active = `ws://${HOST2}.onion`;
+    await manager.connect();
+    expect(backend.lastConfig?.relayOnion).toBe(HOST2);
+  });
+
+  it('falls back to the module-level active relay onion when no resolver is wired', async () => {
+    setActiveRelayOnion(`ws://${HOST}.onion/`);
+    const backend = connectedBackend();
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+
+    await manager.connect();
+
+    expect(backend.lastConfig?.relayOnion).toBe(HOST);
+  });
+
+  it("falls back to the onion-auth credential's own host when nothing else names a relay", async () => {
+    const auth = {onionHost: AUTH_HOST, privKeyBase32: 'A'.repeat(52)};
+    const backend = connectedBackend();
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      resolveOnionAuth: () => auth,
+    });
+
+    await manager.connect();
+
+    // Same host the native side would have fallen back to on its own — this can never NARROW the
+    // probe coverage a members-only community already had.
+    expect(backend.lastConfig?.relayOnion).toBe(AUTH_HOST);
+  });
+
+  it('prefers the resolver over the static option, the module value, and the auth host', async () => {
+    setActiveRelayOnion(`ws://${HOST2}.onion`);
+    const backend = connectedBackend();
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      relayOnion: `ws://${HOST2}.onion`,
+      resolveRelayOnion: () => HOST,
+      resolveOnionAuth: () => ({onionHost: AUTH_HOST, privKeyBase32: 'A'.repeat(52)}),
+    });
+
+    await manager.connect();
+
+    expect(backend.lastConfig?.relayOnion).toBe(HOST);
+  });
+
+  it('omits relayOnion entirely when no source names a v3 onion (pre-field byte-parity)', async () => {
+    const backend = connectedBackend();
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      // A clearnet relay URL is not a probe target; it must not be sent as one.
+      resolveRelayOnion: () => 'wss://relay.example.com',
+    });
+
+    await manager.connect();
+
+    expect(backend.lastConfig && 'relayOnion' in backend.lastConfig).toBe(false);
   });
 });

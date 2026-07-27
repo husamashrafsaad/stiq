@@ -96,14 +96,19 @@ android {
         // from Settings → Apps → STIQ, so it is the fleet's version beacon. Every build before
         // 2026-07-23 shipped as 1.0/1 — indistinguishable in the field, which is how the fleet
         // silently drifted onto months-stale APKs.
-        // ⚠ NOT A FLEET BUILD (left as-is by the C-tor removal change — a version bump is a
-        // release decision for whoever ships next, not a byproduct of this refactor). This
-        // versionName predates Arti being made the sole, unconditional Tor engine (the
-        // USE_ARTI_BACKEND flag this comment used to name has been removed along with C-tor); it
-        // is still the only thing a tester can read back from Settings → Apps → STIQ, so bump both
-        // fields together when this next ships to the fleet.
-        versionCode 7
-        versionName "1.6-arti-test"
+        // ⚠ STILL A TEST BUILD, not a fleet release — but it is a DIFFERENT build from vc9, and a
+        // tester who cannot tell the two apart cannot report a useful result. vc7 was the first
+        // C-tor-free APK; vc9 added the reconnect fix (a second startTor in one process used to fail
+        // forever), onion-service PoW, the snowflake/webtunnel/meek binaries, and 16 KB alignment.
+        // vc10 is the first build on arti-client 0.44 (Arti 2.5.0, up from 0.28/Arti 1.4.1) with
+        // congestion control and CGO on, the first with R8 full mode, and the first where the
+        // reachability probe actually reaches the native layer for PUBLIC communities — the JS and
+        // Rust halves of that had shipped in vc9 but StiqArtiModule.buildConfigJson dropped
+        // `relayOnion` in between, so the fix was inert. Also carries FLAG_SECURE app-wide and the
+        // invite-link key-injection fix. Bumping both fields is what makes "which build are you on?"
+        // answerable from Settings → Apps → STIQ.
+        versionCode 10
+        versionName "1.7-arti044"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *
@@ -258,4 +263,17 @@ dependencies {
     // Kotlin 1.9.24 compiler (newer 0.16+ moves to Kotlin 2.x metadata — same trap as the
     // unifiedpush connector pin above). Revisit alongside a project Kotlin bump.
     implementation("fr.acinq.secp256k1:secp256k1-kmp-jni-android:0.15.0")
+
+    // ProfileInstaller — REQUIRED for Baseline/Startup Profiles to do anything on THIS app's
+    // distribution model. AGP embeds app/src/main/baseline-prof.txt into the APK as
+    // assets/dexopt/baseline.prof regardless of this dependency, but on a Play-installed app it's
+    // Play's installer that pushes the profile into ART's consumption path at install time — a
+    // mechanism sideloaded APKs (this app's only distribution channel) never go through. Without
+    // ProfileInstaller the embedded profile is inert cargo: it ships in the APK and nothing ever
+    // reads it. ProfileInstaller is what applies it instead, from inside the app's own first-run
+    // (via androidx.startup, itself pulled in transitively — no manifest edit needed), and is also
+    // what a manual on-device profile-capture session (SAVE_PROFILE broadcast) talks to. Confirmed
+    // absent from this app's dependency graph before this line: `./gradlew :app:dependencies
+    // --configuration releaseRuntimeClasspath` had no androidx.profileinstaller entry.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 }

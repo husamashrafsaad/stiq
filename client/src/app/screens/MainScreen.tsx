@@ -35,7 +35,7 @@ import Reanimated, {
   useSharedValue,
   withTiming,
 } from 'react-native-reanimated';
-import {useScrollChrome} from '../../ui/useScrollChrome';
+import {useScrollChrome, JUMP_AFTER} from '../../ui/useScrollChrome';
 import {useLazyModalMount} from '../../ui/useLazyModalMount';
 import {TabLayer} from '../../ui/TabLayer';
 import {SubScreen} from '../../ui/SubScreen';
@@ -657,6 +657,21 @@ export interface MainScreenProps {
   pinnedPostIds?: readonly string[];
   /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. Resolves when done. */
   onRefreshFeed?: () => Promise<void>;
+  /**
+   * Count of feed items newer than the reader's last {@link onMarkFeedSeen} mark — the "N new
+   * posts" pill (AppRuntime.markFeedSeen/AppSnapshot.newFeedItemCount's doc has the full contract).
+   * Surfaced on the feed's existing return-to-top bubble (BottomDock's `jump.count`) rather than a
+   * new floating element. Defaults to 0 so a caller that hasn't wired this yet renders identically
+   * to before this prop existed.
+   */
+  newFeedItemCount?: number;
+  /**
+   * Advance the "seen" baseline the pill counts forward from. Called by MainScreen itself (never
+   * by a caller) at the moments AppRuntime.markFeedSeen's doc calls out: the feed tab first showing
+   * real content, the reader scrolling back to the top, and an explicit pill tap. Omitted in tests
+   * that don't care about the pill — every call site below is optional-chained.
+   */
+  onMarkFeedSeen?: () => void;
   /** Scroll-back pagination (bug #3): stream in older feed history from the relay past the cached slice. */
   onLoadOlderFeed?: (until: number) => void;
   /** Scroll-back pagination for an open channel — fires past the locally-cached message history. */
@@ -879,6 +894,8 @@ export function MainScreen({
   lockedPostIds = [],
   pinnedPostIds = [],
   onRefreshFeed,
+  newFeedItemCount = 0,
+  onMarkFeedSeen,
   onLoadOlderFeed,
   onLoadOlderChannelPage,
   onLoadOlderGroupPage,
@@ -914,6 +931,15 @@ export function MainScreen({
   const feedScrollYRef = useRef(0);
   const channelsScrollYRef = useRef(0);
   const logHearthScrollYRef = useRef(0);
+  // Whether the reader was within the jump-bubble's own JUMP_AFTER band of the top as of the last
+  // check — backs the "N new posts" pill's auto-clear (Task: instant-refresh overhaul), edge-
+  // triggered so a bounce/rubber-band at the top can't turn a per-frame onScroll callback into a
+  // repeated O(feed-size) scan (AppRuntime.markFeedSeen walks every visible item — see its doc).
+  // Starts `false` (not "already caught up") so the very first check — mount, or the first switch
+  // into the feed tab — always fires once real content exists, matching markFeedSeen's own "call it
+  // once the feed first shows real content" contract. A plain ref, never state: it must not itself
+  // cause a render (see handleFeedScroll below, which runs on every scroll frame).
+  const feedCaughtUpRef = useRef(false);
 
   // A horizontal chip rail (feed sort/tag row, Spaces filter, hearth people rail) scrolls natively
   // and would otherwise be stolen by the stage swipe — a native horizontal ScrollView doesn't join
@@ -932,10 +958,37 @@ export function MainScreen({
     }),
     [],
   );
+  // Hold the latest mark-seen callback in a ref and reach it through a STABLE wrapper — the same
+  // load-bearing idiom (and for the identical documented reason) as onOpenGroupRef/onOpenChannelRef
+  // below. App.tsx hands this down as a fresh inline arrow on every render, AND the handler itself
+  // writes App state back (markFeedSeen + setSnapshot), so listing the raw prop in a dependency
+  // array closes a render→effect→setState→render cycle with nothing to terminate it.
+  //
+  // That is not hypothetical: it shipped in release APK vc9 and pegged mqt_js at 100% CPU with RES
+  // climbing past 1 GB, permanently, the moment the app settled on the feed tab with cached content
+  // at the top — see MainScreen.newPostsPill.test.tsx's regression describe for the full chain and
+  // for why React's "Maximum update depth exceeded" guard never fires on this app's legacy root.
+  // Everything below therefore depends on markFeedSeen (stable, []) and never on onMarkFeedSeen.
+  const onMarkFeedSeenRef = useRef(onMarkFeedSeen);
+  onMarkFeedSeenRef.current = onMarkFeedSeen;
+  const markFeedSeen = useCallback((): void => {
+    onMarkFeedSeenRef.current?.();
+  }, []);
+  // Edge-triggers the mark the moment a LIVE scroll gesture crosses BACK into the "caught up"
+  // band — the only place that needs edge-guarding (a per-frame onScroll callback resting inside the
+  // band would otherwise re-scan the whole feed on every frame; see feedCaughtUpRef's doc). The
+  // tab-switch/content-arrival effect below reads the ref this maintains but never edge-guards
+  // itself — see its own comment for why that's correct there.
+  const syncFeedCaughtUp = useCallback((y: number): void => {
+    const caughtUp = y <= JUMP_AFTER;
+    if (caughtUp && !feedCaughtUpRef.current) markFeedSeen();
+    feedCaughtUpRef.current = caughtUp;
+  }, [markFeedSeen]);
   const handleFeedScroll = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>): void => {
     feedScrollYRef.current = e.nativeEvent.contentOffset.y;
     feedScroll.onScroll(e);
-  }, [feedScroll]);
+    syncFeedCaughtUp(e.nativeEvent.contentOffset.y);
+  }, [feedScroll, syncFeedCaughtUp]);
   // FIX 3 (stale jump bubble): re-derive chrome visibility + the jump-to-top bubble from the known
   // restore offset the instant the feed tab becomes current, BEFORE paint — mirrors the
   // tabContentFade pre-paint pattern below. Correct under FIX 2 by construction: the same ref
@@ -944,6 +997,32 @@ export function MainScreen({
   useLayoutEffect(() => {
     if (tab === 'feed') feedScroll.syncOffset(feedScrollYRef.current);
   }, [tab, feedScroll]);
+  // Marks the feed seen (clearing/advancing the "N new posts" pill's baseline) both when the feed
+  // tab becomes current AND whenever the feed's content actually changes — as long as the reader is
+  // AT the top either way. Deliberately keyed on `tab` too (not just feed.items) so switching INTO
+  // the feed tab while the remembered offset (feedScrollYRef survives the tab staying mounted, Phase
+  // 4.1) is already within the band clears the pill immediately, without waiting for a live scroll
+  // event that may never come if they don't touch the list again. Deliberately NOT edge-guarded via
+  // feedCaughtUpRef the way the scroll handler is: unlike a per-frame onScroll callback, this only
+  // runs when `tab` or `feed.items` actually changes — already infrequent — and it must keep firing
+  // on EVERY content change while the reader stays at the top, or a reader who never scrolls away
+  // would stay marked "caught up" as of whenever they FIRST arrived, so once they eventually do
+  // scroll away the pill would wrongly claim everything that arrived while they were actually
+  // watching it live. (On the very first mount both this effect and nothing else can fire the mark,
+  // so there is no double-count to worry about — the scroll handler's edge guard exists solely to
+  // stop ITS OWN high-frequency callback from re-scanning, not to coordinate with this effect.)
+  // Keyed on feed.items (not pagedItems/arranged) so a sort or tag-filter change alone can never
+  // re-mark anything — only a genuine content change does. Skipped while the feed is still empty
+  // (cold start / pre-sync) so the very first backlog to arrive can never read as "seen" against a
+  // same-instant mark of nothing, which would make everything that follows look "new".
+  // Depends on `markFeedSeen` (stable, []) rather than the raw `onMarkFeedSeen` prop — see that
+  // wrapper's doc above: the prop's identity changes on every host render and the handler re-renders
+  // the host, so depending on it here is an unterminated loop, not a redundant re-run.
+  useEffect(() => {
+    if (tab !== 'feed' || feed.items.length === 0 || feedScrollYRef.current > JUMP_AFTER) return;
+    feedCaughtUpRef.current = true;
+    markFeedSeen();
+  }, [tab, feed.items, markFeedSeen]);
   // Feed sort (Rising/New). The remembered choice is hydrated synchronously from feedSortPrefs —
   // AppRuntime.loadWorkspaceState eager-loads it before the splash lifts — so the lazy initializer
   // reads it on the very first render. No async in-component load, so no flash of the default 'new'
@@ -1080,17 +1159,16 @@ export function MainScreen({
     setResumeDraft(undefined);
     setComposerOpen(true);
   };
-  // Snapshot the live-derived list at open time (per the shared "no persisted log" contract).
   // Opening the center does NOT mark anything read — the badge count clears per row tap or via
-  // the center's ✓✓ Mark-all-read (design behavior).
+  // the center's ✓✓ Mark-all-read (design behavior). The derive itself no longer lives here: this
+  // used to snapshot onGetNotifications() ONCE, right at this call site, which meant anything that
+  // arrived while the screen stayed open was invisible until the user closed and reopened it — the
+  // one surface in the app that wasn't live. See the notifLiveRecompute effect below (next to
+  // threadNodes): it fires the instant notifOpen flips true — same open-modal-first,
+  // derive-after-the-animation sequencing as before — and again on every relevant store change for
+  // as long as the center stays open.
   const openNotifications = (): void => {
-    // Open the modal FIRST so its slide-in animation isn't blocked by the heavy
-    // synchronous derive (onGetNotifications = O(total-store) scan+buildFeed). Derive the
-    // snapshot only after the open interaction/animation settles.
     setNotifOpen(true);
-    InteractionManager.runAfterInteractions(() => {
-      setNotifItems(onGetNotifications?.() ?? []);
-    });
   };
   const resume = (d: Draft): void => {
     setDraftsOpen(false);
@@ -1931,6 +2009,72 @@ export function MainScreen({
       .then(added => Alert.alert(added ? 'Saved to embed later' : 'Already saved'))
       .catch(() => Alert.alert('Could not save', 'Please try again.'));
   }, [openChannel, openGroupId, openGroupState, currentUserPubkey]);
+  // notifLiveRecompute — the notification center used to snapshot onGetNotifications() ONCE at open
+  // time (see openNotifications above) and never again, so a reply/DM/channel post/join-request
+  // arriving a second after the user opened the bell was invisible until they closed and reopened
+  // it. Re-derive on notifOpen AND on every signal AppRuntime's OWN _notifCache key already treats
+  // as authoritative for this exact derivation (see its doc) — one source of truth, same reasoning
+  // as channelMsgs/threadNodes above keying on the data layer's own invalidation signals:
+  //   • feed — Kind.Comment (replies) and Post/Article/Poll/Voice (the Posts source) are all in
+  //     FEED_KINDS, so a new one bumps feedVer and this reference changes.
+  //   • inbox — a DM decrypts asynchronously into a REBUILT array with NO store-version bump (see
+  //     _notifCache's doc); the array identity is the only signal, exactly what the runtime's own
+  //     cache keys on.
+  //   • storeVersions.channels — channel broadcasts (CHANNEL_VIEW_KINDS ⊇ LiveChat).
+  //   • storeVersions.groups — the admin join-request queue (GROUP_VIEW_KINDS ⊇ GroupKind.Pending).
+  //   • storeVersions.identity — a name learned after the fact re-renders a row's actor text, same
+  //     reasoning as logHearth's identity dependency below.
+  //   • storeVersions.draftAccess — share-request/grant/silent-deny (the DEDICATED signal, not the
+  //     noisier .config AppData bump every unrelated organizer doc write also shares).
+  //   • notifUnreadCount — belt-and-suspenders for a prefs edit or read-state change with no unread
+  //     DELTA of its own (e.g. toggling a category that has zero unread rows right now), which none
+  //     of the signals above would otherwise catch.
+  // Deliberately NOT storeVersions.thread: that counter is scoped to whichever ONE thread is
+  // currently open (see its doc below), but the center lists replies across EVERY post the viewer
+  // authored — a signal scoped to one open thread would neither help nor mean anything here.
+  //
+  // Cost: onGetNotifications() (= AppRuntime.deriveNotifications()) is version-cached (_notifCache)
+  // and ALREADY runs on every single snapshot regardless of whether this screen is open, just to
+  // produce notifUnreadCount for the bell badge — so calling it again here on a coarser,
+  // over-inclusive key is a cache-key check (a handful of O(1) counter reads), never a re-scan,
+  // whenever nothing in the derivation's own narrower key actually moved. Gated on notifOpen so a
+  // background change pays even that small cost only while the center is actually open.
+  //
+  // Read-state / badge / scroll safety: onGetNotifications is a pure read (no HWM advance, no
+  // delivery side effect — see its own doc), so recomputing can never silently mark anything read.
+  // The bell badge renders off the notifUnreadCount PROP (above, in the header), never off
+  // notifItems, so it cannot flicker from this. A cache hit returns the SAME array reference, so
+  // setNotifItems bails out via React's Object.is check with no re-render at all — nothing to
+  // reorder or scroll-reset for a tick that changed nothing the center cares about. A genuine change
+  // rebuilds the array, but a row keeps its id/ts unless ITS OWN source event changed, and
+  // NotificationsScreen sorts with a stable sort — so unrelated rows never reshuffle. A brand-new
+  // row's id was never marked read (readState.ts: an unseen id defaults unread), so an item arriving
+  // while the screen is open surfaces as unread rather than being silently swallowed.
+  // NotificationsScreen itself stays mounted throughout this (only its `items` prop changes), so its
+  // own read-tap overlay (readIds/allRead) and the list's native scroll offset are untouched — a new
+  // row prepends above whatever the user is currently reading instead of resetting them to the top.
+  useEffect(() => {
+    if (!notifOpen) return;
+    let cancelled = false;
+    const handle = InteractionManager.runAfterInteractions(() => {
+      if (cancelled) return;
+      setNotifItems(onGetNotifications?.() ?? []);
+    });
+    return () => {
+      cancelled = true;
+      handle.cancel();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    notifOpen,
+    feed,
+    inbox,
+    storeVersions.channels,
+    storeVersions.groups,
+    storeVersions.identity,
+    storeVersions.draftAccess,
+    notifUnreadCount,
+  ]);
   // Defer the heavy thread build off the opening tap and refresh it only on a REAL thread change.
   // Open the overlay first (setOpenPost, already committed) so the tap returns immediately; compute
   // threadNodes after the touch/animation settles — exactly the openNotifications pattern. Key the
@@ -3051,9 +3195,11 @@ export function MainScreen({
             <Text style={styles.bannerText} numberOfLines={1} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>{connectionText}</Text>
             <Text style={styles.bannerChevron} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>›</Text>
           </View>
-          {/* Determinate Tor-bootstrap line ON the bottom edge: forward motion during the 30–90s cold
-              connect, for 1.5px of height. Renders null once the percent clears on a dead circuit, so
-              it never looks hung — the hairline border below it keeps the strip's edge either way. */}
+          {/* Determinate Tor-bootstrap line ON the bottom edge: forward motion while Arti connects —
+              seconds, not the 30–90s the old (removed) C-tor engine needed; a warm reconnect
+              typically lands in ~2-3s now. 1.5px of height. Renders null once the percent clears on
+              a dead circuit, so it never looks hung — the hairline border below it keeps the strip's
+              edge either way. */}
           <ProgressBar percent={torBootstrap?.percent} height={1.5} trackColor="transparent" />
         </Press>
       )}
@@ -4488,12 +4634,26 @@ export function MainScreen({
           }))}
           // The feed's return-to-top control lives IN the dock row now (the ↑ bubble mirroring the
           // ≡ bubble). Other tabs pass nothing; sub-screens keep their own standalone JumpButtons
-          // (the dock — and so this bubble — is hidden there anyway).
+          // (the dock — and so this bubble — is hidden there anyway). `count` turns it into the
+          // "N new posts" pill (Task: instant-refresh overhaul) whenever there's something to
+          // announce; a tap both jumps to the top AND marks the feed seen, same as the auto-clear
+          // the reader gets for free by scrolling there themselves (syncFeedCaughtUp above).
           jump={
             tab === 'feed'
               ? {
                   visible: feedScroll.showJump,
-                  onPress: () => feedListRef.current?.scrollToOffset({offset: 0, animated: true}),
+                  // Gated on showJump too, not just the raw count: while the bubble itself is
+                  // hidden (reader at/near the top), a truthy count here would be meaningless —
+                  // that content is already visible live (Task A's emit pipeline), no affordance
+                  // is needed, and handing a hidden control a stale-looking count invites exactly
+                  // the kind of prop/render mismatch this file's own scroll-restore tests
+                  // (MainScreen.tabScrollRestore.test.tsx) assert against for `visible`.
+                  count: feedScroll.showJump && newFeedItemCount > 0 ? newFeedItemCount : undefined,
+                  onPress: () => {
+                    feedListRef.current?.scrollToOffset({offset: 0, animated: true});
+                    feedCaughtUpRef.current = true;
+                    markFeedSeen();
+                  },
                 }
               : undefined
           }

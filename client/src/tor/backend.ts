@@ -1,9 +1,10 @@
 import type {TorBackendEvent, TorStartConfig} from './types';
 
 /**
- * The contract the native Tor daemon implements (iOS Tor.framework, Android tor-android).
- * Keeping the manager behind this interface lets the state machine and the
- * no-clearnet-fallback guarantee be unit-tested without any native code.
+ * The contract the native Tor daemon implements. On Android this is Arti, via StiqArtiModule.kt
+ * driving the arti-ffi cdylib (see ./artiBackend.ts) — the former tor-android/IPtProxy C-tor backend
+ * has been removed entirely. Keeping the manager behind this interface lets the state machine and
+ * the no-clearnet-fallback guarantee be unit-tested without any native code.
  */
 export interface TorBackend {
   /** Start the bundled Tor daemon with the given bridge config. */

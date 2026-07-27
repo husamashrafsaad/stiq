@@ -54,6 +54,51 @@ export function onionHostOf(relayUrl: string): string | null {
   return /^[a-z2-7]{56}$/.test(host) ? host : null;
 }
 
+/**
+ * Normalize anything that names a relay onion into the BARE 56-char v3 host the native start
+ * config's `relayOnion` field wants — accepting all three shapes a caller plausibly holds:
+ *   - a relay URL (`ws://<56>.onion/`, `https://<56>.onion:443`) — the common case,
+ *   - a host with the suffix (`<56>.onion`),
+ *   - the bare host already (`<56>`).
+ * Returns null for anything that is not a v3 onion (a clearnet relay URL, a v2 address, junk), so a
+ * non-onion deployment simply carries no probe target rather than sending the native layer garbage.
+ * Pure string work — no `new URL()`, which throws under Hermes (see url.ts).
+ */
+export function relayOnionHostOf(input: string | null | undefined): string | null {
+  if (typeof input !== 'string') return null;
+  const viaUrl = onionHostOf(input);
+  if (viaUrl) return viaUrl;
+  let s = input.trim().toLowerCase();
+  if (s.endsWith('.onion')) s = s.slice(0, -'.onion'.length);
+  return /^[a-z2-7]{56}$/.test(s) ? s : null;
+}
+
+// In-memory ACTIVE relay onion host — the reachability-probe target (TorStartConfig.relayOnion),
+// published on community (re)activation exactly like _activeOnionAuth below. Deliberately SEPARATE
+// from the auth credential: a PUBLIC community has a relay onion but no auth key, and keying the
+// probe off the credential is precisely the bug that left public communities unprotected against
+// Arti's "bootstrap 100% with no usable guards" lie. null = no known relay onion (nothing to probe).
+let _activeRelayOnion: string | null = null;
+
+/**
+ * Publish the active community's relay onion (or null to clear). Accepts a relay URL, a
+ * `<host>.onion`, or a bare host — normalized through {@link relayOnionHostOf}; anything that is
+ * not a v3 onion clears the value rather than storing an unusable target.
+ */
+export function setActiveRelayOnion(relay: string | null | undefined): void {
+  _activeRelayOnion = relayOnionHostOf(relay);
+}
+
+/**
+ * The active community's relay onion host (bare, no `.onion`), or null when none is known.
+ * Deliberately does NOT fall back to {@link getActiveOnionAuth}'s host — that fallback belongs to
+ * the Tor manager, which also has to consider a per-connect onion-auth OVERRIDE (a pending join's
+ * credential) this module-level value knows nothing about.
+ */
+export function getActiveRelayOnion(): string | null {
+  return _activeRelayOnion;
+}
+
 /** A resolved reach credential for the native Tor start config: bare onion host + base32 key. */
 export interface OnionAuth {
   onionHost: string;

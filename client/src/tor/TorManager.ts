@@ -12,6 +12,7 @@ import type {ConnectionState} from '../connection';
 import type {TorBackend} from './backend';
 import {createBootstrapTimeline, type BootstrapTimeline} from './bootstrapTiming';
 import {buildStartConfig} from './bridges';
+import {getActiveRelayOnion, relayOnionHostOf} from './onionAuth';
 import type {BootstrapProgress, SocksProxy, TorBackendEvent, TorStartConfig, TransportType} from './types';
 
 export interface TorManagerOptions {
@@ -28,6 +29,16 @@ export interface TorManagerOptions {
    *  reaches the ACTIVE community's onion without the caller re-wiring on every switch. Overrides
    *  the static `onionAuth`. */
   resolveOnionAuth?: () => TorStartConfig['onionAuth'] | null;
+  /** Static relay onion (URL, `<host>.onion`, or bare host) for the native reachability probe —
+   *  see TorStartConfig.relayOnion. Normalized through relayOnionHostOf at connect. */
+  relayOnion?: string;
+  /** Resolver pulled at EACH connect for the current community's relay onion. Highest precedence in
+   *  the chain resolver > static `relayOnion` > the module-level `getActiveRelayOnion()` >
+   *  `onionAuth.onionHost`; the FIRST one that yields a v3 onion wins. Unlike `resolveOnionAuth`, a
+   *  null return does NOT clear the value — it just falls through to the next source. "No relay
+   *  onion" is not a meaningful state the way "public onion, no auth key" is: it only costs the
+   *  probe its target, and a missing probe is the bug this field exists to close. */
+  resolveRelayOnion?: () => string | null | undefined;
   /** Static SECONDARY-mirror reach credentials (P2 §1.7 multi-relay client transport). Threaded
    *  straight through to the native start config alongside `onionAuth`; absent/empty → no
    *  secondary mirrors carry their own auth-gated onion. See ./onionAuth deriveOnionAuthSet. */
@@ -37,11 +48,11 @@ export interface TorManagerOptions {
    *  without the caller re-wiring on every community switch. Overrides the static
    *  `onionAuthExtra`. Inert (never called) until a caller supplies it. */
   resolveOnionAuthExtra?: () => TorStartConfig['onionAuthExtra'] | null;
-  /** When true the native torrc uses the battery-friendly mobile dormancy padding block +
-   *  DormantClientTimeout (so a backgrounded daemon can idle dormant instead of being killed).
-   *  Pure transport config, not manager state: threaded straight into `buildStartConfig(merged)`
-   *  via the `{...this.options}` spread in connect(). Absent/false → the active-session liveness
-   *  block, byte-identical. See TorStartConfig.dormancy. */
+  /** When true, Arti applies `DormantMode::Soft` to the TorClient at construction (so a backgrounded
+   *  daemon can idle instead of being killed) rather than C-tor's torrc padding/DormantClientTimeout
+   *  directives, which Arti has no equivalent of. Pure transport config, not manager state: threaded
+   *  straight into `buildStartConfig(merged)` via the `{...this.options}` spread in connect().
+   *  Absent/false → built non-dormant, byte-identical. See TorStartConfig.dormancy. */
   dormancy?: boolean;
   /** Injectable clock for the connect-timing instrumentation ONLY (see ./bootstrapTiming). Defaults
    *  to Date.now. Tests pass a deterministic counter so a recorded breakdown is assertable without
@@ -125,9 +136,11 @@ export class TorManager {
   // so single-mirror behaviour (the only path exercised today) is unchanged byte-for-byte.
   private configuredOnionAuthSet: NonNullable<TorStartConfig['onionAuth']>[] = [];
   // Whether a daemon this manager started may still be running, i.e. whether stop() has anything
-  // to do. Every backend.stop() costs real time — the native module serializes lifecycle work on a
-  // single executor and a stop can block ~10s — so stopping an already-stopped daemon is not a
-  // free no-op, it delays the next start by that much.
+  // to do. Every backend.stop() still costs a JS↔native bridge round-trip through the single
+  // lifecycle executor (StiqArtiModule.kt) even though Arti's own artiStop() is now a near-instant
+  // in-memory drop — no longer the bounded ~10s poll C-tor's stop used to cost — so stopping an
+  // already-stopped daemon is not exactly free, it just delays the next start by a small,
+  // no-longer-worth-measuring-in-seconds amount rather than a real one.
   //
   // Initialised TRUE deliberately: at construction we do not know whether a daemon from a previous
   // process (a dormant one we may later reattach to, or one orphaned by a crash) is still alive, so
@@ -186,12 +199,16 @@ export class TorManager {
    *
    * Why this exists instead of `getState() === 'connected'`: `disconnect()` (below) nulls
    * `this.socks` synchronously but only flips state to 'disconnected' AFTER `backend.stop()`
-   * resolves, and the native stop can now block for up to ~10s (native lifecycle serialization).
-   * For that whole window `getState()` still reports 'connected' even though the circuit is
-   * already torn down. Callers that gate reconnect decisions on `getState()` (e.g. "skip
-   * reconnecting, we're already connected") would wrongly stay silent for up to 10s and strand
-   * the app offline. `isLive()` is immune to that lag: `this.socks` is cleared in the very same
-   * synchronous tick disconnect() starts in, so this predicate flips to false immediately.
+   * resolves. Under the since-deleted C-tor backend that resolution could block for up to ~10s
+   * (a bounded poll on the native control channel), so `getState()` could stale-report 'connected'
+   * for that whole window even though the circuit was already torn down. Arti's stop
+   * (StiqArtiModule.stopTor → artiStop(), a near-instant in-memory drop) closes that window to a
+   * single JS↔native bridge round-trip — real, but no longer seconds-scale. Callers that gate
+   * reconnect decisions on `getState()` (e.g. "skip reconnecting, we're already connected") would
+   * still, in principle, be fooled for that brief remaining window and stay silent when the circuit
+   * is actually gone. `isLive()` is immune to it regardless of its size: `this.socks` is cleared in
+   * the very same synchronous tick disconnect() starts in, so this predicate flips to false
+   * immediately, with no dependency on how long the backend takes to confirm the stop.
    */
   isLive(): boolean {
     return this.state === 'connected' && this.socks !== null;
@@ -287,6 +304,22 @@ export class TorManager {
     if (this.options.resolveOnionAuthExtra) {
       merged.onionAuthExtra = this.options.resolveOnionAuthExtra() ?? undefined;
     }
+    // Resolve the native reachability probe's target for THIS attempt. This must NOT be keyed off
+    // onionAuth: `onionAuth == null` means "a PUBLIC relay onion", not "no relay", and a public
+    // community's user hits the exact same "bootstrap 100% with no usable guards" lie the probe
+    // exists to catch (arti-ffi/src/lib.rs). Precedence — first source that yields a v3 onion wins:
+    //   1. resolveRelayOnion()  — the ACTIVE community, re-read per attempt (community switches).
+    //   2. options.relayOnion   — a statically configured relay.
+    //   3. getActiveRelayOnion() — the module-level publisher, so a caller that never wires a
+    //      resolver still gets probe coverage from whoever activates the community.
+    //   4. merged.onionAuth.onionHost — the auth credential's own host, which also covers a
+    //      per-connect onboarding OVERRIDE that (3) cannot see. Same target the native side would
+    //      have fallen back to on its own, so this can never narrow existing coverage.
+    merged.relayOnion =
+      relayOnionHostOf(this.options.resolveRelayOnion?.()) ??
+      relayOnionHostOf(this.options.relayOnion) ??
+      getActiveRelayOnion() ??
+      merged.onionAuth?.onionHost;
     const config = buildStartConfig(merged);
     this.configuredOnionAuth = merged.onionAuth ?? null;
     this.configuredOnionAuthSet = [

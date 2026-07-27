@@ -108,9 +108,15 @@ pub fn install_into_keymgr<R: Runtime>(
     let sk = HsClientDescEncSecretKey::from(curve25519::StaticSecret::from(secret));
     let wanted = HsClientDescEncKey::from(&sk);
 
+    // Every `{e}` below is an `arti_client::Error` routed through `describe_arti_error` rather
+    // than interpolated raw. These are local keystore operations, not live circuit-building, so
+    // there is no HsDir/rendezvous relay to name here today — but the error type is the SAME
+    // opaque, kitchen-sink `arti_client::Error` used on the live-connect paths, and nothing
+    // guarantees a future arti version keeps it that way. See `describe_arti_error`'s doc in
+    // lib.rs for why this crate does not interpolate that type raw anywhere.
     let stored = client
         .get_service_discovery_key(hsid)
-        .map_err(|e| format!("keystore read failed: {e}"))?;
+        .map_err(|e| format!("keystore read failed: {}", crate::describe_arti_error(&e)))?;
 
     match stored {
         // Already installed and identical — nothing to do. This is the common path on every
@@ -121,14 +127,14 @@ pub fn install_into_keymgr<R: Runtime>(
         Some(_) => {
             client
                 .remove_service_discovery_key(KeystoreSelector::Primary, hsid)
-                .map_err(|e| format!("keystore replace failed: {e}"))?;
+                .map_err(|e| format!("keystore replace failed: {}", crate::describe_arti_error(&e)))?;
         }
         None => {}
     }
 
     client
         .insert_service_discovery_key(KeystoreSelector::Primary, hsid, sk)
-        .map_err(|e| format!("keystore insert failed: {e}"))?;
+        .map_err(|e| format!("keystore insert failed: {}", crate::describe_arti_error(&e)))?;
     Ok(())
 }
 

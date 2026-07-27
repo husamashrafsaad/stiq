@@ -320,6 +320,11 @@ export interface AppShellProps {
   onUnlockContent?: (epoch: number) => void;
   /** Pull-to-refresh: re-run the NIP-77 feed reconciliation against the relay. */
   onRefreshFeed?: () => Promise<void>;
+  /** Count of feed items newer than the reader's last onMarkFeedSeen mark — the "N new posts"
+   *  pill (see MainScreenProps.newFeedItemCount / AppRuntime.markFeedSeen for the full contract). */
+  newFeedItemCount?: number;
+  /** Advance the "seen" baseline the pill counts forward from (see MainScreenProps.onMarkFeedSeen). */
+  onMarkFeedSeen?: () => void;
   /** Scroll-back pagination (bug #3): stream in older feed history from the relay. */
   onLoadOlderFeed?: (until: number) => void;
   /** Scroll-back pagination for an open channel. */
@@ -594,6 +599,8 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onMuteAuthor={props.onMuteAuthor}
           onUnlockContent={props.onUnlockContent}
           onRefreshFeed={props.onRefreshFeed}
+          newFeedItemCount={props.newFeedItemCount}
+          onMarkFeedSeen={props.onMarkFeedSeen}
           onLoadOlderFeed={props.onLoadOlderFeed}
           onLoadOlderChannelPage={props.onLoadOlderChannelPage}
           onLoadOlderGroupPage={props.onLoadOlderGroupPage}

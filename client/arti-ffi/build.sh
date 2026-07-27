@@ -4,7 +4,7 @@
 # =====================================================================================
 # ── STATUS 2026-07-27 (Windows host) ────────────────────────────────────────────────────────────
 # WORKS. `cargo check`/`cargo build --target aarch64-linux-android` complete with 0 errors for the
-# whole 417-crate arti graph. Cargo.lock is committed and pins that graph.
+# whole 519-crate arti graph. Cargo.lock is committed and pins that graph.
 #
 # TWO HOST QUIRKS THIS SCRIPT WORKS AROUND — both cost hours to rediscover:
 #
@@ -90,6 +90,24 @@ for abi in arm64-v8a armeabi-v7a; do
 done
 
 cat >> "$SIZE_REPORT" <<'EOF'
+
+## Historical: the arti-client 0.28.0 → 0.44.0 bump (Arti 1.4.1 → 2.5.0), 2026-07-27
+
+Measured bytes, same host, same profile, same NDK — each figure read with `wc -c` off the stripped
+`.so` that landed in `jniLibs/`, never off a timestamp (`libarti_mobile.so` is gitignored for BOTH
+ABIs, so a stale build is invisible in a `git diff` and byte comparison is the only honest check):
+
+| ABI | 0.28.0 | 0.44.0, features unchanged | 0.44.0 + flowctl-cc + CGO (shipped) | net delta |
+|---|---|---|---|---|
+| arm64-v8a   | 5,941,576 | 6,154,616 | 6,181,216 | +239,640 (+4.03%) |
+| armeabi-v7a | 4,150,976 | 4,539,436 | 4,559,476 | +408,500 (+9.84%) |
+
+The middle column isolates the two effects: ~15 months of upstream growth accounts for almost all
+of it, while enabling congestion control and Counter Galois Onion costs only 26,600 B (arm64) /
+20,040 B (armv7) — about 0.4% — because both are pure Rust (`aes`/`ctr`/`polyval`) and reuse
+crypto primitives already in the graph. That is the whole performance rationale for the bump for
+under half a percent of size. Do not "save" it by dropping those two features; see Cargo.toml for
+why they are NOT on by default in a `default-features = false` build.
 
 ## Incumbent baseline to compare against (measure on the SAME device build)
 

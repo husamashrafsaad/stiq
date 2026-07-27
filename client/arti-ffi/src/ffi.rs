@@ -42,6 +42,7 @@ pub struct OnionAuthJson {
 ///    "socksPort":0,
 ///    "dataDir":"/abs/path",
 ///    "onionAuth":{"onionHost":"…","privKeyBase32":"…"}|null,
+///    "relayOnion":"…"|null,
 ///    "onionAuthExtra":[{"onionHost":"…","privKeyBase32":"…"}],
 ///    "dormancy":false}
 #[derive(Debug, Clone, Deserialize)]
@@ -62,6 +63,21 @@ pub struct TorStartConfigJson {
     /// Primary community reach credential (lever 2). Absent → a public onion (no auth).
     #[serde(rename = "onionAuth", default)]
     pub onion_auth: Option<OnionAuthJson>,
+    /// The primary community relay's onion host (56-char v3 base32, WITHOUT the `.onion` suffix),
+    /// independent of whether that relay needs client authorization.
+    ///
+    /// `onion_auth` being absent does NOT mean "no relay" — its own doc above says so — so it
+    /// cannot be used to infer a probe target for a PUBLIC community. This field exists so
+    /// `lib.rs`'s post-bootstrap reachability probe (see `probe_reachability` and the "BOOTSTRAP
+    /// REACHING 100% DOES NOT MEAN THE TRANSPORT WORKS" comment on it) has a host for a public
+    /// community too, not only an auth-gated one.
+    ///
+    /// `#[serde(default)]` so a caller built before this field existed still parses (it just gets
+    /// `None`). When both this and `onion_auth` are present, this field wins; `start_async` falls
+    /// back to `onion_auth.onion_host` when only that is set, and skips the probe only when
+    /// NEITHER names a host.
+    #[serde(rename = "relayOnion", default)]
+    pub relay_onion: Option<String>,
     /// Secondary-mirror reach credentials (P2 §1.7). Each installed into the SAME KeyMgr as
     /// `onion_auth`, keyed by its own .onion address.
     #[serde(rename = "onionAuthExtra", default)]

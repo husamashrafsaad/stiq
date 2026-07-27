@@ -320,6 +320,14 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
         root.put("socksPort", if (config.hasKey("socksPort")) config.getInt("socksPort") else 0)
         root.put("dataDir", dataDir)
         root.put("nativeLibDir", nativeLibDir)
+        // The reachability probe's target host. `onionAuth` is absent for PUBLIC communities, so
+        // keying the probe off it alone left public users still hitting the false-`connected` bug:
+        // arti reports bootstrap 100% off a cached consensus with zero usable guards, the ladder
+        // accepts that as rung success and parks on a dead rung. ffi.rs prefers `relayOnion` over
+        // `onionAuth.onionHost` when both are present. This hand-copy only forwards keys it names,
+        // so a field added to TorStartConfig and parsed by ffi.rs is silently dropped here unless
+        // it also gets a line — which is exactly how this one was inert in the first place.
+        config.getString("relayOnion")?.let { root.put("relayOnion", it) }
         config.getMap("onionAuth")?.let { root.put("onionAuth", authToJson(it)) }
         config.getArray("onionAuthExtra")?.let { extra ->
             val arr = JSONArray()

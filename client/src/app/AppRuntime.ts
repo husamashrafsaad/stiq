@@ -910,11 +910,24 @@ export interface AppSnapshot {
   /** Count of unread derived notifications — the number on the bell's badge (0 = no badge). */
   notifUnreadCount: number;
   /**
-   * True while a relay sync round is in progress (see setRelaySyncing/relaySyncing — the same signal
-   * that widens the deferred-emit throttle). Cheap primitive read, not store-derived: never gates or
-   * forces a feed rebuild. Drives a quiet "Syncing…" indicator (M7) so the widened 1 Hz cadence during
-   * a backlog reads as intentional rather than laggy. Always false on the idle/locked snapshot — no
-   * sync UI is on screen behind the lock gate.
+   * Count of visible feed items with a wire `createdAt` newer than the last {@link
+   * AppRuntime.markFeedSeen} mark — powers a Twitter-style "N new posts" pill so live arrivals can be
+   * announced without yanking the list out from under a reading user (an in-place prepend reflows
+   * whatever they're looking at; an explicit "N new, tap to view" doesn't). 0 before the first
+   * markFeedSeen call (no baseline yet) and 0 again right after a community/account switch (the mark
+   * is one community's timeline — see clearSwitchCaches). Optional so a static pre-init snapshot
+   * (App.tsx's INITIAL) doesn't need to carry it; the runtime always populates it once real, exactly
+   * like {@link mutedAuthorPubkeys}.
+   */
+  newFeedItemCount?: number;
+  /**
+   * True while a relay sync round is in progress (see setRelaySyncing/relaySyncing). Cheap primitive
+   * read, not store-derived: never gates or forces a feed rebuild. Drives a quiet "Syncing…"
+   * indicator (M7) so a backlog that's still filling in reads as intentional rather than broken — the
+   * emit cadence itself is no longer widened during sync (see AppRuntime.emitDeferred's doc: a fresh
+   * backlog is exactly when the user most wants to see content land, so it now gets the SAME tight
+   * cadence as everything else). Always false on the idle/locked snapshot — no sync UI is on screen
+   * behind the lock gate.
    */
   syncing: boolean;
   /**
@@ -1976,6 +1989,24 @@ export class AppRuntime {
   private _visibleFeedCache: {raw: Feed; mutedVer: number; feed: Feed} | undefined;
   /** mutedAuthorPubkeys() snapshot array — keyed on _mutedVersion for stable identity between emits. */
   private _mutedListCache: {ver: number; ids: readonly string[]} | undefined;
+
+  // ── "New content since mark" — Twitter-style feed pill (see markFeedSeen/newFeedItemCountSince,
+  // near visibleFeed() below, and AppSnapshot.newFeedItemCount's doc for the consumer contract). ────
+  /**
+   * Read-position watermark: the newest feed item's wire `createdAt` as of the last
+   * {@link markFeedSeen} call. `undefined` = no baseline yet, so `newFeedItemCountSince` always reads
+   * 0 — the UI opts IN by calling markFeedSeen() once it has something meaningful to measure "new"
+   * against, rather than this guessing at a default (e.g. treating a fresh, never-marked feed as
+   * "all new" would paint a bogus pill on first load). Reset to `undefined` on community/account
+   * switch (clearSwitchCaches): a mark captured in one community's createdAt timeline is meaningless
+   * compared against another's, so a switch starts the pill fresh rather than reporting nonsense
+   * (e.g. every post in the freshly-entered community reading as "new").
+   */
+  private _feedSeenMark: number | undefined;
+  /** Version-cache for {@link newFeedItemCountSince} — keyed on the exact `feed` reference (stable
+   *  unless the feed's actual content changed, see _feedCache/_visibleFeedCache) crossed with the
+   *  mark, so a getSnapshot() between real feed changes is an O(1) hit, never a rescan. */
+  private _newFeedCountCache: {feed: Feed; mark: number; count: number} | undefined;
 
   /**
    * Read the store's per-kind version sum, or `undefined` when the store has no version counters
@@ -5536,11 +5567,15 @@ export class AppRuntime {
     const overlay = this.enrolled ? this.cachedOverlay(moderators) : undefined;
     // Locked/pinned arrays keep a stable identity while `overlay` is unchanged (finding #11).
     const {locked: lockedPostIds, pinned: pinnedPostIds} = this.overlayIdArrays(overlay);
+    // Hoisted (rather than computed inline in the literal below) so newFeedItemCountSince can reuse
+    // the SAME reference below without a second visibleFeed() call — cheap either way (cache hit),
+    // but this keeps it to exactly one call site per snapshot, matching the rest of this function.
+    const feed = this.enrolled ? this.visibleFeed(moderators, overlay) : EMPTY_FEED;
     const snapshot: AppSnapshot = {
       enrolled: this.enrolled,
       lock: this.autolock.getState(),
       pinEnabled: this.pinEnabled,
-      feed: this.enrolled ? this.visibleFeed(moderators, overlay) : EMPTY_FEED,
+      feed,
       inbox: this.enrolled ? this.inbox : [],
       channels,
       subscribedChannelIds: this.enrolled ? this.subscribedChannelSet(channels) : [],
@@ -5593,6 +5628,7 @@ export class AppRuntime {
           this._draftDeliveryDecryptVersion,
       },
       notifUnreadCount: this.enrolled ? this.deriveNotifications().reduce((n, it) => n + (it.read ? 0 : 1), 0) : 0,
+      newFeedItemCount: this.enrolled ? this.newFeedItemCountSince(feed) : 0,
       syncing: this.relaySyncing(),
       tokenStatus: this.buildTokenEconomyStatus(),
     };
@@ -5660,6 +5696,9 @@ export class AppRuntime {
       // Cheap idle snapshot: skip the store-touching derive entirely (matches isModerator/feed/etc.
       // above) — the real build on unlock/deferred-heavy-lift recomputes the true value immediately.
       notifUnreadCount: 0,
+      // Same reasoning: `feed` is EMPTY_FEED behind the lock gate, so there is nothing to count "new"
+      // against — the real build picks the true count back up immediately.
+      newFeedItemCount: 0,
       // Nothing sync-related renders behind the lock gate / off the splash critical path — always
       // false here regardless of the live relaySyncing() flag; the real build (unlock/deferred-heavy
       // lift) picks up the true value immediately.
@@ -5971,6 +6010,84 @@ export class AppRuntime {
     const feed: Feed = {items: raw.items.filter(i => !this.mutedAuthors.has(i.authorPubkey)), log: raw.log};
     this._visibleFeedCache = {raw, mutedVer: this._mutedVersion, feed};
     return feed;
+  }
+
+  /**
+   * Record the CURRENT feed as "seen" — the read-position baseline
+   * {@link AppSnapshot.newFeedItemCount} measures forward from (the feed UI's "N new posts" pill).
+   * Call it once the feed on screen is the one "new" should be measured against: e.g. when the feed
+   * tab first shows real content, or when the user taps the pill / scrolls back to the top to view
+   * what just arrived.
+   *
+   * Computes the mark from a FRESH visibleFeed() call rather than trusting whatever snapshot happens
+   * to be cached on {@link _lastSnapshot}: a store mutation (store.save) bumps the version counters
+   * the instant it happens, but nothing re-derives `_lastSnapshot` until the next getSnapshot() call —
+   * which, outside of the normal render/emit loop, isn't guaranteed to have happened yet (e.g. a
+   * caller that reacts to an event straight off the wire, before any render). Reading a stale
+   * snapshot here would silently under- or over-count everything that arrived since it was built.
+   * visibleFeed/_cachedBuildFeed are themselves version-cached (see their docs), so this is a cache
+   * HIT — and therefore cheap — in the common case where nothing changed since the last real build;
+   * it only does real work exactly when there's a genuine change to account for, which is also
+   * exactly when a stale answer would be wrong. No-op while not enrolled — nothing to mark.
+   *
+   * RETURNS whether the mark actually MOVED — i.e. whether any snapshot field could have changed as
+   * a result. This exists so the UI host can skip the re-render on the (very common) repeat mark
+   * against an unchanged feed: getSnapshot() builds a brand-new object on every call, so a host that
+   * unconditionally setState()s its result can never bail out on Object.is and re-renders the whole
+   * tree for nothing. It is also a hard bound on the render→mark→render cycle App.tsx's
+   * handleMarkFeedSeen sits in: a mark can only trigger a render while it is still genuinely
+   * advancing, which real content arrival bounds — so even if a future caller reintroduces an
+   * unstable callback identity (the vc9 100%-CPU bug), the cycle terminates after one pass instead
+   * of running forever. Idempotent by construction: calling it twice with no new content returns
+   * false the second time.
+   */
+  markFeedSeen(): boolean {
+    if (!this.enrolled) return false;
+    const moderators = this.moderatorNpubs();
+    const items = this.visibleFeed(moderators, this.cachedOverlay(moderators)).items;
+    let mark = 0;
+    for (const item of items) {
+      if (item.createdAt > mark) mark = item.createdAt;
+    }
+    if (this._feedSeenMark === mark) return false;
+    this._feedSeenMark = mark;
+    return true;
+  }
+
+  /**
+   * Count of `feed`'s items with a wire `createdAt` strictly newer than the last {@link markFeedSeen}
+   * mark. Backs {@link AppSnapshot.newFeedItemCount} — see its doc for the 0-before-a-mark /
+   * 0-after-a-switch contract.
+   *
+   * Deliberately createdAt-only — NOT sortFeed's sortAt-preferring `at()` recency key (feed/sort.ts).
+   * `sortAt` exists solely to locally reorder the viewer's OWN posts past their bucket-fuzzed wire
+   * timestamp (FeedItem.sortAt's doc, audit #48), is in MILLISECONDS, and is undefined for every
+   * other author — mixing it into a createdAt-SECONDS comparison here would read every own post from
+   * anytime this session as "newer" than any real timestamp (the identical unit trap sort.ts's
+   * risingScore doc warns against). Excluding it costs nothing: the viewer already saw their own post
+   * render instantly via the optimistic-write path (scheduleOptimisticEmit) — it doesn't need a "new
+   * content" pill to announce it too. A blind post's createdAt can be fuzzed up to
+   * BLIND_TS_BUCKET_SECONDS (180s) backward, which can rarely undercount a just-arrived post by that
+   * margin — an existing, accepted imprecision of the whole ordering scheme (sortFeed's 'new' mode
+   * carries the identical limit), not one this introduces.
+   *
+   * Version-cached on the exact `feed` reference crossed with the mark (see _newFeedCountCache): a
+   * getSnapshot() that leaves the feed untouched (a channel/group-only write, or simply no relay
+   * event since the last call) is an O(1) hit. A genuine feed change is one O(n) scan reading an
+   * already-computed field off already-built FeedItems — buildFeed/toFeedItem are never invoked here
+   * — which is what keeps this affordable to compute on every emit rather than a full feed rebuild.
+   */
+  private newFeedItemCountSince(feed: Feed): number {
+    const mark = this._feedSeenMark;
+    if (mark === undefined) return 0;
+    const c = this._newFeedCountCache;
+    if (c && c.feed === feed && c.mark === mark) return c.count;
+    let count = 0;
+    for (const item of feed.items) {
+      if (item.createdAt > mark) count++;
+    }
+    this._newFeedCountCache = {feed, mark, count};
+    return count;
   }
 
   /**
@@ -10183,6 +10300,11 @@ export class AppRuntime {
     this._channelsCache = undefined;
     this._identityVersion = 0;
     this._notifCache = undefined;
+    // The "new since" pill's mark is one community's createdAt timeline — comparing it against the
+    // incoming community's would report nonsense (e.g. every post there reading as "new"). A switch
+    // starts the pill fresh instead; see _feedSeenMark's doc.
+    this._feedSeenMark = undefined;
+    this._newFeedCountCache = undefined;
     // Rebuild the incoming (cold) community posts-first too: reset the score latch and drop any
     // pending scored pass so the switch's first feed build skips the new store's kind-7 warm.
     this._feedScored = false;
@@ -12714,25 +12836,34 @@ export class AppRuntime {
   private _deferredTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Deferred variant: coalesces rapid relay-event bursts (initial sync, firehose) into at most one
-  // render per RELAY_EMIT_THROTTLE_MS. The whole component tree re-renders on each emit and the old
-  // architecture runs render + touch dispatch on ONE JS thread, so during a burst (cold-start sync,
-  // reconnect, rapid posting) this throttle is what keeps the thread free enough to process taps —
-  // measured: tap/back stayed unresponsive for seconds while a cold-start firehose hammered emits at
-  // 100ms. 250ms cuts the burst render load ~2.5× (feed still updates 4×/s — imperceptible for
-  // reading) while leaving idle windows for touch. User actions call emit() directly (instant).
-  private static readonly RELAY_EMIT_THROTTLE_MS = 250;
+  // render per RELAY_EMIT_THROTTLE_MS — a TRAILING, non-resetting coalesce (see emitDeferred): the
+  // first call in a burst arms ONE timer, every call before it fires is a no-op, and that deadline is
+  // never pushed back out by later calls. That SHAPE, not the specific number below, is what actually
+  // bounds render count under load: a 500-event EOSE backlog delivered inside one window still costs
+  // exactly ONE render; spread across N windows it costs N renders — never 500, and never starved
+  // indefinitely either, since the first event's deadline always holds regardless of how many more
+  // arrive behind it. Tightening this constant only trades a little coalescing margin for latency; it
+  // cannot reopen the "hundreds of renders" failure mode the throttle exists to prevent.
+  //
+  // 80ms (~5 frames @60Hz) is the number: fast enough that a live update reads as arriving "by
+  // itself" rather than "batched in" (the point of this whole workstream — nothing should ever need a
+  // pull-to-refresh to appear), while still collapsing anything hotter than ~12/s into one render.
+  // This is NOT a rerun of the "100ms" finding the next paragraph would otherwise bring to mind: that
+  // measurement was of UNTHROTTLED per-event emission — every relay message rendering immediately,
+  // back to back, with no coalescing window and no guaranteed idle gap at all, during a firehose
+  // sending roughly one message every 100ms. This constant IS the coalescing window: no matter how
+  // hot the burst, there is always at least 80ms of guaranteed idle time between renders for touch
+  // dispatch to run, and anything arriving faster than that folds into one render instead of
+  // multiplying. If a future profile shows the per-render cost itself is still too high at this
+  // cadence, the fix is cutting that cost (memoize harder / render less per snapshot), not widening
+  // this window back up.
+  private static readonly RELAY_EMIT_THROTTLE_MS = 80;
   /**
-   * Widened throttle while the relay is mid-initial-sync (pre-EOSE backlog). During that burst the
-   * paced ingest drain, the per-event verifies, and the O(total-cache) feed rebuild all contend for
-   * the ONE JS thread; rebuilding 4×/s on top of that measurably starves touch. 1 Hz still shows the
-   * backlog filling in live, and the moment sync completes (setRelaySyncing(false)) the throttle
-   * snaps back to the normal 250 ms. User actions call emit() directly and are never throttled.
-   */
-  private static readonly RELAY_EMIT_THROTTLE_SYNCING_MS = 1000;
-  /**
-   * Stale-flag cap: a syncing window older than this is treated as over even if no setRelaySyncing
-   * (false) arrived (e.g. the relay dropped mid-sync and no onSynced ever fired), so a missed clear
-   * can never leave the app permanently on the widened throttle.
+   * Stale-flag cap for {@link relaySyncing} — which now feeds ONLY the snapshot's `syncing` indicator
+   * (see its doc; sync no longer widens the emit throttle above, see emitDeferred): a syncing window
+   * older than this is treated as over even if no setRelaySyncing(false) ever arrived (e.g. the relay
+   * dropped mid-sync and no onSynced fired), so a missed clear can't leave the "Syncing…" indicator on
+   * forever.
    */
   private static readonly RELAY_SYNCING_MAX_MS = 60_000;
   /**
@@ -12743,7 +12874,19 @@ export class AppRuntime {
   private static readonly RELAY_SCROLL_MAX_MS = 1_200;
   /** Date.now() when the current relay sync round started; undefined = not syncing. */
   private _relaySyncingSince: number | undefined;
-  /** App is backgrounded (no UI visible) — deferred emits park until foreground. */
+  /**
+   * App is backgrounded (no UI visible) — deferred emits park until foreground. Unlike its sibling
+   * parks (relaySyncing's RELAY_SYNCING_MAX_MS, _scrolling's RELAY_SCROLL_MAX_MS) this one has NO
+   * self-expiry timer, and that is deliberate, not a gap: a sync round and a scroll gesture are both
+   * short, bounded interactions, so force-clearing them after a fixed backstop when the real signal
+   * never arrives is safe. Backgrounding has no such bound — a user legitimately leaving the app for
+   * hours or days is the ORDINARY case, not an edge case, and a timer that force-flipped this back to
+   * "foreground" after some fixed window would render the invisible tree this park exists to avoid,
+   * for every normal background session that outlives it. What actually needed hardening here (see
+   * setAppBackgrounded) was making the EVENTUAL real foreground signal flush immediately with no
+   * extra delay, and stopping a render from leaking through WHILE genuinely backgrounded via a timer
+   * that happened to already be armed the instant before backgrounding began.
+   */
   private _appBackgrounded = false;
   /** A deferred emit arrived while backgrounded; flush one emitDeferred on foreground. */
   private _emitPendingWhileBackgrounded = false;
@@ -12756,8 +12899,11 @@ export class AppRuntime {
 
   /**
    * Relay sync-in-progress signal (App.tsx: set true when the relay (re)connects and opens its
-   * subscriptions, false on onSynced / relay teardown). Only widens the DEFERRED emit throttle —
-   * urgent user-action emits are untouched. Self-expires after RELAY_SYNCING_MAX_MS as a backstop.
+   * subscriptions, false on onSynced / relay teardown). Feeds ONLY the snapshot's `syncing` indicator
+   * (the quiet "Syncing…" UI, M7) — it no longer widens the deferred emit throttle (see emitDeferred's
+   * doc: the backlog burst now gets the SAME tight cadence as everything else, since a fresh sync is
+   * exactly when the user most wants to see content land). Self-expires after RELAY_SYNCING_MAX_MS as
+   * a backstop so a missed clear can't leave the indicator on forever.
    */
   setRelaySyncing(syncing: boolean): void {
     this._relaySyncingSince = syncing ? Date.now() : undefined;
@@ -12782,12 +12928,33 @@ export class AppRuntime {
    */
   setAppBackgrounded(backgrounded: boolean): void {
     this._appBackgrounded = backgrounded;
-    if (!backgrounded) {
-      this.reviveStuckEpochUnlocks('app foreground');
-      if (this._emitPendingWhileBackgrounded) {
-        this._emitPendingWhileBackgrounded = false;
-        this.emitDeferred();
+    if (backgrounded) {
+      // A relay event that landed just BEFORE backgrounding may have already armed _deferredTimer —
+      // emitDeferred's early-return-if-backgrounded guard only stops NEW calls, it can't retract a
+      // timer that's already ticking. Left alone, that timer fires DURING backgrounding: a full
+      // snapshot build + whole-tree render for a screen nobody can see, exactly the waste this park
+      // exists to prevent. Cancel it and fold its intent into the pending flag instead — nothing is
+      // lost, it rides the guaranteed foreground flush below instead of firing blind mid-background.
+      if (this._deferredTimer !== undefined) {
+        clearTimeout(this._deferredTimer);
+        this._deferredTimer = undefined;
+        this._emitPendingWhileBackgrounded = true;
       }
+      return;
+    }
+    this.reviveStuckEpochUnlocks('app foreground');
+    if (this._emitPendingWhileBackgrounded) {
+      this._emitPendingWhileBackgrounded = false;
+      // emit(), not emitDeferred(): a background stretch can be seconds or days, so whatever was
+      // parked may already be stale — "flush the moment it foregrounds" means zero EXTRA delay on top
+      // of that. Routing back through emitDeferred() would tack another throttle window onto it for
+      // no reason (nothing is parking it anymore — _appBackgrounded is already false above) and would
+      // leave the flush hostage to whatever _scrolling happens to read at that instant. Ordering is
+      // trivially preserved either way: this is a full rebuild from the store (the actual source of
+      // truth, which kept accepting writes the whole time — only the PUSH to listeners was ever
+      // parked), not a replay of individually-queued events, so there is nothing to reorder or drop no
+      // matter how long the park lasted or how much landed during it.
+      this.emit(false);
     }
   }
 
@@ -13662,6 +13829,16 @@ export class AppRuntime {
       this._scrollExpiryTimer = undefined;
     }
     if (scrolling) {
+      // Same pre-armed-timer race as setAppBackgrounded(true) (see its doc): a relay event just
+      // before the drag began may have already armed _deferredTimer, which would otherwise fire
+      // MID-DRAG and jump the list under the user's finger — precisely what this park exists to
+      // prevent. Cancel it and fold into the pending flag so settling still flushes it, same as any
+      // other parked change.
+      if (this._deferredTimer !== undefined) {
+        clearTimeout(this._deferredTimer);
+        this._deferredTimer = undefined;
+        this._emitPendingWhileScrolling = true;
+      }
       this._scrollExpiryTimer = setTimeout(() => {
         this._scrollExpiryTimer = undefined;
         this.setScrolling(false); // liveness backstop — no scroll-end callback ever arrived
@@ -13684,13 +13861,10 @@ export class AppRuntime {
       return;
     }
     if (this._deferredTimer !== undefined) return;
-    const throttleMs = this.relaySyncing()
-      ? AppRuntime.RELAY_EMIT_THROTTLE_SYNCING_MS
-      : AppRuntime.RELAY_EMIT_THROTTLE_MS;
     this._deferredTimer = setTimeout(() => {
       this._deferredTimer = undefined;
       this.emit(false); // relay firehose — non-urgent
-    }, throttleMs);
+    }, AppRuntime.RELAY_EMIT_THROTTLE_MS);
   }
 
   private emit(urgent = true): void {

@@ -53,6 +53,8 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use std::sync::Arc;
+
 use arti_client::config::BoolOrAuto;
 use arti_client::isolation::IsolationHelper;
 use arti_client::{ErrorKind, HasKind, StreamPrefs, TorClient};
@@ -215,11 +217,13 @@ impl IsolationHelper for SocksAuthIsolation {
 ///
 /// Two things happen here and both are deliberate:
 ///
-/// 1. **Onion connections are enabled explicitly.** `arti-client` 0.28 defaults
-///    `address_filter.allow_onion_addrs` to `true`, but `StreamPrefs::connect_to_onion_services`
-///    still documents it as "disabled by default" — the crate's own docs contradict its builder. An
-///    app that can *only* talk to onions must not rest on which of those is currently right, so we
-///    state it.
+/// 1. **Onion connections are enabled explicitly.** `arti-client` defaults
+///    `address_filter.allow_onion_addrs` to `true`, and at 0.44
+///    `StreamPrefs::connect_to_onion_services` finally documents it that way too ("which is in turn
+///    enabled by default"). At 0.28 that same doc said "disabled by default" — the crate
+///    contradicted its own builder, and which side was right decided whether STIQ could talk to
+///    anything at all. Keep stating it: a default that has already flipped its documentation once
+///    is not something an onion-only app should rest on.
 ///
 /// 2. **Isolation is always set**, one way or the other. There is no code path here that leaves a
 ///    stream with default (shared) isolation.
@@ -250,15 +254,42 @@ pub(crate) struct SocksServer {
     /// `arti_stop` returned.
     shutdown: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
+    /// One clone per live connection task, plus the one held here. Counting them is how `shutdown`
+    /// knows every task has actually finished — see the drain loop below for why that matters.
+    live: Arc<()>,
 }
 
 impl SocksServer {
-    /// Stop accepting and tear down every live proxied connection.
-    pub(crate) fn shutdown(self) {
-        // Signal first, abort second: a task that is mid-copy needs to observe the flag, and the
-        // accept task is the only one it is safe to kill outright.
+    /// Stop accepting, cancel every live proxied connection, and WAIT for them to finish.
+    ///
+    /// THE WAIT IS THE POINT. Signalling is not enough, because the caller's very next act is to
+    /// build a new `TorClient`, and a new client cannot take `state/state.lock` while any clone of
+    /// the old one is still alive. Every connection task holds such a clone. Returning before they
+    /// drop produced a daemon that could start exactly once per process: the first connect worked,
+    /// and every reconnect after it died with `operation not implemented: Error setting up the
+    /// guard manager` (GuardMgr's rendering of a missed lock) until the app was force-stopped.
+    ///
+    /// Deliberately UNBOUNDED in here — `arti_stop` (this function's only caller) is what bounds
+    /// it now, racing this against a single shared deadline alongside the OTHER graceful-teardown
+    /// step (`wait_for_stop`). This function used to carry its own separate drain budget, which
+    /// made the two steps additive (this one's budget, in full, THEN the other's) instead of
+    /// sharing one ceiling — see `arti_stop`'s `GRACEFUL_BUDGET` doc for the ~8s-worst-case bug
+    /// that produced. A hang here is still survivable: `arti_stop`'s `Runtime::shutdown_timeout`
+    /// is the hard backstop that aborts everything regardless, and `create_client_retrying_lock`
+    /// absorbs whatever a stale clone leaves behind. Do not add a new caller of this function
+    /// without giving it the same timeout treatment `arti_stop` does.
+    pub(crate) async fn shutdown(self) {
+        const POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+        // Signal first, abort second: the signal cancels each connection task at its own next await
+        // point, and the accept task is the only one it is safe to kill outright.
         let _ = self.shutdown.send(true);
         self.accept_task.abort();
+
+        // Drain. `live` starts at 1 (this struct's own clone), so 1 means every task is gone.
+        while Arc::strong_count(&self.live) > 1 {
+            tokio::time::sleep(POLL).await;
+        }
     }
 }
 
@@ -267,7 +298,11 @@ impl SocksServer {
 /// Binds to loopback only — this port must never be reachable from off-device. Pass `port = 0` to
 /// let the OS choose; the chosen port comes back in `SocksServer::port`.
 pub(crate) async fn serve<R: Runtime>(
-    client: TorClient<R>,
+    // `Arc<TorClient<_>>`, not `TorClient<_>`: as of arti-client 0.44 the builder hands back an
+    // `Arc` and `TorClient` no longer implements `Clone` itself. The per-connection fan-out below
+    // still needs a cheap clone per task, so the sharing that used to live inside `TorClient` is
+    // now explicit here. Semantics are unchanged — it was always a shared handle.
+    client: Arc<TorClient<R>>,
     port: u16,
 ) -> io::Result<SocksServer> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await?;
@@ -276,19 +311,22 @@ pub(crate) async fn serve<R: Runtime>(
     let bound = listener.local_addr()?.port();
 
     let (shutdown, rx) = watch::channel(false);
-    let accept_task = tokio::spawn(accept_loop(listener, client, rx));
+    let live = Arc::new(());
+    let accept_task = tokio::spawn(accept_loop(listener, client, rx, Arc::clone(&live)));
 
     Ok(SocksServer {
         port: bound,
         shutdown,
         accept_task,
+        live,
     })
 }
 
 async fn accept_loop<R: Runtime>(
     listener: TcpListener,
-    client: TorClient<R>,
+    client: Arc<TorClient<R>>,
     shutdown: watch::Receiver<bool>,
+    live: Arc<()>,
 ) {
     loop {
         let (sock, _peer) = match listener.accept().await {
@@ -297,19 +335,31 @@ async fn accept_loop<R: Runtime>(
             // must not kill the listener — that would take the whole app offline with no event.
             Err(_) => continue,
         };
-        let client = client.clone();
-        let shutdown = shutdown.clone();
+        let client = Arc::clone(&client);
+        let mut shutdown = shutdown.clone();
+        // One token per task, released when the task's future is dropped — however it ends.
+        let live = Arc::clone(&live);
         tokio::spawn(async move {
-            let _ = handle_conn(sock, client, shutdown).await;
+            // The select wraps the WHOLE connection, not just its copy loop, and that is
+            // deliberate. `handle_conn` spends its first phase inside `client.connect()`, which on
+            // an unreachable target (a members-only onion whose rendezvous keeps failing, say)
+            // retries behind long internal timeouts. A task parked there holds a `TorClient` clone
+            // for as long as the connect takes, which is exactly the clone that keeps the state
+            // lock — and the old daemon — alive past `arti_stop`. Cancelling only the copy phase
+            // left those tasks running and made every reconnect fail.
+            tokio::select! {
+                _ = handle_conn(sock, client) => {}
+                _ = shutdown.changed() => {}
+            }
+            drop(live);
         });
     }
 }
 
-async fn handle_conn<R: Runtime>(
-    mut sock: TcpStream,
-    client: TorClient<R>,
-    mut shutdown: watch::Receiver<bool>,
-) -> io::Result<()> {
+/// Serve one SOCKS5 client from greeting to close.
+///
+/// Takes no shutdown channel: cancellation is `accept_loop`'s job, which drops this whole future.
+async fn handle_conn<R: Runtime>(mut sock: TcpStream, client: Arc<TorClient<R>>) -> io::Result<()> {
     // Nagle off: SOCKS negotiation is a run of tiny round-trips, and so is the WebSocket traffic
     // that follows. Coalescing them adds latency to every single relay message.
     let _ = sock.set_nodelay(true);
@@ -334,14 +384,18 @@ async fn handle_conn<R: Runtime>(
             // `rep=1` that SocksReply.kt was written to escape in the first place.
             //
             // The host is truncated: enough to tell which target failed, not enough to write a
-            // reader's full browsing history into logcat.
+            // reader's full browsing history into logcat. The error itself goes through
+            // `describe_arti_error` rather than a raw `{e}` for the same reason, at the relay-
+            // identity level instead of the browsing-history one: this fires on every proxied
+            // connection the app makes, and arti's own hidden-service errors can carry the
+            // specific HsDir/rendezvous relay this client picked for THIS circuit — see that
+            // function's doc.
             #[cfg(target_os = "android")]
             log::warn!(
-                "connect to {} failed: kind={:?} rep={:#04X}: {}",
+                "connect to {} failed: rep={:#04X}: {}",
                 abbreviate(&target, port),
-                e.kind(),
                 code,
-                e
+                crate::describe_arti_error(&e)
             );
             sock.write_all(&encode_reply(code)).await?;
             return Ok(());
@@ -352,11 +406,12 @@ async fn handle_conn<R: Runtime>(
 
     // `DataStream` implements tokio's AsyncRead/AsyncWrite because arti-client's `tokio` feature
     // turns on `tor-proto/tokio`, so the two halves can be copied directly with no compat shim.
+    //
+    // No shutdown select here: `accept_loop` wraps this entire future in one, so a stop cancels the
+    // copy at its next await just the same — and also cancels the phases before it, which this
+    // never could.
     let mut stream = stream;
-    tokio::select! {
-        _ = tokio::io::copy_bidirectional(&mut sock, &mut stream) => {}
-        _ = shutdown.changed() => {}
-    }
+    let _ = tokio::io::copy_bidirectional(&mut sock, &mut stream).await;
     Ok(())
 }
 
