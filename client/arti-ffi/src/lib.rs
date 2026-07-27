@@ -89,6 +89,33 @@ const PROBE_PORT: u16 = 80;
 /// making it share the tail of bootstrap's.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
+/// How long to keep re-probing while arti reports "no path available".
+///
+/// ⚠ THIS IS WHAT MAKES BRIDGE RUNGS POSSIBLE. Without it the probe took a single shot, and on a
+/// bridge rung that shot always lost. Device-measured 2026-07-28 (vc10): every obfs4 / snowflake /
+/// webtunnel rung died with `TorAccessFailed` in **20-33 MILLISECONDS**, roughly 3s after start,
+/// while the DIRECT rungs in the same run took 17-20 SECONDS to fail. Three orders of magnitude
+/// apart is not a slow bridge, it is a rung that never got to try: arti finishes `bootstrap()` off
+/// the CACHED CONSENSUS long before any PT has finished its handshake, our probe fires the instant
+/// bootstrap returns, finds no circuit, and declares the transport dead. The ladder then cycled
+/// direct -> webtunnel -> obfs4 -> snowflake -> direct forever, discarding every bridge in ~3s.
+///
+/// PROBE_TIMEOUT cannot fix this and adding to it would not have helped: arti does not HANG when
+/// there is no path, it returns an error immediately, so the ceiling is never reached. The missing
+/// ingredient is retrying, not waiting longer on one attempt.
+///
+/// Only no-path errors are retried. A service-level error (`OnionServiceNotFound` and friends)
+/// could only have been discovered over a circuit that already works, so it returns at once and
+/// keeps the rung — retrying it would just stall the ladder on a transport that is fine.
+///
+/// The cost is bounded and deliberate: a genuinely dead bridge rung now takes this long to fail
+/// instead of ~3s. That is the price of ever letting a live one succeed.
+const NO_PATH_GRACE: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// Gap between no-path retries. Small enough to catch a PT the moment it lands, large enough not to
+/// spin the reactor while the handshake is in flight.
+const NO_PATH_RETRY_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Everything the running daemon owns; dropped by arti_stop.
 struct Handle {
     /// Arti has no explicit shutdown call — dropping the last `TorClient` clone tears down the
@@ -657,43 +684,80 @@ async fn probe_reachability(client: &TorClient<PreferredRuntime>, onion_host: &s
     let prefs = socks::stream_prefs(None);
 
     let started = std::time::Instant::now();
-    let outcome = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        client.connect_with_prefs((target.as_str(), PROBE_PORT), &prefs),
-    )
-    .await;
+    let deadline = started + NO_PATH_GRACE;
+    let mut attempts: u32 = 0;
 
-    match outcome {
-        Ok(Ok(stream)) => {
-            // Nothing is sent. The service answering CONNECTED for this port is already proof that
-            // a rendezvous circuit was built end to end, which is the entire question being asked.
-            drop(stream);
-            #[cfg(target_os = "android")]
-            log::info!("reachability probe reached the relay in {:?}", started.elapsed());
-            Probe::Reachable
-        }
-        Ok(Err(e)) => {
-            let kind = e.kind();
-            // Does NOT name the onion host, and does NOT interpolate `e` raw — see
-            // `describe_arti_error`'s doc: arti's own hidden-service errors can carry the specific
-            // HsDir/rendezvous relay identities this client picked, which is exactly the kind of
-            // metadata that makes a client's circuits correlatable. This string is surfaced in the
-            // UI and mirrored to logcat, which every app on the device can read.
-            let msg = format!(
-                "reachability probe failed after {:?} ({})",
-                started.elapsed(),
-                describe_arti_error(&e)
-            );
-            if transport_is_dead(kind) {
-                Probe::TransportDead(format!("{msg} — no usable path; escalating transport"))
-            } else {
-                Probe::ServiceUnreachable(msg)
+    // Retry while arti says "no path" — see NO_PATH_GRACE. A single attempt is correct for a DIRECT
+    // rung (guards are already warm, so no-path means no-path) and catastrophically wrong for a
+    // BRIDGE rung, where arti returns that error instantly for tens of seconds while the PT is still
+    // completing its handshake.
+    loop {
+        attempts += 1;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        // Never hand `timeout` a zero budget on the final attempt; one second is enough for arti to
+        // answer from state it already has, which is all a no-path error ever needs.
+        let budget = PROBE_TIMEOUT.min(remaining.max(std::time::Duration::from_secs(1)));
+
+        let outcome = tokio::time::timeout(
+            budget,
+            client.connect_with_prefs((target.as_str(), PROBE_PORT), &prefs),
+        )
+        .await;
+
+        match outcome {
+            Ok(Ok(stream)) => {
+                // Nothing is sent. The service answering CONNECTED for this port is already proof
+                // that a rendezvous circuit was built end to end, which is the entire question.
+                drop(stream);
+                #[cfg(target_os = "android")]
+                log::info!(
+                    "reachability probe reached the relay in {:?} (attempt {attempts})",
+                    started.elapsed()
+                );
+                return Probe::Reachable;
+            }
+            Ok(Err(e)) => {
+                let kind = e.kind();
+                // Does NOT name the onion host, and does NOT interpolate `e` raw — see
+                // `describe_arti_error`'s doc: arti's own hidden-service errors can carry the
+                // specific HsDir/rendezvous relay identities this client picked, which is exactly
+                // the metadata that makes a client's circuits correlatable. This string reaches the
+                // UI and logcat, which every app on the device can read.
+                let msg = format!(
+                    "reachability probe failed after {:?} ({})",
+                    started.elapsed(),
+                    describe_arti_error(&e)
+                );
+
+                // A service-level error could only have been discovered OVER a working circuit, so
+                // the transport is fine and retrying proves nothing. Return immediately.
+                if !transport_is_dead(kind) {
+                    return Probe::ServiceUnreachable(msg);
+                }
+
+                if std::time::Instant::now() >= deadline {
+                    return Probe::TransportDead(format!(
+                        "{msg} — no usable path after {attempts} attempts over {:?}; \
+                         escalating transport",
+                        started.elapsed()
+                    ));
+                }
+
+                #[cfg(target_os = "android")]
+                log::debug!(
+                    "reachability probe: no path yet on attempt {attempts} ({}); \
+                     retrying — a PT handshake is not instant",
+                    describe_arti_error(&e)
+                );
+                tokio::time::sleep(NO_PATH_RETRY_EVERY).await;
+            }
+            Err(_) => {
+                return Probe::TransportDead(format!(
+                    "reachability probe timed out after {budget:?}; \
+                     tor bootstrapped but could not carry a stream — escalating transport"
+                ))
             }
         }
-        Err(_) => Probe::TransportDead(format!(
-            "reachability probe timed out after {PROBE_TIMEOUT:?}; \
-             tor bootstrapped but could not carry a stream — escalating transport"
-        )),
     }
 }
 
@@ -1360,5 +1424,32 @@ mod tests {
         // under it is what stops a late `connected` arriving for an attempt JS already abandoned.
         assert!(PROBE_TIMEOUT < std::time::Duration::from_secs(120));
         assert!(PROBE_TIMEOUT >= std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn no_path_retries_are_bounded_by_the_js_no_progress_deadline() {
+        // The retry loop's TOTAL cost is NO_PATH_GRACE, not NO_PATH_GRACE + PROBE_TIMEOUT, because
+        // each attempt's budget is `PROBE_TIMEOUT.min(remaining.max(1s))` — `remaining` shrinks to
+        // the deadline, so a late attempt cannot outlive it. That clamp is load-bearing: without it
+        // a final attempt could add a full PROBE_TIMEOUT on top and blow the JS budget.
+        //
+        // TorManager's DEFAULT_BOOTSTRAP_TIMEOUT_MS is 60s of NO FORWARD PROGRESS, and the probe
+        // emits no progress while retrying, so the whole loop has to fit inside it with room to
+        // spare. If either constant moves, this is the test that should stop it.
+        const JS_NO_PROGRESS_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+        assert!(
+            NO_PATH_GRACE < JS_NO_PROGRESS_BUDGET,
+            "the probe would outlive the JS deadline and `connected` would arrive for an attempt \
+             App.tsx already abandoned"
+        );
+        // Enough headroom for the JS side to actually act on the failure, not just receive it.
+        assert!(JS_NO_PROGRESS_BUDGET - NO_PATH_GRACE >= std::time::Duration::from_secs(15));
+
+        // Long enough to be worth having: a PT handshake that lost its first attempt in ~30ms needs
+        // real seconds, not a token second retry.
+        assert!(NO_PATH_GRACE >= std::time::Duration::from_secs(20));
+        assert!(NO_PATH_RETRY_EVERY < NO_PATH_GRACE);
+        // At least a handful of attempts, or the retry adds latency without adding chances.
+        assert!(NO_PATH_GRACE.as_secs() / NO_PATH_RETRY_EVERY.as_secs() >= 5);
     }
 }
