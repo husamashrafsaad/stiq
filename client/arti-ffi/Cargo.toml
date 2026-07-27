@@ -154,6 +154,18 @@ arti-client = { version = "0.44", default-features = false, features = [
 ] }
 tor-hsclient = "0.44"      # explicit, so restricted-discovery client-auth types are addressable (S4)
 tor-rtcompat = { version = "0.44", features = ["tokio", "rustls"] }
+# ⚠ LOAD-BEARING, and its absence is a PROCESS ABORT rather than a build error or a failed connect.
+# rustls 0.23 selects a default CryptoProvider only when exactly one of its own `ring` /
+# `aws-lc-rs` features is on. arti depends on rustls with default-features = false so that the final
+# binary decides — so this is where the decision has to live. Without it, arti 0.44 dies with
+# SIGABRT ("Could not automatically determine the process-level CryptoProvider") the instant it
+# configures a client; device-reproduced 2026-07-28 on vc10.
+# `ring` and not `aws-lc-rs`: aws-lc-rs builds C and needs a working host cross-toolchain per
+# Android ABI, which this project deliberately does not rely on (the same reason arti's
+# `compression` feature stays off — no host dlltool). `ring` is pure Rust + asm and already in the
+# graph via rustls-webpki, so this enables a feature rather than adding a crate.
+# See ensure_crypto_provider() in src/lib.rs, which installs it explicitly as well; keep BOTH.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # arti-client re-exports HsId and KeystoreSelector, but NOT HsClientDescEncSecretKey — which is the
 # one type `insert_service_discovery_key` actually takes. These two deps exist solely to construct
 # it from the 32 raw bytes STIQ's join code carries. Both are already in the resolved graph, so they

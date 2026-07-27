@@ -105,6 +105,8 @@ client/arti-ffi/target/
 # Native artifacts emitted by arti-ffi/build.sh and build-pt.sh into the app's jniLibs. These are
 # multi-MB binaries rebuilt from source by those scripts — the RECIPES are committed, not the output.
 client/android/app/src/main/jniLibs/*/libLyrebird.so
+client/android/app/src/main/jniLibs/*/libSnowflake.so
+client/android/app/src/main/jniLibs/*/libWebtunnel.so
 client/android/app/src/main/jniLibs/*/libarti_mobile.so
 relay/stiq-relay-linux
 relay/stiq-relay-new

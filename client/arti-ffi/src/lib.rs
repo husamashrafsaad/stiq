@@ -234,7 +234,43 @@ pub fn arti_set_callback(cb: Box<dyn ArtiBootstrap>) {
 
 /// Start the embedded Arti daemon. Returns the bound SOCKS port (>0) on success, or a negative
 /// `codes::*` value on failure (also emitting on_event("error", …)). See ffi.rs for the JSON shape.
+/// Select rustls' crypto provider once per process, before any TLS can be constructed.
+///
+/// ⚠ DO NOT REMOVE. Without this, arti 0.44 ABORTS THE PROCESS on the very first start — SIGABRT
+/// with "Could not automatically determine the process-level CryptoProvider from Rustls crate
+/// features", 3ms after "bootstrapping 1% Configuring Arti". Device-reproduced on 2026-07-28
+/// (vc10, SM-S918B); it is a hard abort, not a recoverable error, so no amount of error handling
+/// upstream helps.
+///
+/// Why it happens: rustls 0.23 refuses to guess. It picks a default provider only when exactly one
+/// of ITS OWN `ring` / `aws-lc-rs` features is enabled. arti depends on rustls with
+/// `default-features = false` precisely so the final binary chooses — which means the choice is
+/// ours to make and, until now, nobody made it. Note that `ring` being present in Cargo.lock is NOT
+/// sufficient and is what makes this trap convincing: the crate is in the graph (rustls-webpki
+/// pulls it), while rustls' `ring` FEATURE stayed off.
+///
+/// This is belt-and-braces with the explicit `rustls` dependency in Cargo.toml. The feature alone
+/// would do it, but feature unification across ~420 crates is not something to bet a hard abort on;
+/// an install_default() call is unambiguous. Idempotent by design: it returns Err once a provider
+/// is installed, which is the normal case for every start after the first in a process lifetime, so
+/// the result is deliberately discarded.
+fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if rustls::crypto::ring::default_provider()
+            .install_default()
+            .is_err()
+        {
+            log::debug!("rustls CryptoProvider was already installed; keeping the existing one");
+        }
+    });
+}
+
 pub fn arti_start(config_json: String) -> i32 {
+    // Before ANYTHING that could touch TLS — see ensure_crypto_provider(); getting this wrong is a
+    // process abort, not an error return.
+    ensure_crypto_provider();
+
     let cfg: TorStartConfigJson = match parse_config(&config_json) {
         Ok(c) => c,
         Err(e) => {
