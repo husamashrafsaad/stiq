@@ -67,10 +67,15 @@ pub struct TorStartConfigJson {
     #[serde(rename = "onionAuthExtra", default)]
     pub onion_auth_extra: Vec<OnionAuthJson>,
     /// Battery-friendly idle mode hint. Arti has no torrc `DormantClientTimeout`; the analog is
-    /// dropping the TorClient / retiring circuits on background. Recorded as a gap for the decision
-    /// doc (the single-daemon background model differs — see decision doc §Background).
+    /// `DormantMode::Soft`, which `arti_set_dormant` also toggles at runtime.
     #[serde(default)]
     pub dormancy: bool,
+    /// `applicationInfo.nativeLibraryDir`, injected by StiqArtiModule — NOT part of the TS
+    /// `TorStartConfig`, and deliberately so: it is a native packaging detail that the JS layer has
+    /// no business knowing. Required only for a pluggable transport, because it is the one
+    /// directory on Android from which a PT binary can be executed (see pt.rs).
+    #[serde(rename = "nativeLibDir", default)]
+    pub native_lib_dir: Option<String>,
 }
 
 /// The bootstrap/status sink StiqArtiModule implements. `kind` is a `TorBackendEvent` kind.

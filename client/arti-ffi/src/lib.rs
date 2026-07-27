@@ -118,15 +118,6 @@ pub fn arti_start(config_json: String) -> i32 {
         return codes::ERR_ALREADY_RUNNING;
     }
 
-    // SPIKE SCOPE (S1 step 5): direct transport ONLY. PT arms are wired in S5; until then any
-    // non-direct transport fails fast with the sentinel message the decision doc's PT matrix cites.
-    if cfg.transport != "direct" {
-        if let Err(msg) = pt::not_supported_in_spike(&cfg.transport) {
-            emit("error", 0, "", 0, &msg);
-            return codes::ERR_PT_UNSUPPORTED;
-        }
-    }
-
     runtime().block_on(async move { start_async(cfg).await })
 }
 
@@ -160,12 +151,12 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
         }
     }
 
-    // ── 2. Build the client config ───────────────────────────────────────────────────────────────
+    // ── 2. Build the client config (including bridges + the PT binary) ───────────────────────────
     let config = match build_config(&cfg) {
         Ok(c) => c,
-        Err(msg) => {
-            emit("error", 0, "", 0, &format!("config: {msg}"));
-            return codes::ERR_BAD_CONFIG;
+        Err((code, msg)) => {
+            emit("error", 0, "", 0, &msg);
+            return code;
         }
     };
 
@@ -254,11 +245,16 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
 }
 
 /// Translate the JSON start config into a `TorClientConfig`.
-fn build_config(cfg: &TorStartConfigJson) -> Result<arti_client::TorClientConfig, String> {
-    let data_dir = cfg
-        .data_dir
-        .as_deref()
-        .ok_or("dataDir is required (Kotlin resolves it to getDir(\"ArtiState\", MODE_PRIVATE))")?;
+///
+/// The error carries the `codes::*` value to return, because a bad bridge/PT setup is a different
+/// failure for the caller than a bad `dataDir`: the connect ladder retries the next rung on
+/// `ERR_PT_UNSUPPORTED`, but a malformed config is not worth retrying at all.
+fn build_config(cfg: &TorStartConfigJson) -> Result<arti_client::TorClientConfig, (i32, String)> {
+    let bad = |m: String| (codes::ERR_BAD_CONFIG, format!("config: {m}"));
+
+    let data_dir = cfg.data_dir.as_deref().ok_or_else(|| {
+        bad("dataDir is required (Kotlin resolves it to getDir(\"ArtiState\", MODE_PRIVATE))".into())
+    })?;
 
     // Arti wants these separated: `state` is durable (guards, persisted state) and `cache` is
     // disposable (consensus, descriptors). Keeping cache under the same app-private parent means
@@ -292,7 +288,16 @@ fn build_config(cfg: &TorStartConfigJson) -> Result<arti_client::TorClientConfig
         .keystore()
         .enabled(BoolOrAuto::Explicit(true));
 
-    builder.build().map_err(|e| e.to_string())
+    // Bridges + the managed PT process. A no-op for `direct`, so the fast path pays nothing.
+    pt::configure(
+        &mut builder,
+        &cfg.transport,
+        &cfg.bridge_lines,
+        cfg.native_lib_dir.as_deref(),
+    )
+    .map_err(|m| (codes::ERR_PT_UNSUPPORTED, format!("transport: {m}")))?;
+
+    builder.build().map_err(|e| bad(e.to_string()))
 }
 
 /// The HTTP CONNECT proxy port for the opt-in full-page WebView, or -1 when unsupported. The WebView
