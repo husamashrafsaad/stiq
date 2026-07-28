@@ -7,6 +7,10 @@ The living punch list for this branch's build. Companion to
 **On the phone right now:** vc14 `stiq-vc14-backfill-bc54e741-arm64.apk` (JS-only delta over vc13;
 same .so). Smoke: 0.90s to Tor start, connected 4.4s, install-auth 2 creds, probe verified
 attempt-1 in 5.8s, zero warnings.
+**Staged, NOT installed:** vc15 "2.2-keyheal" `stiq-vc15-keyheal-2a2bc90f-arm64.apk` in `D:\stiq`
+(JS-only, same .so — closes §2.1c sticky enforcement + §3.1 key redelivery, and carries the vc14
+token-copy fixes that never made an APK). The device was unplugged at build time — install with
+`adb install -r` once it's back.
 
 ## 1. Closed this session (context for what remains)
 
