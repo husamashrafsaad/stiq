@@ -146,8 +146,13 @@ android {
         // no longer strands for the session); a tapped-but-uncached embed completes its navigation
         // when the fetch lands (was a silent dead tap); edits never re-notify or outrank newer
         // broadcasts in the notification centre, live push, or headless sync.
-        versionCode 16
-        versionName "2.3-embedfresh"
+        // vc17 (2.4-parity): SAME .so as vc13-vc16 (JS-only again). Merges master's UX features
+        // into the arti line so the two transports ship the same app: the swipe-right-to-go-back
+        // gesture on every pushed page (SwipeBack engine; swipe-to-reply moved to the left) and
+        // the just-joined-space-surfaces-at-the-top Spaces fix. Master's own stamp for that
+        // feature set was vc10 "1.6-swipeback" — this line supersedes it.
+        versionCode 17
+        versionName "2.4-parity"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *
