@@ -44,7 +44,7 @@ CLANG_EXT=""
 [[ -f "$NDK_BIN/aarch64-linux-android21-clang.cmd" ]] && CLANG_EXT=".cmd"
 
 # Output straight into the app's jniLibs so gradle packages libarti_mobile.so per ABI.
-JNILIBS="$HERE/../android/app/src/main/jniLibs"
+JNILIBS="$HERE/../android/app/src/arti/jniLibs"
 mkdir -p "$JNILIBS/arm64-v8a" "$JNILIBS/armeabi-v7a"
 
 # minSdk is 24 (android/build.gradle), so the API-21 clang wrappers are fine.

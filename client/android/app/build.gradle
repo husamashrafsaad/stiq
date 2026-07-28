@@ -146,11 +146,14 @@ android {
         // no longer strands for the session); a tapped-but-uncached embed completes its navigation
         // when the fetch lands (was a silent dead tap); edits never re-notify or outrank newer
         // broadcasts in the notification centre, live push, or headless sync.
-        // vc17 (2.4-parity): SAME .so as vc13-vc16 (JS-only again). Merges master's UX features
-        // into the arti line so the two transports ship the same app: the swipe-right-to-go-back
-        // gesture on every pushed page (SwipeBack engine; swipe-to-reply moved to the left) and
-        // the just-joined-space-surfaces-at-the-top Spaces fix. Master's own stamp for that
-        // feature set was vc10 "1.6-swipeback" — this line supersedes it.
+        // vc17 (2.4-parity): SAME arti .so as vc13-vc16. Two changes:
+        // (1) merges master's UX features into this line so the two transports ship the same
+        //     app — the swipe-right-to-go-back gesture on every pushed page (SwipeBack engine;
+        //     swipe-to-reply moved to the left) and the just-joined-space-surfaces-at-the-top
+        //     Spaces fix. Master's own stamp for that feature set was vc10 "1.6-swipeback".
+        // (2) first build of the TWO-APK system: the `tor` flavor dimension below emits a
+        //     feature-identical arti + ctor APK pair per release; versionName gains the flavor
+        //     suffix, so the field beacon reads "2.4-parity-arti" / "2.4-parity-ctor".
         versionCode 17
         versionName "2.4-parity"
 
@@ -168,6 +171,39 @@ android {
         def devSupport = (findProperty('devSupport') ?: devSupportDefault.toString()).toBoolean()
         buildConfigField "boolean", "DEV_SUPPORT", devSupport.toString()
     }
+
+    // ONE app, TWO Tor engines. Every release ships as a PAIR of feature-identical APKs that
+    // differ ONLY in the embedded Tor implementation:
+    //   arti — the Rust arti-client engine: StiqArtiModule + libarti_mobile.so, with pluggable
+    //          transports spawned as external processes from this flavor's jniLibs
+    //          (libLyrebird/libSnowflake/libWebtunnel; extraction relies on useLegacyPackaging).
+    //   ctor — the classic C-tor engine: StiqTorModule driving info.guardianproject:tor-android,
+    //          with pluggable transports in-process via IPtProxy's gomobile bundle.
+    // Same applicationId + same signing in both flavors: a device crossgrades between engines
+    // without losing enrollment (versionCode gates the direction; equal codes reinstall with -r).
+    // versionNameSuffix is the only user-visible marker — Settings → Apps → STIQ reads e.g.
+    // "2.4-parity-arti" vs "2.4-parity-ctor", which keeps "which build are you on?" answerable
+    // per ENGINE, not just per release.
+    // The JS bundle is IDENTICAL in both flavors: createTorBackend() probes which engine module
+    // (StiqArti / StiqTor) the build linked; MainApplication registers the engine through each
+    // flavor's own TorEnginePackages source file. Never put engine-specific Kotlin in src/main —
+    // it must live in src/arti or src/ctor so the other flavor cannot compile against it.
+    flavorDimensions 'tor'
+    productFlavors {
+        arti {
+            dimension 'tor'
+            versionNameSuffix '-arti'
+        }
+        ctor {
+            dimension 'tor'
+            versionNameSuffix '-ctor'
+            // R8 keeps for the reflection/JNI surfaces of tor-android + IPtProxy — only this
+            // flavor has those classes on its classpath, so the keeps live in a flavor file
+            // instead of proguard-rules.pro.
+            proguardFile 'proguard-ctor.pro'
+        }
+    }
+
     signingConfigs {
         debug {
             storeFile file('debug.keystore')
@@ -268,10 +304,26 @@ dependencies {
         implementation jscFlavor
     }
 
-    // androidx LocalBroadcastManager. Originally added for the now-removed StiqTorService's
-    // bootstrap broadcasts; not referenced directly by any in-repo Kotlin source today. Left in
-    // place since nothing in this change depends on removing it — revisit if it's ever confirmed
-    // fully unused (including transitively).
+    // ── ctor flavor ONLY: the C-tor engine's dependencies. ctorImplementation scopes them out
+    // of the arti flavor entirely — the arti APK carries neither libtor.so nor libgojni.so.
+    //
+    // Bundled Tor daemon — info.guardianproject:tor-android from gpmaven (PLAN.md §3.2).
+    // STIQ invariant: bundled tor must be >= 0.4.8 for onion-service PoW puzzle solving (see
+    // client/src/tor/torVersion.ts).
+    // RE-VERIFY BY 2027-01-12: on 2026-07-10 the community's onions went dark for ~5 days because
+    // a still-widely-deployed tor 0.4.6.10 hit its network EOL and stopped receiving a valid
+    // consensus (see the stiq-tor-eol-consensus-outage handoff). This pin and
+    // TOR_MIN_SUPPORTED_VERSION (client/src/tor/torVersion.ts) MUST be bumped TOGETHER whenever
+    // either moves — a newer bundled daemon with a stale floor (or vice versa) silently
+    // reintroduces that same outage risk. client/src/tor/torVersionPin.test.ts enforces this pin
+    // stays >= TOR_MIN_SUPPORTED_VERSION.
+    ctorImplementation("info.guardianproject:tor-android:0.4.8.22")
+
+    // Pluggable transports: obfs4 + Snowflake via Controller API (Maven Central, no exec binary)
+    ctorImplementation("com.netzarchitekten:IPtProxy:5.5.0")
+
+    // androidx LocalBroadcastManager — TorService (ctor flavor) bootstrap broadcasts ride it
+    // again now that the C-tor engine is back as a flavor; harmless in the arti flavor.
     implementation("androidx.localbroadcastmanager:localbroadcastmanager:1.1.0")
 
     // WorkManager for jittered background sync (periodic wake/drain/sleep cycle)

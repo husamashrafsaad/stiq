@@ -10,6 +10,9 @@ buildscript {
     repositories {
         google()
         mavenCentral()
+        // Guardian Project: IPtProxy pluggable transports (obfs4 + Snowflake)
+        maven { url "https://raw.githubusercontent.com/guardianproject/gpmaven/master" }
+        maven { url "https://guardianproject.info/maven" }
     }
     dependencies {
         classpath("com.android.tools.build:gradle")
@@ -71,5 +74,9 @@ allprojects {
     repositories {
         google()
         mavenCentral()
+        // Guardian Project: IPtProxy (obfs4 + Snowflake) and tor-android — ctor flavor only,
+        // but repo declarations are global; the arti flavor simply never resolves from them.
+        maven { url "https://raw.githubusercontent.com/guardianproject/gpmaven/master" }
+        maven { url "https://guardianproject.info/maven" }
     }
 }

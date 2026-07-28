@@ -1,11 +1,16 @@
 /**
- * createTorBackend() (index.ts) is the seam that selects the app's Tor backend. Now that C-tor
- * (NativeTorBackend, StiqTorModule.kt) and the USE_ARTI_BACKEND flag that used to gate it have been
- * removed, Arti is the ONLY backend — this covers its two outcomes: the StiqArti native module
- * present vs absent (safe-degrade to UnavailableTorBackend — offline, NEVER a clearnet path).
+ * createTorBackend() (index.ts) is the seam that selects the app's Tor backend — the ONE place
+ * the two Android product flavors (arti / ctor, see the `tor` flavor dimension in
+ * app/build.gradle) diverge on the JS side. Covered outcomes:
  *
- * getArtiTorModule() (artiBackend.ts) reads NativeModules.StiqArti at CALL time, not module load
- * time, so tests just mutate NativeModules.StiqArti per case — no isolateModules/doMock needed.
+ *   - StiqArti linked  → ArtiTorBackend   (arti flavor)
+ *   - StiqTor linked   → CTorBackend      (ctor flavor)
+ *   - both linked      → ArtiTorBackend   (arti wins; no shipped flavor links both, but the
+ *                                          probe order must stay deterministic)
+ *   - neither linked   → UnavailableTorBackend (offline, NEVER a clearnet path)
+ *
+ * getArtiTorModule()/getCtorTorModule() read NativeModules at CALL time, not module load time,
+ * so tests just mutate NativeModules per case — no isolateModules/doMock needed.
  */
 jest.mock('react-native', () => ({
   NativeModules: {},
@@ -21,20 +26,33 @@ jest.mock('react-native', () => ({
 import {NativeModules} from 'react-native';
 import {createTorBackend} from './index';
 
-const nm = NativeModules as {StiqArti?: unknown};
+const nm = NativeModules as {StiqArti?: unknown; StiqTor?: unknown};
+
+const fakeModule = () => ({startTor: () => Promise.resolve(), stopTor: () => Promise.resolve()});
 
 afterEach(() => {
   delete nm.StiqArti;
+  delete nm.StiqTor;
 });
 
 describe('createTorBackend', () => {
-  it('returns ArtiTorBackend when the StiqArti module is present', () => {
-    nm.StiqArti = {startTor: () => Promise.resolve(), stopTor: () => Promise.resolve()};
+  it('returns ArtiTorBackend when the StiqArti module is present (arti flavor)', () => {
+    nm.StiqArti = fakeModule();
     expect(createTorBackend().constructor.name).toBe('ArtiTorBackend');
   });
 
-  it('degrades to UnavailableTorBackend (offline, NEVER clearnet) when StiqArti is absent', () => {
-    delete nm.StiqArti;
+  it('returns CTorBackend when only the StiqTor module is present (ctor flavor)', () => {
+    nm.StiqTor = fakeModule();
+    expect(createTorBackend().constructor.name).toBe('CTorBackend');
+  });
+
+  it('prefers Arti when both engine modules are present', () => {
+    nm.StiqArti = fakeModule();
+    nm.StiqTor = fakeModule();
+    expect(createTorBackend().constructor.name).toBe('ArtiTorBackend');
+  });
+
+  it('degrades to UnavailableTorBackend (offline, NEVER clearnet) when neither engine is linked', () => {
     expect(createTorBackend().constructor.name).toBe('UnavailableTorBackend');
   });
 });

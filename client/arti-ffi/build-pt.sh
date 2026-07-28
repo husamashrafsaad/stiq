@@ -40,7 +40,7 @@ NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/windows-x86_64/bin"
 [[ -d "$NDK_BIN" ]] || NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-JNILIBS="$HERE/../android/app/src/main/jniLibs"
+JNILIBS="$HERE/../android/app/src/arti/jniLibs"
 WORK="${WORK:-/tmp/ptbuild}"
 
 mkdir -p "$WORK" "$JNILIBS/arm64-v8a" "$JNILIBS/armeabi-v7a"

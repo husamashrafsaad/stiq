@@ -25,9 +25,10 @@
  * app/screens/ConnectionSheet.tsx, outside the tor module). It is not in BRIDGE_LADDER and has no
  * default bridge list either; there is no public meek_lite bridge source to ship.
  *
- * (This used to pin the Kotlin StiqTorModule.kt/IPtProxy C-tor backend, which has been removed. The
- * four TransportType strings happened to be unchanged across that migration, since Arti's pt.rs
- * deliberately kept the same PT vocabulary.)
+ * TWO native ends now pin against this file: the C-tor engine is back as the `ctor` product
+ * flavor (StiqTorModule.kt), so the same four TransportType strings are ALSO the arms of its
+ * Kotlin when()/ClientTransportPlugin switch — pinned as an EQUALITY in the second describe
+ * below (C-tor/IPtProxy has no meek_lite arm, so there is no subset gap on that side).
  */
 import type {TransportType} from './types';
 
@@ -87,5 +88,30 @@ describe('transport string contract (JS TransportType ↔ Rust arti-ffi/src/pt.r
   it("includes 'direct' (no pluggable transport configured)", () => {
     expect(NATIVE_TRANSPORT_STRINGS).toContain('direct');
     expect(ALL_TRANSPORT_TYPES.direct).toBe(true);
+  });
+});
+
+/**
+ * The ctor flavor's side of the same contract (T14-S2 restored): the strings the Kotlin
+ * StiqTorModule.kt switches on (startPt()'s `when (transport)` and buildTorrc()'s
+ * `ClientTransportPlugin $transport ...`) — an EQUALITY with TransportType, unlike the Rust
+ * subset above: IPtProxy serves exactly obfs4/snowflake/webtunnel, and 'direct' is the
+ * buildTorrc else-branch.
+ */
+const KOTLIN_TRANSPORT_STRINGS = ['direct', 'webtunnel', 'obfs4', 'snowflake'] as const;
+// Compile-time both ways: every Kotlin arm is a TransportType, and (via the Record above) every
+// TransportType is a Kotlin arm.
+const _kotlinCheck: readonly TransportType[] = KOTLIN_TRANSPORT_STRINGS;
+
+describe('transport string contract (JS TransportType ↔ Kotlin StiqTorModule, ctor flavor)', () => {
+  it('the Kotlin arm list and TransportType are the same set (compile-time guard is wired)', () => {
+    expect([..._kotlinCheck].sort()).toEqual(
+      [...(Object.keys(ALL_TRANSPORT_TYPES) as TransportType[])].sort(),
+    );
+  });
+
+  it("the non-'direct' members are exactly the three PT strings the Kotlin when() switches on", () => {
+    const pluggable = KOTLIN_TRANSPORT_STRINGS.filter(t => t !== 'direct');
+    expect([...pluggable].sort()).toEqual(['obfs4', 'snowflake', 'webtunnel']);
   });
 });

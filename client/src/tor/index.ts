@@ -34,21 +34,29 @@ export {getTorDaemonControl, type TorDaemonControl} from './daemonControl';
 import {TorManager, type TorManagerOptions} from './TorManager';
 import type {TorBackend} from './backend';
 import {ArtiTorBackend, getArtiTorModule} from './artiBackend';
+import {CTorBackend, getCtorTorModule} from './ctorBackend';
 import {UnavailableTorBackend} from './backend.fake';
 
 /**
- * Returns the Arti Tor backend (StiqArti native module) when the module is linked, otherwise an
- * UnavailableTorBackend that immediately goes offline. There is no clearnet fallback — if the
- * native module is absent (a build that didn't package the Arti .so, or jest/host) the app
- * surfaces an offline state (ALLOW_CLEARNET_FALLBACK stays false).
+ * Returns the Tor backend for whichever engine module this binary linked. The Android build
+ * ships as two feature-identical product flavors that differ only here (the `tor` flavor
+ * dimension in app/build.gradle):
  *
- * Arti is the app's only embedded-Tor backend — the former C-tor/IPtProxy backend
- * (NativeTorBackend, StiqTorModule.kt) has been removed entirely, along with the
- * USE_ARTI_BACKEND flag that used to select between them.
+ *   arti — NativeModules.StiqArti → ArtiTorBackend (Rust arti-client)
+ *   ctor — NativeModules.StiqTor  → CTorBackend (info.guardianproject:tor-android + IPtProxy)
+ *
+ * The JS bundle is identical in both flavors, so this probe — not a build flag — is the engine
+ * selection. Arti wins if both modules were ever present (no shipped flavor links both). When
+ * neither is linked (jest/host, or a build that didn't package its engine's native library) the
+ * app surfaces an offline state via UnavailableTorBackend — NEVER a clearnet path
+ * (ALLOW_CLEARNET_FALLBACK stays false).
  */
 export function createTorBackend(): TorBackend {
   const arti = getArtiTorModule();
-  return arti ? new ArtiTorBackend(arti) : new UnavailableTorBackend();
+  if (arti) return new ArtiTorBackend(arti);
+  const ctor = getCtorTorModule();
+  if (ctor) return new CTorBackend(ctor);
+  return new UnavailableTorBackend();
 }
 
 export function createTorManager(options?: TorManagerOptions): TorManager {

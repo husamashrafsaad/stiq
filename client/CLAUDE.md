@@ -11,7 +11,16 @@ npm run verify-deps        # MUST print "✓ … resolves the blind-RSA sub-path
 
 If it fails, the node_modules tree has drifted — **fix it before building** (see the trap below).
 
-**Field/distribution builds are `assembleRelease`** (since 2026-07-23 — smoke-tested on device:
+**The app builds as TWO product flavors** (`tor` dimension, app/build.gradle): `arti` (Rust
+arti-client engine, the default distribution) and `ctor` (classic C-tor via
+`info.guardianproject:tor-android` + IPtProxy). Same features, same JS bundle, same
+applicationId + signing — only the embedded Tor engine differs; `versionName` carries the
+`-arti`/`-ctor` suffix. Engine-specific Kotlin lives in `src/arti/` / `src/ctor/` source sets
+(NEVER in `src/main/` — the other flavor must not compile against it); the JS side selects the
+engine at runtime by probing which native module is linked (`createTorBackend()`, src/tor).
+
+**Field/distribution builds are `assembleArtiRelease` / `assembleCtorRelease`** (plain
+`assembleRelease` builds both; since 2026-07-23 — smoke-tested on device:
 launch, Tor connect, relay traffic, interactive UI). Debug-variant APKs carry
 `android:debuggable=true`, which forces ART into debug mode and slows the ENTIRE native layer
 (SQLCipher, Tor service, the RN bridge, rendering) on every phone that installs one — this was a
@@ -25,7 +34,8 @@ cd client/android
 #   export JAVA_HOME="/c/Program Files/Android/Android Studio/jbr"   (git-bash)
 #   $env:JAVA_HOME="C:\Users\...paths with spaces...\jbr" → use PowerShell on Windows; running
 #   gradlew.bat via git-bash's `cmd //c` mangles paths (MSYS) and fails with "not recognized".
-./gradlew assembleRelease        # FIELD build. assembleDebug = Metro-less dev/test build only.
+./gradlew assembleArtiRelease    # FIELD build (arti engine). assembleCtorRelease = C-tor twin.
+                                 # assembleArtiDebug etc. = Metro-less dev/test builds only.
 ```
 
 **Bump `versionCode` AND `versionName` (app/build.gradle) on every fleet-distributed build** —
@@ -34,14 +44,15 @@ read back from App info. Every pre-2026-07-23 APK said 1.0/1, which is how the f
 drifted onto stale builds.
 
 **APK outputs (per-ABI splits are enabled — see below):** under
-`client/android/app/build/outputs/apk/release/` (same names with `-debug` under `.../debug/`):
-- `app-arm64-v8a-release.apk`   ← **distribute this to any modern phone**
-- `app-armeabi-v7a-release.apk` ← only for old 32-bit ARM devices
-- `app-universal-release.apk`   ← all ABIs in one; for CI / unknown targets
+`client/android/app/build/outputs/apk/arti/release/` (ctor flavor under `.../apk/ctor/release/`
+with `ctor` in the names; debug variants under `.../<flavor>/debug/`):
+- `app-arti-arm64-v8a-release.apk`   ← **distribute this to any modern phone**
+- `app-arti-armeabi-v7a-release.apk` ← only for old 32-bit ARM devices
+- `app-arti-universal-release.apk`   ← all ABIs in one; for CI / unknown targets
 
 ```sh
 # Install the slim arm64 APK on a physical phone (use -d if plain -r errors, per the handoffs):
-adb install -r app/build/outputs/apk/release/app-arm64-v8a-release.apk
+adb install -r app/build/outputs/apk/arti/release/app-arti-arm64-v8a-release.apk
 ```
 
 Key gradle flags in `gradle.properties`: `bundleInDebug=true`, `hermesEnabled=true`,

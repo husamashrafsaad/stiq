@@ -1,11 +1,11 @@
 /**
- * getTorDaemonControl() and getNetworkClass() both resolve NativeModules.StiqArti — the ONLY Tor
- * engine now that C-tor (NativeModules.StiqTor) and the USE_ARTI_BACKEND flag that used to select
- * between them have been removed.
+ * getTorDaemonControl() and getNetworkClass() resolve whichever engine module the product flavor
+ * linked — NativeModules.StiqArti (arti) first, then NativeModules.StiqTor (ctor) — in the same
+ * order as createTorBackend() (index.ts), so the off-seam callers and the backend seam always
+ * agree on which daemon is live.
  *
- * getNetworkClass()'s coverage moved here from the now-deleted nativeBackend.ts/.test.ts (it used
- * to read NativeModules.StiqTor directly; see the trap note in daemonControl.ts's header) — the
- * contract is unchanged: never throw, normalize whatever the native module hands back:
+ * getNetworkClass()'s normalization contract is unchanged from its nativeBackend.ts ancestry:
+ * never throw, normalize whatever the native module hands back:
  *   - no native module at all (jest / older binary)         → 'unknown'
  *   - a module without the getNetworkClass method            → 'unknown'
  *   - a recognized class string                              → that class, verbatim
@@ -19,22 +19,43 @@ import {getTorDaemonControl, getNetworkClass} from './daemonControl';
 
 const nm = NativeModules as {
   StiqArti?: {newCircuit?: () => void; getNetworkClass?: () => Promise<string>};
+  StiqTor?: {newCircuit?: () => void; getNetworkClass?: () => Promise<string>};
 };
 
 afterEach(() => {
   delete nm.StiqArti;
+  delete nm.StiqTor;
 });
 
 describe('getTorDaemonControl', () => {
-  it('returns the StiqArti module', () => {
+  it('returns the StiqArti module (arti flavor)', () => {
     const arti = {newCircuit: () => {}};
     nm.StiqArti = arti;
     expect(getTorDaemonControl()).toBe(arti);
   });
 
-  it('returns undefined when StiqArti is absent', () => {
-    delete nm.StiqArti;
+  it('falls back to the StiqTor module when StiqArti is absent (ctor flavor)', () => {
+    const ctor = {newCircuit: () => {}};
+    nm.StiqTor = ctor;
+    expect(getTorDaemonControl()).toBe(ctor);
+  });
+
+  it('prefers StiqArti when both engine modules are present (same order as createTorBackend)', () => {
+    const arti = {newCircuit: () => {}};
+    nm.StiqArti = arti;
+    nm.StiqTor = {newCircuit: () => {}};
+    expect(getTorDaemonControl()).toBe(arti);
+  });
+
+  it('returns undefined when neither engine module is present', () => {
     expect(getTorDaemonControl()).toBeUndefined();
+  });
+});
+
+describe('getNetworkClass via the ctor engine', () => {
+  it("reads StiqTor's getNetworkClass when StiqArti is absent", async () => {
+    nm.StiqTor = {getNetworkClass: () => Promise.resolve('cellular')};
+    await expect(getNetworkClass()).resolves.toBe('cellular');
   });
 });
 

@@ -18,10 +18,12 @@ class MainApplication : Application(), ReactApplication {
       object : DefaultReactNativeHost(this) {
         override fun getPackages(): List<ReactPackage> =
             PackageList(this).packages.apply {
-              // The module loads libarti_mobile.so lazily on the first startTor(). Registered
-              // unconditionally because an absent NativeModules.StiqArti is how a build missing
-              // the native library silently degrades to permanently offline (never clearnet).
-              add(StiqArtiPackage())
+              // The Tor engine is the ONE thing the two product flavors (arti / ctor) disagree
+              // on: each flavor source set supplies its own TorEnginePackages returning the
+              // engine it links (StiqArtiPackage or StiqTorPackage). Registered unconditionally
+              // because an absent engine module is how a build missing its native library
+              // silently degrades to permanently offline (never clearnet).
+              addAll(TorEnginePackages.packages())
               add(StiqSocketPackage())
               add(StiqHttpPackage())
               add(StiqWebProxyPackage())

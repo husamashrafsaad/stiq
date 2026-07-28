@@ -35,17 +35,21 @@ export interface TorDaemonControl {
  * The active daemon's control surface, or undefined when it is not present.
  *
  * Read at CALL time (not module load) so it reflects whatever is linked into this binary, and so
- * tests can seed NativeModules per-case.
+ * tests can seed NativeModules per-case. Probes the same engine modules, in the same order, as
+ * createTorBackend() (index.ts): StiqArti (arti flavor) first, then StiqTor (ctor flavor). Both
+ * engines expose the same method names; C-tor's Kotlin methods declare a trailing Promise
+ * parameter, which the RN bridge absorbs — the JS-side call shape is identical.
  */
 export function getTorDaemonControl(): TorDaemonControl | undefined {
-  const mods = NativeModules as {StiqArti?: TorDaemonControl};
-  return mods.StiqArti;
+  const mods = NativeModules as {StiqArti?: TorDaemonControl; StiqTor?: TorDaemonControl};
+  return mods.StiqArti ?? mods.StiqTor;
 }
 
-interface StiqArtiNetworkModule {
-  // Coarse transport class of the current default network. Implemented by StiqArtiModule.kt
-  // (@ReactMethod getNetworkClass, ~line 246). Absent only on older binaries/jest → getNetworkClass()
-  // below returns 'unknown'.
+interface EngineNetworkModule {
+  // Coarse transport class of the current default network. Implemented by BOTH engines
+  // (@ReactMethod getNetworkClass in StiqArtiModule.kt and StiqTorModule.kt — same
+  // ConnectivityManager classification, same strings). Absent only on older binaries/jest →
+  // getNetworkClass() below returns 'unknown'.
   getNetworkClass?(): Promise<string>;
 }
 
@@ -67,7 +71,8 @@ export type NetworkClass =
  * value to 'unknown'. Never rejects — a classification failure must never break Tor connect logic.
  */
 export async function getNetworkClass(): Promise<NetworkClass> {
-  const m = (NativeModules as {StiqArti?: StiqArtiNetworkModule}).StiqArti;
+  const mods = NativeModules as {StiqArti?: EngineNetworkModule; StiqTor?: EngineNetworkModule};
+  const m = mods.StiqArti ?? mods.StiqTor;
   if (!m?.getNetworkClass) return 'unknown';
   try {
     const s = await m.getNetworkClass();
