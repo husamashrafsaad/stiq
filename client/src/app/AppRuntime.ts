@@ -114,6 +114,7 @@ import {
 } from '../config';
 import {sendJitterMs} from '../timing/sendJitter';
 import {parseRejection, isRetryable} from '../nostr/rejection';
+import {isTokenFamilyRejection, DRAW_TIMEOUT_TOKEN_REASON} from '../feed/rejectionMessages';
 import {clearFeedSnapshot} from '../nostr/feedSnapshot';
 import {log, getRecentLogs} from '../util/log';
 import {KeyStore, type SecureStorage, type UnsignedEvent} from '../keys/keystore';
@@ -1268,9 +1269,21 @@ export class AppRuntime {
    * (DrawErrorCode — the stale-key family drives the self-heal). Read by {@link exhaustionReason} so
    * a write that fails on an EMPTY wallet can say WHY the wallet is empty ("keys re-syncing", not
    * "check your connection") — the 2026-07-21 incident's misleading-message fix. Never rendered raw.
+   *
+   * `quotaSpent` marks the OPPOSITE mislead (2026-07-28 arti-outage follow-up): a draw that
+   * SUCCEEDED but returned zero tokens — the organizer's epoch allowance is genuinely spent. The
+   * wallet then empties with no `ok:false` recorded, and the eventual BlindTokensExhausted showed
+   * its default "check your connection" copy for a quota that no amount of reconnecting refills.
+   * `timedOut` carries DrawResult's structured timeout flag so the classifier never string-matches.
    */
-  private _lastDrawFailure: {purpose: DrawPurpose; error: string; code?: string; at: number} | null =
-    null;
+  private _lastDrawFailure: {
+    purpose: DrawPurpose;
+    error: string;
+    code?: string;
+    timedOut?: boolean;
+    quotaSpent?: boolean;
+    at: number;
+  } | null = null;
   /** In-flight one-shot `stiq:token-keys` fetch (deduped — concurrent stale-key draws share it). */
   private _tokenKeysSync: Promise<boolean> | null = null;
   /** Last time a background key re-sync was scheduled off a C5 advisory, for throttling. */
@@ -3104,12 +3117,20 @@ export class AppRuntime {
     if (!res.ok) {
       // Remember WHY (with the organizer's machine code when present) so a write failing on the
       // empty wallet can surface the true cause via exhaustionReason — never a raw error string.
-      this._lastDrawFailure = {purpose: Purpose.Post, error: res.error, code: res.code, at: Date.now()};
+      this._lastDrawFailure = {purpose: Purpose.Post, error: res.error, code: res.code, timedOut: res.timedOut, at: Date.now()};
       // Terminal (organizer/relay rejected, or exhausted every attempt without a definitive answer is
       // NOT terminal — see below): only clear the marker when there is nothing left to recover.
       if (!res.timedOut) await this.clearStagedDraw(Purpose.Post);
       return {ok: false, drawn: 0, error: res.error};
     }
+    // ok-but-EMPTY = the organizer's epoch allowance is spent (drawExchange's cap family resolves to
+    // an empty draw on purpose). Record it so exhaustionReason can say "allowance used" instead of
+    // the default "check your connection" — reconnecting can never refill a spent quota. A non-empty
+    // draw clears any stale marker: the wallet demonstrably refills again.
+    this._lastDrawFailure =
+      res.tokens.length === 0
+        ? {purpose: Purpose.Post, error: 'epoch allowance spent', quotaSpent: true, at: Date.now()}
+        : null;
     await wallet.add(epoch, res.tokens);
     // Reconciled into the wallet — safe to drop the marker now (F10 step 3: persist-then-clear).
     await this.clearStagedDraw(Purpose.Post);
@@ -3408,10 +3429,15 @@ export class AppRuntime {
       },
     );
     if (!res.ok) {
-      this._lastDrawFailure = {purpose, error: res.error, code: res.code, at: Date.now()};
+      this._lastDrawFailure = {purpose, error: res.error, code: res.code, timedOut: res.timedOut, at: Date.now()};
       if (!res.timedOut) await this.clearStagedDraw(purpose);
       return {ok: false, drawn: 0, error: res.error};
     }
+    // Same ok-but-EMPTY quota marker as drawTokens above (allowance spent ≠ connection trouble).
+    this._lastDrawFailure =
+      res.tokens.length === 0
+        ? {purpose, error: 'epoch allowance spent', quotaSpent: true, at: Date.now()}
+        : null;
     await wallet.add(epoch, res.tokens);
     await this.clearStagedDraw(purpose);
     return {ok: true, drawn: res.tokens.length};
@@ -3683,7 +3709,7 @@ export class AppRuntime {
         },
       );
       if (!drawn.ok) {
-        this._lastDrawFailure = {purpose: Purpose.Read, error: drawn.error, code: drawn.code, at: Date.now()};
+        this._lastDrawFailure = {purpose: Purpose.Read, error: drawn.error, code: drawn.code, timedOut: drawn.timedOut, at: Date.now()};
         if (!drawn.timedOut) await this.clearStagedDraw(Purpose.Read);
         return {ok: false, error: drawn.error, transient: drawn.timedOut === true};
       }
@@ -4116,6 +4142,12 @@ export class AppRuntime {
    *  honest about the actual cause (key re-sync, fixes itself) instead of blaming the connection. */
   private static readonly KEY_RESYNC_REASON =
     'Your community updated its security keys — the app is re-syncing them now. This will send automatically in a moment.';
+  /** The calm reason when the wallet is empty because the organizer's epoch allowance is genuinely
+   *  SPENT (the last refill came back ok-but-empty): the default exhaustion copy says "check your
+   *  connection", which sends a member whose quota ran out off to debug a network that is fine —
+   *  the mirror image of the 2026-07-21 mislead, surfaced by the 2026-07-28 arti outage. */
+  private static readonly QUOTA_SPENT_REASON =
+    "You've used this community's posting allowance for now — it refills automatically. This will send once it does.";
   /** How long a recorded draw failure may explain a subsequent exhaustion before it goes stale. */
   private static readonly DRAW_FAILURE_REASON_TTL_MS = 10 * 60_000;
 
@@ -4124,17 +4156,22 @@ export class AppRuntime {
    * recent draw failure: when the wallet is empty BECAUSE the community's issuer keys changed under
    * us (the stale-key family), says so — "check your connection" was the 2026-07-21 incident's
    * misleading dead-end, sending members off to debug their network while retries could never help.
-   * Every string returned for the exhaustion family is one of the two calm, pre-written messages —
-   * raw draw/token prose still never reaches a user (F2/F4/B6 unchanged).
+   * When the wallet is empty because the last refill returned ok-but-EMPTY (allowance spent), says
+   * THAT — the connection copy misleads in the opposite direction. A draw that merely timed out
+   * keeps the default connection copy, which is then the truth. Every string returned for the
+   * exhaustion family is one of the calm, pre-written messages — raw draw/token prose still never
+   * reaches a user (F2/F4/B6 unchanged).
    */
   exhaustionReason(e: unknown): string {
     if (e instanceof BlindTokensExhausted) {
       const f = this._lastDrawFailure;
-      const staleRecent =
-        f !== null &&
-        Date.now() - f.at < AppRuntime.DRAW_FAILURE_REASON_TTL_MS &&
-        isStaleKeyDrawFailure({ok: false, error: f.error, code: f.code});
-      return staleRecent ? AppRuntime.KEY_RESYNC_REASON : e.message;
+      if (f !== null && Date.now() - f.at < AppRuntime.DRAW_FAILURE_REASON_TTL_MS) {
+        if (isStaleKeyDrawFailure({ok: false, error: f.error, code: f.code})) {
+          return AppRuntime.KEY_RESYNC_REASON;
+        }
+        if (f.quotaSpent) return AppRuntime.QUOTA_SPENT_REASON;
+      }
+      return e.message;
     }
     return e instanceof Error ? e.message : String(e);
   }
@@ -11762,6 +11799,18 @@ export class AppRuntime {
       return cached.value;
     }
     const reasons = new Map(this.outbox.reasons());
+    // Token-family rejections recorded while the last draw TIMED OUT get the transport-honest copy
+    // instead of "You're out of tokens" (2026-07-28 outage: EVENT frames rode the surviving WS while
+    // draws died, so a send could reach the relay token-less and be rejected as a quota problem the
+    // member didn't have). Recency check matches exhaustionReason's TTL. Evaluated at snapshot time,
+    // so the substitution follows the same cache invalidation as the reasons themselves — a TTL
+    // expiry alone doesn't rebuild the cache, which is acceptable: the next outbox/sign change does.
+    const f = this._lastDrawFailure;
+    if (f?.timedOut && Date.now() - f.at < AppRuntime.DRAW_FAILURE_REASON_TTL_MS) {
+      for (const [id, reason] of reasons) {
+        if (isTokenFamilyRejection(reason)) reasons.set(id, DRAW_TIMEOUT_TOKEN_REASON);
+      }
+    }
     for (const [id, entry] of this.awaitingSign) {
       if (entry.reason !== undefined) reasons.set(id, entry.reason);
     }
