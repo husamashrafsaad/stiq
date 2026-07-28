@@ -1,16 +1,24 @@
-# OPEN ITEMS — claude/beat-bitchat-perf, as of vc14 "2.1-backfill" (2026-07-28)
+# OPEN ITEMS — claude/beat-bitchat-perf, as of vc17 "2.4-parity" (2026-07-28)
 
 The living punch list for this branch's build. Companion to
 `HANDOFF_ARTI_CBT_OUTAGE_2026-07-28.md` (the outage root-cause + compatibility audit) and
-`HANDOFF_ARTI_SESSION3_2026-07-28.md`. Branch is NOT merged to master; merging stays user-gated.
+`HANDOFF_ARTI_SESSION3_2026-07-28.md`. Branch is NOT merged to master; merging stays user-gated
+— and merging is now the express GOAL: the user wants MASTER capable of building both engines,
+which this branch's two-APK system delivers on merge.
 
-**On the phone right now:** vc15 "2.2-keyheal" (installed 2026-07-28 evening; closes §2.1c sticky
-enforcement + §3.1 key redelivery + the vc14 token-copy fixes). Its smoke ran INTO the relay-onion
-outage below — Tor bootstrap clean (4.1s), relay unreachable for server-side reasons, so the vc15
-feature smoke is still pending.
-**Staged next:** vc16 "2.3-embedfresh" @82958c65 (JS-only, same .so as vc13-vc15) — the embed/edit
-freshness batch (§1 table + §2.4 residuals). Install with `adb install -r` when the device is back
-(it was unplugged again mid-session).
+**On the phone right now:** vc16 "2.3-embedfresh" (installed 2026-07-28 late evening; its smoke
+CONFIRMED the relay outage over — probe verified attempt 7 / 25.9s on the first post-restart cold
+start, server shows live client websockets). vc15's §2.1c/§3.1 feature smoke still pending manual
+UI verification, plus vc16's embed/edit checklist.
+**Staged next (phone was unplugged):** the vc17 "2.4-parity" PAIR @d8414ce4 —
+`stiq-vc17-parity-d8414ce4-arti-arm64.apk` + `stiq-vc17-parity-d8414ce4-ctor-arm64.apk` in
+`D:\stiq`. vc17 = master parity merge (swipe-back on every pushed page + space-join surfacing)
++ the TWO-APK system (`tor` flavor dimension: arti/ctor, same features, same appId+signing,
+versionName suffix names the engine) + the gradient-propagation fix batch (new standing
+`identity-beacons` sub — the beacon carrier had NO subscriber anywhere, so gradient edits only
+reached peers via the editor's next post; header/compose avatars now read the runtime store, not
+stale feed items; locked-key announce retried on unlock). Install the -arti one over vc16 with
+`adb install -r`; the -ctor one is the crossgrade twin for engine A/B testing.
 **2026-07-28 evening relay-onion outage (server-side, NOT a client bug):** all onions on
 `tor@default` went dark while the daemon ran healthy with fresh consensus (12-day uptime,
 `Log err file /dev/null` hides diagnostics). Ops findings: the local probe client `tor@stiqclient`
@@ -31,6 +39,9 @@ remove + `systemctl reload tor@default` to return to log-dark once stable.
 | openGroups: open-but-unjoined group lost its sub on reconnect | FIXED vc13 |
 | Probe blocking connect / late Tor start / serial bridge fetch | FIXED vc13 (0.9s start, 4.4s connected) |
 | Embed/edit freshness batch (two audits, 2026-07-28 evening): edit-stale embed previews (getEvent read raw store, never the fold), space-sealed NIP-44 ciphertext passed through as preview text, comment embeds with unfetched roots = dead taps, `requestedEventCoords` permanent blacklist ("Fetching event…" stranded all session), silent dead tap on any uncached embed target, edits re-notifying + outranking newer broadcasts (centre/live push/headless) | **FIXED vc16** @82958c65 — foldChannelEdit/foldGroupChatEdit into getEvent; decryptSpaceMessages on embeds; root id-fetch; fetchNaddr idiom completed in fetchEventDoc; MainScreen pending-open retry loop; editTargetId gates in all 3 notify paths. Tests: embedFresh 12, headlessNotify+1, regressions 172 green |
+| Arti build behind master's UX (swipe-back gesture, space-join surfacing) | **FIXED vc17** @08352f07 — master merged into the branch; 3 conflicts (stamp, ChannelView, GroupView — both sides additive); 164 merge-suite tests green |
+| Two-APK system: master should build BOTH engines | **BUILT vc17** @427273ca — `tor` flavor dimension (arti/ctor); C-tor engine resurrected byte-identical from c7047c05^ into `src/ctor/`; arti Kotlin + jniLibs moved to `src/arti/`; flavor-scoped deps/R8 keeps/manifest service; JS probes StiqArti→StiqTor→Unavailable (createTorBackend + daemonControl); CTorBackend speaks the classic 5-event contract (no installReach → TorManager returns false → restart path); torVersion pin gate restored; transportContract pins BOTH native ends. Both APKs built + lib-verified (arti: libarti_mobile+PTs, no tor/gojni; ctor: libtor+libgojni, no arti). Lands on master at merge |
+| "Updating the gradient doesn't work" (field, vc16 smoke) | **FIXED vc17** @d8414ce4 — three pre-existing causes: beacon carrier (30078 d="identity") had NO subscriber anywhere (new author-unscoped, since-less, paginated `identity-beacons` sub); MainScreen header/compose avatar read stale feed-derived gradient for zero-post viewers (new myCraftedGradient prop off the runtime store); locked-key announce swallowed silently (pending flag, retried on unlock). Plus stale "first-claim-wins" comments corrected — gradients are latest-wins |
 
 ## 2. OPEN — needs code, workable client-side
 
