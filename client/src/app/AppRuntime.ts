@@ -1677,6 +1677,15 @@ export class AppRuntime {
    */
   private openChannels = new Set<string>();
   /**
+   * The GROUP mirror of {@link openChannels}: group views currently on screen, session-only. A group
+   * you have JOINED survives reconnects via `joinedGroups` — but an OPEN UNJOINED group (a locked
+   * preview you're reading, a space you're deciding whether to request) is in neither set, so its
+   * scoped sub died permanently on the first reconnect (sendSubscribe()'s knownSubIds reset), and
+   * if `relay` was null at open time the sub never existed at all. resubscribeGroups() unions this
+   * set in, exactly as resubscribeChannels() consults openChannels.
+   */
+  private openGroups = new Set<string>();
+  /**
    * In-memory private-space E2E key cache for SYNCHRONOUS decrypt-on-read (the SecureStorage is
    * async, but getGroupMessages/getChannelMessages must return decrypted Events synchronously
    * during render). Keyed `<spaceId>:<epoch>` → 32-byte key; the highest epoch per space is tracked
@@ -4780,7 +4789,10 @@ export class AppRuntime {
 
   /** Open the scoped relay subscription for each remembered group (idempotent). */
   private resubscribeGroups(): void {
-    for (const groupId of this.joinedGroups) {
+    // joinedGroups = membership (persisted); openGroups = views on screen right now (session).
+    // The union covers the discovery case: an OPEN UNJOINED group's sub must survive reconnects
+    // (and a subscribe swallowed by a null relay at open time) exactly like an open channel's.
+    for (const groupId of new Set([...this.joinedGroups, ...this.openGroups])) {
       this.deps.subscribeGroup?.(groupId);
       // A reconnect is exactly the "cold reconnect" moment the M32 field incident traces to — give
       // every remembered group's invited-accept sweep another chance here too, so a stranded
@@ -9610,6 +9622,10 @@ export class AppRuntime {
 
   /** Open a group's scoped relay subscription (chat + state) while its view is on screen. */
   openGroup(groupId: string): void {
+    // Track BEFORE subscribing (mirror of openChannel): if the relay is null/mid-reconnect right
+    // now, the subscribe call below is a silent no-op, and the next onRelaySubscribed's
+    // resubscribeGroups() is what actually opens it — but only if the id is in a tracked set.
+    this.openGroups.add(groupId);
     this.deps.subscribeGroup?.(groupId);
     // Pull this space's E2E keys into the in-memory cache (so its messages decrypt on render), then
     // give the invited-accept auto-approve sweep another chance — see sweepInvitedAfterKeys's doc for
@@ -9647,7 +9663,9 @@ export class AppRuntime {
     // Admins of a CLOSED space keep its pending/state (and chat) subscription live even after
     // leaving the screen, so the requests badge + join-request notifications stay current without
     // waiting for the next reconnect's resubscribeGroups(). Bounded to the few closed groups you run.
+    // The id stays in openGroups too, so a reconnect keeps that deliberately-live sub alive.
     if (this.isGroupAdmin(groupId) && groupStateOf(this.deps.store, groupId)?.closed) return;
+    this.openGroups.delete(groupId);
     this.deps.unsubscribeGroup?.(groupId);
   }
 
