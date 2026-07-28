@@ -113,8 +113,12 @@ android {
         // caller-supplied dataDir across the JNI boundary (a surviving relayOnion-class drop); and
         // fixes a mid-onboarding preset race where a preset picked before enrollment could be ignored
         // on the next cold start. Probe-retry + rustls-provider .so from vc10 is reused unchanged.
-        versionCode 11
-        versionName "1.8-audit"
+        // vc12 (1.9-nnew): NEW .so — the SOCKS connect phase now has a 120s ceiling (arti's PoW
+        // solve() is the one internally-unbounded step; a device that can't solve a puzzle used to
+        // look frozen instead of failing retryable). Plus the per-space "N new" count on the
+        // return-to-latest button in channels/groups/DMs — the last snappiness-goal polish item.
+        versionCode 12
+        versionName "1.9-nnew"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *
