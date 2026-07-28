@@ -246,6 +246,8 @@ import {
   channelCoord,
   channelMessages,
   channelMessageEpoch,
+  editTargetId,
+  foldChannelEdit,
   messageChannelId,
   parseChannel,
   getChannel,
@@ -282,6 +284,7 @@ import {
   groupPending as groupPendingOf,
   groupState as groupStateOf,
   groupChatMessages as groupChatMessagesOf,
+  foldGroupChatEdit,
   groupRepliesByParent,
   isGroupMember as isGroupMemberOf,
   messageEpoch,
@@ -6473,6 +6476,10 @@ export class AppRuntime {
       const cid = ev.tags.find(t => t[0] === 'a')?.[1];
       if (!cid || !channelIds.has(cid)) continue;
       if (ev.pubkey === this.myPubkey) continue; // my own broadcast — never notify me
+      // An EDIT is not new activity: it must neither mint a fresh notification (its own id would
+      // re-notify a message the user already read) nor let its fresh created_at outrank a genuinely
+      // newer broadcast. The row is keyed to the ORIGINAL; the edit only refreshes the preview text.
+      if (editTargetId(ev)) continue;
       const prev = latestByChannel.get(cid);
       if (!prev || ev.created_at > prev.created_at) latestByChannel.set(cid, ev);
     }
@@ -6484,7 +6491,9 @@ export class AppRuntime {
       const desc: NotifDescriptor = {kind: 'channel', channelId: ch.id, channelType: 'channel'};
       if (!isNotifAllowed(prefs, desc)) continue;
       const posterName = this.displayNames.nameFor(latestEv.pubkey);
-      const previewText = excerpt(inlineMediaSummary(decodeNameHeader(latestEv.content).text), 140);
+      // Preview through the edit fold so the row shows the broadcast's CURRENT text.
+      const shownEv = foldChannelEdit(this.deps.store, latestEv) ?? latestEv;
+      const previewText = excerpt(inlineMediaSummary(decodeNameHeader(shownEv.content).text), 140);
       items.push({
         id: latestEv.id,
         ts: latestEv.created_at,
@@ -7014,6 +7023,17 @@ export class AppRuntime {
    */
   private resolveRef(ref: string): import('nostr-tools/pure').Event | null {
     if (/^[0-9a-f]{64}$/i.test(ref)) return this.deps.store.getById(ref) ?? null;
+    // A raw addressable coordinate (`kind:pubkey:d`). NostrLinkPreview hands the tap/lookup path a
+    // DECODED naddr in exactly this shape (decodeNostrUri), so without this branch an
+    // unresolved-naddr card could fetch but never resolve/open.
+    const coord = /^(\d+):([0-9a-f]{64}):(.+)$/.exec(ref);
+    if (coord) {
+      return (
+        this.deps.store
+          .query({kinds: [Number(coord[1])], authors: [coord[2]!]})
+          .find(e => e.tags.some(t => t[0] === 'd' && t[1] === coord[3])) ?? null
+      );
+    }
     try {
       const decoded = nip19.decode(ref.replace(/^nostr:/, ''));
       if (decoded.type === 'note') return this.deps.store.getById(decoded.data) ?? null;
@@ -7051,8 +7071,8 @@ export class AppRuntime {
 
   /** Look up a single event for a quoted-post embed; lazily fetch it from the relay if absent. */
   getEvent(ref: string): import('../ui/NostrLinkPreview').NostrEventSummary | null {
-    const ev = this.resolveRef(ref);
-    if (!ev) {
+    const raw = this.resolveRef(ref);
+    if (!raw) {
       // Not cached yet — ask the relay for it. When it arrives, the store-change re-render
       // resolves this lookup. Both fetch paths de-dupe repeated requests, so it's safe to call
       // on every render of an unresolved embed.
@@ -7061,10 +7081,34 @@ export class AppRuntime {
         // hex / note / nevent → id-scoped fetch.
         this.deps.fetchEvents?.([id]);
       } else {
-        // naddr (addressable, e.g. NIP-23 article) → filter-scoped fetch by {kind,author,#d}.
+        // naddr / raw coordinate (addressable, e.g. NIP-23 article) → filter-scoped fetch.
         this.fetchNaddr(ref);
       }
       return null;
+    }
+    // A quoted channel/group message must agree with what the open surface renders: the live views
+    // fold the author's latest edit in place (channelMessages/groupChatMessages) while this
+    // resolver reads the raw store — without the same fold an embed card would show the pre-edit
+    // text forever while the destination it opens shows the edit.
+    let ev = foldChannelEdit(this.deps.store, raw) ?? foldGroupChatEdit(this.deps.store, raw) ?? raw;
+    // Space-sealed content (`['encrypted','nip44']` — private channels/groups): decrypt with the
+    // held space key exactly like the open surface would; without a key the body stays HIDDEN.
+    // resolveContent below only understands the blind content-epoch scheme and would otherwise
+    // pass space-sealed NIP-44 ciphertext through as if it were plaintext (never render ciphertext).
+    const embedSpaceId =
+      ev.kind === Kind.LiveChat
+        ? messageChannelId(ev)
+        : ev.kind === GroupKind.Chat || ev.kind === GroupKind.Thread || ev.kind === GroupKind.Reply
+          ? eventGroupId(ev)
+          : null;
+    if (embedSpaceId) {
+      const dec = this.decryptSpaceMessages([ev], embedSpaceId);
+      if (dec.length === 0) {
+        // Sealed and not decryptable here (no key / stripped tags): attribute the card, hide the body.
+        const who = this.resolveIdentity(ev);
+        return {id: ev.id, pubkey: who.pubkey, content: '', name: who.name, kind: ev.kind, gradient: who.gradient};
+      }
+      ev = dec[0]!;
     }
     // Attribution goes through the ONE shared resolver (resolveIdentity → displayIdentityFor), NOT
     // the raw `ev.pubkey`: content published blind is signed by a PER-POST THROWAWAY key, so the
@@ -7099,6 +7143,11 @@ export class AppRuntime {
           if (rootEpoch !== null) requestEpochUnlock(rootEpoch);
         }
         rootTitle = titleOf(root) ?? decodeNameHeader(rootBody.text).text.replace(/\s+/g, ' ').slice(0, 64);
+      } else if (rootId) {
+        // The embed both names and NAVIGATES to the root ("in <title>", tap → open the thread), and
+        // the tap can only land once the root is cached — fetch it exactly like the comment itself
+        // was fetched (id-scoped, de-duped + un-blacklisted one layer down in RelayClient).
+        this.deps.fetchEvents?.([rootId]);
       }
     }
     return {
@@ -7129,14 +7178,26 @@ export class AppRuntime {
    * re-issues the fetch instead of it staying permanently unresolved for the rest of the session.
    */
   private fetchNaddr(ref: string): void {
-    let decoded;
-    try {
-      decoded = nip19.decode(ref.replace(/^nostr:/, ''));
-    } catch {
-      return; // not a bech32/nostr ref
+    let kind: number;
+    let pubkey: string;
+    let identifier: string;
+    // Accept both the bech32 `naddr` form and the raw `kind:pubkey:d` coordinate form —
+    // resolveRef resolves both, so both must be fetchable or a coordinate ref never heals.
+    const coord = /^(\d+):([0-9a-f]{64}):(.+)$/.exec(ref);
+    if (coord) {
+      kind = Number(coord[1]);
+      pubkey = coord[2]!;
+      identifier = coord[3]!;
+    } else {
+      let decoded;
+      try {
+        decoded = nip19.decode(ref.replace(/^nostr:/, ''));
+      } catch {
+        return; // not a bech32/nostr ref
+      }
+      if (decoded.type !== 'naddr') return;
+      ({kind, pubkey, identifier} = decoded.data);
     }
-    if (decoded.type !== 'naddr') return;
-    const {kind, pubkey, identifier} = decoded.data;
     const key = `${kind}:${pubkey}:${identifier}`;
     if (this.requestedNaddrs.has(key)) return;
     this.requestedNaddrs.add(key);
@@ -11672,6 +11733,9 @@ export class AppRuntime {
     }
 
     if (event.kind === Kind.LiveChat && this.myPubkey) {
+      // An EDIT of an existing broadcast is not new activity — never raise a "posted in" push for
+      // it (deriveNotifications applies the same rule to the notification centre).
+      if (editTargetId(event) !== null) return;
       const channelId = event.tags.find(t => t[0] === 'a')?.[1];
       if (channelId) {
         const ch = this.listChannels().find(c => c.id === channelId);
@@ -13305,7 +13369,12 @@ export class AppRuntime {
     return tallies;
   }
 
-  /** Lazily fetch an event doc we've only seen referenced (an embed token) — fetchNaddr idiom. */
+  /**
+   * Lazily fetch an event doc we've only seen referenced (an embed token) — fetchNaddr idiom,
+   * INCLUDING its un-blacklist-on-failure half: `fetchByFilter` is fire-and-forget, so without the
+   * timed release below one failed/timed-out attempt (common over Tor) would dedupe this coordinate
+   * FOREVER and strand the event card on "Fetching event…" for the rest of the session.
+   */
   private fetchEventDoc(coordinate: string): void {
     if (this.requestedEventCoords.has(coordinate)) return;
     const pk = this.eventHostPk(coordinate);
@@ -13313,6 +13382,13 @@ export class AppRuntime {
     if (!/^[0-9a-f]{64}$/.test(pk) || !d) return;
     this.requestedEventCoords.add(coordinate);
     this.deps.fetchByFilter?.([{kinds: [KIND_EVENT], authors: [pk], '#d': [d]}]);
+    const timer = setTimeout(() => {
+      const resolved = this.deps.store
+        .query({kinds: [KIND_EVENT], authors: [pk]})
+        .some(e => e.tags.some(t => t[0] === 'd' && t[1] === d));
+      if (!resolved) this.requestedEventCoords.delete(coordinate);
+    }, FETCH_TIMEOUT_MS);
+    (timer as unknown as {unref?: () => void}).unref?.();
   }
 
   /** Live card state for an embed (the events/eventCardState.ts resolver backend). */

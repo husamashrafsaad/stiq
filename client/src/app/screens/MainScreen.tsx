@@ -1704,7 +1704,27 @@ export function MainScreen({
   const pushNavOriginRef = useRef(pushNavOrigin);
   pushNavOriginRef.current = pushNavOrigin;
 
-  const openEmbedTarget = useCallback((id: string) => {
+  /** How long a tapped-but-uncached embed target keeps trying to complete once its fetch lands. */
+  const PENDING_EMBED_OPEN_MS = 15_000;
+  const pendingEmbedOpenRef = useRef<{id: string; expiresAt: number; origin: string} | null>(null);
+  /**
+   * Where the reader is right now (tab + open surface). A pending embed-open is dropped the moment
+   * this changes — the deferred navigation must never yank the screen away from somewhere the user
+   * deliberately went after the tap.
+   */
+  const embedNavFingerprint = useCallback(
+    (): string =>
+      [
+        navTabRef.current,
+        navOpenPostRef.current?.id ?? '',
+        navOpenChannelIdRef.current ?? '',
+        navOpenGroupIdRef.current ?? '',
+        navOpenPeerRef.current ?? '',
+      ].join('|'),
+    [],
+  );
+
+  const openEmbedTarget = useCallback((id: string, retryPass = false): boolean => {
     const feed = embedFeedRef.current;
     const channels = embedChannelsRef.current;
     const groups = embedGroupsRef.current;
@@ -1750,12 +1770,12 @@ export function MainScreen({
     const draftRef = parseDraftEmbed(id);
     if (draftRef) {
       setEmbedReader({token: id, draft: draftRef});
-      return;
+      return true;
     }
     const msgRef = parseMsgEmbed(id);
     if (msgRef) {
       setEmbedReader({token: id, msg: msgRef});
-      return;
+      return true;
     }
 
     // Self-contained `stiq:event:…` tokens (event cards) resolve FIRST for the same reason as
@@ -1766,13 +1786,13 @@ export function MainScreen({
       pushIfOrigin({kind: 'event', coordinate: eventRef.coordinate});
       setOpenEventRef(eventRef);
       setOpenEventCoord(eventRef.coordinate);
-      return;
+      return true;
     }
     if (/^31923:[0-9a-f]{64}:.+$/.test(id)) {
       pushIfOrigin({kind: 'event', coordinate: id});
       setOpenEventRef(null);
       setOpenEventCoord(id);
-      return;
+      return true;
     }
 
     // Self-contained `stiq:space:…` tokens (channel/private-group cards) resolve FIRST — they
@@ -1792,7 +1812,7 @@ export function MainScreen({
         setChannelDetailOpen(false);
         fetchChannelIfUnknown(spaceRef.coordinate, channels, onGetEvent);
         setOpenChannelId(spaceRef.coordinate);
-        return;
+        return true;
       }
       // Private group (kind 39000): identifier is the group's h/d id.
       const isMember = groups.some(g => g.id === spaceRef.identifier);
@@ -1816,14 +1836,14 @@ export function MainScreen({
         embedPreviewSpaceRef.current?.(spaceRef.identifier);
         setJoinReq({groupId: spaceRef.identifier, name: spaceRef.name, gradient: spaceRef.gradient});
       }
-      return;
+      return true;
     }
 
     const direct = feed.items.find(f => f.id === id);
-    if (direct) { pushIfOrigin({kind: 'post', postId: direct.id}); setOpenPost(direct); return; }
+    if (direct) { pushIfOrigin({kind: 'post', postId: direct.id}); setOpenPost(direct); return true; }
     const summary = onGetEvent?.(id);
     const root = summary?.rootId ? feed.items.find(f => f.id === summary.rootId) : undefined;
-    if (root) { pushIfOrigin({kind: 'post', postId: root.id}); setOpenPost(root); return; }
+    if (root) { pushIfOrigin({kind: 'post', postId: root.id}); setOpenPost(root); return true; }
 
     // Not a feed post/comment — check whether `id` is a channel broadcast (kind 1311) already
     // cached in one of the user's channels, and land on it (channel + the single-post overlay).
@@ -1836,7 +1856,7 @@ export function MainScreen({
         setChannelDetailOpen(false);
         setOpenChannelId(ch.id);
         setOpenChannelPostId(id);
-        return;
+        return true;
       }
     }
     // Or a group chat/thread/reply message (kinds 9/11/12) — no single-message overlay exists for
@@ -1849,7 +1869,7 @@ export function MainScreen({
         setOpenChannelId(null);
         setChannelDetailOpen(false);
         setOpenGroupId(g.id);
-        return;
+        return true;
       }
     }
     // Or the id IS already a channel/LiveActivity coordinate (`30311:<owner>:<d>`) — an unresolved
@@ -1862,8 +1882,36 @@ export function MainScreen({
       setOpenGroupId(null);
       setChannelDetailOpen(false);
       setOpenChannelId(asChannel.id);
+      return true;
     }
+    // Nothing local matched. The onGetEvent lookup above already kicked the relay fetch for the
+    // ref, so register a one-shot pending open and let the data-driven retry effect below complete
+    // the navigation when the event lands — over Tor the fetch takes seconds, and without this the
+    // FIRST tap on any not-yet-cached target reads as a dead button (the fetch succeeded, but
+    // nothing ever re-ran the navigation). A retry pass never re-registers: one window per tap.
+    if (!retryPass) {
+      pendingEmbedOpenRef.current = {
+        id,
+        expiresAt: Date.now() + PENDING_EMBED_OPEN_MS,
+        origin: embedNavFingerprint(),
+      };
+    }
+    return false;
   }, []);
+
+  // Completes a tapped embed whose target wasn't cached at tap time. Runs on every render on
+  // purpose (no dep array): the store snapshots that can resolve the target — feed items, channel
+  // and group message versions — all arrive via renders, and the null-check makes the idle cost
+  // nil. Cleared on success, on expiry, or as soon as the reader navigates somewhere else.
+  useEffect(() => {
+    const p = pendingEmbedOpenRef.current;
+    if (!p) return;
+    if (Date.now() > p.expiresAt || embedNavFingerprint() !== p.origin) {
+      pendingEmbedOpenRef.current = null;
+      return;
+    }
+    if (openEmbedTarget(p.id, true)) pendingEmbedOpenRef.current = null;
+  });
 
   // ── Close helpers (FIX 1) ────────────────────────────────────────────────────
   // Each closes exactly one overlay/surface and, if the nav-origin stack's TOP entry was pushed FOR
