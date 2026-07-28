@@ -1093,6 +1093,31 @@ fn build_config(cfg: &TorStartConfigJson) -> Result<arti_client::TorClientConfig
         .keystore()
         .enabled(BoolOrAuto::Explicit(true));
 
+    // Floor the LEARNED circuit-build timeout at 10 seconds (cbtmintimeout is in milliseconds).
+    //
+    // ROOT CAUSE OF THE 2026-07-28 FIELD OUTAGE (empty spaces, failed token draws, dead relay WS
+    // while "connected"): arti's Pareto circuit-build-timeout estimator activates after 100
+    // observed builds (`cbtmincircs`) and then times builds out at the learned 80th percentile,
+    // clamped only by `cbt_min_timeout` — whose arti default is 10 MILLISECONDS (tor-netdir
+    // params.rs; C-tor's effective client floor is 1500ms). This app's workload is pathological
+    // for that estimator: every stream is deliberately circuit-isolated (socks.rs), so a session
+    // observes hundreds of builds, most of them fast 3-hop builds on a good network — which
+    // teaches a sub-second timeout. Onion-service work (HsDir fetch, intro, rendezvous — the ONLY
+    // thing this app does) then trips it wholesale: hspool logs "Unable to build preemptive
+    // circuit … Circuit took too long to build", every hs conn fails with "Failed to obtain …
+    // circuit", and the relay onion becomes unreachable on a healthy network, while bootstrap
+    // still reports 100%. Captured on-device 2026-07-28 with tor_circmgr/tor_hsclient at debug.
+    //
+    // The clamp is applied at read time (pareto.rs `timeouts()`: `max(computed, min_timeout)`),
+    // so this heals an already-poisoned persisted estimator state without wiping it. Learning
+    // stays ON — a genuinely slow network can still adapt UPWARD past the floor; the floor only
+    // forbids learning DOWN into values that real-world mobile builds routinely exceed. The
+    // consensus does not currently set cbtmintimeout, but override_net_params would win even if
+    // it did — deliberate: no consensus value can re-open this failure mode.
+    builder
+        .override_net_params()
+        .insert("cbtmintimeout".to_owned(), 10_000);
+
     // Bridges + the managed PT process. A no-op for `direct`, so the fast path pays nothing.
     pt::configure(
         &mut builder,
