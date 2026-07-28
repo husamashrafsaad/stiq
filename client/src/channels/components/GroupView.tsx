@@ -35,6 +35,7 @@ import {GradientAvatar, type AvatarShape} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
 import {BACK_PRIORITY, useBackAction} from '../../ui/back';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
+import {useNewWhileAway} from '../../ui/useNewWhileAway';
 import {isSourceMuted, toggleMute} from '../../notifications/notifications';
 import {SpaceHeader, SpaceBackButton, StatusPill, ChatBubble, ChannelComposer, QuotedReply, SwipeToReply, npubFor, shortNpub} from './primitives';
 import {shortenNpub} from '../../util/npub';
@@ -929,6 +930,8 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
   // Return-to-latest: a channelFeed puts newest at the TOP (offset 0); a chat puts it at the
   // BOTTOM (scrollToEnd). The button anchors + points accordingly.
   const jump = useReturnToLatest(channelFeed ? 'top' : 'bottom');
+  // "N new" on the FAB while the reader is away in history — the per-space sibling of the feed pill.
+  const newWhileAway = useNewWhileAway(messages, m => m.created_at, jump.showJump);
   const scrollToLatest = (): void => {
     if (channelFeed) listRef.current?.scrollToOffset({offset: 0, animated: true});
     else listRef.current?.scrollToEnd({animated: true});
@@ -1689,7 +1692,7 @@ export function GroupView(props: GroupViewProps): React.JSX.Element {
         ListEmptyComponent={historyPending ? null : <Text style={s.empty} maxFontSizeMultiplier={DENSE_MAX_FONT_SCALE}>No messages yet.</Text>}
         renderItem={renderRow}
       />
-        <JumpButton visible={jump.showJump} direction={channelFeed ? 'up' : 'down'} onPress={scrollToLatest} />
+        <JumpButton visible={jump.showJump} direction={channelFeed ? 'up' : 'down'} onPress={scrollToLatest} count={newWhileAway} />
       </View>
 
       {/* Composer — only members may post (relay enforces this too). In a broadcast channel,

@@ -21,6 +21,7 @@ import {GradientAvatar} from '../../ui/GradientAvatar';
 import {JumpButton} from '../../ui/JumpButton';
 import {BackButton} from '../../ui/BackButton';
 import {useReturnToLatest} from '../../ui/useReturnToLatest';
+import {useNewWhileAway} from '../../ui/useNewWhileAway';
 import {SearchTimeButton} from '../../ui/SearchTimeButton';
 import {TimeFrameSheet} from '../../ui/TimeFrameSheet';
 import {ALL_TIME, filterByTime, selectionToRange, type TimeSelection} from '../../ui/timeframe';
@@ -165,6 +166,8 @@ export function ConversationView({
   // is exactly the 'top' anchor's distance math — so useReturnToLatest('top') drives the FAB here.
   const listRef = useRef<FlatList<DirectMessage>>(null);
   const jump = useReturnToLatest('top');
+  // "N new" on the FAB while the reader is up in history — the per-space sibling of the feed pill.
+  const newWhileAway = useNewWhileAway(conversation.messages, m => m.createdAt, jump.showJump);
   const scrollToLatest = useCallback(() => {
     listRef.current?.scrollToOffset({offset: 0, animated: true});
   }, []);
@@ -404,7 +407,7 @@ export function ConversationView({
           )}
         />
       )}
-        <JumpButton visible={jump.showJump} direction="down" onPress={scrollToLatest} />
+        <JumpButton visible={jump.showJump} direction="down" onPress={scrollToLatest} count={newWhileAway} />
       </View>
 
       {/* Composer (hidden when blocked). Its draft state lives INSIDE <Composer/> so a keystroke

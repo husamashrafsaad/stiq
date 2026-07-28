@@ -27,6 +27,7 @@ import type {Channel} from '../channels';
 import type {SendStatus} from '../../nostr/outbox';
 import type {CommentNode} from '../../feed/thread';
 import {JumpButton} from '../../ui/JumpButton';
+import {useNewWhileAway} from '../../ui/useNewWhileAway';
 import {VoiceComposer} from '../../feed/components/VoiceComposer';
 import {encodeInlineVoice} from '../../feed/voice';
 import {PictureComposer} from '../../feed/components/PictureComposer';
@@ -217,6 +218,8 @@ export function ChannelView({
   const [editingId, setEditingId] = useState<string | null>(null);
   const listRef = useRef<FlatList<Event>>(null);
   const [showJump, setShowJump] = useState(false);
+  // "N new" on the FAB while the reader is away in history — the per-space sibling of the feed pill.
+  const newWhileAway = useNewWhileAway(messages, m => m.created_at, showJump);
 
   // In-progress broadcast autosave (No.7): an unsent draft persists per channel and is restored on
   // reopen. The slot holds only the NEW broadcast — never an edit-in-progress (gated on !editingId).
@@ -689,7 +692,7 @@ export function ChannelView({
             onEndReachedThreshold={0.3}
             renderItem={renderCard}
           />
-          <JumpButton visible={showJump} direction="up" onPress={scrollToLatest} />
+          <JumpButton visible={showJump} direction="up" onPress={scrollToLatest} count={newWhileAway} />
         </View>
       )}
 
