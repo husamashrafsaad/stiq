@@ -33,19 +33,19 @@ any token-family rejection recorded while `_lastDrawFailure` is a recent TIMEOUT
 ok-but-EMPTY refill finally distinguishes "allowance spent" from "connection" in
 `exhaustionReason`. Tests: rejectionMessages 33/33, AppRuntime.exhaustionReason 9/9.
 
-STILL OPEN from the same family (deliberately not done now):
+STILL OPEN from the same family:
   b. Refuse to publish a space-gated kind token-less when `space_tokens_required` is known-true
-     and the refill is in flight (queue via the durable-pending machinery instead).
-  c. CONFIRMED (audited 2026-07-28): the constant fallback caps set `spaceTokensRequired: false`
-     (`nostr/capabilities.ts`), and the reconnect flush resets to the fallback until the caps doc
-     renegotiates. So whenever the relay WS is up but the NIP-11 fetch is failing/slow (its own
-     circuit — the outage's exact split-brain), a token-enforcing community receives token-less
-     space writes BY DESIGN and rejects them as "out of tokens". Fix design (not implemented —
-     touches persistence + the reconnect flush contract): make enforcement flags STICKY per
-     community — once a community has advertised `space_tokens_required: true`, keep attaching
-     tokens until an explicit fresh caps doc says false; never downgrade on absence/fetch-failure.
-     The inverse hazard (attaching against a non-enforcing relay kills writes) stays covered
-     because the sticky bit only ever sets from an explicit advertisement.
+     and the refill is in flight (queue via the durable-pending machinery instead). Much smaller
+     now that (c) is closed — the known-true signal is finally reliable.
+  c. **CLOSED (vc15, 2026-07-28)** — sticky per-community enforcement flags, exactly the design
+     above: `explicitEnforcedFlags` (capabilities.ts) recovers which fields a NIP-11 doc REALLY
+     advertised; AppRuntime keeps the union of explicit advertisements per community
+     (`_stickyEnforced`, persisted via app/stickyEnforcement.ts under `stiq.caps.enforced.sticky.
+     <cid>`) and overlays it on `_relayCaps` after every parse, workspace load, and switch. An
+     explicit fresh advertisement still flips flags in EITHER direction (T-G3b preserved —
+     reconnectCapsFlush suite still green); absence/fetch-failure never downgrades; the record
+     survives restarts so the cold-start pre-fetch window attaches tokens too. Tests:
+     capabilitiesSticky (5) + AppRuntime.capsSticky (3).
 
 ### 2.2 Backfill depth is bounded at COLD_FEED_LIMIT (50)
 vc14's on-open backfill heals holes ≤50 messages deep per space. A hole deeper than 50 below a
@@ -61,13 +61,32 @@ answer, or on an explicit organizer refusal. Correct as-is.
 
 ## 3. OPEN — needs organizer/protocol work (not client-solo)
 
-### 3.1 kind-30079 private-space key redelivery
-A private space whose key delivery never reached this device renders a legitimate-looking
-"No messages yet." (`decryptSpaceMessages` drops undecryptables; `hydrateSpaceKeys` never
-re-requests). Needs a client → organizer "re-deliver keys for space X" request path (the organizer
-holds the keys; the client can only ask). Sketch: reuse the mailbox request pattern draws use
-(throwaway reply key, organizer answers with a fresh 30079 to the member's real pubkey mixed into
-the normal delivery flow). Organizer-side deploy required — coordinate with the fleet.
+### 3.1 kind-30079 private-space key redelivery — **CLOSED (vc15, 2026-07-28), client-only**
+The original sketch here was WRONG about who holds the keys: space keys are minted and delivered
+by the OWNER/ADMIN DEVICES (createGroup/rotateSpaceKey → per-member 30079 wraps), never by the
+organizer — so no organizer deploy was ever needed. Shipped, zero relay changes (verified against
+relay source: 30078/30079 in DefaultAllowedKinds; GroupGuard passes non-group kinds; only `stiq:`
+d-tags are organizer-reserved; 30078 outside both token gates):
+  • REQUESTER: opening a private space with no usable key (or holding an older epoch than cached
+    messages' `ke` proves is in use) publishes ONE addressable kind-30078
+    `d="space-key-request:<spaceId>"`, h-tagged (AppRuntime.maybeRequestSpaceKeyRedelivery, fired
+    from sweepInvitedAfterKeys after hydration; once per space per session).
+  • RESPONDER: any keyed admin ingesting the request re-runs deliverCurrentSpaceKeyTo for that
+    member — deliberately BYPASSING the `_deliveredKeyTo` watermark (the watermark says "sent",
+    the request proves "never arrived"; the request wins). Roster-gated (39002) so an outsider can
+    never extract a key; CURRENT epoch only, so a rejoiner never recovers rotation-locked history;
+    created_at-deduped per (space, requester).
+  • RECOVERY FILTERS: the group's on-open scoped sub now also carries
+    `{kinds:[30079], '#h':[id], limit:100}` (the standing space-keys sub's GLOBAL since can pin
+    above a missed delivery — same since-poisoning shape as the vc14 message bug, healed the same
+    way) and the exact-`d` request filter so admins actually receive the asks
+    (buildSpaceKeyRecoveryFilters; never `#p` — no member deanonymization on this connection).
+  Liveness contract: an admin must OPEN the space to answer — identical to the existing
+  39002-driven key backfill, so no new availability assumption. Tests: membership.keyRequest (3),
+  subscriptionPlan.keyRecovery (2), AppRuntime.keyRedelivery (8).
+  Residual (minor, documented): a member missing only OLD epochs keeps that history hidden — by
+  design (current-epoch-only matches every other delivery path's security posture); NIP-53
+  channels are plaintext today so nothing to heal there.
 
 ## 4. WATCH — deliberate, monitored, no action
 

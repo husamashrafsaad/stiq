@@ -63,7 +63,7 @@ import {
   shouldRotateCircuit,
   isTransportCondemned,
 } from './src/nostr/reconnectBackoff';
-import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, FIREHOSE_FEED_KINDS, groupChatSince, channelChatSince, buildOpenChatFilters} from './src/nostr/subscriptionPlan';
+import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, FIREHOSE_FEED_KINDS, groupChatSince, channelChatSince, buildOpenChatFilters, buildSpaceKeyRecoveryFilters} from './src/nostr/subscriptionPlan';
 import {loadWatermark, saveWatermark, setWatermarkRuntime, getWatermarkRuntime} from './src/nostr/syncWatermark';
 import {recordSyncStat} from './src/nostr/syncStats';
 import {buildFeedSnapshot, saveFeedSnapshot, loadFeedSnapshot} from './src/nostr/feedSnapshot';
@@ -1811,6 +1811,12 @@ function App(): React.JSX.Element {
             // NO delivery path at all — the feed sub omits 30078 and org-config is organizer-scoped
             // — so another admin's rules/reactions/pin never actually arrived until now.
             {kinds: [30078], '#d': [`space-invites:${groupId}`, `space-settings:${groupId}`]},
+            // Space-key recovery (2026-07-28): re-fetch this space's 30079 key deliveries on open
+            // (the standing space-keys sub's global `since` can pin itself above a delivery this
+            // member never received — the message backfill's since-poisoning shape, healed the same
+            // way), and pull any stranded member's key-redelivery request docs so a keyed admin
+            // opening the space can answer them. See buildSpaceKeyRecoveryFilters.
+            ...buildSpaceKeyRecoveryFilters(groupId),
           ]);
         },
         unsubscribeGroup: groupId => relay?.closeSub(`group:${groupId}`),

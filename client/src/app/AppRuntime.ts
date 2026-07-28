@@ -103,8 +103,11 @@ import {
   CAPS_REJECT_CODES_MACHINE_MIN,
   defaultRelayCapabilities,
   parseRelayCapabilities,
+  explicitEnforcedFlags,
   type RelayCapabilities,
+  type EnforcedFlags,
 } from '../nostr/capabilities';
+import {loadStickyEnforcement, saveStickyEnforcement} from './stickyEnforcement';
 import {
   TIMING_JITTER,
   TRUST_RELAY_REJECT_CODES,
@@ -327,6 +330,9 @@ import {
   saveDeliveredSpaceKeys,
   KIND_SPACE_INVITES,
   SPACE_INVITES_D_PREFIX,
+  SPACE_KEY_REQUEST_D_PREFIX,
+  buildSpaceKeyRequest,
+  parseSpaceKeyRequest,
   type InvitePayload,
   type JoinNotePayload,
   type SpaceInvite,
@@ -1761,6 +1767,17 @@ export class AppRuntime {
    * delivery for the same epoch since `has(cacheKey)` short-circuits before unwrap.
    */
   private readonly _spaceKeyDeliveryMeta = new Map<string, {fromOwner: boolean; createdAt: number}>();
+  /** Spaces this session already published a key-redelivery request for — one 30078 per space per
+   *  app run, ever ({@link maybeRequestSpaceKeyRedelivery}). Session-only ON PURPOSE: while the
+   *  member stays keyless, each app run re-publishes ONE fresh request (addressable — it replaces
+   *  the previous doc server-side), which is exactly the retry cadence the responder's
+   *  created_at watermark expects; once a key lands the trigger condition itself goes false. */
+  private readonly _keyRedeliveryRequested = new Set<string>();
+  /** Responder-side dedupe for incoming key-redelivery requests, `<spaceId>:<requester>` → the
+   *  latest request created_at already answered ({@link maybeRedeliverSpaceKey}). Session-only:
+   *  re-answering the same addressable request after a restart just re-publishes the idempotent
+   *  addressable 30079 — wasted bytes at worst, never a correctness or confidentiality issue. */
+  private readonly _keyRequestAnswered = new Map<string, number>();
   /** Media uploaded this session, keyed by URL, so post() can re-attach its NIP-94 imeta. */
   private readonly uploadedMedia = new Map<string, ImageMeta>();
   /**
@@ -2206,6 +2223,36 @@ export class AppRuntime {
    * relay (re)connect from onRelayConnected; a failed fetch keeps the last-known/fallback value.
    */
   private _relayCaps: RelayCapabilities = defaultRelayCapabilities();
+
+  /**
+   * STICKY enforcement flags for the ACTIVE community — the union of every enforcement field the
+   * relay has EXPLICITLY advertised, this session or any earlier one (persisted per cid, reloaded
+   * by loadWorkspaceState). Overlaid on top of whatever `_relayCaps` currently holds by
+   * {@link applyStickyEnforcement}, so the windows where `_relayCaps` is only the constant
+   * fallback — a cold start before the first NIP-11 fetch lands, a community switch's reset, or a
+   * connect whose capability fetch failed — can no longer downgrade a known-enforcing community to
+   * "tokens not required" and manufacture token-less space writes (the 2026-07-28 "out of tokens"
+   * field bug's confirmed enabler). Only an explicit fresh advertisement (explicitEnforcedFlags)
+   * ever CHANGES a field here, in either direction; absence never does. Reset alongside
+   * `_relayCaps` on a community switch — each community's own persisted flags reload after the
+   * swap, so nothing bleeds across communities.
+   */
+  private _stickyEnforced: Partial<EnforcedFlags> = {};
+
+  /**
+   * Re-assert the sticky enforcement flags over the current `_relayCaps` (and re-derive the
+   * weight-pricing rate from the merged view). Called wherever `_relayCaps` is (re)assigned from a
+   * source that may know LESS than the community's persisted record: the per-workspace sticky
+   * reload, and every caps re-negotiation. Safe to call with an empty sticky set — a pure no-op
+   * overlay, byte-identical behaviour.
+   */
+  private applyStickyEnforcement(): void {
+    this._relayCaps = {
+      ...this._relayCaps,
+      enforcedFlags: {...this._relayCaps.enforcedFlags, ...this._stickyEnforced},
+    };
+    setBytesPerToken(this._relayCaps.enforcedFlags.bytesPerToken);
+  }
 
   /** User-facing message when the active community's keys don't match the relay's advertised
    *  fingerprints (C5). Kept as one constant so the pre-check (feedSigner) and any future surface
@@ -2772,6 +2819,15 @@ export class AppRuntime {
       // Which (space, member) pairs this admin device has already keyed (30079) — the dedupe
       // behind the member-arrival key backfill, persisted so cold starts don't re-deliver.
       loadDeliveredSpaceKeys(slotId).then(m => { this._deliveredKeyTo = new Map(Object.entries(m)); }),
+      // Sticky enforcement flags for THIS community (per cid): what its relay has ever explicitly
+      // advertised as enforced. Merged UNDER any explicit flags a fetch already negotiated this
+      // session (current values win — an explicit fresh doc is always newer than the disk record),
+      // then overlaid onto _relayCaps so the pre-first-fetch window already attaches space tokens
+      // for a community known to require them (the 2026-07-28 caps-fallback split-brain fix).
+      loadStickyEnforcement(cid ?? undefined).then(s => {
+        this._stickyEnforced = {...s, ...this._stickyEnforced};
+        this.applyStickyEnforcement();
+      }),
       // Draft-access requests I've silently denied (Phase 5§D) — same per-slot siloing; see
       // denyDraftAccess/getDraftAccessQueue.
       loadDeniedDraftAccess(slotId).then(m => { this._draftAccessDenied = m; }),
@@ -4771,11 +4827,22 @@ export class AppRuntime {
     //    by the host; on ANY failure the previous/fallback caps stand so connect is never blocked.
     if (this.deps.fetchRelayInfo) {
       try {
-        this._relayCaps = parseRelayCapabilities(await this.deps.fetchRelayInfo());
+        const relayInfoDoc = await this.deps.fetchRelayInfo();
+        // Sticky enforcement (2026-07-28 fix): fold the doc's EXPLICIT enforcement fields into the
+        // per-community sticky record BEFORE adopting the parsed caps. parseRelayCapabilities maps
+        // "absent" to the constant fallback (false/0) — indistinguishable from an explicit
+        // downgrade — so the sticky overlay below is what keeps a known token-enforcing community
+        // enforcing across a doc that omits the block, while an explicit `false` still lands (it
+        // updates the sticky record itself, so the overlay carries the downgrade too).
+        this._stickyEnforced = {...this._stickyEnforced, ...explicitEnforcedFlags(relayInfoDoc)};
+        void saveStickyEnforcement(this._stickyEnforced, this.activeCid ?? undefined);
+        this._relayCaps = parseRelayCapabilities(relayInfoDoc);
         // Weight-pricing (client half): activate token weight-pricing at the relay's advertised rate.
         // bytes_per_token = 0 (caps fallback / relay didn't advertise) → pricing off → every post costs
         // exactly one token, unchanged. Must MATCH the relay's identical chargeableSize computation.
-        setBytesPerToken(this._relayCaps.enforcedFlags.bytesPerToken);
+        // applyStickyEnforcement re-derives it from the MERGED flags (explicit ⊇ sticky for every
+        // field this doc advertised, so a fresh advertisement is never overridden).
+        this.applyStickyEnforcement();
         // C5 — re-verify domain separation now that caps are known (the first resolution ran before
         // this fetch, so this is where a mis-provisioned invite is actually caught on cold start).
         this.verifyCommunityProvisioning();
@@ -8437,6 +8504,88 @@ export class AppRuntime {
     }
   }
 
+  /**
+   * The highest space-key epoch demonstrably IN USE in `spaceId` — the max `ke` tag across its
+   * cached messages (−1 when none carry one). Cheap store scan, run only on opening a
+   * private/encrypted space; the vc14 on-open backfill is what keeps this evidence fresh.
+   */
+  private maxSeenSpaceEpoch(spaceId: string): number {
+    let max = -1;
+    for (const ev of this.deps.store.query({kinds: [9, 11, 12, Kind.LiveChat]})) {
+      const sid = ev.tags.find(t => (t[0] === 'h' || t[0] === 'a') && t[1])?.[1];
+      if (sid !== spaceId) continue;
+      const epoch = messageEpoch(ev);
+      if (epoch !== null && epoch > max) max = epoch;
+    }
+    return max;
+  }
+
+  /**
+   * REQUESTER half of the key-redelivery loop (the "private space looks empty forever" fix,
+   * OPEN_ITEMS §3.1). A member can end up in a private space holding no usable key with NOTHING
+   * left to heal them: the admin's kind-30079 delivery never reached this device (relay pruned or
+   * paged it out, publish lost in an outage) while the admin's persisted `_deliveredKeyTo`
+   * watermark says "already keyed at this epoch" — so the 39002-driven backfill will never send
+   * again, decryptSpaceMessages hides everything, and the space renders a legitimate-looking
+   * "No messages yet." indefinitely.
+   *
+   * The break-out is explicit: publish ONE addressable kind-30078 request doc
+   * (`d="space-key-request:<spaceId>"`, h-tagged so it rides the group's own scoped sub) that any
+   * keyed admin's {@link maybeRedeliverSpaceKey} answers by re-running the current-epoch delivery,
+   * watermark notwithstanding. Fires from the same on-open moment as hydrateSpaceKeys — the open
+   * is what proves the member actually wants in — and only when the evidence says we're behind:
+   * we hold NO key at all, or cached messages carry a `ke` above our highest epoch (a rotation we
+   * missed). Once per space per session; the addressable doc replaces itself server-side.
+   */
+  private async maybeRequestSpaceKeyRedelivery(spaceId: string): Promise<void> {
+    if (!this.identity || !this.enrolled || !this.myPubkey) return;
+    if (this._keyRedeliveryRequested.has(spaceId)) return;
+    const held = this._spaceEpoch.get(spaceId) ?? -1;
+    if (held >= 0 && held >= this.maxSeenSpaceEpoch(spaceId)) return; // current — nothing to heal
+    // Non-members don't ask: a keyed admin ignores an outsider's request anyway (the responder's
+    // membership gate), so skip the publish when the relay-signed roster is known and excludes us.
+    // An absent roster (39002 not yet synced) errs toward asking — worst case an unanswered doc.
+    const members = groupMembersOf(this.deps.store, spaceId);
+    if (members.length > 0 && !members.includes(this.myPubkey)) return;
+    this._keyRedeliveryRequested.add(spaceId);
+    const event = await this.identity.sign(buildSpaceKeyRequest(spaceId));
+    await this.publishOptimistic(event);
+  }
+
+  /**
+   * RESPONDER half of the key-redelivery loop: an incoming `space-key-request:` doc (see
+   * {@link maybeRequestSpaceKeyRedelivery}) from a CURRENT member of a private/encrypted space
+   * this device holds the key for → re-run the per-member current-epoch delivery.
+   *
+   * Guards, in order of what they protect:
+   *  • admin-of-space + member-of-space (relay-signed 39001/39002) — a key must never leave for an
+   *    outsider: a kicked/never-joined requester fails the roster check, exactly like every other
+   *    delivery path (this is the same relay-confirmed truth maybeDeliverKeyToNewMembers acts on);
+   *  • CURRENT epoch only — a rejoiner who lost old epochs must not recover the history a rotation
+   *    deliberately locked away from them;
+   *  • created_at watermark per (space, requester) — the same addressable request replayed by a
+   *    reconnect is answered once; a genuinely NEW request (fresh created_at from the member's next
+   *    session) is answered again.
+   *
+   * The point of this path is that it deliberately BYPASSES the `_deliveredKeyTo` watermark:
+   * that watermark records "this device already sent it", the request is the member proving the
+   * key never ARRIVED, and the request wins. deliverCurrentSpaceKeyTo publishes unconditionally
+   * and re-marks the watermark on success, so the 39002 sweep's dedupe stays consistent after.
+   */
+  private maybeRedeliverSpaceKey(event: Event): void {
+    const req = parseSpaceKeyRequest(event);
+    if (!req || !this.myPubkey || req.requester === this.myPubkey) return;
+    const {spaceId, requester} = req;
+    if (!isGroupAdminOf(this.deps.store, spaceId, this.myPubkey)) return;
+    if (!(this.isPrivateSpace(spaceId) || isEncryptedSpace(spaceId))) return;
+    if (!this.outgoingSpaceKey(spaceId)) return; // we hold nothing to hand out
+    if (!groupMembersOf(this.deps.store, spaceId).includes(requester)) return;
+    const answeredKey = `${spaceId}:${requester}`;
+    if ((this._keyRequestAnswered.get(answeredKey) ?? 0) >= req.at) return;
+    this._keyRequestAnswered.set(answeredKey, req.at);
+    void this.deliverCurrentSpaceKeyTo(spaceId, requester);
+  }
+
   /** Admin action: edit a group's metadata/access. */
   async editGroup(groupId: string, meta: GroupMeta): Promise<void> {
     if (!this.identity) return;
@@ -9689,7 +9838,13 @@ export class AppRuntime {
     // Relay-independent, same condition hydrateSpaceKeys itself is gated on: a public space's
     // invited doc is plaintext (no key needed), so the sweep can run immediately, synchronously.
     if (this.isPrivateSpace(groupId) || isEncryptedSpace(groupId)) {
-      void this.hydrateSpaceKeys(groupId).then(() => this.autoApproveInvited(groupId));
+      void this.hydrateSpaceKeys(groupId).then(() => {
+        this.autoApproveInvited(groupId);
+        // AFTER hydration (so the keystore has had its say): if this member still holds no usable
+        // key, ask the space's admins to re-deliver — the "private space looks empty forever"
+        // self-heal. See maybeRequestSpaceKeyRedelivery.
+        void this.maybeRequestSpaceKeyRedelivery(groupId);
+      });
     } else {
       this.autoApproveInvited(groupId);
     }
@@ -10312,7 +10467,11 @@ export class AppRuntime {
       // not be applied to the incoming community (e.g. a stale purpose-key fingerprint would spuriously
       // flag the new community as mis-provisioned, or an old weight-pricing rate would misprice its
       // posts). Back to the constant fallback until the new relay's onRelayConnected re-negotiates.
+      // The sticky enforcement record is per-community too: drop it with the caps (the incoming
+      // community's own persisted flags reload in loadWorkspaceState below, closing the gap long
+      // before its relay connects).
       this._relayCaps = defaultRelayCapabilities();
+      this._stickyEnforced = {};
       setBytesPerToken(this._relayCaps.enforcedFlags.bytesPerToken);
       await this.flushSentMessages();
       await this.flushFailedWraps();
@@ -11427,6 +11586,15 @@ export class AppRuntime {
         if (gid && this.myPubkey && isGroupAdminOf(this.deps.store, gid, this.myPubkey)) {
           this.autoApproveInvited(gid);
         }
+        return;
+      }
+      // Key-redelivery request (d="space-key-request:<spaceId>"): a stranded member of a private
+      // space asking its admins to re-send the current epoch key — the delivery they were owed
+      // never arrived, and the _deliveredKeyTo watermark means no other path will ever re-send it.
+      // Arrives on the group's own scoped sub (buildSpaceKeyRecoveryFilters). Fully guarded inside
+      // (admin + roster + created_at dedupe); see maybeRedeliverSpaceKey.
+      if (identityD?.startsWith(SPACE_KEY_REQUEST_D_PREFIX)) {
+        this.maybeRedeliverSpaceKey(event);
         return;
       }
     }

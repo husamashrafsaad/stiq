@@ -130,8 +130,16 @@ android {
         // prune) cache newest-only strays, so the since-only resub pinned itself above a hole it
         // could never refetch — after the CBT outage that read as "posts inside channels are not
         // loading for some channels while loading for others."
-        versionCode 14
-        versionName "2.1-backfill"
+        // vc15 (2.2-keyheal): SAME .so as vc13/vc14 (JS-only again). Closes two OPEN_ITEMS:
+        // (1) sticky per-community enforcement flags — a failed or block-less NIP-11 fetch can no
+        //     longer downgrade a token-enforcing community to "tokens not required" and send
+        //     token-less space writes (the confirmed "out of tokens while quota was fine" enabler);
+        // (2) space-key redelivery — a member stranded keyless in a private space publishes a
+        //     kind-30078 `space-key-request:` doc and any keyed admin opening the space re-delivers
+        //     the current-epoch 30079 (bypassing the delivered-watermark); opening a group also
+        //     re-fetches its 30079s `#h`-scoped, healing since-poisoned key subs.
+        versionCode 15
+        versionName "2.2-keyheal"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *

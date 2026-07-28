@@ -53,6 +53,7 @@ import {
   KIND_VOICE_MESSAGE,
   KIND_VOICE_COMMENT,
   KIND_MEDIA_BLOB,
+  SPACE_KEY_REQUEST_D_PREFIX,
 } from '../contracts';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
 import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
@@ -410,6 +411,41 @@ export function buildOpenChatFilters(
   const tail: ReqFilter = {kinds, since};
   tail[tagKey] = [id];
   return [tail, backfill];
+}
+
+/**
+ * Ceiling on the space-scoped kind-30079 backfill below. Deliveries are addressable per
+ * (author, `<spaceId>:<epoch>:<member>`), so what the relay holds for one space is bounded by
+ * members × epochs × keying admins — 100 comfortably covers the current epoch of any
+ * realistically-sized private space while keeping a worst-case REQ small over Tor.
+ */
+const SPACE_KEY_FETCH_LIMIT = 100;
+
+/**
+ * The two space-key RECOVERY filters that ride a group's on-open scoped subscription, healing the
+ * two ways a private space goes permanently dark (2026-07-28, OPEN_ITEMS §3.1):
+ *
+ *  1. `{kinds:[30079], '#h': [spaceId]}` — re-fetch the space's key deliveries ON OPEN. The
+ *     standing `space-keys` sub is since-bounded by the newest cached 30079 ACROSS ALL SPACES
+ *     (highWaterSince has no per-space memory), so one newer delivery anywhere pins `since` above
+ *     an older delivery this member never received — the exact since-poisoning shape
+ *     {@link buildOpenChatFilters} fixed for messages, healed the same way: ask again, scoped and
+ *     bounded, and let ingest's id-dedupe make the overlap bandwidth-only. Space-scoped via `#h`
+ *     (never `#p:[me]` — an unmixed `#p` REQ would deanonymize the member; deliveries addressed
+ *     to others are NIP-44-sealed to THEIR keys and simply fail to unwrap here, like DM decoys).
+ *
+ *  2. `{kinds:[30078], '#d': ["space-key-request:<spaceId>"]}` — the redelivery REQUESTS from
+ *     stranded members (see channels/membership buildSpaceKeyRequest). Exact-`d` match: every
+ *     requester uses the same `d` value for a given space (addressable per author), so this needs
+ *     no limit — the relay holds at most one live doc per member. Reaching a keyed ADMIN when they
+ *     open the space is the entire delivery path for requests, mirroring the liveness of the
+ *     39002-driven key backfill.
+ */
+export function buildSpaceKeyRecoveryFilters(spaceId: string): ReqFilter[] {
+  return [
+    {kinds: [Kind.SpaceKeyDelivery], '#h': [spaceId], limit: SPACE_KEY_FETCH_LIMIT},
+    {kinds: [Kind.AppData], '#d': [`${SPACE_KEY_REQUEST_D_PREFIX}${spaceId}`]},
+  ];
 }
 
 /**
