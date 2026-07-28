@@ -2355,11 +2355,20 @@ export class AppRuntime {
       // class). Never rejects — the tail's `finally` always runs scheduleDeferredHeavy (when not
       // superseded) so a failure here can't strand the app on the idle snapshot.
       const phase2Gen = this._initPhase2Gen;
+      // App.tsx's cold cascade starts from init().finally() and reads getTorConnectionPrefs()
+      // SYNCHRONOUSLY the instant this promise resolves — it does not wait for phase 2 below. So
+      // torSettings.load() (the call that populates that accessor) is hoisted out of the Promise.all
+      // and awaited HERE, before the un-enrolled return, guaranteeing a preset picked mid-onboarding
+      // is live before the first cold cascade ever reads it. It's one cheap single-key read (see
+      // TorSettingsStore.load) — worth promoting on its own; the rest of phase 2 stays backgrounded.
+      // The same promise is reused in the Promise.all below so it is never loaded twice.
+      const torSettingsReady = this.torSettings.load();
+      await torSettingsReady;
       this._initPhase2Ready = (async (): Promise<void> => {
         try {
           await Promise.all([
             this.mediaSettings.load(),
-            this.torSettings.load(),
+            torSettingsReady,
             this.browserSettings.load(),
             ensurePrefsLoaded(),
           ]);

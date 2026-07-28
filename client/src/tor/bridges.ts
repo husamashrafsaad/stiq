@@ -135,6 +135,14 @@ export const DEFAULT_OBFS4_BRIDGES: readonly string[] = [
  * set: STUN redundancy just needs several reachable servers, not this exact set, so two
  * extra real (if possibly since-retired) entries cost a wasted lookup at worst, whereas
  * guessing wrong at a cut risks losing one that still works.
+ *
+ * NO `ampcache=` HERE, AND THAT MATCHES UPSTREAM — do not "add it" as a fallback. Verified
+ * 2026-07-28 against two independent mailing-list mirrors of the Bug 41609 commit (the current
+ * state of tor-browser-build's pt_config.json, the exact file Tor Browser itself consumes): the
+ * builtin Snowflake line carries only url=/fronts=/ice=/utls-imitate=, never ampcache=. AMP-cache
+ * IS still a real, separate Snowflake rendezvous METHOD (Orbot exposes it as its own menu entry),
+ * but it has never been a field on the builtin domain-fronting bridge line — bolting one on here
+ * would be exactly the invented-field failure this file's sourcing discipline exists to prevent.
  */
 const SNOWFLAKE_BROKER =
   'url=https://1098762253.rsc.cdn77.org/ ' +

@@ -129,10 +129,11 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
     fun startTor(config: ReadableMap, promise: Promise) {
         startPromise = promise
         emitStarting()
-        // Kotlin owns filesystem paths. `dataDir` is the app-private Arti state root (mirroring
-        // StiqTorModule resolving getDir("TorService", …)); `nativeLibDir` is where a pluggable
-        // transport binary can actually be executed from, and is the reason the JS TorStartConfig
-        // does not carry either of them.
+        // Kotlin owns filesystem paths. This computed value is the app-private Arti state root
+        // (mirroring StiqTorModule resolving getDir("TorService", …)) and is the DEFAULT — but
+        // buildConfigJson honors a caller-supplied config.dataDir over it (see the note there).
+        // `nativeLibDir` is where a pluggable transport binary can actually be executed from, and is
+        // Kotlin-only — the JS TorStartConfig never carries it.
         val dataDir = reactContext.getDir("ArtiState", ReactApplicationContext.MODE_PRIVATE).absolutePath
         val nativeLibDir = reactContext.applicationInfo.nativeLibraryDir
         val json = buildConfigJson(config, dataDir, nativeLibDir)
@@ -313,11 +314,17 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
      * decodes, and the Kotlin module does NOT write any C-tor `<host>.auth_private` file (that format
      * is dead for Arti).
      */
-    private fun buildConfigJson(config: ReadableMap, dataDir: String, nativeLibDir: String): String {
+    private fun buildConfigJson(config: ReadableMap, fallbackDataDir: String, nativeLibDir: String): String {
         val root = JSONObject()
         root.put("transport", config.getString("transport") ?: "direct")
         root.put("bridgeLines", readStringArray(config.getArray("bridgeLines")))
         root.put("socksPort", if (config.hasKey("socksPort")) config.getInt("socksPort") else 0)
+        // Honor a caller-supplied dataDir when present, mirroring relayOnion below — this hand-copy
+        // used to ignore config's own "dataDir" key and write the computed ArtiState path
+        // unconditionally, so a TS-supplied TorStartConfig.dataDir could never reach Rust. Unlike
+        // relayOnion this key can never be omitted: ffi.rs::build_config hard-requires dataDir, so
+        // fall back to the computed path rather than dropping the key when the caller has none.
+        val dataDir = config.getString("dataDir")?.takeIf { it.isNotBlank() } ?: fallbackDataDir
         root.put("dataDir", dataDir)
         root.put("nativeLibDir", nativeLibDir)
         // The reachability probe's target host. `onionAuth` is absent for PUBLIC communities, so

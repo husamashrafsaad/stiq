@@ -107,8 +107,14 @@ android {
         // `relayOnion` in between, so the fix was inert. Also carries FLAG_SECURE app-wide and the
         // invite-link key-injection fix. Bumping both fields is what makes "which build are you on?"
         // answerable from Settings → Apps → STIQ.
-        versionCode 10
-        versionName "1.7-arti044"
+        // vc11 (1.8-audit): adds Snowflake as the last rung of the DEFAULT "Automatic" ladder (it was
+        // only reachable via Censored/Max-reachability before, so the default cascade could exhaust
+        // without ever trying the transport built for a fully-bridge-blocked network); honors a
+        // caller-supplied dataDir across the JNI boundary (a surviving relayOnion-class drop); and
+        // fixes a mid-onboarding preset race where a preset picked before enrollment could be ignored
+        // on the next cold start. Probe-retry + rustls-provider .so from vc10 is reused unchanged.
+        versionCode 11
+        versionName "1.8-audit"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *
