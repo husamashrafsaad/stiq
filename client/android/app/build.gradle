@@ -117,8 +117,15 @@ android {
         // solve() is the one internally-unbounded step; a device that can't solve a puzzle used to
         // look frozen instead of failing retryable). Plus the per-space "N new" count on the
         // return-to-latest button in channels/groups/DMs — the last snappiness-goal polish item.
-        versionCode 12
-        versionName "1.9-nnew"
+        // vc13 (2.0-fastpath): NEW .so — the reachability probe no longer BLOCKS `connected` (it
+        // was 6-16s on every launch); it runs post-connect and answers `verified`/`transport-dead`,
+        // with the ladder condemning dead rungs per-session instead of re-walking them. New
+        // `installReach` installs onion-auth credentials into the LIVE client, which legalizes
+        // starting Tor before runtime.init finishes (the measured 5.4s JS serialization). Bridge
+        // fetch races moat-direct/moat-fronted/GitHub (0s/2s/4s staggers) instead of a serial
+        // 40-50s worst case.
+        versionCode 13
+        versionName "2.0-fastpath"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *

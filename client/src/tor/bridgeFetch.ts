@@ -2,7 +2,8 @@
  * Bridge fetcher — queries the Tor Project moat/circumvention API for fresh bridge lines
  * (WebTunnel or obfs4) when the bundled bridges are absent or fail to connect.
  *
- * Tries three sources in order:
+ * Races three sources concurrently, staggered by mild preference, first-non-empty-wins (see
+ * `fetchFreshBridges` below for why these run concurrently rather than one-after-another):
  *   1. Direct HTTPS to bridges.torproject.org (works on uncensored networks)
  *   2. Domain-fronted via the CDN77 edge (same CDN front used by Snowflake) — the TCP
  *      connection goes to cdn77.com but the Host header routes the request to the Tor
@@ -152,12 +153,30 @@ function moatBridgeStrings(
     .flatMap(entry => entry?.bridges?.bridge_strings ?? []);
 }
 
+/**
+ * Forward an external abort signal into an attempt's own per-timeout AbortController, so a
+ * source that loses fetchFreshBridges' concurrent race (see below) can be cancelled from outside
+ * instead of running to its own timeout in the background. Returns a detach function so the
+ * listener doesn't outlive the attempt when it settles on its own first.
+ */
+function linkAbort(external: AbortSignal | undefined, controller: AbortController): () => void {
+  if (!external) return () => {};
+  if (external.aborted) {
+    controller.abort();
+    return () => {};
+  }
+  const onAbort = () => controller.abort();
+  external.addEventListener('abort', onAbort);
+  return () => external.removeEventListener('abort', onAbort);
+}
+
 async function moatPost(
   url: string,
   body: string,
   timeoutMs: number,
   transport: TransportType,
   hostOverride?: string,
+  raceCancel?: AbortSignal,
 ): Promise<string[]> {
   const headers: Record<string, string> = {
     'Content-Type': CONTENT_TYPE,
@@ -171,6 +190,10 @@ async function moatPost(
   // and a censored-network retry loop accumulates leaked in-flight requests over time.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // `raceCancel` fires the instant a DIFFERENT source group wins fetchFreshBridges' concurrent
+  // race below — forwarding it into this attempt's own controller means a losing hop stops its
+  // in-flight fetch immediately instead of idling until its own per-attempt timeoutMs.
+  const detachRaceCancel = linkAbort(raceCancel, controller);
   try {
     const resp = await fetch(url, {method: 'POST', headers, body, signal: controller.signal});
     if (!resp.ok) throw new Error(`moat HTTP ${resp.status}`);
@@ -184,6 +207,7 @@ async function moatPost(
     return lines;
   } finally {
     clearTimeout(timer);
+    detachRaceCancel();
   }
 }
 
@@ -255,9 +279,13 @@ async function fetchOneGithubList(
   url: string,
   timeoutMs: number,
   transport: TransportType,
+  raceCancel?: AbortSignal,
 ): Promise<string[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  // See moatPost's identical comment — cancels this mirror fetch the instant another source
+  // group wins fetchFreshBridges' race, rather than idling until timeoutMs.
+  const detachRaceCancel = linkAbort(raceCancel, controller);
   try {
     const resp = await fetch(url, {signal: controller.signal});
     if (!resp.ok) throw new Error(`github HTTP ${resp.status}`);
@@ -266,18 +294,26 @@ async function fetchOneGithubList(
     return lines;
   } finally {
     clearTimeout(timer);
+    detachRaceCancel();
   }
 }
 
-async function fetchGithubBridges(transport: TransportType, timeoutMs: number): Promise<string[]> {
+async function fetchGithubBridges(
+  transport: TransportType,
+  timeoutMs: number,
+  raceCancel?: AbortSignal,
+): Promise<string[]> {
   const urls = GITHUB_URLS[transport];
   if (!urls) throw new Error(`github: no collector list for '${transport}'`);
   let lastErr: unknown;
   for (const url of urls) {
+    // Already lost the race while switching between mirror URLs (e.g. the main-branch mirror
+    // just failed) — don't bother firing the master-branch mirror too.
+    if (raceCancel?.aborted) throw lastErr ?? new Error('github: cancelled, another source won');
     try {
       // Return a random subset so different clients present different bridge sets, and a
       // generous 12 so enough survive the live/dead churn of a public collector.
-      return shuffleSlice(await fetchOneGithubList(url, timeoutMs, transport), 12);
+      return shuffleSlice(await fetchOneGithubList(url, timeoutMs, transport, raceCancel), 12);
     } catch (err) {
       lastErr = err;
     }
@@ -296,6 +332,51 @@ export interface FetchBridgesOptions {
   frontedOnly?: boolean;
 }
 
+// Stagger, in ms, before each non-primary source group is allowed to fire (see fetchFreshBridges'
+// doc comment below). Direct always starts at t=0.
+const MOAT_FRONTED_STAGGER_MS = 2_000;
+const GITHUB_STAGGER_MS = 4_000;
+
+/**
+ * Gate a staggered source's start on two things racing each other: its own delay elapsing, or
+ * `raceCancel` firing first because a different source group already won. Resolves 'go' in the
+ * former case, 'cancelled' in the latter — a 'cancelled' source must never touch the network at
+ * all, not even to fire-and-abort immediately, since that would still cost the destination a
+ * connection attempt for no reason.
+ */
+function staggerGate(delayMs: number, raceCancel: AbortSignal): Promise<'go' | 'cancelled'> {
+  if (raceCancel.aborted) return Promise.resolve('cancelled');
+  if (delayMs <= 0) return Promise.resolve('go');
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      raceCancel.removeEventListener('abort', onCancel);
+      resolve('go');
+    }, delayMs);
+    const onCancel = () => {
+      clearTimeout(timer);
+      resolve('cancelled');
+    };
+    raceCancel.addEventListener('abort', onCancel);
+  });
+}
+
+/**
+ * Wrap one of fetchFreshBridges' three source groups behind its stagger delay. `run` is only
+ * ever invoked after `staggerGate` resolves 'go' — i.e. never for a source that the race already
+ * settled before its turn came up.
+ */
+async function staggeredSource(
+  startDelayMs: number,
+  raceCancel: AbortSignal,
+  run: (raceCancel: AbortSignal) => Promise<string[]>,
+): Promise<string[]> {
+  const gate = await staggerGate(startDelayMs, raceCancel);
+  if (gate === 'cancelled') {
+    throw new Error('source cancelled before its stagger elapsed — another source already won');
+  }
+  return run(raceCancel);
+}
+
 /**
  * Fetch fresh bridge lines for the given transport from the Tor Project moat API,
  * falling back to a GitHub-hosted bridge collector when moat is blocked.
@@ -305,30 +386,56 @@ export interface FetchBridgesOptions {
  *
  * With `frontedOnly`, only the CDN77-fronted moat hop is attempted, so the non-fronted direct and
  * GitHub hops never expose the real IP's Tor-bootstrap intent (audit #50).
+ *
+ * SOURCES RUN CONCURRENTLY, NOT SEQUENTIALLY (changed 2026-07-28). This function used to try
+ * direct (15s timeout) then fronted (15s) then GitHub (10s x up to 2 mirrors) one after another —
+ * but on a censored network, where this fetch matters most, moat-direct is blocked BY DEFINITION
+ * (that is what "censored" means here), so every single call on those networks paid the full 15s
+ * direct timeout before even reaching the hop that had a chance of working, with a measured worst
+ * case of 40-50s of pure waiting before a bridge could dial. Sequential ordering was a strict loss
+ * on exactly the networks this code exists for.
+ *
+ * Instead, all three source groups start concurrently, each behind a small stagger — direct at
+ * t=0, fronted at t=2s, GitHub at t=4s — and the first to yield a non-empty bridge list wins;
+ * `staggeredSource`/`staggerGate` cancel every source still waiting on its stagger the instant a
+ * winner is known, and `raceCancel` (threaded into moatPost/fetchOneGithubList via `linkAbort`)
+ * aborts any source that had already started, so a loser never runs past the moment it lost. The
+ * stagger keeps the mild existing preference for moat over the GitHub collector — a clean network
+ * still gets its answer from moat first — while avoiding hammering every source on every single
+ * healthy fetch. If every source fails or returns empty, behavior is unchanged from before: this
+ * resolves to `[]` and the caller falls back to the bundled bridge set.
  */
 export async function fetchFreshBridges(
   transport: TransportType = 'webtunnel',
   opts: FetchBridgesOptions = {},
 ): Promise<string[]> {
   const body = moatBody(transport);
+  // Fires the instant one source group wins, so every other in-flight or not-yet-started source
+  // is cancelled/skipped rather than left to run to its own timeout (see doc comment above).
+  const raceCancel = new AbortController();
+
+  const attempts: Array<Promise<string[]>> = [];
 
   // 1. Direct — NON-fronted, exposes real IP + bootstrap intent to bridges.torproject.org. Skipped
-  //    in frontedOnly mode.
+  //    in frontedOnly mode. Starts immediately: the mildly-preferred source on a healthy network.
   if (!opts.frontedOnly) {
-    try {
-      return await moatPost(MOAT_DIRECT, body, 15_000, transport);
-    } catch {
-      // blocked or slow — try domain-fronted
-    }
+    attempts.push(
+      staggeredSource(0, raceCancel.signal, signal =>
+        moatPost(MOAT_DIRECT, body, 15_000, transport, undefined, signal),
+      ),
+    );
   }
 
   // 2. Domain-fronted via CDN77 (Host header routes to bridges.torproject.org). The only hop that
-  //    hides the destination, so it is always tried.
-  try {
-    return await moatPost(MOAT_FRONTED, body, 15_000, transport, 'bridges.torproject.org');
-  } catch {
-    // both moat endpoints failed
-  }
+  //    hides the destination, so it is always tried. Staggered slightly behind direct — UNLESS
+  //    frontedOnly, where it's the only source in play at all, so there is nothing to stagger
+  //    behind and it fires immediately (staggering it there would just add a dead 2s in the one
+  //    mode where hiding bootstrap intent already matters most).
+  attempts.push(
+    staggeredSource(opts.frontedOnly ? 0 : MOAT_FRONTED_STAGGER_MS, raceCancel.signal, signal =>
+      moatPost(MOAT_FRONTED, body, 15_000, transport, 'bridges.torproject.org', signal),
+    ),
+  );
 
   // 3. GitHub bridge collector — obfs4 AND webtunnel. NON-fronted, so skipped in frontedOnly mode.
   //    webtunnel was excluded here until 2026-07-27 on the belief that the collector's WebTunnel
@@ -339,13 +446,27 @@ export async function fetchFreshBridges(
   //    all on the censored networks it exists for. There is no bundled webtunnel set to fall back
   //    to either (bridges.ts::DEFAULT_WEBTUNNEL_BRIDGES; Tor Project publishes no builtin one), so
   //    this hop is the difference between a webtunnel rung that can dial and one that is skipped.
+  //    Staggered furthest back — least preferred, and the one most likely to be hit on every
+  //    healthy fetch if it ran unconditionally at t=0.
   if (GITHUB_URLS[transport] && !opts.frontedOnly) {
-    try {
-      return await fetchGithubBridges(transport, 10_000);
-    } catch {
-      // github also unreachable — caller will use bundled bridges
-    }
+    attempts.push(
+      staggeredSource(GITHUB_STAGGER_MS, raceCancel.signal, signal =>
+        fetchGithubBridges(transport, 10_000, signal),
+      ),
+    );
   }
 
-  return [];
+  try {
+    // Promise.any resolves with the first FULFILLED promise (moatPost/fetchGithubBridges already
+    // throw rather than resolve on an empty list — see their own bodies — so "fulfilled" here
+    // already means "non-empty"), and rejects only once every attempt has rejected, which is
+    // exactly the "all sources failed/empty" case this returns `[]` for below.
+    return await Promise.any(attempts);
+  } catch {
+    return [];
+  } finally {
+    // Cancel whatever is still pending — a losing source's late success (or late failure) has
+    // nowhere left to write once this has already resolved for the caller.
+    raceCancel.abort();
+  }
 }

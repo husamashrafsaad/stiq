@@ -2,9 +2,10 @@ import {fetchFreshBridges, githubBridgeLines} from './bridgeFetch';
 
 /**
  * A fetch stub that never settles on its own — it only rejects (like a real aborted fetch
- * would) once the RequestInit's AbortSignal fires. Lets us prove the moat attempts are
- * properly wired to an AbortController instead of racing a detached timeout that leaves the
- * losing fetch running in the background.
+ * would) once the RequestInit's AbortSignal fires. Lets us prove the moat/GitHub attempts are
+ * properly wired to an AbortController — including the one fetchFreshBridges fires when a
+ * DIFFERENT source group wins its concurrent race — instead of racing a detached timeout that
+ * leaves the losing fetch running in the background.
  */
 function abortableFetchMock(): jest.Mock {
   return jest.fn((_url: string, opts?: RequestInit) => {
@@ -18,7 +19,7 @@ function abortableFetchMock(): jest.Mock {
   });
 }
 
-describe('fetchFreshBridges abort hygiene', () => {
+describe('fetchFreshBridges — concurrent source race with stagger', () => {
   const realFetch = global.fetch;
 
   afterEach(() => {
@@ -26,47 +27,60 @@ describe('fetchFreshBridges abort hygiene', () => {
     jest.useRealTimers();
   });
 
-  it('aborts each losing moat attempt via its own AbortController instead of leaking it', async () => {
+  it('runs all three source groups concurrently on independent staggers and independent per-attempt timeouts (not sequentially)', async () => {
     jest.useFakeTimers();
     const fetchMock = abortableFetchMock();
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const promise = fetchFreshBridges('webtunnel');
 
-    // The direct attempt has fired but must not be aborted before its timeout elapses.
+    // t=0: only the direct attempt has fired — the mildly-preferred source starts first.
     await jest.advanceTimersByTimeAsync(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    const firstOpts = fetchMock.mock.calls[0]?.[1] as RequestInit;
-    const firstSignal = firstOpts.signal as AbortSignal;
-    expect(firstSignal.aborted).toBe(false);
+    const directSignal = (fetchMock.mock.calls[0]?.[1] as RequestInit).signal as AbortSignal;
+    expect(directSignal.aborted).toBe(false);
 
-    // Once the 15s per-attempt budget elapses, the direct attempt's own controller aborts it
-    // (rather than a detached `timeout()` promise racing ahead while the fetch keeps running),
-    // and the code falls through to the domain-fronted attempt.
-    await jest.advanceTimersByTimeAsync(15_000);
-    expect(firstSignal.aborted).toBe(true);
+    // t=2s: the fronted stagger elapses and it fires too, CONCURRENTLY with direct (which is
+    // still running — nobody has won yet, so nothing was cancelled).
+    await jest.advanceTimersByTimeAsync(2_000);
     expect(fetchMock).toHaveBeenCalledTimes(2);
-    const secondOpts = fetchMock.mock.calls[1]?.[1] as RequestInit;
-    const secondSignal = secondOpts.signal as AbortSignal;
-    expect(secondSignal.aborted).toBe(false);
+    expect(directSignal.aborted).toBe(false);
+    const frontedSignal = (fetchMock.mock.calls[1]?.[1] as RequestInit).signal as AbortSignal;
+    expect(frontedSignal.aborted).toBe(false);
 
-    // Same for the fronted attempt.
-    await jest.advanceTimersByTimeAsync(15_000);
-    expect(secondSignal.aborted).toBe(true);
-
-    // webtunnel now ALSO falls through to the GitHub collector hop (it was wrongly excluded from
-    // it until 2026-07-27 — see GITHUB_WEBTUNNEL_URLS), on its own 10s budget and its own
-    // controller.
+    // t=4s: the GitHub collector's stagger elapses; its first mirror fires too. All three
+    // source groups are now in flight at once — direct and fronted have not been touched.
+    await jest.advanceTimersByTimeAsync(2_000);
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    const thirdOpts = fetchMock.mock.calls[2]?.[1] as RequestInit;
-    const thirdSignal = thirdOpts.signal as AbortSignal;
     expect(fetchMock.mock.calls[2]?.[0]).toContain('bridges-webtunnel');
-    expect(thirdSignal.aborted).toBe(false);
-    // Two collector mirrors (main + master ref), each with a 10s budget, then the result is empty.
-    await jest.advanceTimersByTimeAsync(10_000);
-    expect(thirdSignal.aborted).toBe(true);
-    await jest.advanceTimersByTimeAsync(10_000);
+    const github1Signal = (fetchMock.mock.calls[2]?.[1] as RequestInit).signal as AbortSignal;
+    expect(github1Signal.aborted).toBe(false);
 
+    // t=14s: the GitHub attempt's OWN 10s budget (started at t=4s) elapses and aborts it, even
+    // though direct and fronted are still well inside their own 15s budgets — proving each
+    // source's timeout is independent, not a shared or detached one. It falls through to the
+    // second (master-branch) mirror.
+    await jest.advanceTimersByTimeAsync(10_000);
+    expect(github1Signal.aborted).toBe(true);
+    expect(directSignal.aborted).toBe(false);
+    expect(frontedSignal.aborted).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    const github2Signal = (fetchMock.mock.calls[3]?.[1] as RequestInit).signal as AbortSignal;
+    expect(github2Signal.aborted).toBe(false);
+
+    // t=15s: direct's OWN 15s budget (started at t=0) elapses.
+    await jest.advanceTimersByTimeAsync(1_000);
+    expect(directSignal.aborted).toBe(true);
+    expect(frontedSignal.aborted).toBe(false);
+
+    // t=17s: fronted's OWN 15s budget (started at t=2s) elapses.
+    await jest.advanceTimersByTimeAsync(2_000);
+    expect(frontedSignal.aborted).toBe(true);
+
+    // t=24s: the second GitHub mirror's own 10s budget (started at t=14s) elapses too. Every
+    // source has now failed, so — exactly as before this change — the whole thing resolves to
+    // an empty array rather than throwing.
+    await jest.advanceTimersByTimeAsync(7_000);
     await expect(promise).resolves.toEqual([]);
   });
 
@@ -76,17 +90,112 @@ describe('fetchFreshBridges abort hygiene', () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const promise = fetchFreshBridges('webtunnel');
-    await jest.advanceTimersByTimeAsync(15_000); // fail the direct attempt
-    await jest.advanceTimersByTimeAsync(0);
+    await jest.advanceTimersByTimeAsync(2_000); // the fronted stagger elapses and it fires
 
     const frontedOpts = fetchMock.mock.calls[1]?.[1] as RequestInit;
     expect((frontedOpts.headers as Record<string, string>)['Host']).toBe(
       'bridges.torproject.org',
     );
 
-    await jest.advanceTimersByTimeAsync(15_000); // fail the fronted attempt too
-    await jest.advanceTimersByTimeAsync(20_000); // and both GitHub collector mirrors (10s each)
+    // Drain every remaining per-attempt timeout (and the GitHub mirror retry) so the promise
+    // settles, keeping the test hygienic.
+    await jest.advanceTimersByTimeAsync(30_000);
     await expect(promise).resolves.toEqual([]);
+  });
+
+  // (a) On a censored network, moat-direct is blocked BY DEFINITION — that's what "censored"
+  // means here — so a real client sees exactly this: direct hangs/fails while fronted still
+  // works. Sequentially, that cost the full 15s direct timeout (worst case 40-50s total, see
+  // fetchFreshBridges' doc comment) before fronted was even tried. Concurrently, fronted starts
+  // at its +2s stagger regardless of direct's fate and wins on its own schedule.
+  it('when moat-direct hangs, moat-fronted (staggered at +2s) wins well before the 15s moat timeout', async () => {
+    jest.useFakeTimers();
+    const frontedJson = {
+      data: [
+        {settings: {bridges: {bridge_strings: ['obfs4 5.6.7.8:443 FRONTEDWINS cert=x iat-mode=0']}}},
+      ],
+    };
+    global.fetch = jest.fn((url: string, opts?: RequestInit) => {
+      if (url.includes('cdn77')) {
+        return Promise.resolve({ok: true, json: async () => frontedJson} as unknown as Response);
+      }
+      // Direct never settles on its own, exactly like a censored network silently dropping the
+      // connection instead of refusing it outright.
+      return new Promise((_resolve, reject) => {
+        opts?.signal?.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    }) as unknown as typeof fetch;
+
+    const promise = fetchFreshBridges('obfs4');
+    await jest.advanceTimersByTimeAsync(0); // direct fires, hangs
+    await jest.advanceTimersByTimeAsync(2_000); // fronted's stagger elapses and it resolves
+
+    // Resolved at ~2s of virtual time — nowhere near moat's 15s per-attempt timeout, let alone
+    // the 40-50s worst case the old sequential ordering paid on exactly this kind of network.
+    await expect(promise).resolves.toEqual(['obfs4 5.6.7.8:443 FRONTEDWINS cert=x iat-mode=0']);
+  });
+
+  // (b) Unchanged failure behavior: if every source fails (or comes back empty), the function
+  // still resolves to [] rather than throwing, exactly as it did when the sources were tried
+  // sequentially.
+  it('returns [] when every source fails, exactly like the old sequential behavior', async () => {
+    jest.useFakeTimers();
+    global.fetch = jest.fn(async () => {
+      throw new Error('network unreachable');
+    }) as unknown as typeof fetch;
+
+    const promise = fetchFreshBridges('obfs4');
+    // Let direct, fronted, and the GitHub stagger (with both its mirrors) all fire and fail.
+    await jest.advanceTimersByTimeAsync(4_000);
+    await expect(promise).resolves.toEqual([]);
+  });
+
+  // (c) The concurrent race must have exactly one resolution point: a source that already
+  // started before losing, and only succeeds LATE (after a different source already won and the
+  // race was cancelled), must not be able to change what fetchFreshBridges resolved to. This is
+  // what keeps a caller like syncTask.ts's bridge-cache write single — it reads the resolved
+  // value exactly once, so if that value could still change afterwards the cache could end up
+  // holding whichever source happened to finish last instead of the one that actually won.
+  it('a losing source that already started and succeeds late cannot override an earlier winner (no double cache write)', async () => {
+    jest.useFakeTimers();
+    const winnerJson = {
+      data: [
+        {settings: {bridges: {bridge_strings: ['obfs4 2.2.2.2:443 FRONTEDWINS cert=f iat-mode=0']}}},
+      ],
+    };
+    const loserJson = {
+      data: [
+        {settings: {bridges: {bridge_strings: ['obfs4 9.9.9.9:443 SLOWDIRECT cert=s iat-mode=0']}}},
+      ],
+    };
+
+    global.fetch = jest.fn((url: string) => {
+      if (url.includes('cdn77')) {
+        // Fronted answers right when it fires, at t=2s.
+        return Promise.resolve({ok: true, json: async () => winnerJson} as unknown as Response);
+      }
+      // Direct started at t=0 but its response only lands at t=9s — long after fronted already
+      // won and the race was cancelled. Models a response that was already fully in flight off
+      // the wire when the abort fired, so the abort couldn't stop it from resolving anyway.
+      return new Promise(resolve => {
+        setTimeout(
+          () => resolve({ok: true, json: async () => loserJson} as unknown as Response),
+          9_000,
+        );
+      });
+    }) as unknown as typeof fetch;
+
+    const promise = fetchFreshBridges('obfs4');
+    await jest.advanceTimersByTimeAsync(2_000); // fronted fires and wins
+    await expect(promise).resolves.toEqual(['obfs4 2.2.2.2:443 FRONTEDWINS cert=f iat-mode=0']);
+
+    // Let direct's late response land too, well after the promise above already settled.
+    await jest.advanceTimersByTimeAsync(7_000);
+    await expect(promise).resolves.toEqual(['obfs4 2.2.2.2:443 FRONTEDWINS cert=f iat-mode=0']);
   });
 });
 
@@ -364,9 +473,14 @@ describe('webtunnel bridge supply', () => {
         throw new Error('moat blocked');
       }) as unknown as typeof fetch;
 
-      const bridges = await fetchFreshBridges('webtunnel');
+      const promise = fetchFreshBridges('webtunnel');
+      // Direct and fronted fail immediately once they fire; let the GitHub stagger (+4s) elapse
+      // too so its (winning) attempt actually starts — the three source groups run concurrently
+      // now, so nothing here happens without advancing past every earlier source's stagger.
+      await jest.advanceTimersByTimeAsync(4_000);
+      const bridges = await promise;
 
-      expect(seen).toHaveLength(3); // direct moat, fronted moat, collector
+      expect(seen).toHaveLength(3); // direct moat, fronted moat, collector (first mirror wins)
       expect(seen[2]).toContain('bridges-webtunnel');
       // Both bridges survive (order is shuffled per client), with WT_A collapsed to its newest ver.
       expect([...bridges].sort()).toEqual([WT_A, WT_B].sort());
@@ -391,7 +505,11 @@ describe('webtunnel bridge supply', () => {
         throw new Error('moat blocked');
       }) as unknown as typeof fetch;
 
-      await expect(fetchFreshBridges('snowflake')).resolves.toEqual([]);
+      const promise = fetchFreshBridges('snowflake');
+      // snowflake has no GitHub collector hop, but fronted still needs its +2s stagger to fire
+      // (direct and fronted are the only two source groups, running concurrently).
+      await jest.advanceTimersByTimeAsync(2_000);
+      await expect(promise).resolves.toEqual([]);
       expect(seen).toHaveLength(2); // the two moat hops only
     });
   });
