@@ -2070,6 +2070,13 @@ export class AppRuntime {
    */
   private _myIdentityAt = 0;
 
+  /**
+   * True when an identity edit could not be announced (announceIdentity gated pre-enrollment, or
+   * signing failed with the key locked). Settled on the next successful unlock (submitPin) —
+   * without it, a swallowed announce leaves the edit local-only until the NEXT edit.
+   */
+  private _identityAnnouncePending = false;
+
   // ── Per-identity-slot secure-storage keys (namespaced by the active slot; legacy global before
   //    a slot is known / on a pre-silo install). These carry SECRETS or per-identity state, so they
   //    must never bleed across communities. ──────────────────────────────────────────────────────
@@ -7751,10 +7758,17 @@ export class AppRuntime {
    * relay just means publishOptimistic queues to the outbox and retries on reconnect.
    */
   private async announceIdentity(): Promise<void> {
-    if (!this.identity || !this.enrolled) return;
+    if (!this.identity || !this.enrolled) {
+      // Edited before enrollment finished (or without a signer): remember that an announce is
+      // owed so the next unlock retries it — otherwise the change stays local-only until the
+      // NEXT identity edit, with nothing on the wire in between.
+      this._identityAnnouncePending = true;
+      return;
+    }
     const name = this.displayNames.getMyName();
     const wire = this.gradients.myWire();
     if (!hasIdentityToPublish(name, wire)) return;
+    this._identityAnnouncePending = false;
     // Strictly-monotonic timestamp so each announce replaces the last and cross-device adoption
     // always sees a newer created_at (guards against two edits in the same wall-clock second).
     const at = Math.max(Math.floor(Date.now() / 1000), this._myIdentityAt + 1);
@@ -7764,14 +7778,17 @@ export class AppRuntime {
       try {
         await this.publishOptimistic(await this.identity.sign(beacon));
       } catch {
-        // signing/publish failed (e.g. key locked) — the header still rides the next real post
+        // signing failed (e.g. key locked) — retried on the next unlock via the pending flag;
+        // the header also still rides the next real post
+        this._identityAnnouncePending = true;
       }
     }
     try {
       const profile = await this.identity.buildEncryptedProfile(encodeProfilePayload(name, wire), at);
       await this.publishOptimistic(profile);
     } catch {
-      // key locked / offline — the encrypted profile is best-effort; retried on the next change
+      // key locked / offline — retried on the next unlock via the pending flag
+      this._identityAnnouncePending = true;
     }
   }
 
@@ -11066,6 +11083,12 @@ export class AppRuntime {
       return 'rejected';
     }
     const outcome = await this.lockController.submitPin(pin);
+    if (outcome === 'unlocked' && this._identityAnnouncePending) {
+      // An identity edit's announce was gated or failed while the key was locked/pre-enrollment —
+      // the signer is live again now, so settle the debt (fire-and-forget: best-effort like every
+      // announce; failure re-arms the flag).
+      void this.announceIdentity();
+    }
     if (outcome === 'wiped' && this.identity) {
       this.enrolled = await this.identity.isEnrolled(); // duress cleared it
       this.myPubkey = undefined;

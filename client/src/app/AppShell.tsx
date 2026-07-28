@@ -221,6 +221,8 @@ export interface AppShellProps {
   onSetDisplayName?: (name: string) => void;
   /** Set or change the viewer's identity gradient. */
   onSetGradient?: (spec: import('../media/gradient').GradientSpec) => void;
+  /** The viewer's crafted gradient, straight from the runtime's identity store (see MainScreen). */
+  myCraftedGradient?: import('../media/gradient').GradientSpec;
   /** Load the list of enrolled communities for the Settings switcher. */
   onLoadCommunities?: () => Promise<{list: import('../communities/communityStore').EnrolledCommunity[]; activeId: string | null}>;
   /** Switch the active community (updates the relay the app connects to). */
@@ -544,6 +546,7 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
           onRevokeDraftAccess={props.onRevokeDraftAccess}
           onSetDisplayName={props.onSetDisplayName}
           onSetGradient={props.onSetGradient}
+          myCraftedGradient={props.myCraftedGradient}
           pinEnabled={props.pinEnabled}
           onSetPinEnabled={props.onSetPinEnabled}
           onVerifyPin={props.onVerifyPin}

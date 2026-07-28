@@ -154,6 +154,12 @@ android {
         // (2) first build of the TWO-APK system: the `tor` flavor dimension below emits a
         //     feature-identical arti + ctor APK pair per release; versionName gains the flavor
         //     suffix, so the field beacon reads "2.4-parity-arti" / "2.4-parity-ctor".
+        // (3) gradient edits finally PROPAGATE: a new standing `identity-beacons` sub pulls the
+        //     kind-30078 d="identity" carrier every edit has always published (nothing ever
+        //     subscribed to it — peers only learned a new gradient off the editor's next post),
+        //     the header/compose avatars read the runtime's own store instead of a feed-derived
+        //     value that went stale for zero-post viewers, and an announce swallowed while the
+        //     key was locked is retried on the next unlock.
         versionCode 17
         versionName "2.4-parity"
 

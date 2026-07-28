@@ -4173,6 +4173,14 @@ function App(): React.JSX.Element {
       }
       onSetDisplayName={name => { void runtimeRef.current?.setMyDisplayName(name); }}
       onSetGradient={spec => { void runtimeRef.current?.setMyGradient(spec); }}
+      myCraftedGradient={
+        // Authoritative own-gradient for the header/compose avatars: setMyGradient bumps
+        // identityVersion + emits, so this re-reads fresh on the very next snapshot — the
+        // feed-derived fallback inside MainScreen goes stale for zero-post viewers.
+        snapshot.currentUserPubkey
+          ? runtimeRef.current?.gradientFor(snapshot.currentUserPubkey)
+          : undefined
+      }
       tagPolicy={snapshot.tagPolicy}
       labels={snapshot.labels}
       postRules={snapshot.postRules}

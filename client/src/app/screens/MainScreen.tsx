@@ -436,6 +436,11 @@ export interface MainScreenProps {
   onSetDisplayName?: (name: string) => void;
   /** Set or change the viewer's identity gradient. */
   onSetGradient?: (spec: import('../../media/gradient').GradientSpec) => void;
+  /** The viewer's crafted gradient, read straight off the runtime's identity store. Authoritative
+   *  the moment a Profile save lands — unlike the feed-item fallback below, which goes stale for a
+   *  viewer with no visible self-authored items (the "edited my gradient, header never changed"
+   *  field bug). */
+  myCraftedGradient?: import('../../media/gradient').GradientSpec;
   /** Look up a single cached event for Nostr link preview / reference embed cards. */
   onGetEvent?: (id: string) => NostrEventSummary | null;
   /** Aggregate reaction score + the viewer's vote for an event (drives the ✦ like on comments). */
@@ -876,6 +881,7 @@ export function MainScreen({
   onRevokeDraftAccess,
   onSetDisplayName,
   onSetGradient,
+  myCraftedGradient,
   pinEnabled,
   onSetPinEnabled,
   onVerifyPin,
@@ -2382,10 +2388,17 @@ export function MainScreen({
   const myGradientRef = useRef<GradientSpec | undefined>(undefined);
   const myGradient = useMemo(() => {
     if (!currentUserPubkey) return undefined;
+    // The runtime-provided crafted gradient wins outright: identity edits bump identityVersion and
+    // emit, so this prop is fresh on the very render after a Profile save. The feed-item scan stays
+    // as the fallback for callers that don't pass the prop.
+    if (myCraftedGradient) {
+      myGradientRef.current = myCraftedGradient;
+      return myCraftedGradient;
+    }
     const own = feed.items.find(i => i.authorPubkey === currentUserPubkey)?.authorGradient;
     if (own) myGradientRef.current = own;
     return own ?? myGradientRef.current;
-  }, [currentUserPubkey, feed]);
+  }, [currentUserPubkey, feed, myCraftedGradient]);
   // The FULL profile (posts / channels / idea-count) is read ONLY by the Settings surface and the
   // viewer's own profile overlay. Build it lazily — never on the plain feed path. While Settings is
   // open we rebuild per snapshot (not the scroll-critical path); a ref preserves the value through the

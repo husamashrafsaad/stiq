@@ -56,7 +56,7 @@ import {
   SPACE_KEY_REQUEST_D_PREFIX,
 } from '../contracts';
 import {KIND_TAG_POLICY} from '../feed/tagPolicy';
-import {D_IDENTITY_PROFILE} from '../profile/identityDoc';
+import {D_IDENTITY_BEACON, D_IDENTITY_PROFILE} from '../profile/identityDoc';
 import {COLD_FEED_LIMIT, SCOPED_CHANNEL_SYNC} from '../config';
 
 /**
@@ -962,6 +962,29 @@ export function createFeedAndDmPlan(opts: FeedAndDmPlanOptions): SubscriptionPla
       subs.push({
         subId: 'self-profile',
         filter: profileFilter,
+        pagination: {pageSize: selfProfileLimit, delayMs: selfProfilePageDelayMs},
+      });
+
+      // 3c-bis. Identity BEACONS (kind-30078, `d="identity"`) — every member's PUBLIC relay-blind
+      //     identity carrier (SOH-header content; profile/identityDoc). announceIdentity has
+      //     published one on every name/gradient edit since the carriers shipped, and ingest has
+      //     always known how to learn from them (handleIncomingEvent → learnNameFromContent) — but
+      //     NO sub ever requested the d-tag, so a peer only learned an updated identity when its
+      //     author next authored a post (the SOH header riding it). That was the "I changed my
+      //     gradient and nobody ever sees it" field bug. Addressable → one doc per author (latest
+      //     replaces), so the full pull is bounded by community size, each doc ~a hundred bytes.
+      //     Deliberately NO `since` and NO `authors`:
+      //       • no since: a `since` derived from the newest cached beacon is the same
+      //         since-poisoning trap buildOpenChatFilters heals for chat — a member whose beacon
+      //         predates our newest sighting would stay unreachable forever (30078 is outside the
+      //         NIP-77 reconcile). Re-pulling the tiny addressable set per plan rebuild is
+      //         bandwidth-only: dedupe-pre-verify drops the re-streams.
+      //       • no authors: we WANT every member's beacon, and an author-unscoped REQ leaks
+      //         nothing about `me` (same property as the cold identity-enc firehose above).
+      //     PAGED like self-profile so a large community's cold pull never lands as one burst.
+      subs.push({
+        subId: 'identity-beacons',
+        filter: {kinds: [Kind.AppData], '#d': [D_IDENTITY_BEACON], limit: selfProfileLimit},
         pagination: {pageSize: selfProfileLimit, delayMs: selfProfilePageDelayMs},
       });
 
