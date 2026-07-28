@@ -4,13 +4,22 @@ The living punch list for this branch's build. Companion to
 `HANDOFF_ARTI_CBT_OUTAGE_2026-07-28.md` (the outage root-cause + compatibility audit) and
 `HANDOFF_ARTI_SESSION3_2026-07-28.md`. Branch is NOT merged to master; merging stays user-gated.
 
-**On the phone right now:** vc14 `stiq-vc14-backfill-bc54e741-arm64.apk` (JS-only delta over vc13;
-same .so). Smoke: 0.90s to Tor start, connected 4.4s, install-auth 2 creds, probe verified
-attempt-1 in 5.8s, zero warnings.
-**Staged, NOT installed:** vc15 "2.2-keyheal" `stiq-vc15-keyheal-2a2bc90f-arm64.apk` in `D:\stiq`
-(JS-only, same .so — closes §2.1c sticky enforcement + §3.1 key redelivery, and carries the vc14
-token-copy fixes that never made an APK). The device was unplugged at build time — install with
-`adb install -r` once it's back.
+**On the phone right now:** vc15 "2.2-keyheal" (installed 2026-07-28 evening; closes §2.1c sticky
+enforcement + §3.1 key redelivery + the vc14 token-copy fixes). Its smoke ran INTO the relay-onion
+outage below — Tor bootstrap clean (4.1s), relay unreachable for server-side reasons, so the vc15
+feature smoke is still pending.
+**Staged next:** vc16 "2.3-embedfresh" @82958c65 (JS-only, same .so as vc13-vc15) — the embed/edit
+freshness batch (§1 table + §2.4 residuals). Install with `adb install -r` when the device is back
+(it was unplugged again mid-session).
+**2026-07-28 evening relay-onion outage (server-side, NOT a client bug):** all onions on
+`tor@default` went dark while the daemon ran healthy with fresh consensus (12-day uptime,
+`Log err file /dev/null` hides diagnostics). Ops findings: the local probe client `tor@stiqclient`
+has NO `ClientOnionAuthDir` and BOTH service onions enforce v3 client-auth
+(`authorized_clients/*.auth`) — so local curl probes are structurally blind, outage or not; the
+only honest reachability oracle is an authenticated client (the phone). Control-port watch after
+restart: descriptors CREATED + UPLOADED, 13 HSDirs acked (relay) / 4 (dashboard), zero FAILED.
+Temporary notice log now at `/var/log/tor/notices.log` via `torrc.d/zz-temp-outage-log.conf` —
+remove + `systemctl reload tor@default` to return to log-dark once stable.
 
 ## 1. Closed this session (context for what remains)
 
@@ -21,6 +30,7 @@ token-copy fixes that never made an APK). The device was unplugged at build time
 | Exhaustion copy said "check your connection" for a genuinely SPENT allowance | **FIXED on branch, not yet in an installed build** — ok-but-empty draws now record `quotaSpent`; `exhaustionReason` says "allowance used, refills automatically". Rides the next APK. |
 | openGroups: open-but-unjoined group lost its sub on reconnect | FIXED vc13 |
 | Probe blocking connect / late Tor start / serial bridge fetch | FIXED vc13 (0.9s start, 4.4s connected) |
+| Embed/edit freshness batch (two audits, 2026-07-28 evening): edit-stale embed previews (getEvent read raw store, never the fold), space-sealed NIP-44 ciphertext passed through as preview text, comment embeds with unfetched roots = dead taps, `requestedEventCoords` permanent blacklist ("Fetching event…" stranded all session), silent dead tap on any uncached embed target, edits re-notifying + outranking newer broadcasts (centre/live push/headless) | **FIXED vc16** @82958c65 — foldChannelEdit/foldGroupChatEdit into getEvent; decryptSpaceMessages on embeds; root id-fetch; fetchNaddr idiom completed in fetchEventDoc; MainScreen pending-open retry loop; editTargetId gates in all 3 notify paths. Tests: embedFresh 12, headlessNotify+1, regressions 172 green |
 
 ## 2. OPEN — needs code, workable client-side
 
@@ -62,6 +72,24 @@ Checked 2026-07-28: `unlockContentEpoch`'s read-draw returns `transient: drawn.t
 `noteLockedEpochs` keeps a transient failure on the short retry ladder as 'pending' and only marks
 terminal (`lastFatal` → quiet members-only card) after UNLOCK_MAX_TRANSIENT_ATTEMPTS with no
 answer, or on an explicit organizer refusal. Correct as-is.
+
+### 2.4 Embed/edit freshness — residuals NOT fixed in vc16 (deliberate scope cut)
+From the two 2026-07-28 audits; ranked, none data-loss class:
+  a. A post the moderation filter excludes (hidden/muted/auto-modded/double-spend loser) still
+     DEAD-TAPS: getEvent resolves it and renders a real preview card, but openEmbedTarget's only
+     post path is `feed.items.find` (buildModeratedFeed output) so navigation can never land.
+     Needs a product decision: honest "not available" affordance vs read-only detail view.
+  b. No scroll/highlight-to-target: a comment embed opens the ROOT at the top (no anchor to the
+     comment); a group-message embed opens the whole group view (no single-message overlay
+     exists). Medium UI feature.
+  c. `stiq:msg:` tokens are frozen decrypted snapshots BY DESIGN (msgEmbed.ts documents the
+     privacy tradeoff) — a later edit never updates them. Flagged, not a bug.
+  d. SUSPECTED (no numeric repro): an edit to a message in a joined-but-NEVER-OPENED channel can
+     miss the reconnect window — the standing `channels` sub is limit-only-50 across the whole
+     real+decoy cover set (privacy shape, structurally can't carry per-coordinate `since`).
+     Opening the channel heals it via the per-space backfill. Same family as §2.2.
+  e. No loading affordance on a pending embed tap: the tap now COMPLETES when the fetch lands
+     (vc16), but during the up-to-15s window the card shows no spinner/progress state.
 
 ## 3. OPEN — needs organizer/protocol work (not client-solo)
 
