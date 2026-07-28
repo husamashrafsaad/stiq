@@ -67,6 +67,7 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
     // and throws UnsatisfiedLinkError on first call instead. Change both sides together.
     private external fun artiRegisterCallback()
     private external fun artiStart(configJson: String): Int
+    private external fun artiInstallAuth(reachJson: String): Int
     private external fun artiStop()
     private external fun artiNewIdentity()
     private external fun artiSetDormant(dormant: Boolean)
@@ -112,6 +113,11 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
                 startPromise?.resolve(null)
                 startPromise = null
             }
+            // Deferred reachability verdict — always AFTER 'connected', so startPromise is already
+            // settled and neither kind may touch it. Pure pass-throughs to the TS layer, which owns
+            // the ladder reaction (record-warm vs condemn-and-walk-on).
+            "verified" -> emitKindOnly("verified")
+            "transport-dead" -> emitTransportDead(message.ifEmpty { "transport dead" })
             "error" -> {
                 emitError(message.ifEmpty { "Arti error" })
                 startPromise?.reject("arti_error", message.ifEmpty { "Arti error" })
@@ -165,6 +171,47 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
                 emitError(e.message ?: "arti_start failed")
                 startPromise?.reject("arti_start_failed", e.message ?: "arti_start failed")
                 startPromise = null
+            }
+        }
+    }
+
+    /**
+     * Install reach credentials into the LIVE daemon and kick the deferred reachability
+     * verification — the second half of an early start (one made before the JS runtime hydrated
+     * the active community; see arti-ffi/src/lib.rs arti_install_auth). Arti reads its keystore at
+     * descriptor-fetch time, so unlike C-tor no restart is needed to pick a credential up.
+     *
+     * Routed through the SAME lifecycleExecutor as start/stop so it can never interleave with an
+     * in-flight start (the keystore write needs the client the start is still creating).
+     */
+    @ReactMethod
+    fun installReach(config: ReadableMap, promise: Promise) {
+        val root = JSONObject()
+        config.getString("relayOnion")?.let { root.put("relayOnion", it) }
+        config.getMap("onionAuth")?.let { root.put("onionAuth", authToJson(it)) }
+        config.getArray("onionAuthExtra")?.let { extra ->
+            val arr = JSONArray()
+            for (i in 0 until extra.size()) {
+                extra.getMap(i)?.let { arr.put(authToJson(it)) }
+            }
+            root.put("onionAuthExtra", arr)
+        }
+        val json = root.toString()
+        lifecycleExecutor.execute {
+            try {
+                if (!ensureNativeLoaded()) {
+                    promise.reject("arti_not_built", "StiqArti native library not present")
+                    return@execute
+                }
+                val rc = artiInstallAuth(json)
+                if (rc == 0) {
+                    promise.resolve(null)
+                } else {
+                    promise.reject("arti_install_auth_failed", "artiInstallAuth failed with code $rc")
+                }
+            } catch (e: Throwable) {
+                android.util.Log.e("StiqArti", "installReach failed", e)
+                promise.reject("arti_install_auth_failed", e.message ?: "installReach failed")
             }
         }
     }
@@ -390,6 +437,16 @@ class StiqArtiModule(private val reactContext: ReactApplicationContext) :
     private fun emitError(message: String) =
         emit(WritableNativeMap().apply {
             putString("kind", "error")
+            putString("message", message)
+        })
+
+    /** Kinds that carry no payload beyond their name ('verified'). */
+    private fun emitKindOnly(kind: String) =
+        emit(WritableNativeMap().apply { putString("kind", kind) })
+
+    private fun emitTransportDead(message: String) =
+        emit(WritableNativeMap().apply {
+            putString("kind", "transport-dead")
             putString("message", message)
         })
 

@@ -1,4 +1,4 @@
-import type {TorBackendEvent, TorStartConfig} from './types';
+import type {TorBackendEvent, TorReachConfig, TorStartConfig} from './types';
 
 /**
  * The contract the native Tor daemon implements. On Android this is Arti, via StiqArtiModule.kt
@@ -13,4 +13,10 @@ export interface TorBackend {
   stop(): Promise<void>;
   /** Subscribe to bootstrap/status events. Returns an unsubscribe function. */
   subscribe(listener: (event: TorBackendEvent) => void): () => void;
+  /**
+   * Install reach credentials into the LIVE daemon (no restart) and kick the deferred
+   * reachability verification. Optional: a backend without it (jest fakes, UnavailableTorBackend)
+   * simply forces the caller down the restart path it always used. See TorReachConfig.
+   */
+  installReach?(config: TorReachConfig): Promise<void>;
 }

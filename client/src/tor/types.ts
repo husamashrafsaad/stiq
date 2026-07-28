@@ -119,7 +119,31 @@ export type TorBackendEvent =
    * or block connect. Optional — a backend that can't read it omits the field.
    */
   | { kind: 'connected'; socks: SocksProxy; torVersion?: string }
+  /**
+   * Deferred reachability verdict — the native probe that used to BLOCK `connected` for 6-16 s on
+   * every launch (arti-ffi/src/lib.rs `spawn_verify`) now runs in the background and answers with
+   * exactly one of these per daemon lifecycle, always AFTER `connected`:
+   *   - `verified`: one real stream reached the relay onion (or failed at the service level, which
+   *     can only be learned over a working circuit) — the TRANSPORT works; record the rung warm.
+   *   - `transport-dead`: bootstrap completed off a cached consensus but no circuit exists (the
+   *     "bootstrap 100%, no usable guards" lie). The manager treats it like a daemon loss; the
+   *     ladder marks the rung dead for the session and walks on from the next one.
+   */
+  | { kind: 'verified' }
+  | { kind: 'transport-dead'; message: string }
   | { kind: 'error'; message: string };
+
+/**
+ * The reach-credential subset of TorStartConfig, installed into a LIVE daemon after an early start
+ * (a startTor made before the app runtime hydrated the active community — bootstrap needs no
+ * credential; Arti reads its keystore at descriptor-fetch time, so no restart is needed). Same
+ * field shapes as TorStartConfig so the native marshaling is shared.
+ */
+export interface TorReachConfig {
+  onionAuth?: TorStartConfig['onionAuth'];
+  onionAuthExtra?: TorStartConfig['onionAuthExtra'];
+  relayOnion?: string;
+}
 
 /**
  * Live bootstrap progress, surfaced to the UI so a connecting screen can show the REAL Tor

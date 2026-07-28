@@ -6,10 +6,10 @@
 //!     TS layer needs zero changes.
 //!   * `ArtiBootstrap` — the bootstrap/status callback the Kotlin side implements. Its `on_event`
 //!     kinds are deliberately the `TorBackendEvent` kinds (client/src/tor/types.ts):
-//!     `starting | bootstrapping | connected | error | stopped`. StiqArtiModule routes each call
-//!     straight to its emit* helper, which builds the identical `WritableNativeMap` StiqTorModule
-//!     builds — so `RCTDeviceEventEmitter.emit("StiqTorStatus", …)` deserializes into
-//!     `TorBackendEvent` unchanged.
+//!     `starting | bootstrapping | connected | verified | transport-dead | error | stopped`.
+//!     StiqArtiModule routes each call straight to its emit* helper, which builds the identical
+//!     `WritableNativeMap` StiqTorModule built — so `RCTDeviceEventEmitter.emit("StiqTorStatus", …)`
+//!     deserializes into `TorBackendEvent` unchanged.
 //!
 //! The exported C ABI (declared in lib.rs) is:
 //!   fn arti_start(config_json) -> i32   // bound SOCKS port > 0, or a negative errno-style code
@@ -102,8 +102,13 @@ pub struct TorStartConfigJson {
 ///   3. `connected` EXACTLY once, ONLY after the SOCKS listener is actually accepting — never
 ///      before (an early `connected` makes the relay WebSocket dial a not-yet-built circuit and
 ///      hit the 120 s timeout; this is the same trap StiqTorModule avoids by firing at PROGRESS=100).
-///   4. `error` on any failure (bootstrap timeout, auth-gated descriptor not found, PT unsupported).
-///   5. `stopped` from arti_stop after the client + SOCKS task are dropped.
+///   4. AFTER `connected`, exactly one of `verified` | `transport-dead` per lifecycle once a relay
+///      host is known (from the start config, or later via arti_install_auth): the deferred
+///      reachability verdict. `verified` → the transport demonstrably carries a stream (record the
+///      rung warm); `transport-dead` → bootstrap lied off a cached consensus and no circuit exists
+///      (condemn the rung, stop, walk on). Neither ever precedes `connected`.
+///   5. `error` on any failure (bootstrap timeout, auth-gated descriptor not found, PT unsupported).
+///   6. `stopped` from arti_stop after the client + SOCKS task are dropped.
 ///
 /// Unused fields per kind are passed as 0 / "" (e.g. `percent` is ignored for `connected`).
 pub trait ArtiBootstrap: Send + Sync {
@@ -115,4 +120,28 @@ pub trait ArtiBootstrap: Send + Sync {
 /// across the FFI boundary.
 pub fn parse_config(config_json: &str) -> Result<TorStartConfigJson, serde_json::Error> {
     serde_json::from_str(config_json)
+}
+
+/// The `arti_install_auth` request — the reach-credential subset of `TorStartConfigJson`, installed
+/// into the LIVE client after an early start (one made before the app's runtime had hydrated the
+/// active community). Same wire field names as the start config so the Kotlin marshaling is the
+/// same `authToJson` helper in both paths.
+#[derive(Debug, Clone, Deserialize)]
+pub struct InstallReachJson {
+    /// Primary community reach credential. Absent → a public onion (nothing to install; the call
+    /// may still carry `relayOnion` so the deferred reachability verification has a target).
+    #[serde(rename = "onionAuth", default)]
+    pub onion_auth: Option<OnionAuthJson>,
+    /// Secondary-mirror reach credentials (P2 §1.7), same semantics as the start config's field.
+    #[serde(rename = "onionAuthExtra", default)]
+    pub onion_auth_extra: Vec<OnionAuthJson>,
+    /// The verification target, independent of auth — see TorStartConfigJson.relay_onion.
+    #[serde(rename = "relayOnion", default)]
+    pub relay_onion: Option<String>,
+}
+
+/// Parse the `arti_install_auth` JSON. Kept beside `parse_config` so the FFI boundary's parsers
+/// live in one place.
+pub fn parse_install_reach(json: &str) -> Result<InstallReachJson, serde_json::Error> {
+    serde_json::from_str(json)
 }

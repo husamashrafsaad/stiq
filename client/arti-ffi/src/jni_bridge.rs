@@ -126,6 +126,25 @@ pub extern "system" fn Java_com_stiq_client_StiqArtiModule_artiStop(_env: JNIEnv
     crate::arti_stop();
 }
 
+/// Install reach credentials into the LIVE client and kick the deferred reachability
+/// verification — the second half of an early start (see lib.rs arti_install_auth). Returns 0 or
+/// a negative `codes::*` value; `ERR_NOT_RUNNING` (-8) means "no live client, retry after
+/// connected".
+///
+/// Blocking (keystore writes) — Kotlin must call it off the JS thread; StiqArtiModule routes it
+/// through the same lifecycleExecutor as start/stop so it can never interleave with them.
+#[no_mangle]
+pub extern "system" fn Java_com_stiq_client_StiqArtiModule_artiInstallAuth(
+    mut env: JNIEnv,
+    _this: JObject,
+    reach_json: JString,
+) -> jint {
+    let Ok(json) = env.get_string(&reach_json) else {
+        return crate::codes::ERR_BAD_CONFIG;
+    };
+    crate::arti_install_auth(String::from(json))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_stiq_client_StiqArtiModule_artiNewIdentity(
     _env: JNIEnv,

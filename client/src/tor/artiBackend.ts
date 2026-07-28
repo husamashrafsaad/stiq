@@ -16,7 +16,7 @@
  */
 import {NativeEventEmitter, NativeModules, type NativeModule} from 'react-native';
 import type {TorBackend} from './backend';
-import type {TorBackendEvent, TorStartConfig} from './types';
+import type {TorBackendEvent, TorReachConfig, TorStartConfig} from './types';
 
 /**
  * The minimal native contract ArtiTorBackend depends on. newCircuit()/getHttpTunnelPort() are
@@ -26,6 +26,7 @@ import type {TorBackendEvent, TorStartConfig} from './types';
 interface StiqArtiNativeModule {
   startTor(config: TorStartConfig): Promise<void>;
   stopTor(): Promise<void>;
+  installReach(config: TorReachConfig): Promise<void>;
 }
 
 // The device-event name StiqArtiModule emits. Kept as its own named const (rather than inlined)
@@ -54,6 +55,10 @@ export class ArtiTorBackend implements TorBackend {
 
   stop(): Promise<void> {
     return this.native.stopTor();
+  }
+
+  installReach(config: TorReachConfig): Promise<void> {
+    return this.native.installReach(config);
   }
 
   subscribe(listener: (event: TorBackendEvent) => void): () => void {

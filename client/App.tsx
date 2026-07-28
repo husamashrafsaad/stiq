@@ -127,6 +127,7 @@ import {
   DEFAULT_TOR_PREFS,
   getTorConnectionPrefs,
   inferCustomTransport,
+  TorSettingsStore,
   validateBridgeLine,
   type TorConnectionPrefs,
 } from './src/tor/torSettings';
@@ -771,6 +772,19 @@ function App(): React.JSX.Element {
     // session so we never flap back to a path that already proved dead for the onion.
     let bridgeStartTier = -1;
     let activeTier = -1;
+    // Rungs condemned by the DEFERRED reachability verdict this session (manager.onReach below).
+    // A condemned rung "connects" off a cached consensus and only proves dead seconds later, so
+    // without this memory the retry cascade would re-pick it forever and never reach the rungs
+    // past it. Cleared wherever bridgeStartTier de-escalates (network change, prefs apply) and on
+    // ladder exhaustion, so a wrong verdict can never strand the app with zero rungs.
+    const deadRungs = new Set<TransportType>();
+    // The warm-cache write for the rung that just connected, deferred until the reachability
+    // verdict confirms it (saving at connect time is exactly how a lying rung used to poison the
+    // warm cache). Null when nothing is pending.
+    let pendingWarmSave: (() => Promise<void>) | null = null;
+    // Single-flight guard for startRelay()'s live reach-credential install (see its reach handoff).
+    let reachInstallInFlight = false;
+    let reachEnsured = false;
     // Wall-clock of when the CURRENT transport reached 'connected' (0 = not connected). Read only by
     // the escalation gate, to distinguish "this transport has been failing the onion for a while"
     // from "we got a fast burst of failures seconds after connecting".
@@ -1250,6 +1264,10 @@ function App(): React.JSX.Element {
       if (bridgeStartTier >= 0 && warm?.transport === 'direct') {
         warm = null;
       }
+      // A warm entry for a rung the deferred verdict condemned this session is poison, not warmth.
+      if (warm && deadRungs.has(warm.transport)) {
+        warm = null;
+      }
 
       if (warm && desiredConnected) {
         const rung = rungForTransport(warm.transport);
@@ -1285,6 +1303,10 @@ function App(): React.JSX.Element {
           return;
         }
         const rung = AUTO_LADDER[i]!;
+        // Condemned this session by the deferred reachability verdict — walk past it.
+        if (deadRungs.has(rung.transport)) {
+          continue;
+        }
         currentRung = rung;
         setTorPhase(describePhase(rung, 'starting'));
         // Fetched-bridge rungs go through resolveBridges (moat + any organizer-seeded lines); bundled
@@ -1317,8 +1339,11 @@ function App(): React.JSX.Element {
         if (r === 'connected') {
           activeTier = tierOf(rung.transport);
           if (secureStorage) {
-            // Skips 'unknown' internally, so a device that can't classify never poisons a bucket.
-            await saveCachedBridgesForClass(secureStorage, netClass, rung.transport, lines);
+            const storage = secureStorage;
+            // Deferred until the reachability verdict confirms the rung (manager.onReach below) —
+            // recording it at connect is exactly how a lying rung used to poison the warm cache.
+            // (Skips 'unknown' internally, so a device that can't classify never poisons a bucket.)
+            pendingWarmSave = () => saveCachedBridgesForClass(storage, netClass, rung.transport, lines);
           }
           currentRung = null;
           setTorPhase(describePhase(rung, 'connected'));
@@ -1341,6 +1366,9 @@ function App(): React.JSX.Element {
       // Every rung's ceiling fired without a connect. The onChange('offline') path + scheduleRetry
       // then reschedules a fresh runCascade, restarting the ladder from the top (or bridgeStartTier).
       currentRung = null;
+      // Exhaustion resets the condemned set: if every rung is dead we would otherwise have zero
+      // rungs forever, and a full re-walk re-earns each verdict at the cost of one probe apiece.
+      deadRungs.clear();
       setTorPhase(describePhase(AUTO_LADDER[AUTO_LADDER.length - 1]!, 'exhausted'));
     };
 
@@ -1973,6 +2001,7 @@ function App(): React.JSX.Element {
         // working connection is never disturbed — and if direct really is still blocked, the cascade
         // re-condemns it at the cost of one probe.
         bridgeStartTier = -1;
+        deadRungs.clear();
         // T4: while dormant, DON'T wake the relay — stay idle and just remember that the network
         // changed, so the next exit() (foreground return) forces exactly one relay bounce onto the
         // new network. `dormant` is always false when TOR_DORMANCY is off, so this latch never fires
@@ -2009,6 +2038,7 @@ function App(): React.JSX.Element {
       // exactly what we want when the user lands on Automatic after trying other modes.
       applyTorPrefsRef.current = (): void => {
         bridgeStartTier = -1;
+        deadRungs.clear();
         activeTier = -1;
         relayFailureStreak = 0;
         desiredConnected = true;
@@ -2489,6 +2519,48 @@ function App(): React.JSX.Element {
         // credential exchange uses its own socket against the join code's relay, so the feed relay
         // simply stays closed until enrollment makes a community active.
         if (!activeRelayUrl) {
+          return;
+        }
+        // EARLY-START GUARD: Tor may now be live before runtime.init() has hydrated (the early
+        // cascade — see the kick above attemptInit()). The relay layer must not dial before the
+        // active community's stores and credential exist; the init completion handler re-enters.
+        if (!initComplete) {
+          return;
+        }
+        // REACH HANDOFF: an early-started daemon bootstrapped credential-less. Install the active
+        // community's reach credential into the LIVE daemon — Arti reads its keystore at
+        // descriptor-fetch time, so unlike C-tor this needs no restart — then dial. Runs ONCE per
+        // setup, keyed on reachEnsured ALONE: adding `|| !allOnionAuthLoaded()` here would re-enter
+        // the install at native-call speed forever if a successful install ever failed to satisfy
+        // that predicate (e.g. an extras/active-set mismatch during a switch). A later community
+        // switch that changes the needed credential is owned by reconnectActiveRelayRef, which
+        // already restarts the cascade when auth isn't loaded.
+        if (!reachEnsured) {
+          if (reachInstallInFlight) {
+            return; // the settle handler below re-enters startRelay
+          }
+          reachInstallInFlight = true;
+          void manager.installReach().then(
+            ok => {
+              reachInstallInFlight = false;
+              reachEnsured = true;
+              if (ok || allOnionAuthLoaded()) {
+                startRelay();
+                return;
+              }
+              // No live install path (backend predates installReach, or the native write failed):
+              // fall back to the restart the pre-early-start flow always used — the new start
+              // config carries the credential, and the cascade re-dials the relay when done.
+              rerunRequested = cascadeRunning;
+              void (async () => {
+                await manager.disconnect();
+                void runCascade();
+              })();
+            },
+            () => {
+              reachInstallInFlight = false;
+            },
+          );
           return;
         }
         try {
@@ -3121,6 +3193,47 @@ function App(): React.JSX.Element {
         }
       });
 
+      // Deferred reachability verdict (native background probe — the blocking 6-16s pre-connected
+      // probe this replaced). ok=true confirms the connected rung really carries streams: commit
+      // the deferred warm-cache write. ok=false means bootstrap lied off a cached consensus: the
+      // manager is already stopping the daemon and about to flip 'offline' (which schedules the
+      // next walk via the onChange handler above); all this handler owns is the ladder memory —
+      // condemn the rung for the session and drop poisoned warm entries so neither this walk nor
+      // the next LAUNCH re-picks it off storage. A rare wrong condemnation (e.g. a PoW-stalled
+      // probe timing out while the relay WS was actually fine) costs one re-walk; the exhaustion
+      // reset in connectGuided guarantees it can never strand the app with zero rungs.
+      const unsubscribeReach = manager.onReach((ok, transport, message) => {
+        if (ok) {
+          const save = pendingWarmSave;
+          pendingWarmSave = null;
+          if (save) {
+            void save();
+          }
+          return;
+        }
+        pendingWarmSave = null;
+        log.info('perf:tor', `transport-dead ${transport ?? '?'}: ${message ?? ''}`);
+        if (transport) {
+          deadRungs.add(transport);
+          if (transport === 'direct') {
+            // Mirror the relay-condemnation ratchet: direct proved unusable here this session.
+            bridgeStartTier = Math.max(bridgeStartTier, 0);
+          }
+        }
+        if (secureStorage) {
+          const storage = secureStorage;
+          void (async () => {
+            const netClass = await getNetworkClass();
+            await clearCachedBridgesForClass(storage, netClass);
+            const cached = await loadCachedBridges(storage);
+            if (cached && transport && cached.transport === transport) {
+              await clearCachedBridges(storage);
+            }
+          })();
+        }
+      });
+      cleanups.push(unsubscribeReach);
+
       // Non-urgent (throttled relay-churn) snapshots are coalesced to the LATEST value and applied
       // via InteractionManager.runAfterInteractions rather than setSnapshot()'d inline: setSnapshot
       // here forces a full re-render of the entire tree (this is still App's single full-snapshot
@@ -3334,6 +3447,13 @@ function App(): React.JSX.Element {
             // keystore (onion_auth::install_into_keymgr) before ever dialing. This is the call that
             // must not happen any earlier (see startColdCascade).
             startColdCascade();
+            // Early-start handoff: when the early kick already connected Tor, the 'connected'
+            // transition happened before hydration and nothing else will call startRelay() now.
+            // Its own guards (initComplete, reach handoff) make this idempotent and ordered.
+            if (manager.isLive() && relay === null) {
+              relayFailureStreak = 0;
+              startRelay();
+            }
             if (pendingDeepLink) {
               const url = pendingDeepLink;
               pendingDeepLink = null;
@@ -3352,6 +3472,37 @@ function App(): React.JSX.Element {
             // instead of only on a later launch.
           });
       };
+      // ── EARLY TOR START ─────────────────────────────────────────────────────────────────────────
+      // MEASURED 2026-07-28 (S23, vc12): "Running stiq" → arti_start was a flat 5.4-5.5s on every
+      // launch — runtime.init() (SQLCipher open, keystore reads, migrations) serialized ahead of a
+      // bootstrap that needs NONE of it. Bootstrap requires no reach credential (Arti consults its
+      // keystore at descriptor-fetch time), so the cascade now starts as soon as the user's
+      // connection prefs are readable; the credential lands on the LIVE daemon via startRelay()'s
+      // reach handoff once init() hydrates. The ordering disaster startColdCascade's comment
+      // documents (the 4m16s "connect before hydration = no credential" bug) was about the
+      // CREDENTIAL, not the bootstrap — and the relay dial still waits for hydration
+      // (startRelay's initComplete guard), so that hazard stays closed.
+      //
+      // The prefs load is the one thing that must precede the walk: getTorConnectionPrefs() is a
+      // sync mirror hydrated during init(), and defaulting it early would dial DIRECT for a user
+      // who explicitly chose bridges — a network-visible choice they made for a reason. One
+      // storage read closes that hole; init()'s own later load of the same key is idempotent.
+      // runAfterInteractions keeps audit finding #4's spirit: clear of the very first frames.
+      InteractionManager.runAfterInteractions(() => {
+        if (disposed) {
+          return;
+        }
+        void (async () => {
+          try {
+            await new TorSettingsStore(secureStorage).load();
+          } catch {
+            // Defaults apply — the auto ladder is the safe fallback.
+          }
+          if (!disposed) {
+            startColdCascade();
+          }
+        })();
+      });
       retryInitRef.current = attemptInit;
       attemptInit();
     };

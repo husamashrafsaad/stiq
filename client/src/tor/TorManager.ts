@@ -95,6 +95,13 @@ function eventToState(event: TorBackendEvent): ConnectionState {
       return 'connecting-bridge';
     case 'connected':
       return 'connected';
+    // Deferred reachability verdicts (types.ts): 'verified' confirms the state we are already in;
+    // 'transport-dead' means the daemon bootstrapped off a cached consensus but cannot carry a
+    // stream — for every consumer of coarse state that is an offline transport.
+    case 'verified':
+      return 'connected';
+    case 'transport-dead':
+      return 'offline';
     case 'error':
       return 'offline';
   }
@@ -108,6 +115,15 @@ export class TorManager {
   // connect() below). Surfaced via getTorVersion(); purely informational, never gates connect.
   private torVersion: string | null = null;
   private readonly listeners = new Set<(state: ConnectionState) => void>();
+  // Reach-verdict listeners (see onReach). Long-lived like `listeners`; the per-attempt backend
+  // subscription is what feeds them, so verdicts only ever arrive while a daemon we started lives.
+  private readonly reachListeners = new Set<
+    (ok: boolean, transport: TransportType | null, message?: string) => void
+  >();
+  // Transport of the most recent connect attempt — what a reach verdict is ABOUT. The verdict
+  // arrives after connect() has resolved and the cascade's rung-local variables are gone, so the
+  // manager carries this for the listener instead.
+  private lastTransport: TransportType | null = null;
   // Latest bootstrap progress (percent + Tor's own summary) for the current attempt, or null when
   // not bootstrapping. Surfaced so the onboarding connect screen reflects the REAL Tor progress.
   private bootstrap: BootstrapProgress | null = null;
@@ -220,6 +236,31 @@ export class TorManager {
   }
 
   /**
+   * Subscribe to the DEFERRED reachability verdict (native background probe — types.ts 'verified'
+   * / 'transport-dead'). `ok=true`: the connected transport demonstrably carries a stream to the
+   * relay onion — safe to record the rung warm. `ok=false`: bootstrap lied off a cached consensus;
+   * the manager has already begun stopping the daemon and is about to flip state to 'offline'
+   * (listeners here fire FIRST, so a ladder can mark the rung dead before the offline retry path
+   * schedules the next walk). `transport` names the rung the verdict is about.
+   */
+  onReach(
+    listener: (ok: boolean, transport: TransportType | null, message?: string) => void,
+  ): () => void {
+    this.reachListeners.add(listener);
+    return () => this.reachListeners.delete(listener);
+  }
+
+  private notifyReach(ok: boolean, message?: string): void {
+    for (const listener of this.reachListeners) {
+      try {
+        listener(ok, this.lastTransport, message);
+      } catch {
+        // A verdict observer must never be able to break the state machine.
+      }
+    }
+  }
+
+  /**
    * Per-phase wall-clock attribution for the last FINISHED connect attempt, or null before one has
    * finished. Read-only diagnostics: `getLastTiming()?.format()` yields the one-line breakdown, and
    * `.slowest()` names the phase that actually cost the connect its time.
@@ -321,6 +362,7 @@ export class TorManager {
       getActiveRelayOnion() ??
       merged.onionAuth?.onionHost;
     const config = buildStartConfig(merged);
+    this.lastTransport = merged.transport ?? null;
     this.configuredOnionAuth = merged.onionAuth ?? null;
     this.configuredOnionAuthSet = [
       ...(merged.onionAuth ? [merged.onionAuth] : []),
@@ -385,6 +427,27 @@ export class TorManager {
       this.unsubscribeBackend = this.backend.subscribe(event => {
         if (!isCurrent()) {
           return; // event from a superseded attempt — ignore
+        }
+        if (event.kind === 'verified') {
+          // Deferred reachability verdict: the transport carries real streams. No state change —
+          // we are already 'connected' — just let the ladder record the rung warm.
+          this.notifyReach(true);
+          return;
+        }
+        if (event.kind === 'transport-dead') {
+          // Bootstrap lied off a cached consensus; no circuit exists. Notify BEFORE the state
+          // flip so the ladder marks the rung dead before the offline retry machinery (App.tsx
+          // onChange('offline') → scheduleRetry) starts the next walk. Unlike 'error' — whose
+          // native failure paths tear the daemon down themselves — the daemon here is RUNNING
+          // (bootstrapped, SOCKS bound), so stop it, or the next rung's client races its
+          // state-directory lock. No settle(): this verdict only ever arrives after 'connected'
+          // has settled the attempt; were the contract ever violated, the no-progress deadline
+          // still ends the attempt.
+          this.notifyReach(false, event.message);
+          this.socks = null;
+          void this.stopBackendIfRunning();
+          this.setState('offline');
+          return;
         }
         // Once connected, ignore stray 'bootstrapping' events. They arrive from a late
         // TorService STATUS broadcast (the native fast-path receiver maps STATUS_ON→95%,
@@ -461,6 +524,47 @@ export class TorManager {
         settle('offline');
       });
     });
+  }
+
+  /**
+   * Install the CURRENT reach credentials — resolved exactly the way connect() resolves them —
+   * into the LIVE daemon, without a restart, and kick the deferred reachability verification.
+   *
+   * This is the second half of an EARLY start: connect() may now run before the app runtime has
+   * hydrated the active community (its resolvers yield nothing, so the daemon bootstraps
+   * credential-less — bootstrap never needs one). When hydration lands, this installs the real
+   * credential into Arti's keystore, which Arti consults at DESCRIPTOR-FETCH time — the
+   * "must restart Tor to load a key" rule was C-tor's ClientOnionAuthDir semantics and is dead.
+   *
+   * Returns true when the resolved credentials are now active on the live daemon (so
+   * isOnionAuthActive() answers for them); false when there is no live daemon, the backend
+   * predates installReach, or the native install failed — callers fall back to the restart path
+   * they always used.
+   */
+  async installReach(): Promise<boolean> {
+    if (this.state !== 'connected' || !this.backend.installReach) {
+      return false;
+    }
+    const auth = this.options.resolveOnionAuth
+      ? this.options.resolveOnionAuth() ?? undefined
+      : this.options.onionAuth;
+    const extra = this.options.resolveOnionAuthExtra
+      ? this.options.resolveOnionAuthExtra() ?? undefined
+      : this.options.onionAuthExtra;
+    // Same precedence chain as connect() — see the block comment there.
+    const relayOnion =
+      relayOnionHostOf(this.options.resolveRelayOnion?.()) ??
+      relayOnionHostOf(this.options.relayOnion) ??
+      getActiveRelayOnion() ??
+      auth?.onionHost;
+    try {
+      await this.backend.installReach({onionAuth: auth, onionAuthExtra: extra, relayOnion});
+    } catch {
+      return false;
+    }
+    this.configuredOnionAuth = auth ?? null;
+    this.configuredOnionAuthSet = [...(auth ? [auth] : []), ...(extra ?? [])];
+    return true;
   }
 
   /**

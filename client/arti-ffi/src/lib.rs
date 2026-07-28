@@ -65,6 +65,9 @@ pub mod codes {
     /// Distinct from ERR_BOOTSTRAP on purpose: bootstrap did not fail, it lied. See
     /// `probe_reachability`.
     pub const ERR_NO_CIRCUIT: i32 = -7;
+    /// arti_install_auth was called with no live client to install into (stopped, or a start
+    /// still short of creating its TorClient). The caller retries after `connected`.
+    pub const ERR_NOT_RUNNING: i32 = -8;
 }
 
 /// TCP port the relay onion is dialled on.
@@ -313,6 +316,11 @@ pub fn arti_start(config_json: String) -> i32 {
         return codes::ERR_ALREADY_RUNNING;
     }
 
+    // A fresh lifecycle verifies afresh. Normally arti_stop already reset this; this covers the
+    // failure path where a start never populated the slot (its runtime was shut down below, so no
+    // stale verification can be running either).
+    verify_gate().store(false, std::sync::atomic::Ordering::SeqCst);
+
     // A fresh runtime per lifecycle — see rt_slot(). Any runtime from a previous lifecycle has
     // already been shut down, either by arti_stop or by the failure path just below.
     let rt = new_runtime();
@@ -361,39 +369,13 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
     // after a full bootstrap. The keys are installed further down, once there is a client to install
     // them into; both steps fail CLOSED, because an unauthorized client must not connect at all —
     // that is the whole point of lever 2.
-    let mut auth_entries = Vec::new();
-    if let Some(a) = &cfg.onion_auth {
-        auth_entries.push(a);
-    }
-    for a in &cfg.onion_auth_extra {
-        auth_entries.push(a);
-    }
-    let mut secrets = Vec::with_capacity(auth_entries.len());
-    for a in &auth_entries {
-        if let Err(msg) = onion_auth::validate_entry(&a.onion_host, &a.priv_key_base32) {
-            // Name the lengths, never the values: "host 62 chars, key 52" is the whole diagnosis
-            // when a caller passes a URL where a bare host was expected.
-            emit(
-                "error",
-                0,
-                "",
-                0,
-                &format!(
-                    "onion-auth: {msg} (host is {} chars, key is {} chars)",
-                    a.onion_host.len(),
-                    a.priv_key_base32.len()
-                ),
-            );
+    let secrets = match decode_auth_entries(&cfg.onion_auth, &cfg.onion_auth_extra) {
+        Ok(s) => s,
+        Err(msg) => {
+            emit("error", 0, "", 0, &msg);
             return codes::ERR_ONION_AUTH;
         }
-        match onion_auth::decode_secret(&a.priv_key_base32) {
-            Ok(secret) => secrets.push((a.onion_host.clone(), secret)),
-            Err(msg) => {
-                emit("error", 0, "", 0, &format!("onion-auth: {msg}"));
-                return codes::ERR_ONION_AUTH;
-            }
-        }
-    }
+    };
 
     // ── 2. Build the client config (including bridges + the PT binary) ───────────────────────────
     let config = match build_config(&cfg) {
@@ -473,7 +455,7 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
         return codes::ERR_BOOTSTRAP;
     }
 
-    // ── 3b. Prove the path can actually carry a stream ───────────────────────────────────────────
+    // ── 3b. Decide what the post-connect verification will dial ─────────────────────────────────
     //
     // BOOTSTRAP REACHING 100% DOES NOT MEAN THE TRANSPORT WORKS. Arti's bootstrap status tracks
     // whether the DIRECTORY is usable, and a cached consensus satisfies that without a single
@@ -485,64 +467,220 @@ async fn start_async(cfg: TorStartConfigJson) -> i32 {
     //     08:43:42.731  arti_mobile: connected 100% Connected socks=40469
     //
     // Twelve milliseconds apart: the daemon announced a working Tor while being incapable of
-    // carrying one byte. That is not merely a cosmetic lie. `connectTransport()` in App.tsx treats
-    // `manager.connect() === 'connected'` as rung success, so the auto-fallback ladder PARKED on a
-    // completely dead rung and never escalated to its moat-fetched-bridges fallback — the app's
-    // best chance of working under censorship.
+    // carrying one byte. The probe that catches that lie used to run RIGHT HERE, blocking
+    // `connected` — and it cost every healthy connect 6-16 s of onion round-trip (DEVICE-MEASURED
+    // 2026-07-28: 6.2 s warm / 14.0 s cold on a network where everything worked). That tax, paid
+    // by every user on every launch, was the single largest reason an Arti connect felt no faster
+    // than C-tor. So the probe is now a BACKGROUND VERIFICATION spawned after `connected` (see
+    // `spawn_verify` below): the happy path pays nothing, and a lying rung is condemned a few
+    // seconds later via the `transport-dead` event instead of by a blocked start.
     //
-    // So: before anyone is told this works, open one real stream to the relay onion and find out.
+    // The JS ladder handles the deferred verdict (App.tsx): `verified` is what records a rung as
+    // warm/known-good, and `transport-dead` marks the rung dead for the session, tears the daemon
+    // down and re-walks the ladder from the next rung — the same recovery it already ran when a
+    // connected transport was condemned by relay failures.
     //
-    // Deliberately placed BEFORE the SOCKS bind in `finish_start`. The failure path then has
-    // nothing to undo — `handle_slot` is still empty, which is precisely the signal `arti_start`
-    // uses to decide it must `shutdown_runtime(rt)` and abort every task arti spawned. Leaving
-    // those running is what holds `state/state.lock` and kills the NEXT rung with "operation not
-    // implemented: Error setting up the guard manager" (read `rt_slot()`'s doc comment). Probing
-    // after the bind would mean tearing the listener down by hand on every failure, for no gain:
-    // the probe uses `client.connect()` directly and never touches the SOCKS path.
     // Prefer an explicit `relayOnion` when the caller sends one; fall back to the onion-auth
     // credential's host otherwise. `cfg.onion_auth` being `None` does NOT mean "no relay" — see
     // its doc in ffi.rs — so it cannot by itself be read as "nothing to probe"; it means a PUBLIC
     // relay onion with no client authorization, and that community's user hits the exact same
     // dead-bridge lie this probe exists to catch. `relay_onion` is what lets the probe cover them
     // too. `.filter` guards against an empty string being sent instead of the field being omitted.
-    let probe_host: Option<&str> = cfg
+    let probe_host: Option<String> = cfg
         .relay_onion
         .as_deref()
         .filter(|h| !h.is_empty())
-        .or_else(|| cfg.onion_auth.as_ref().map(|a| a.onion_host.as_str()));
+        .or_else(|| cfg.onion_auth.as_ref().map(|a| a.onion_host.as_str()))
+        .map(String::from);
 
-    match probe_host {
+    if probe_host.is_none() {
         // Neither field names a relay host. There is nothing STIQ-owned to dial, and inventing a
         // canary target would mean the app making a connection its user never asked for — to a
-        // third party, over the very transport we are unsure about. Behave exactly as before.
-        None => {
-            #[cfg(target_os = "android")]
-            log::info!("no relay host configured (relayOnion/onionAuth both absent); skipping the reachability probe");
+        // third party, over the very transport we are unsure about. An early start (before the
+        // app's runtime hydrates the active community) lands here too; arti_install_auth supplies
+        // the host later and starts the same verification then.
+        #[cfg(target_os = "android")]
+        log::info!("no relay host configured (relayOnion/onionAuth both absent); reachability will be verified when one arrives");
+    }
+
+    // Bind the SOCKS listener and announce `connected` FIRST — the verification must never block
+    // the start again. On failure `handle_slot` is still empty, which is the signal `arti_start`
+    // uses to `shutdown_runtime(rt)`; on a post-`connected` `transport-dead` the teardown is the
+    // JS side's ordinary stop-then-next-rung path instead, exactly as if the rung had been
+    // condemned by relay failures.
+    let client_for_verify = std::sync::Arc::clone(&client);
+    let code = finish_start(cfg, client).await;
+    if code > 0 {
+        if let Some(host) = probe_host {
+            spawn_verify(client_for_verify, host);
         }
-        Some(host) => {
-            emit("bootstrapping", 99, "Checking relay reachability", 0, "");
-            match probe_reachability(&client, host).await {
-                Probe::Reachable => {}
-                // Tor works; our own relay did not answer. NOT this rung's fault, and failing it
-                // would cycle the entire ladder — every rung failing identically — every time the
-                // community relay restarts. Connect, and let the app's own retry logic deal with a
-                // relay outage the way it always has.
-                Probe::ServiceUnreachable(msg) => {
-                    #[cfg(target_os = "android")]
-                    log::warn!("{msg}; Tor itself is working, so keeping this transport");
-                    #[cfg(not(target_os = "android"))]
-                    let _ = msg;
-                }
-                // No circuit could be built at all. Fail the start so the ladder escalates.
-                Probe::TransportDead(msg) => {
-                    emit("error", 0, "", 0, &msg);
-                    return codes::ERR_NO_CIRCUIT;
-                }
+    }
+    code
+}
+
+/// One background reachability verification per daemon lifecycle.
+///
+/// `false` → no verification has run (or one is in flight); set back to `false` by `arti_stop` so
+/// the next lifecycle verifies afresh. A CAS gate rather than a queue: `arti_start` and
+/// `arti_install_auth` can both ask for verification (early start followed by a late credential
+/// install), and one live probe answers for both — the question is per-transport, not per-caller.
+fn verify_gate() -> &'static std::sync::atomic::AtomicBool {
+    static GATE: OnceLock<std::sync::atomic::AtomicBool> = OnceLock::new();
+    GATE.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+}
+
+/// Spawn the post-connect reachability verification. Must be called from within the lifecycle
+/// runtime (arti_start) or handed its handle (arti_install_auth); the task lives on the same
+/// runtime as the client, so `arti_stop`'s `shutdown_timeout` aborts it deterministically — a
+/// stale probe can never emit into the NEXT lifecycle.
+///
+/// Emits exactly one of:
+///   * `verified`       — a stream reached the relay onion, OR the failure was service-level
+///                        (which can only be learned over a working circuit). Either way the
+///                        TRANSPORT demonstrably works; the JS side records the rung warm.
+///   * `transport-dead` — no circuit could be built at all (see `probe_reachability`'s no-path
+///                        retry contract). The JS side condemns the rung and re-walks the ladder.
+fn spawn_verify(client: std::sync::Arc<TorClient<PreferredRuntime>>, host: String) {
+    use std::sync::atomic::Ordering;
+    if verify_gate()
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return; // a verification for this lifecycle already ran or is running
+    }
+    tokio::spawn(async move {
+        match probe_reachability(&client, &host).await {
+            Probe::Reachable => {
+                emit("verified", 100, "Connected", 0, "");
             }
+            // Tor works; our own relay did not answer. NOT the transport's fault, and condemning
+            // it would cycle the entire ladder — every rung failing identically — every time the
+            // community relay restarts. Report the transport verified and let the app's own relay
+            // retry logic deal with a relay outage the way it always has.
+            Probe::ServiceUnreachable(msg) => {
+                #[cfg(target_os = "android")]
+                log::warn!("{msg}; Tor itself is working, so keeping this transport");
+                #[cfg(not(target_os = "android"))]
+                let _ = msg;
+                emit("verified", 100, "Connected", 0, "");
+            }
+            Probe::TransportDead(msg) => {
+                // Leave the gate set: this lifecycle's verdict is in, and the JS side is about to
+                // stop the daemon anyway (arti_stop resets the gate for the next rung).
+                emit("transport-dead", 0, "", 0, &msg);
+            }
+        }
+    });
+}
+
+/// Shape-check + decode the (primary + secondary) reach credentials into installable secrets.
+///
+/// The error string is ready to emit: it names LENGTHS, never values — "host 62 chars, key 52" is
+/// the whole diagnosis when a caller passes a URL where a bare host was expected, and a client-auth
+/// secret in logcat would be a reach credential leaked to every app that can read logs.
+fn decode_auth_entries(
+    onion_auth: &Option<ffi::OnionAuthJson>,
+    extra: &[ffi::OnionAuthJson],
+) -> Result<Vec<(String, [u8; 32])>, String> {
+    let mut auth_entries = Vec::new();
+    if let Some(a) = onion_auth {
+        auth_entries.push(a);
+    }
+    for a in extra {
+        auth_entries.push(a);
+    }
+    let mut secrets = Vec::with_capacity(auth_entries.len());
+    for a in &auth_entries {
+        if let Err(msg) = onion_auth::validate_entry(&a.onion_host, &a.priv_key_base32) {
+            return Err(format!(
+                "onion-auth: {msg} (host is {} chars, key is {} chars)",
+                a.onion_host.len(),
+                a.priv_key_base32.len()
+            ));
+        }
+        match onion_auth::decode_secret(&a.priv_key_base32) {
+            Ok(secret) => secrets.push((a.onion_host.clone(), secret)),
+            Err(msg) => return Err(format!("onion-auth: {msg}")),
+        }
+    }
+    Ok(secrets)
+}
+
+/// Install reach credentials into the LIVE client and kick the deferred reachability verification.
+///
+/// This is the second half of the early-start contract (task: cut the pre-`startTor` wait). The
+/// app may now start Arti BEFORE its runtime has hydrated the active community — bootstrap needs
+/// no credential; Arti consults its KeyMgr keystore at DESCRIPTOR-FETCH time, not at startup (the
+/// "must restart Tor to load a key" rule was C-tor's ClientOnionAuthDir semantics and does not
+/// apply here). When hydration later yields the community's credential + relay host, the JS side
+/// calls this instead of restarting the daemon, then dials the relay.
+///
+/// Idempotent: installing an already-installed key overwrites it in place, and `spawn_verify`'s
+/// gate collapses a second verification request into the one already running/answered.
+///
+/// Returns 0 on success, or a negative `codes::*` value. `ERR_NOT_RUNNING` when there is no live
+/// client — the caller retries after `connected`.
+pub fn arti_install_auth(json: String) -> i32 {
+    let req = match ffi::parse_install_reach(&json) {
+        Ok(r) => r,
+        Err(e) => {
+            emit("error", 0, "", 0, &format!("install-auth config: {e}"));
+            return codes::ERR_BAD_CONFIG;
+        }
+    };
+    let secrets = match decode_auth_entries(&req.onion_auth, &req.onion_auth_extra) {
+        Ok(s) => s,
+        Err(msg) => {
+            emit("error", 0, "", 0, &msg);
+            return codes::ERR_ONION_AUTH;
+        }
+    };
+
+    // Clone the client Arc out of the slot rather than holding the lock across keystore writes —
+    // an event callback re-entering a lock this thread holds is exactly the kind of deadlock the
+    // handle mutex must never be exposed to.
+    let client = match handle_slot().lock().unwrap().as_ref() {
+        Some(h) => std::sync::Arc::clone(&h.client),
+        None => return codes::ERR_NOT_RUNNING,
+    };
+
+    #[cfg(target_os = "android")]
+    log::info!(
+        "install-auth: {} credential(s), relayOnionLen={}",
+        secrets.len(),
+        req.relay_onion.as_deref().map_or(0, |h| h.len()), // length only, never the host
+    );
+
+    for (host, secret) in &secrets {
+        if let Err(msg) = onion_auth::install_into_keymgr(&client, host, *secret) {
+            emit("error", 0, "", 0, &format!("onion-auth: {msg}"));
+            return codes::ERR_ONION_AUTH;
         }
     }
 
-    finish_start(cfg, client).await
+    // Same precedence as start_async: explicit relayOnion first, else the primary credential's
+    // host. An early start had no host to verify against, so this is usually the FIRST (and only)
+    // verification of the lifecycle.
+    let probe_host: Option<String> = req
+        .relay_onion
+        .as_deref()
+        .filter(|h| !h.is_empty())
+        .or_else(|| req.onion_auth.as_ref().map(|a| a.onion_host.as_str()))
+        .map(String::from);
+    if let Some(host) = probe_host {
+        // This runs on the JNI thread; the verification must live on the lifecycle runtime so
+        // arti_stop's shutdown aborts it with everything else.
+        let handle = rt_slot()
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|rt| rt.handle().clone());
+        if let Some(handle) = handle {
+            let _guard = handle.enter();
+            spawn_verify(client, host);
+        }
+    }
+    0
 }
 
 /// What the reachability probe learned.
@@ -1061,6 +1199,9 @@ pub fn arti_stop() {
         // "operation not implemented: Error setting up the guard manager".
         shutdown_runtime(rt);
     }
+    // The runtime shutdown above aborted any in-flight verification with everything else, so the
+    // gate can be re-armed for the next lifecycle without racing a stale probe.
+    verify_gate().store(false, std::sync::atomic::Ordering::SeqCst);
     emit("stopped", 0, "", 0, "");
 }
 
@@ -1123,6 +1264,13 @@ pub fn arti_init_logging() {
             // INFO is where the genuinely useful diagnostics live anyway: tor_ptmgr's
             // "Successfully launched PT for <transport> at PtClientMethod{…}" — the line that
             // proves the pluggable-transport handshake completed — is emitted at INFO.
+            //
+            // When a circuit-path capture is needed again, swap in — LOCAL DIAGNOSTIC BUILDS ONLY
+            // (this is how the 2026-07-28 CBT field outage was root-caused; the filter also drags
+            // env_filter into the .so, ~+400 KB):
+            //   .with_max_level(log::LevelFilter::Debug)
+            //   .with_filter(android_logger::FilterBuilder::new()
+            //       .parse("info,tor_circmgr=debug,tor_hsclient=debug,tor_guardmgr=debug").build())
             .with_max_level(log::LevelFilter::Info)
             .with_tag("StiqArti"),
     );

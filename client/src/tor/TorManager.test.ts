@@ -2,6 +2,20 @@ import {FIRST_PROGRESS_GRACE_MS, TorManager, requireTorTransport} from './TorMan
 import {ScriptedTorBackend, UnavailableTorBackend} from './backend.fake';
 import {defaultBridgeLines} from './bridges';
 import {setActiveRelayOnion} from './onionAuth';
+import type {TorReachConfig} from './types';
+
+/**
+ * A ScriptedTorBackend that ALSO implements the optional `installReach` (TorManager.installReach()'s
+ * live-update path — see backend.ts). Kept local to this file rather than added to backend.fake.ts:
+ * ScriptedTorBackend itself must stay exactly as every other suite constructs it (no installReach),
+ * so a backend that HAS it is its own small subclass instead of a shared-fixture change.
+ */
+class ReachCapableBackend extends ScriptedTorBackend {
+  installReachFn = jest.fn((_config: TorReachConfig): Promise<void> => Promise.resolve());
+  installReach(config: TorReachConfig): Promise<void> {
+    return this.installReachFn(config);
+  }
+}
 
 describe('TorManager', () => {
   it('connects via a bridge on successful bootstrap and exposes the SOCKS proxy', async () => {
@@ -765,5 +779,138 @@ describe('TorManager relayOnion (reachability-probe target)', () => {
     await manager.connect();
 
     expect(backend.lastConfig && 'relayOnion' in backend.lastConfig).toBe(false);
+  });
+});
+
+/**
+ * Deferred reachability verdicts (types.ts 'verified' / 'transport-dead') — the native background
+ * probe that now runs AFTER 'connected' instead of blocking it. Exactly one of these arrives per
+ * daemon lifecycle; see eventToState() and the backend.subscribe() handler in TorManager.connect().
+ */
+describe('TorManager onReach (deferred reachability verdicts)', () => {
+  it("'verified' after connected notifies onReach(ok=true, transport) and leaves state 'connected'", async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000, transport: 'direct'});
+    const seen: Array<[boolean, string | null, string | undefined]> = [];
+    manager.onReach((ok, transport, message) => seen.push([ok, transport, message]));
+
+    expect(await manager.connect()).toBe('connected');
+
+    backend.emit({kind: 'verified'});
+
+    expect(seen).toEqual([[true, 'direct', undefined]]);
+    expect(manager.getState()).toBe('connected');
+  });
+
+  it("'transport-dead' after connected notifies onReach(ok=false, message), stops the backend, clears " +
+    "SOCKS, and goes offline", async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const stopSpy = jest.spyOn(backend, 'stop');
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000, transport: 'obfs4'});
+    const seen: Array<[boolean, string | null, string | undefined]> = [];
+    manager.onReach((ok, transport, message) => seen.push([ok, transport, message]));
+
+    expect(await manager.connect()).toBe('connected');
+    expect(manager.getSocksProxy()).not.toBeNull();
+
+    backend.emit({kind: 'transport-dead', message: 'no usable guards'});
+    // stopBackendIfRunning() is fire-and-forget from the event handler; let it settle.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(seen).toEqual([[false, 'obfs4', 'no usable guards']]);
+    expect(manager.getState()).toBe('offline');
+    expect(manager.getSocksProxy()).toBeNull();
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('onReach unsubscribe stops further delivery to that listener', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+    const seen: boolean[] = [];
+    const unsub = manager.onReach(ok => seen.push(ok));
+
+    await manager.connect();
+    unsub();
+    backend.emit({kind: 'verified'});
+
+    expect(seen).toHaveLength(0);
+  });
+
+  it('a throwing onReach listener does not stop other listeners from being notified', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+    const seen: boolean[] = [];
+    manager.onReach(() => {
+      throw new Error('listener blew up');
+    });
+    manager.onReach(ok => seen.push(ok));
+
+    await manager.connect();
+
+    expect(() => backend.emit({kind: 'verified'})).not.toThrow();
+    expect(seen).toEqual([true]);
+  });
+});
+
+/**
+ * installReach() — the second half of an EARLY start (see its doc comment in TorManager.ts): install
+ * the current reach credentials into a LIVE daemon without a restart.
+ */
+describe('TorManager installReach()', () => {
+  it('returns false when not connected', async () => {
+    const manager = new TorManager(new ScriptedTorBackend([]));
+    expect(await manager.installReach()).toBe(false);
+  });
+
+  it('returns false when the connected backend has no installReach (e.g. plain ScriptedTorBackend)', async () => {
+    const backend = new ScriptedTorBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+    await manager.connect();
+
+    expect(await manager.installReach()).toBe(false);
+  });
+
+  it('calls backend.installReach with the resolved credentials and returns true when connected', async () => {
+    const backend = new ReachCapableBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    const auth = {onionHost: 'a'.repeat(56), privKeyBase32: 'A'.repeat(52)};
+    const manager = new TorManager(backend, {
+      bootstrapTimeoutMs: 1000,
+      resolveOnionAuth: () => auth,
+    });
+    await manager.connect();
+
+    expect(await manager.installReach()).toBe(true);
+    expect(backend.installReachFn).toHaveBeenCalledTimes(1);
+    expect(backend.installReachFn).toHaveBeenCalledWith({
+      onionAuth: auth,
+      onionAuthExtra: undefined,
+      relayOnion: auth.onionHost,
+    });
+    // A live install activates the credential just like a fresh connect() would.
+    expect(manager.isOnionAuthActive(auth)).toBe(true);
+  });
+
+  it('returns false (no throw) when backend.installReach rejects', async () => {
+    const backend = new ReachCapableBackend([
+      {kind: 'connected', socks: {host: '127.0.0.1', port: 9050}},
+    ]);
+    backend.installReachFn.mockRejectedValueOnce(new Error('native install failed'));
+    const manager = new TorManager(backend, {bootstrapTimeoutMs: 1000});
+    await manager.connect();
+
+    await expect(manager.installReach()).resolves.toBe(false);
   });
 });
