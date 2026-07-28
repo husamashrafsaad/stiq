@@ -370,6 +370,49 @@ export function channelChatSince(
 }
 
 /**
+ * The filter set for an OPEN space view's scoped chat sub (`channel:<coord>` / `group:<id>`):
+ * the incremental since tail PLUS a newest-first bounded backfill page, in one REQ.
+ *
+ * WHY TWO FILTERS (2026-07-28 field bug — "posts inside channels are not loading for some channels
+ * while loading for others"): {@link channelChatSince}/{@link groupChatSince} derive `since` from
+ * the newest CACHED message, but a newest message does not imply contiguous history below it. Three
+ * producers cache newest-only strays with a hole underneath:
+ *   • the standing `channels` sub's SHARED limit page — newest-N across the whole cover set, so
+ *     after any offline window (the arti CBT outage made it a two-day one) each busy channel gets a
+ *     thin newest slice and nothing else;
+ *   • the retention prune — 1311 and 9/11/12 are count-capped GLOBALLY keeping the newest, so a
+ *     busy space evicts a quiet space's older rows locally;
+ *   • the member's own echoed posts during a degraded window.
+ * A since-only resub then never asks below the stray, and these kinds are OUTSIDE the NIP-77
+ * reconcile universe (FIREHOSE_FEED_KINDS drops 1311 under SCOPED_CHANNEL_SYNC; group kinds were
+ * never in it), so the hole NEVER heals — that space reads "not loading" forever, while a space
+ * whose watermark predates the hole (or a true-cold one) loads fine. That asymmetry is exactly the
+ * field report.
+ *
+ * The backfill page bounds the heal at `limit` (the same bound the feed's cold page accepts); the
+ * since tail keeps completeness ABOVE the watermark (a backlog deeper than `limit` since last sync
+ * still arrives in full). Both filters stay on the open REQ, and a live event matches both — khatru
+ * forwards it once per sub. Re-delivered events dedupe on store.has(id) BEFORE the schnorr verify
+ * (RelayClient.ingest, audit #17), so the overlap costs bandwidth only, never CPU. Cold
+ * (`since === undefined`) emits the single limit-only filter — byte-identical to the previous
+ * behaviour.
+ */
+export function buildOpenChatFilters(
+  kinds: number[],
+  tagKey: '#a' | '#h',
+  id: string,
+  since: number | undefined,
+  limit = DEFAULT_FEED_LIMIT,
+): ReqFilter[] {
+  const backfill: ReqFilter = {kinds, limit};
+  backfill[tagKey] = [id];
+  if (since === undefined) return [backfill];
+  const tail: ReqFilter = {kinds, since};
+  tail[tagKey] = [id];
+  return [tail, backfill];
+}
+
+/**
  * Incremental `since` for the self identity-enc profile resubscription: the newest cached
  * kind-30078 `d="identity-enc"` event authored by `me`, minus `overlapSeconds`, or undefined when
  * we hold none yet (a fresh device must still pull the full profile). Scoped to `me` — NOT a global

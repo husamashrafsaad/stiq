@@ -124,8 +124,14 @@ android {
         // starting Tor before runtime.init finishes (the measured 5.4s JS serialization). Bridge
         // fetch races moat-direct/moat-fronted/GitHub (0s/2s/4s staggers) instead of a serial
         // 40-50s worst case.
-        versionCode 13
-        versionName "2.0-fastpath"
+        // vc14 (2.1-backfill): SAME .so as vc13 (JS-only change). An opened channel/group's scoped
+        // sub now always carries a newest-first bounded page alongside its incremental `since` tail
+        // (buildOpenChatFilters): the standing channels sub's shared limit page (and the retention
+        // prune) cache newest-only strays, so the since-only resub pinned itself above a hole it
+        // could never refetch — after the CBT outage that read as "posts inside channels are not
+        // loading for some channels while loading for others."
+        versionCode 14
+        versionName "2.1-backfill"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *

@@ -63,7 +63,7 @@ import {
   shouldRotateCircuit,
   isTransportCondemned,
 } from './src/nostr/reconnectBackoff';
-import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, FIREHOSE_FEED_KINDS, groupChatSince, channelChatSince} from './src/nostr/subscriptionPlan';
+import {createFeedAndDmPlan, buildFeedFilter, buildReconcileFilter, SYNC_ROUTINE_WINDOW_SECONDS, TEXT_ONLY_FEED_KINDS, highWaterSince, FEED_KINDS, FIREHOSE_FEED_KINDS, groupChatSince, channelChatSince, buildOpenChatFilters} from './src/nostr/subscriptionPlan';
 import {loadWatermark, saveWatermark, setWatermarkRuntime, getWatermarkRuntime} from './src/nostr/syncWatermark';
 import {recordSyncStat} from './src/nostr/syncStats';
 import {buildFeedSnapshot, saveFeedSnapshot, loadFeedSnapshot} from './src/nostr/feedSnapshot';
@@ -1781,24 +1781,26 @@ function App(): React.JSX.Element {
         // group view is on screen. Both filters are scoped, satisfying the relay's group query
         // rule. Closed when the view unmounts.
         subscribeGroup: groupId => {
-          // Incremental chat resub: only pull messages/reactions newer than this group's cached
-          // high-water mark (minus a 300s overlap for relay lag). Without this, every reconnect —
-          // and resubscribeGroups() re-opens EVERY joined group on every reconnect — re-streamed the
-          // whole chat history of every group over Tor and re-verified each event. On a FRESH group
-          // (no cached chat yet) `since` is bounded instead by a `limit` (newest-first) rather than
-          // the full history — this REQ then stays open and doubles as the live delivery tail, same
-          // shape as the feed's cold path (bug #3: no more oldest-first full-history download).
-          // State kinds (39000-39005) are replaceable/addressable, so the relay only returns their
-          // latest regardless.
-          const chatFilter: ReqFilter = {kinds: [9, 11, 12, 7], '#h': [groupId]};
-          const since = groupChatSince(store, groupId, 300);
-          if (since !== undefined) {
-            chatFilter.since = since;
-          } else {
-            chatFilter.limit = COLD_FEED_LIMIT;
-          }
+          // Incremental chat resub: the since tail only pulls messages/reactions newer than this
+          // group's cached high-water mark (minus a 300s overlap for relay lag). Without this, every
+          // reconnect — and resubscribeGroups() re-opens EVERY joined group on every reconnect —
+          // re-streamed the whole chat history of every group over Tor and re-verified each event.
+          // On a FRESH group (no cached chat yet) `since` is bounded instead by a `limit`
+          // (newest-first) rather than the full history — this REQ then stays open and doubles as
+          // the live delivery tail, same shape as the feed's cold path (bug #3: no more oldest-first
+          // full-history download). A newest-first bounded page ALWAYS rides alongside the since
+          // tail: the cached high-water can sit ABOVE a hole the tail can never see (the 2026-07-28
+          // "posts not loading" field bug — see buildOpenChatFilters), and these kinds have no
+          // reconcile pass to heal it. State kinds (39000-39005) are replaceable/addressable, so the
+          // relay only returns their latest regardless.
           relay?.subscribeScoped(`group:${groupId}`, [
-            chatFilter,
+            ...buildOpenChatFilters(
+              [9, 11, 12, 7],
+              '#h',
+              groupId,
+              groupChatSince(store, groupId, 300),
+              COLD_FEED_LIMIT,
+            ),
             {kinds: [39000, 39001, 39002, 39003, 39004], '#d': [groupId]},
             {kinds: [39005], '#h': [groupId]},
             // Raw join requests: 39004 above carries pending PUBKEYS only — the sealed intro note
@@ -1824,20 +1826,25 @@ function App(): React.JSX.Element {
         // instead of leaving it whatever slice of the standing sub's shared `limit` it happened to get.
         //
         // Incremental `since` off this channel's own cached high-water (minus a 300s overlap for relay
-        // lag), falling back to a bounded newest-first `limit` on a channel we hold nothing for —
-        // identical in shape and rationale to subscribeGroup's chatFilter. Re-requested messages
-        // inside the overlap dedupe on id in ingest().
+        // lag), PLUS an always-present newest-first bounded page, in one REQ — identical in shape and
+        // rationale to subscribeGroup's chat filters. The bounded page is the 2026-07-28 field fix:
+        // the standing `channels` sub's shared limit page (and the retention prune) cache newest-only
+        // strays, so a since-only resub pinned itself above a hole it could never refetch and the
+        // channel read "posts not loading" forever (see buildOpenChatFilters). Re-requested messages
+        // dedupe on id in ingest() before the schnorr verify, so the overlap is bandwidth-only.
         subscribeChannelChat: !SCOPED_CHANNEL_SYNC
           ? undefined
           : channelId => {
-              const chatFilter: ReqFilter = {kinds: [Kind.LiveChat], '#a': [channelId]};
-              const since = channelChatSince(store, channelId, 300);
-              if (since !== undefined) {
-                chatFilter.since = since;
-              } else {
-                chatFilter.limit = COLD_FEED_LIMIT;
-              }
-              relay?.subscribeScoped(`channel:${channelId}`, [chatFilter]);
+              relay?.subscribeScoped(
+                `channel:${channelId}`,
+                buildOpenChatFilters(
+                  [Kind.LiveChat],
+                  '#a',
+                  channelId,
+                  channelChatSince(store, channelId, 300),
+                  COLD_FEED_LIMIT,
+                ),
+              );
             },
         unsubscribeChannelChat: !SCOPED_CHANNEL_SYNC
           ? undefined
