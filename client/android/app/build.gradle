@@ -138,8 +138,16 @@ android {
         //     kind-30078 `space-key-request:` doc and any keyed admin opening the space re-delivers
         //     the current-epoch 30079 (bypassing the delivered-watermark); opening a group also
         //     re-fetches its 30079s `#h`-scoped, healing since-poisoned key subs.
-        versionCode 15
-        versionName "2.2-keyheal"
+        // vc16 (2.3-embedfresh): SAME .so as vc13-vc15 (JS-only again). Embed/notification
+        // freshness batch: getEvent folds channel/group edits (embed preview can no longer disagree
+        // with its destination), decrypts space-sealed bodies with the held key and never renders
+        // NIP-44 ciphertext; comment embeds fetch their missing thread root; raw kind:pk:d
+        // coordinates resolve+fetch; fetchEventDoc un-blacklists on timeout ("Fetching event…"
+        // no longer strands for the session); a tapped-but-uncached embed completes its navigation
+        // when the fetch lands (was a silent dead tap); edits never re-notify or outrank newer
+        // broadcasts in the notification centre, live push, or headless sync.
+        versionCode 16
+        versionName "2.3-embedfresh"
 
         /* RN developer support (red box, dev menu, HMR, and the Metro dev-server websocket).
          *
