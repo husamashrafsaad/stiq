@@ -356,6 +356,20 @@ async fn accept_loop<R: Runtime>(
     }
 }
 
+/// Hard ceiling on the Tor-side connect phase of one proxied connection.
+///
+/// Arti time-bounds every step of an onion-service connect EXCEPT the proof-of-work solve:
+/// `pow_client.solve().await` (tor-hsclient 0.44, connect.rs:972) has no `runtime.timeout(...)`
+/// around it, unlike its sibling steps. When the relay is under attack and raises the suggested
+/// effort, a device on the interpreter fallback can spend minutes inside one solve — and the
+/// 6-attempt outer cap multiplies that. Without a ceiling here, that parks this task (and the
+/// `TorClient` clone it holds) for the duration, and the app just looks frozen.
+///
+/// The value mirrors C-tor's `SocksTimeout` default (120 s) — the bound every C-tor SOCKS client
+/// already lives under. On expiry the client gets `TTL_EXPIRED` (0x06), which `SocksReply.isFatal()`
+/// classifies as retryable — the correct signal, because a fresh attempt gets a fresh solve budget.
+const CONNECT_CEILING: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Serve one SOCKS5 client from greeting to close.
 ///
 /// Takes no shutdown channel: cancellation is `accept_loop`'s job, which drops this whole future.
@@ -374,9 +388,25 @@ async fn handle_conn<R: Runtime>(mut sock: TcpStream, client: Arc<TorClient<R>>)
     };
 
     let prefs = stream_prefs(auth);
-    let stream = match connect_target(&client, &target, port, &prefs).await {
-        Ok(s) => s,
-        Err(e) => {
+    let connected = tokio::time::timeout(
+        CONNECT_CEILING,
+        connect_target(&client, &target, port, &prefs),
+    )
+    .await;
+    let stream = match connected {
+        Err(_elapsed) => {
+            #[cfg(target_os = "android")]
+            log::warn!(
+                "connect to {} exceeded the {}s ceiling: rep={:#04X}",
+                abbreviate(&target, port),
+                CONNECT_CEILING.as_secs(),
+                rep::TTL_EXPIRED
+            );
+            sock.write_all(&encode_reply(rep::TTL_EXPIRED)).await?;
+            return Ok(());
+        }
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             let code = reply_code_for(e.kind());
             // Log the failure, because the SOCKS reply byte alone throws almost all of it away.
             // `0x01` in particular is the "no mapping for this ErrorKind" fallback, so on the wire
