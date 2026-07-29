@@ -185,7 +185,12 @@ export function buildModLog(
       action,
       targetType: type,
       target: targetId,
-      targetAuthorPubkey: ev?.pubkey,
+      // The REAL author, decrypted from a blind event's attribution — `ev.pubkey` is the per-post
+      // THROWAWAY signer, a fresh key every time. Recording that instead rendered a garbage
+      // identity on the row AND made a mod-log search by the offender's npub miss the entry (audit
+      // 2026-07-29, D2). Resolves to `ev.pubkey` unchanged for ordinary npub-signed content. This
+      // block also wins the dedupe race against block 5's hiddenContentEntry, so it has to be right.
+      targetAuthorPubkey: ev ? resolveAuthorPubkey(ev) : undefined,
       // Prefer the live cached body; fall back to the snapshot captured on the report at action
       // time so removed posts stay searchable once the original event leaves the cache. A live
       // body still sealed under a locked epoch resolves to '' (never the fallback) — an untrusted
@@ -240,7 +245,9 @@ export function buildModLog(
         action: 'hide',
         targetType: 'post',
         target: id,
-        targetAuthorPubkey: ev?.pubkey,
+        // autoHiddenPosts scans kinds 1/30023 — the blind-eligible bucket — so resolve the real
+        // author here too (see block 1's note).
+        targetAuthorPubkey: ev ? resolveAuthorPubkey(ev) : undefined,
         targetContent: bodyOf(ev),
         moderatorPubkey: '',
         moderatorNpub: '',
@@ -264,6 +271,10 @@ export function buildModLog(
           action: 'hide',
           targetType: 'post',
           target: id,
+          // Deliberately the raw pubkey, NOT resolveAuthorPubkey: space messages (channel 1311,
+          // group 9/11/12) are structurally never blind — they are npub-signed by design, because
+          // membership in a space is role-gated — so `ev.pubkey` IS the real author and a
+          // resolution attempt would be pure cost. Do not "fix" this to match blocks 1 and 3.
           targetAuthorPubkey: ev?.pubkey,
           targetContent: bodyOf(ev),
           moderatorPubkey: '',
