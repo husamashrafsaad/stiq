@@ -22,7 +22,7 @@ Key correctness guarantees added: relay commits a token to the spent-set only af
 | Task | Finding | Why deferred | Where |
 |---|---|---|---|
 | **T3.2** expiry / per-epoch signing keys → bounded spent-set | F11 | Pruning is only safe *with* expiry (else replay hole); needs coordinated rotation deploy + regenerating keys wrong = mass brick. Pairs with T4.2 (done) for its client epoch-awareness | design in `T3.2_EXPIRY_EPOCH_DESIGN.md` |
-| **T5.2** non-feed decrypt paths | F14 | Prereq for the content_encryption flip (which is OFF) | plan T5.2 |
+| ~~**T5.2** non-feed decrypt paths~~ | F14 | **DONE 2026-07-29** on `claude/t52-decrypt-everywhere` — see "T5.2 executed" below | `client/src/blind/sealedEverywhere.test.ts` |
 | **T5.3** media dead-path cleanup (decide-first) | F12 | Needs a product decision (never-block-posting vs per-domain pricing) | plan T5.3 |
 | **T5.4** fingerprint-pin live token-keys | F16 | Small; touches the key-adoption path just changed — do with care | plan T5.4 |
 | **T5.5** holder-proof / linkability notes | F15,F17 | Dark-gated / accepted-by-design | plan T5.5 |
@@ -48,3 +48,51 @@ Final state: relay `go test` green; issuer 28/28; client tsc 0 + all suites pass
 
 ## ⚠️ Environment
 **C: drive is ~99–100% full (hit 0 bytes free mid-run).** It causes flaky 5000ms test timeouts (unrelated to code) and briefly broke npm/tool-capture. Workaround used everywhere: `export TMP=/d/tmp/gotest TEMP=/d/tmp/gotest GOTMPDIR=/d/tmp/gotest` (Go) and TMP→D: for jest. Not cleaned autonomously (risky). **Recommend freeing C: before the APK build** (needs many GB). Go toolchain: `D:/tools/go/bin` (not on PATH).
+
+## T5.2 executed — decrypt everywhere + blind mirror federation (2026-07-29, branch claude/t52-decrypt-everywhere)
+
+Handoff: `HANDOFF_T52_DECRYPT_EVERYWHERE_2026-07-29.md`. All six work items done, plus the two
+mirror-federation items the same session added (WI-7/WI-8). **The content_encryption flip is now
+unblocked from the client side**; the flip itself + fleet APK distribution stay user-gated.
+
+- **WI-1 (audit):** every `.content` consumer classified; the full manifest lives as the header
+  comment of `client/src/blind/sealedEverywhere.test.ts` (zero unclassified rows). Sealable kinds
+  (everything through feedSigner→BlindSigner): 1, 30023, 1111 + hybrid kind-1 + pinned notes,
+  feed/channel-scope 7, 30351, 31925.
+- **WI-2 (gaps closed):** ① `feed/voting.ts reactionValue` resolved (votes would have flatlined to
+  0 permanently on flip — the audit's HIGH); ② `channels/reactions.ts` folds resolved (+ insurance
+  on group/DM tally); ③ `feed/mediaBlob.ts readMediaBlobPayload` resolved (NIP-44 ciphertext is
+  itself base64 — the config.ts LAZY_MEDIA_BLOBS trap, now fixed and its note updated);
+  ④ MainScreen author's-note + edit history resolved with a locked placeholder (was the one
+  literal ciphertext render; feature still dark behind AUTHOR_NOTE_ENABLED).
+- **WI-3 (write chokepoint): NO bypasses.** Every blind-post publish path routes through
+  BlindSigner's sealing branch via AppRuntime.feedSigner; queue semantics are flip-safe by
+  construction (pendingPosts intents re-sign — and re-decide sealing — at drain time; the signed
+  outbox only ever resends identical bytes).
+- **WI-4 (late joiners): YES — no flip-blocker.** Issuer retains every past K_E
+  (contentEpochKeys.mjs `keys` map, never pruned), the 9026/9027 unlock exchange is
+  epoch-parameterized end-to-end, client storage is a per-epoch map, and `noteLockedEpochs`
+  auto-unlocks whatever epoch each sealed event names — no join-date gate anywhere. (The
+  current-epoch-only redelivery is the PRIVATE-SPACE subsystem, kind 30079 — different scheme,
+  untouched by this flip, by design.)
+- **WI-5 (enforcement):** `client/src/blind/sealedEverywhere.test.ts` (18 cases): per-surface
+  locked/unlocked, ciphertext-never-appears, both comment wire shapes, the private-space
+  separator, tampered-seal degradation. Signer gating (incl. the 07-22 un-advertise regression)
+  stays pinned in `contentKey.test.ts`; sticky advertisement in `AppRuntime.capsSticky.test.ts`
+  (new content_encryption case).
+- **WI-7 (mirror-blindness, N>1):** capability authority is the community PRIMARY only
+  (`communityStore.relayUrl` → NIP-11; mirrors are never caps-fetched, withholding-promotion never
+  re-points the fetch) + per-cid sticky enforcement ⇒ a downed/withholding primary can never
+  silently unseal the community, and `MirrorSet.publish` fans ONE identical ciphertext to every
+  mirror. Pinned in `MirrorSet.test.ts` ("sealed-content federation") + the capsSticky case.
+- **WI-8 (blind mirror provisioning):** `deploy/stiq-up.sh --export-mirror-bundle` (primary) +
+  `--attach <bundle>` (fresh box) stands up a mirror relay that is blind by construction — public
+  verification keys + enforcement flags + its own onion, no organizer/issuer/epoch keys. Reach
+  posture follows the primary via the shared community reach key (members' join codes work
+  unchanged). Finishing steps printed for `stiq-org mirror-add` + `mirrors-publish`.
+- **Known boundaries (unchanged, documented):** DMs are primary-only (no cross-mirror reconcile);
+  npub-bound space writes verify only where the member's binding is known (blind feed content —
+  the anti-censorship target — verifies statelessly on every mirror); locked posts are searchable
+  by title/tags only.
+
+Flip runbook (now mirror-aware): `token-analysis/CONTENT_ENCRYPTION_FLIP_RUNBOOK.md`.
