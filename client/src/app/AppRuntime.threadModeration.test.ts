@@ -17,6 +17,8 @@ import {toBlindEvent} from '../blind/blindPost';
 import {newTokenKeypair} from '../blind/holderProof';
 import {ORGANIZER_D_MODERATORS} from '../moderation/organizerConfig';
 import {ACTION_TAG} from '../moderation/report';
+import {REASONS_D_TAG, encodeReasons, DEFAULT_REASONS} from '../moderation/reasons';
+import {PENDING_REVIEW_REPORT_TYPE} from '../moderation/modlog';
 import {Kind} from '../nostr/events';
 import type {CommentNode} from '../feed/thread';
 import type {Token} from '../blind/wallet';
@@ -310,6 +312,136 @@ describe('moderatedThread — deferral (nothing hides unless a real moderator as
     );
     expect(ids(runtime.getThread(ROOT_ID))).toEqual([a1.id]);
     runtime.dispose();
+  });
+});
+
+/**
+ * Report-threshold auto-hide, end-to-end (audit 2026-07-29, defect D3).
+ *
+ * The organizer doc has carried `reportThreshold` since the feature shipped — prod runs 5 — and
+ * `reasons.ts` documents it as "auto-hidden pending moderator review". In reality the flag reached
+ * only the queue's sort order and a console pill: a post crossing the threshold stayed fully
+ * visible to every member until a human acted. These pin the suppression half, on BOTH surfaces,
+ * plus the reversal a moderator needs to undo a brigade.
+ */
+describe('report-threshold auto-hide', () => {
+  const memberSks = [generateSecretKey(), generateSecretKey(), generateSecretKey()];
+
+  /** The organizer's reasons doc, carrying a report threshold. */
+  function reasonsDoc(threshold: number, createdAt = 600): Event {
+    return finalizeEvent(
+      {
+        kind: Kind.AppData,
+        created_at: createdAt,
+        tags: [['d', REASONS_D_TAG]],
+        content: JSON.stringify(encodeReasons({...DEFAULT_REASONS, reportThreshold: threshold})),
+      },
+      organizerSk,
+    );
+  }
+
+  /** A member (NON-moderator) hide-report against `targetId`. */
+  function memberReport(sk: Uint8Array, targetId: string): Event {
+    seq += 1;
+    return finalizeEvent(
+      {kind: Kind.Report, created_at: 2500 + seq, tags: [['e', targetId, 'spam']], content: ''},
+      sk,
+    );
+  }
+
+  /** Apply an organizer config doc the way relay ingestion does (store + live dispatch). */
+  function ingestConfig(h: Harness, ev: Event): void {
+    h.store.save(ev);
+    h.runtime.handleIncomingEvent(ev);
+  }
+
+  it('hides a post from the feed once enough DISTINCT members report it', async () => {
+    const h = await enrolledRuntime();
+    ingestConfig(h, reasonsDoc(2));
+    const post = finalizeEvent({kind: Kind.Post, created_at: 1000, tags: [], content: 'brigaded'}, aliceSk);
+    h.store.save(post);
+    expect(h.runtime.getSnapshot().feed.items.map(i => i.id)).toContain(post.id);
+
+    h.store.save(memberReport(memberSks[0]!, post.id));
+    expect(h.runtime.getSnapshot().feed.items.map(i => i.id)).toContain(post.id); // 1 < 2
+
+    h.store.save(memberReport(memberSks[1]!, post.id));
+    expect(h.runtime.getSnapshot().feed.items.map(i => i.id)).not.toContain(post.id);
+    h.runtime.dispose();
+  });
+
+  it('hides a threshold-crossing COMMENT from the thread too', async () => {
+    const h = await enrolledRuntime();
+    ingestConfig(h, reasonsDoc(2));
+    const c1 = comment(aliceSk, 'brigaded comment');
+    const c2 = comment(bobSk, 'fine comment');
+    h.store.save(c1);
+    h.store.save(c2);
+
+    h.store.save(memberReport(memberSks[0]!, c1.id));
+    h.store.save(memberReport(memberSks[1]!, c1.id));
+
+    expect(ids(h.runtime.getThread(ROOT_ID))).toEqual([c2.id]);
+    h.runtime.dispose();
+  });
+
+  it('surfaces the auto-hide in the mod log as a RESTORABLE row', async () => {
+    const h = await enrolledRuntime();
+    ingestConfig(h, reasonsDoc(2));
+    const post = finalizeEvent({kind: Kind.Post, created_at: 1000, tags: [], content: 'brigaded'}, aliceSk);
+    h.store.save(post);
+    h.store.save(memberReport(memberSks[0]!, post.id));
+    h.store.save(memberReport(memberSks[1]!, post.id));
+
+    const row = h.runtime.getModLog().find(e => e.target === post.id);
+    expect(row).toBeDefined();
+    expect(row?.auto).toBe(true);
+    expect(row?.reportType).toBe(PENDING_REVIEW_REPORT_TYPE);
+    expect(row?.targetAuthorPubkey).toBe(ALICE);
+    h.runtime.dispose();
+  });
+
+  it('a moderator restore returns it to the feed and thread, and further reports cannot re-hide it', async () => {
+    const h = await enrolledRuntime();
+    ingestConfig(h, reasonsDoc(2));
+    const c1 = comment(aliceSk, 'false positive');
+    h.store.save(c1);
+    h.store.save(memberReport(memberSks[0]!, c1.id));
+    h.store.save(memberReport(memberSks[1]!, c1.id));
+    expect(ids(h.runtime.getThread(ROOT_ID))).toEqual([]);
+
+    h.store.save(modEvent([['e', c1.id], [ACTION_TAG, 'restore']]));
+    expect(ids(h.runtime.getThread(ROOT_ID))).toEqual([c1.id]);
+
+    // A brigade cannot undo a moderator's decision by piling on more reports.
+    h.store.save(memberReport(memberSks[2]!, c1.id));
+    expect(ids(h.runtime.getThread(ROOT_ID))).toEqual([c1.id]);
+    h.runtime.dispose();
+  });
+
+  it('is inert with no threshold configured — the default, and every community that never set one', async () => {
+    const h = await enrolledRuntime();
+    const post = finalizeEvent({kind: Kind.Post, created_at: 1000, tags: [], content: 'reported a lot'}, aliceSk);
+    h.store.save(post);
+    memberSks.forEach(sk => h.store.save(memberReport(sk, post.id)));
+    expect(h.runtime.getSnapshot().feed.items.map(i => i.id)).toContain(post.id);
+    h.runtime.dispose();
+  });
+
+  it('raising the threshold live un-hides a post that no longer crosses it', async () => {
+    const h = await enrolledRuntime();
+    ingestConfig(h, reasonsDoc(2));
+    const post = finalizeEvent({kind: Kind.Post, created_at: 1000, tags: [], content: 'borderline'}, aliceSk);
+    h.store.save(post);
+    h.store.save(memberReport(memberSks[0]!, post.id));
+    h.store.save(memberReport(memberSks[1]!, post.id));
+    expect(h.runtime.getSnapshot().feed.items.map(i => i.id)).not.toContain(post.id);
+
+    // The organizer raises the bar. No feed-kind event moved — only the 30078 reasons doc — so this
+    // pins that the threshold value really is part of the feed cache key.
+    ingestConfig(h, reasonsDoc(3, 700));
+    expect(h.runtime.getSnapshot().feed.items.map(i => i.id)).toContain(post.id);
+    h.runtime.dispose();
   });
 });
 

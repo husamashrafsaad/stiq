@@ -526,7 +526,7 @@ import {
   type AdvisoryOverlay,
 } from '../moderation/advisory';
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
-import {pendingReports, type PendingReport} from '../moderation/queue';
+import {pendingReports, thresholdHiddenTargets, type PendingReport} from '../moderation/queue';
 import {
   moderatorHides,
   isModeratorHidden,
@@ -590,6 +590,8 @@ const EMPTY_GROUPS: GroupSummary[] = [];
 const EMPTY_SPACE_INVITES: IncomingSpaceInvite[] = [];
 const EMPTY_JOINING_SPACES: JoiningSpace[] = [];
 const EMPTY_SCOPES: readonly ModScope[] = [];
+/** Stable identity for "no report threshold configured" — keeps cache keys/compares cheap. */
+const EMPTY_PENDING_REVIEW: ReadonlySet<string> = new Set<string>();
 
 /** How long the completed (5/5) ring lingers before the entry is dropped. */
 const CONFIRM_LINGER_MS = 1500;
@@ -1979,6 +1981,10 @@ export class AppRuntime {
    *  + roster identity (the roster gates which directives count). Mirrors _bannedCache. Threads
    *  consult this on every open, so caching collapses the full report scan to a hit. */
   private _advisoryCache: {ver: number; modKey: string; overlay: AdvisoryOverlay} | undefined;
+  /** thresholdHiddenTargets() — keyed on versionOf([Report]) + roster identity + the threshold. */
+  private _pendingReviewCache:
+    | {ver: number; modKey: string; threshold: number; ids: ReadonlySet<string>}
+    | undefined;
   /** currentLimits() — keyed on versionOf([AppData]) + organizer. */
   private _limitsCache: {ver: number; org: string | undefined; limits: Limits | undefined} | undefined;
   /** currentPermissions() — keyed on versionOf([AppData]) + organizer. */
@@ -5965,15 +5971,48 @@ export class AppRuntime {
    * `_cachedBuildFeed` (needs the derived `autoCfg` too) and getProfile's memo (only needs `autoKey`,
    * to detect a reshuffle of visibleFeed's posts without re-deriving `autoCfg` a second time).
    */
-  private autoModKeyFor(
-    moderators: readonly string[],
-  ): {autoCfg: {postRules: PostRules; postRulesAt: number; bannedAuthors: Set<string>}; autoKey: string} {
+  private autoModKeyFor(moderators: readonly string[]): {
+    autoCfg: {
+      postRules: PostRules;
+      postRulesAt: number;
+      bannedAuthors: Set<string>;
+      pendingReview: ReadonlySet<string>;
+    };
+    autoKey: string;
+  } {
     const nowSec = Math.floor(Date.now() / 1000);
     const banned = this.cachedBannedSet(moderators, nowSec);
-    const autoCfg = {postRules: this.postRules, postRulesAt: this.postRulesAt, bannedAuthors: banned};
+    const pendingReview = this.cachedPendingReview(moderators);
+    const autoCfg = {
+      postRules: this.postRules,
+      postRulesAt: this.postRulesAt,
+      bannedAuthors: banned,
+      pendingReview,
+    };
     const r = this.postRules;
-    const autoKey = `${this.postRulesAt}|${r.note.max}|${r.note.labelRequired}|${r.article.max}|${r.article.labelRequired}|${[...banned].sort().join(',')}`;
+    // The threshold SET itself needs no key component: every input that can change it — a new
+    // report, a restore (both kind-1984, in FEED_KINDS) or the roster — already moves the caller's
+    // feedVer/modKey. Only the threshold VALUE rides an out-of-band 30078 reasons doc, so that is
+    // what goes in the key.
+    const autoKey = `${this.postRulesAt}|${r.note.max}|${r.note.labelRequired}|${r.article.max}|${r.article.labelRequired}|${[...banned].sort().join(',')}|th${this.reasons.reportThreshold}`;
     return {autoCfg, autoKey};
+  }
+
+  /** Version-cached report-threshold hide set (queue.thresholdHiddenTargets). Keyed on
+   * versionOf([Report]) + roster identity + the threshold value — the same shape as
+   * cachedBannedSet, since it folds the same kind-1984 bucket. */
+  private cachedPendingReview(moderators: readonly string[]): ReadonlySet<string> {
+    const threshold = this.reasons.reportThreshold;
+    if (!(threshold > 0)) return EMPTY_PENDING_REVIEW;
+    const ver = this.storeVersionOf([Kind.Report]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const c = this._pendingReviewCache;
+    if (ver !== undefined && c && c.ver === ver && c.modKey === modKey && c.threshold === threshold) {
+      return c.ids;
+    }
+    const ids = thresholdHiddenTargets(this.deps.store, moderators, this.reasons);
+    if (ver !== undefined) this._pendingReviewCache = {ver, modKey, threshold, ids};
+    return ids;
   }
 
   private _cachedBuildFeed(moderators: readonly string[], overlay?: ModerationOverlay): Feed {
@@ -6876,6 +6915,7 @@ export class AppRuntime {
       hides: this.cachedModeratorHides(moderators),
       advisory: this.cachedAdvisory(moderators),
       bannedAuthors: this.cachedBannedSet(moderators, Math.floor(Date.now() / 1000)),
+      pendingReview: this.cachedPendingReview(moderators),
     };
     return partitionThread(tree, ev => isCommunityHidden(ev, ctx) || isUnverifiedBlindPost(ev));
   }
@@ -7077,10 +7117,15 @@ export class AppRuntime {
 
   /** Full moderator-action log (newest first) for the searchable Moderation Log screen. */
   getModLog(): ModLogEntry[] {
+    const moderators = this.moderatorNpubs();
     return buildModLog(
       this.deps.store,
-      this.moderatorNpubs(),
-      {postRules: this.postRules, postRulesAt: this.postRulesAt},
+      moderators,
+      // `pendingReview` matters here: a report-threshold auto-hide writes no event, so without it
+      // the content would vanish from feed and threads with NO row anywhere for a moderator to see
+      // — or to restore from. (`bannedAuthors` is deliberately absent: it only drives
+      // buildModeratedFeed's filter; a banned author's posts reach the log via block 5's routing.)
+      {postRules: this.postRules, postRulesAt: this.postRulesAt, pendingReview: this.cachedPendingReview(moderators)},
       this.administeredSpaceAutoContexts(),
     );
   }
@@ -10762,6 +10807,7 @@ export class AppRuntime {
     this._overlayIdCache = undefined;
     this._bannedCache = undefined;
     this._advisoryCache = undefined;
+    this._pendingReviewCache = undefined;
     this._limitsCache = undefined;
     this._permsCache = undefined;
     this._communityConfigCache = undefined;

@@ -10,6 +10,7 @@ import {
   UNATTRIBUTED_REPORT_TYPE,
 } from './modlog';
 import {toBlindEvent, assembleBlindEvent} from '../blind/blindPost';
+import {DEFAULT_POST_RULES} from '../feed/postRules';
 import {newTokenKeypair} from '../blind/holderProof';
 import {mintGroupKey, encryptForSpace} from '../channels/groupCrypto';
 import {setActiveCommunityKey} from '../blind/communityKey';
@@ -525,10 +526,7 @@ describe('buildModLog — blind posts are attributed to their REAL author, not t
     // Over the note length limit → auto-hidden by the organizer's post rules.
     store.save(blind('P-auto', 'x'.repeat(50)));
     const autoCfg = {
-      postRules: {
-        note: {min: 0, max: 10, labelRequired: false},
-        article: {min: 0, max: 0, minTitle: 0, labelRequired: false},
-      },
+      postRules: {...DEFAULT_POST_RULES, note: {...DEFAULT_POST_RULES.note, max: 10}},
       postRulesAt: 0,
     };
 

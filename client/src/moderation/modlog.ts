@@ -33,6 +33,14 @@ export const UNATTRIBUTED_REASON = 'Auto-removed: no member signature (unattribu
 /** reportType flair; a STRUCTURAL removal (no member to reinstate) → detail sheet hides Restore. */
 export const UNATTRIBUTED_REPORT_TYPE = 'unattributable';
 
+/** Report-threshold bucket: enough DISTINCT members reported the item to cross the organizer's
+ * `reportThreshold`, so it is auto-hidden pending a moderator's decision. Unlike the two structural
+ * buckets below this one is REVERSIBLE — the detail sheet keeps its Restore button, and one restore
+ * is final for the mechanism (see queue.thresholdHiddenTargets). */
+export const PENDING_REVIEW_REASON = 'Auto-hidden: reported by enough members, pending review';
+/** reportType flair; NOT structural — a moderator can restore it. */
+export const PENDING_REVIEW_REPORT_TYPE = 'pending-review';
+
 /** Off-roll bucket (member-roll enforcement): the attestation is VALID but its npub was never
  * bound on the relay — a fresh-key sock puppet / ban-evasion identity. Distinct label from the
  * unattributable bucket so moderators can tell "stripped attribution" from "fake member". */
@@ -359,6 +367,36 @@ export function buildModLog(
       where: resolveWhere(store, ev),
       auto: true,
     });
+  }
+
+  // 8. Report-threshold auto-hides — enough DISTINCT members reported the item to cross the
+  // organizer's reportThreshold, so it is hidden from feed and threads pending a moderator's
+  // decision (queue.thresholdHiddenTargets). Surfaced here, LAST, so any stronger verdict already
+  // recorded above wins the row: a moderator's own hide, an advisory rule, or a structural
+  // unattributable/off-roll removal all describe the content better than "N people reported it".
+  // Reversible — the row keeps its Restore, and one restore is final for this mechanism.
+  if (autoCfg?.pendingReview) {
+    for (const id of autoCfg.pendingReview) {
+      if (seen.has(id)) continue;
+      const ev = store.getById(id);
+      if (!ev) continue;
+      seen.add(id);
+      entries.push({
+        key: `pending:${id}`,
+        action: 'hide',
+        targetType: ev.kind === Kind.Comment || isStiqComment(ev) ? 'comment' : 'post',
+        target: id,
+        targetAuthorPubkey: resolveAuthorPubkey(ev),
+        targetContent: bodyOf(ev),
+        moderatorPubkey: '',
+        moderatorNpub: '',
+        timestamp: ev.created_at,
+        reason: PENDING_REVIEW_REASON,
+        reportType: PENDING_REVIEW_REPORT_TYPE,
+        where: resolveWhere(store, ev),
+        auto: true,
+      });
+    }
   }
 
   entries.sort((a, b) => b.timestamp - a.timestamp);

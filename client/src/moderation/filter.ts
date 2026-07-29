@@ -187,6 +187,8 @@ export interface CommunityHideContext {
   advisory?: AdvisoryOverlay;
   /** Real author pubkeys under an active moderator ban. */
   bannedAuthors?: ReadonlySet<string>;
+  /** Ids auto-hidden by the organizer's report threshold, pending moderator review. */
+  pendingReview?: ReadonlySet<string>;
 }
 
 /**
@@ -199,6 +201,7 @@ export interface CommunityHideContext {
 export function isCommunityHidden(event: Event, ctx: CommunityHideContext): boolean {
   if (ctx.hides.reports.has(event.id)) return true;
   if (ctx.advisory?.loggedEvents.has(event.id)) return true;
+  if (ctx.pendingReview?.has(event.id)) return true;
   // Resolve the real author ONCE for all three author-scoped checks.
   const author = resolveAuthorPubkey(event);
   return (
@@ -311,9 +314,13 @@ export function buildModeratedFeed(
   if (autoCfg) {
     const auto = autoHiddenPosts(store, autoCfg, npubs);
     const banned = autoCfg.bannedAuthors;
-    if (auto.size > 0 || (banned && banned.size > 0)) {
+    // `pendingReview`: enough DISTINCT members reported the item to cross the organizer's
+    // reportThreshold, so it is auto-hidden pending a moderator's decision (queue.ts). Computed by
+    // the caller, restore-overridable, and empty whenever no threshold is configured.
+    const pending = autoCfg.pendingReview;
+    if (auto.size > 0 || (banned && banned.size > 0) || (pending && pending.size > 0)) {
       feed.visible = feed.visible.filter(
-        p => !auto.has(p.id) && !banned?.has(resolveAuthorPubkey(p)),
+        p => !auto.has(p.id) && !pending?.has(p.id) && !banned?.has(resolveAuthorPubkey(p)),
       );
     }
   }
