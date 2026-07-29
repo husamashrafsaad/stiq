@@ -1537,6 +1537,10 @@ Environment=STIQ_ENROLL_POW=${ENROLL_POW}
 # Token domain separation (mints posting/read tokens under dedicated keys). OFF (0) by default; when
 # on, step 9b below fetches the resulting posting/binding public keys and wires them into the relay.
 Environment=STIQ_TOKEN_DOMAIN_SEP=${TOKEN_DOMAIN_SEP}
+# The relay's bound-npub registry (membership_file in the relay config — both run as 'stiq'). The
+# organizer reads it to publish the encrypted stiq:member-roll doc; only meaningful (and only
+# published) under token domain separation.
+Environment=STIQ_MEMBERSHIP_FILE=${RELAY_LIB}/membership.json
 Environment=STIQ_READ_AUTH=${CONTENT_ENCRYPTION}
 # Dashboard binds loopback only; a Tor onion (with client auth) or SSH tunnel fronts it.
 Environment=STIQ_BIND=127.0.0.1
