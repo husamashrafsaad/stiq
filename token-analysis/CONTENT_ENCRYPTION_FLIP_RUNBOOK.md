@@ -14,10 +14,18 @@ WI-4 verified late joiners can unlock every past epoch — history stays readabl
    discipline (client/CLAUDE.md); confirm installed versions on the fleet — it has silently
    drifted before. A pre-T5.2 client on a sealing community renders empty bodies outside the feed
    and flatlined votes; that is what this ordering prevents.
-2. **Only then flip prod:** the `STIQ_CONTENT_ENCRYPTION=1` path in `deploy/stiq-up.sh` (9c) sets
-   `content_encryption` + `read_auth_required` (requires `STIQ_TOKEN_DOMAIN_SEP=1`), restarts the
-   relay, and verifies NIP-11. POSTING stays uncensorable regardless — this gates reads only.
-3. **Restart `stiq-organizer` after any relay swap** (its WS sticks CLOSING).
+2. **Only then flip — from the organizer dashboard (the primary mechanism):** Activation tab →
+   "Content encryption — censorable reads". The toggle is guardrailed (requires domain
+   separation), confirms the members-will-break-if-not-updated hazard, writes
+   `content_encryption` + `read_auth_required` into the relay config write-before-mutate, the
+   relay hot-reloads, and the organizer immediately re-broadcasts `stiq:token-keys` +
+   `stiq:content-epoch` so the fleet picks the change up live. Everything ships dark until this
+   switch; no SSH needed. (Headless alternative: the `STIQ_CONTENT_ENCRYPTION=1` path in
+   `deploy/stiq-up.sh` 9c does the same via a re-run.) POSTING stays uncensorable regardless —
+   this gates reads only.
+3. **If you used the stiq-up.sh path** (relay restarted rather than hot-reloaded), restart
+   `stiq-organizer` after the relay swap (its WS sticks CLOSING). The dashboard toggle path
+   hot-reloads and needs no restarts.
 4. **Mirrors (if any are attached): re-export + re-attach immediately after the flip.** On the
    primary: `stiq-up.sh --export-mirror-bundle <out>`; on each mirror: `stiq-up.sh --attach
    <bundle>`. The bundle carries the enforcement flags, so each mirror's NIP-11 advertises exactly
