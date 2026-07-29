@@ -24,6 +24,7 @@ import {issueInviteCredential, normalizeEntry, summarizeInvite} from './invite-i
 import {createContentKeyCustody, buildContentEpochDoc} from './contentEpochKeys.mjs';
 import {startContentEpochWatcher} from './contentEpochWatcher.mjs';
 import {organizerIdentity, signConfig, signRoster, signLimits, signPermissions, signBridges, signMirrors, publish, publishWithRetry, fetchEvents, encodeNpub, decodeNpub, verifyReaderAuth} from './organizer-nostr.mjs';
+import {rosterUnpublished as rosterDiffers} from './roster.mjs';
 import {buildArchive, collectArtifactPaths} from './archive.mjs';
 import {readBoundSet, rollFingerprint, buildRollPayload, encryptRoll} from './member-roll.mjs';
 import {SPACE_OFFER_D_PREFIX, latestOffersByGid, newestOfferOf, resolveOfferedGroup, offeredGroupFromOffer} from './log-offer.mjs';
@@ -535,6 +536,35 @@ function loadMods() {
   }
 }
 function saveMods(list) { writeJsonAtomic(MODS_PATH, list); }
+
+/**
+ * The roster as last SUCCESSFULLY published to the relay (null = nothing published this process
+ * lifetime). Everything downstream — the relay's authority checks, every client's hide/ban fold —
+ * trusts the last PUBLISHED roster, never moderators.json. Tracking the two separately is what lets
+ * the dashboard say so out loud.
+ */
+let lastPublishedMods = null;
+
+/**
+ * Sign + publish the current roster. Called automatically on every add/remove, because the two
+ * used to be decoupled: `DELETE /api/moderators/:npub` rewrote moderators.json and stopped there,
+ * so a "removed" moderator silently kept FULL power — relay-accepted actions and client-honored
+ * hides — until an operator happened to click "⇪ Publish roster" (no auto-trigger, no reminder, no
+ * indicator anywhere). Every OTHER config tab saves+signs+publishes in one round trip. That gap was
+ * ranked the highest-likelihood real-world moderation-integrity incident in the 2026-07-29 audit;
+ * a failed revocation is the one config change where "saved but not published" is dangerous.
+ */
+async function publishRoster(mods) {
+  const event = signRoster(mods);
+  const result = await publish(event, RELAY_WS);
+  if (result.ok) lastPublishedMods = [...mods];
+  return {result, event};
+}
+
+/** True when moderators.json differs from what the relay was last told (a revocation in limbo). */
+function rosterUnpublished(mods) {
+  return rosterDiffers(lastPublishedMods, mods);
+}
 
 // ── Community relay mirrors ──────────────────────────────────────────────────
 // The organizer's own additional relays for the community, published as a kind-30078 d=stiq:mirrors
@@ -2448,7 +2478,8 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/moderators') {
-    return json(res, {moderators: loadMods()});
+    const mods = loadMods();
+    return json(res, {moderators: mods, unpublished: rosterUnpublished(mods)});
   }
 
   if (req.method === 'POST' && url.pathname === '/api/moderators') {
@@ -2461,23 +2492,36 @@ const server = createServer(async (req, res) => {
       }
       const mods = loadMods();
       if (!mods.includes(npub)) { mods.push(npub); saveMods(mods); }
-      return json(res, {moderators: mods});
+      // Save AND publish, like every other config tab (see publishRoster's note).
+      const {result} = await publishRoster(mods);
+      return json(res, {moderators: mods, ok: result.ok, message: result.message, unpublished: rosterUnpublished(mods)});
     } catch (e) { return fail(res, e); }
   }
 
   if (req.method === 'DELETE' && url.pathname.startsWith('/api/moderators/')) {
-    const npub = decodeURIComponent(url.pathname.slice('/api/moderators/'.length));
-    const mods = loadMods().filter(n => n !== npub);
-    saveMods(mods);
-    return json(res, {moderators: mods});
+    try {
+      const npub = decodeURIComponent(url.pathname.slice('/api/moderators/'.length));
+      const mods = loadMods().filter(n => n !== npub);
+      saveMods(mods);
+      // A REVOCATION that never reaches the relay leaves the removed moderator in full power, so
+      // this publish is the point of the request — not an optional follow-up step.
+      const {result} = await publishRoster(mods);
+      if (!result.ok) {
+        console.error('[organizer] WARNING: moderator ' + npub + ' was removed from ' + MODS_PATH +
+          ' but the roster PUBLISH failed (' + result.message + '). They keep full moderator power ' +
+          'until a roster publish succeeds — retry from the Moderators tab.');
+      }
+      return json(res, {moderators: mods, ok: result.ok, message: result.message, unpublished: rosterUnpublished(mods)});
+    } catch (e) { return fail(res, e); }
   }
 
-  // Sign + publish the current moderator roster as a kind-30078 stiq:moderators event.
+  // Sign + publish the current moderator roster as a kind-30078 stiq:moderators event. Still here
+  // as the explicit retry after an add/remove whose automatic publish failed (e.g. relay down).
   if (req.method === 'POST' && url.pathname === '/api/moderators/publish') {
     try {
-      const event  = signRoster(loadMods());
-      const result = await publish(event, RELAY_WS);
-      return json(res, {ok: result.ok, message: result.message, event});
+      const mods = loadMods();
+      const {result, event} = await publishRoster(mods);
+      return json(res, {ok: result.ok, message: result.message, event, unpublished: rosterUnpublished(mods)});
     } catch (e) { return fail(res, e, 500); }
   }
 
