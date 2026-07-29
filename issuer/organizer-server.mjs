@@ -3427,11 +3427,13 @@ async function publishContentEpoch() {
 // purpose key added after they enrolled — notably swk/space-write — AND so a member who enrolled from
 // a SHORT (key-less) join code picks up all seven live. Fire-and-forget; never blocks startup — see
 // publishTokenKeys itself for the bounded retry that runs before this settles.
+// NOTE: this call sits ABOVE `tokenKeysPublishStatus`, and only gets away with it because the
+// function's first touch of that binding happens AFTER its first `await` — by which point module
+// evaluation has finished and the temporal dead zone has passed. Add a synchronous read of any
+// module-level `let` before that await and this throws on every boot. Prefer the
+// publishContentEpoch/publishMemberRoll shape (declare state, then call, then define).
 publishTokenKeys().catch(e => console.error('[organizer] token-keys publish failed:', e?.message || e));
-// Member roll: publish on boot (idempotent replaceable doc; force past the fingerprint skip so a
-// fresh process always converges the relay), then keep it live via the 60s membership-file poll
-// below + the reconnect hook + the 6h backstop timer.
-publishMemberRoll({force: true}).catch(e => console.error('[organizer] member-roll publish failed:', e?.message || e));
+// (The member roll's boot publish lives with its own state, further down — see the note there.)
 // Broadcast every purpose-specific issuer PUBLIC key as a kind-30078 config doc (d=stiq:token-keys),
 // applied by the client like any other org-config d-tag. WHY: an issuer key used to reach a member
 // ONLY inside their join code, parsed once at enrollment. When a new purpose key is added later
@@ -3482,6 +3484,17 @@ try {
 }
 let memberRollPublishStatus = {attempted: false, ok: null, attempts: 0, message: '', at: null, memberCount: null};
 let lastPublishedRollFingerprint = null;
+// Boot publish (idempotent replaceable doc; force past the fingerprint skip so a fresh process
+// always converges the relay), then kept live by the 60s membership-file poll below, the mailbox
+// reconnect hook, and the 6h backstop timer.
+//
+// It MUST sit here, below `memberRollNip44`, not up with the other boot publishes. `let` bindings
+// are in their temporal dead zone until evaluated, and only the `async function` is hoisted — so
+// calling this earlier in module order threw `Cannot access 'memberRollNip44' before initialization`
+// on every single boot. The roll still reached the relay (the mailbox onOpen hook fired later and
+// forced one), which is exactly why this hid in plain sight: correct doc, correct member count, an
+// error line every startup, and the "publish on boot" guarantee quietly not holding.
+publishMemberRoll({force: true}).catch(e => console.error('[organizer] member-roll publish failed:', e?.message || e));
 async function publishMemberRoll({force = false} = {}) {
   if (!TOKEN_DOMAIN_SEP) return; // see gate rationale above — never advertise a roll separation can't back
   if (!memberRollNip44) return;
