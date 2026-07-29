@@ -300,4 +300,19 @@ describe('sealedEverywhere — locked never leaks, unlocked always resolves', ()
       expect(outputText(item)).not.toContain(post.content);
     });
   });
+
+  describe('resolution memo (score-pass hot path) never outlives the keys', () => {
+    it('repeated resolves are stable, and a key wipe re-locks the SAME event object', () => {
+      const post = sealedBlindEvent(1, 'memoized body', key);
+      setContentEpochKey(EPOCH, key);
+      expect(resolveContent(post)).toEqual({text: 'memoized body', locked: false});
+      expect(resolveContent(post)).toEqual({text: 'memoized body', locked: false});
+      // Duress wipe / account switch: the cached plaintext must NOT survive the key clear.
+      clearActiveContentKeys();
+      expect(resolveContent(post)).toEqual({text: '', locked: true});
+      // Re-delivering the key restores resolution (memo or not — behavior is identical).
+      setContentEpochKey(EPOCH, key);
+      expect(resolveContent(post)).toEqual({text: 'memoized body', locked: false});
+    });
+  });
 });
