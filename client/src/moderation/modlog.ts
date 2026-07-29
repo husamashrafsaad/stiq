@@ -22,7 +22,7 @@ import {eventGroupId, groupState, GroupKind} from '../channels/groups';
 import {safeNpubEncode} from '../util/npub';
 import {filterFeed, moderatorMutedAuthors} from './filter';
 import {advisoryActionOf, advisoryOverlay} from './advisory';
-import {resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
+import {resolveAuthorPubkey, isUnattributedBlindPost, isOffRollBlindPost} from '../blind/identity';
 import {resolveContent} from '../blind/blindPost';
 import {KIND_VOICE_MESSAGE} from '../feed/voice';
 
@@ -32,6 +32,13 @@ export type ModTargetType = 'post' | 'comment' | 'user';
 export const UNATTRIBUTED_REASON = 'Auto-removed: no member signature (unattributable)';
 /** reportType flair; a STRUCTURAL removal (no member to reinstate) → detail sheet hides Restore. */
 export const UNATTRIBUTED_REPORT_TYPE = 'unattributable';
+
+/** Off-roll bucket (member-roll enforcement): the attestation is VALID but its npub was never
+ * bound on the relay — a fresh-key sock puppet / ban-evasion identity. Distinct label from the
+ * unattributable bucket so moderators can tell "stripped attribution" from "fake member". */
+export const OFF_ROLL_REASON = 'Auto-removed: author is not an enrolled member';
+/** reportType flair; structural like `unattributable` (no enrolled member to reinstate). */
+export const OFF_ROLL_REPORT_TYPE = 'not-a-member';
 
 export interface ModLogEntry {
   /** Stable id for list keys (the action event id + target). */
@@ -311,6 +318,33 @@ export function buildModLog(
       timestamp: ev.created_at,
       reason: UNATTRIBUTED_REASON,
       reportType: UNATTRIBUTED_REPORT_TYPE,
+      where: resolveWhere(store, ev),
+      auto: true,
+    });
+  }
+
+  // 7. Off-roll blind posts/comments (member-roll enforcement) — the attestation verifies but
+  // resolves to an npub that is NOT on the organizer's member roll: a never-bound fresh key (the
+  // rotate-past-a-ban / sock-puppet shape). Same automatic, structural treatment as bucket 6, with
+  // a distinct label — and WITH targetAuthorPubkey (the claimed key resolves; a moderator may want
+  // to ban it as well, which also future-proofs against its reuse). Only judged while a roll is
+  // actually loaded (isOffRollBlindPost defers otherwise), so legacy communities never log here.
+  for (const ev of candidates) {
+    if (seen.has(ev.id)) continue;
+    if (!isOffRollBlindPost(ev)) continue;
+    seen.add(ev.id);
+    entries.push({
+      key: `offroll:${ev.id}`,
+      action: 'hide',
+      targetType: ev.kind === Kind.Comment || isStiqComment(ev) ? 'comment' : 'post',
+      target: ev.id,
+      targetAuthorPubkey: resolveAuthorPubkey(ev),
+      targetContent: resolveContent(ev).text,
+      moderatorPubkey: '',
+      moderatorNpub: '',
+      timestamp: ev.created_at,
+      reason: OFF_ROLL_REASON,
+      reportType: OFF_ROLL_REPORT_TYPE,
       where: resolveWhere(store, ev),
       auto: true,
     });

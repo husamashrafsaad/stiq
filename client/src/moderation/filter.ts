@@ -20,7 +20,7 @@ import {isStiqComment} from '../feed/comments';
 import {KIND_VOICE_MESSAGE} from '../feed/voice';
 import {autoHiddenPosts, type AutoModConfig} from './autoModeration';
 import {advisoryOverlay, type AdvisoryOverlay} from './advisory';
-import {resolveAuthorPubkey, isUnattributedBlindPost} from '../blind/identity';
+import {resolveAuthorPubkey, isUnattributedBlindPost, isOffRollBlindPost} from '../blind/identity';
 import {detectDoubleSpends} from '../blind/doubleSpend';
 
 export interface ModerationEntry {
@@ -263,9 +263,11 @@ export function buildModeratedFeed(
   const advisory = advisoryOverlay(reports, pk => isModerator(pk, npubs));
   const feed = filterFeed(posts, reports, npubs, moderatorMutedAuthors(store, npubs), advisory);
   // Drop unattributable blind posts (token spent but no member-signed attestation) — a patched
-  // client evading ban-author. They surface in the Mod Log via buildModLog. Deferred when the
-  // community key isn't loaded (isUnattributedBlindPost returns false), so a legit feed isn't emptied.
-  feed.visible = feed.visible.filter(p => !isUnattributedBlindPost(p));
+  // client evading ban-author — AND off-roll ones (valid attestation, but the npub was never bound
+  // on the relay: the fresh-key rotate-past-a-ban / sock-puppet shape). Both surface in the Mod Log
+  // via buildModLog under distinct labels. Each predicate defers to false when its prerequisite
+  // isn't loaded (community key / member roll), so a legit feed is never emptied.
+  feed.visible = feed.visible.filter(p => !isUnattributedBlindPost(p) && !isOffRollBlindPost(p));
   if (autoCfg) {
     const auto = autoHiddenPosts(store, autoCfg, npubs);
     const banned = autoCfg.bannedAuthors;

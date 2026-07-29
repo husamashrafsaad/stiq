@@ -311,9 +311,23 @@ export function currentMemberRoll(
   if (!hex) return undefined;
   const ev = latestConfig(store, hex, ORGANIZER_D_MEMBER_ROLL);
   if (!ev) return undefined;
+  return parseMemberRollContent(ev.content, communityKey, ev.created_at);
+}
+
+/**
+ * Decrypt + validate one roll doc's content. Shared by {@link currentMemberRoll} (store path —
+ * cold start / community switch) and AppRuntime's live org-doc arrival path (which judges the
+ * arriving event's own content, independent of store write ordering). Same deferral contract as
+ * currentMemberRoll; `fallbackUpdatedAt` stands in when the payload omits updated_at.
+ */
+export function parseMemberRollContent(
+  content: string,
+  communityKey: Uint8Array,
+  fallbackUpdatedAt = 0,
+): MemberRoll | undefined {
   let raw: Record<string, unknown>;
   try {
-    raw = JSON.parse(decryptForSpace(ev.content, communityKey)) as Record<string, unknown>;
+    raw = JSON.parse(decryptForSpace(content, communityKey)) as Record<string, unknown>;
   } catch {
     return undefined; // wrong key / tampered ciphertext / malformed JSON — defer, never enforce garbage
   }
@@ -323,7 +337,7 @@ export function currentMemberRoll(
     if (typeof pk === 'string' && /^[0-9a-f]{64}$/.test(pk)) members.add(pk);
   }
   if (members.size === 0) return undefined;
-  return {members, updatedAt: num(raw.updated_at) ?? ev.created_at};
+  return {members, updatedAt: num(raw.updated_at) ?? fallbackUpdatedAt};
 }
 
 // ── Per-mod permissions, mod-action limits, governance, community config ────────
