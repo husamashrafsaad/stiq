@@ -150,8 +150,16 @@ dashboard supports.
   rejected from anyone else (`relay/internal/policy/organizer.go`).
 - **Build-time fallback:** `MODERATOR_NPUBS` in `client/src/moderation/moderators.ts` ships
   **empty** and is used only by legacy communities that predate the organizer key.
-- **Client-side effect:** the feed hides content carrying a matching 1984 report from an authorized
-  moderator; a Moderation Log inverts the filter and shows what was hidden and by whom.
+- **Client-side effect:** the feed **and every thread** hide content carrying a matching 1984 report
+  from an authorized moderator, an author under a standing `log-user` rule, an author under an active
+  ban, and every id named by a `log-batch`. Feed and thread route through one predicate
+  (`moderation/filter.ts` `isCommunityHidden`) so the two surfaces cannot diverge. A Moderation Log
+  inverts the filter and shows what was hidden and by whom, attributing blind content to its **real**
+  author (the decrypted attribution, never the per-post throwaway signer).
+- **Report threshold (`reasons.reportThreshold`).** Once that many **distinct** members report one
+  item, clients auto-hide it pending review — computed, never materialized as an event, so every
+  client agrees instantly and offline. Only non-moderator reports count, and one explicit moderator
+  Restore clears it permanently (further reports cannot re-hide it). `0`, the default, disables it.
 - **Member roll (`d="stiq:member-roll"`).** A ban follows the *real* author decrypted from a post's
   attribution — but that attestation only ever proved control of **some** key, so a banned member
   could mint a fresh npub and reappear (and any member could mint many, each counting as a distinct
@@ -319,10 +327,12 @@ when comments became anonymous. Those reworks are folded into the rows above.
    source. A community's operator must build and sign one — see [BUILDING.md](BUILDING.md).
 3. **Anonymous-author banning.** Partially answered: the member roll (§3.4) now stops a banned
    member from rotating to a *fresh* npub, because an attribution must name a key that actually
-   bound a credential. What it does not stop is an accomplice lending their key, or a banned
-   member holding an unspent invite. A nullifier scheme — a per-member serial carried by every
-   post, blocklistable without deanonymizing anyone — remains the complete answer, and remains
-   unbuilt.
+   bound a credential — and a spare credential a bound member re-presents is now burned rather than
+   left reusable, so a second invite cannot quietly become a second npub. What it does not stop is
+   an accomplice lending their key, or a banned member holding an unspent invite they were issued
+   before the ban (ban hygiene: revoke their outstanding invites). A nullifier scheme — a per-member
+   serial carried by every post, blocklistable without deanonymizing anyone — remains the complete
+   answer, and remains unbuilt.
 4. **Comment PoW difficulty.** Comments are far more frequent than DMs; the difficulty that deters
    spam without hurting battery has not been re-tuned since the token economy landed.
 5. **Group posting models.** Owner-broadcast is the default; designated co-posters and open

@@ -57,7 +57,6 @@ import type {SecureStorage} from './src/keys/keystore';
 import type {RelayClientOptions} from './src/nostr/RelayClient';
 import {createEventVerifier} from './src/nostr/nativeVerify';
 import {MirrorSet} from './src/nostr/MirrorSet';
-import type {ReqFilter} from './src/nostr/protocol';
 import {
   relayBackoffMs,
   shouldRotateCircuit,

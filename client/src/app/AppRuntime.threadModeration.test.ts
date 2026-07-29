@@ -7,7 +7,6 @@ jest.mock('@notifee/react-native', () => ({}), {virtual: true});
 jest.mock('../config', () => ({...jest.requireActual('../config'), TIMING_JITTER: false}));
 
 import {finalizeEvent, generateSecretKey, getPublicKey, type Event} from 'nostr-tools/pure';
-import * as nip19 from 'nostr-tools/nip19';
 import {AppRuntime} from './AppRuntime';
 import {InMemorySecureStorage} from '../keys/keystore';
 import {InMemoryEventStore, SwappableEventStore} from '../nostr/store';
@@ -50,8 +49,7 @@ const modSk = generateSecretKey();
 const MOD_PUBKEY = getPublicKey(modSk);
 const aliceSk = generateSecretKey();
 const ALICE = getPublicKey(aliceSk);
-const bobSk = generateSecretKey();
-const BOB = getPublicKey(bobSk);
+const bobSk = generateSecretKey(); // the untouched bystander in every case below
 
 const ROOT_ID = 'r'.repeat(64);
 
