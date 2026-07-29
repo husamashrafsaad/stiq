@@ -168,6 +168,46 @@ export function isModeratorHidden(event: Event, hides: ModeratorHides): boolean 
   return hides.reports.has(event.id) || hides.mutedAuthors.has(resolveAuthorPubkey(event));
 }
 
+/**
+ * Everything the community-wide hide decision needs.
+ *
+ * `filterFeed` can't use a boolean — it must know WHICH moderator event hid each item so the mod
+ * log can attribute it. Surfaces that only need yes/no (threads) use this context with
+ * {@link isCommunityHidden}, so the two paths consult the SAME maps and can't drift apart again.
+ *
+ * They had drifted: `moderatedThread` consulted only `hides`, so a standing `log-user` rule (which
+ * carries no `e` tag and therefore never enters the hide map), an author `ban`, and every
+ * `log-batch` id past the first all stayed fully visible in every thread a member opened — the two
+ * most severe moderator actions leaking in the highest-engagement surface (audit 2026-07-29, D1).
+ */
+export interface CommunityHideContext {
+  /** Plain moderator hides: kind-1984 hide reports + kind-10000 mute lists. */
+  hides: ModeratorHides;
+  /** Advisory routing: `log-user` standing rules and `log`/`log-batch` event directives. */
+  advisory?: AdvisoryOverlay;
+  /** Real author pubkeys under an active moderator ban. */
+  bannedAuthors?: ReadonlySet<string>;
+}
+
+/**
+ * Whether a post/comment is hidden community-wide right now — the same routing `filterFeed`
+ * applies, minus the attribution bookkeeping. Author-scoped rules match the REAL author (decrypted
+ * from a blind event's attribution), so they follow an author across the throwaway key each blind
+ * event is signed with. Every optional context member is a pure widening: omit them all and this
+ * is exactly `isModeratorHidden`.
+ */
+export function isCommunityHidden(event: Event, ctx: CommunityHideContext): boolean {
+  if (ctx.hides.reports.has(event.id)) return true;
+  if (ctx.advisory?.loggedEvents.has(event.id)) return true;
+  // Resolve the real author ONCE for all three author-scoped checks.
+  const author = resolveAuthorPubkey(event);
+  return (
+    ctx.hides.mutedAuthors.has(author) ||
+    (ctx.advisory?.loggedAuthors.has(author) ?? false) ||
+    (ctx.bannedAuthors?.has(author) ?? false)
+  );
+}
+
 function entryFor(post: Event, report: Event): ModerationEntry {
   return {
     post,

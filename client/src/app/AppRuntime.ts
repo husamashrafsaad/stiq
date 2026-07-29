@@ -57,6 +57,7 @@ import {
   resolveAuthorPubkey,
   isUnattributedBlindPost,
   isOffRollBlindPost,
+  isUnverifiedBlindPost,
   warmAuthorResolutionCold,
 } from '../blind/identity';
 import {setActiveMemberRoll, getMemberRollVersion} from '../blind/memberRoll';
@@ -522,10 +523,18 @@ import {
   advisoryActionOf,
   loggedAuthorsFrom,
   type LoggedAuthor,
+  type AdvisoryOverlay,
 } from '../moderation/advisory';
 import {bannedAuthors, bannedMembers, type BannedMember} from '../moderation/bans';
 import {pendingReports, type PendingReport} from '../moderation/queue';
-import {moderatorHides, isModeratorHidden, moderatorMutedAuthors, type ModeratorHides} from '../moderation/filter';
+import {
+  moderatorHides,
+  isModeratorHidden,
+  isCommunityHidden,
+  moderatorMutedAuthors,
+  type ModeratorHides,
+  type CommunityHideContext,
+} from '../moderation/filter';
 import {buildModLog, type ModLogEntry, type SpaceAutoContext} from '../moderation/modlog';
 import {moderationOverlay, type ModerationOverlay} from '../moderation/modActions';
 import {buildMuteList, blockedPubkeys, ownerReportedIds, channelOwnerOf} from '../moderation/ownerComments';
@@ -1966,6 +1975,10 @@ export class AppRuntime {
   private _overlayIdCache: {overlay: ModerationOverlay | undefined; locked: string[]; pinned: string[]} | undefined;
   /** bannedAuthors() key-set — keyed on versionOf([Report]) + roster identity. */
   private _bannedCache: {ver: number; modKey: string; banned: Set<string>} | undefined;
+  /** advisoryOverlay() — the log-user / log / log-batch routing state, keyed on versionOf([Report])
+   *  + roster identity (the roster gates which directives count). Mirrors _bannedCache. Threads
+   *  consult this on every open, so caching collapses the full report scan to a hit. */
+  private _advisoryCache: {ver: number; modKey: string; overlay: AdvisoryOverlay} | undefined;
   /** currentLimits() — keyed on versionOf([AppData]) + organizer. */
   private _limitsCache: {ver: number; org: string | undefined; limits: Limits | undefined} | undefined;
   /** currentPermissions() — keyed on versionOf([AppData]) + organizer. */
@@ -5545,6 +5558,23 @@ export class AppRuntime {
     return banned;
   }
 
+  /** Version-cached advisory routing overlay (log-user standing rules, log / log-batch event
+   * directives), keyed on versionOf([Report]) + roster identity — the same key shape as
+   * cachedBannedSet, and for the same reason: the roster gates which directives count, so
+   * un-rostering a moderator must retroactively drop theirs. The thread view consults this on every
+   * open. */
+  private cachedAdvisory(moderators: readonly string[]): AdvisoryOverlay {
+    const ver = this.storeVersionOf([Kind.Report]);
+    const modKey = this.moderatorsKeyOf(moderators);
+    const c = this._advisoryCache;
+    if (ver !== undefined && c && c.ver === ver && c.modKey === modKey) return c.overlay;
+    const overlay = advisoryOverlay(this.deps.store.query({kinds: [Kind.Report]}), pk =>
+      isModerator(pk, moderators),
+    );
+    if (ver !== undefined) this._advisoryCache = {ver, modKey, overlay};
+    return overlay;
+  }
+
   /** Version-cached organizer rate-limit policy. Keyed on versionOf([AppData]) + organizer. */
   private cachedLimits(): Limits | undefined {
     const org = this.organizerNpub();
@@ -6830,17 +6860,24 @@ export class AppRuntime {
    * Split a thread into visible comments and those hidden by community moderators.
    *
    * Post authors have NO moderation authority over comments on their own posts — only the
-   * organizer's signed moderator roster can hide content. A comment is hidden community-wide
-   * only when a current moderator reported it (kind-1984) or its author is on a moderator's
-   * mute list.
+   * organizer's signed moderator roster can hide content.
+   *
+   * This applies the FEED'S EXACT routing via the shared `isCommunityHidden` predicate: plain
+   * kind-1984 hides + kind-10000 mutes, the advisory overlay (standing `log-user` rules and every
+   * `log`/`log-batch` event id — the overlay folds ALL `e` tags, unlike `reportedPostId`'s
+   * first-tag contract), and the active ban set — each author-scoped rule matched on the REAL
+   * author. Before the 2026-07-29 audit this consulted the hide map ALONE, so bans, standing rules,
+   * and every batched id past the first stayed visible in every thread (D1).
    */
   private moderatedThread(rootId: string): {visible: CommentNode[]; hidden: CommentNode[]} {
     const tree = buildThread(this.deps.store, rootId);
-    const modHides = this.cachedModeratorHides(this.moderatorNpubs());
-    return partitionThread(
-      tree,
-      ev => isModeratorHidden(ev, modHides) || isUnattributedBlindPost(ev) || isOffRollBlindPost(ev),
-    );
+    const moderators = this.moderatorNpubs();
+    const ctx: CommunityHideContext = {
+      hides: this.cachedModeratorHides(moderators),
+      advisory: this.cachedAdvisory(moderators),
+      bannedAuthors: this.cachedBannedSet(moderators, Math.floor(Date.now() / 1000)),
+    };
+    return partitionThread(tree, ev => isCommunityHidden(ev, ctx) || isUnverifiedBlindPost(ev));
   }
 
   // ── Moderator-global actions (Phase C) ────────────────────────────────────────────────
@@ -7092,10 +7129,7 @@ export class AppRuntime {
    * Matched on the REAL author, so a rule follows a blind author across every throwaway key.
    */
   getLoggedAuthors(): LoggedAuthor[] {
-    const overlay = advisoryOverlay(this.deps.store.query({kinds: [Kind.Report]}), pk =>
-      isModerator(pk, this.moderatorNpubs()),
-    );
-    return loggedAuthorsFrom(overlay);
+    return loggedAuthorsFrom(this.cachedAdvisory(this.moderatorNpubs()));
   }
 
   /**
@@ -10727,6 +10761,7 @@ export class AppRuntime {
     this._hidesCache = undefined;
     this._overlayIdCache = undefined;
     this._bannedCache = undefined;
+    this._advisoryCache = undefined;
     this._limitsCache = undefined;
     this._permsCache = undefined;
     this._communityConfigCache = undefined;
